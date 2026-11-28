@@ -7,7 +7,9 @@ import os
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -67,6 +69,30 @@ class TestStorage(Base):
         self.assertEqual(len(self.store.list_projects()), 1)
         self.assertIsNotNone(self.store.get_entry(e["id"]))
         self.assertTrue((self.store.projects_dir / e["folder"]).exists())
+
+    def test_index_reader_holds_same_lock_as_writer(self):
+        project_id = self.store.create_project("Índice concorrente")["id"]
+        reading = Event()
+        release_read = Event()
+        original_read = self.store._read_json
+
+        def hold_read(path):
+            reading.set()
+            if not release_read.wait(5):
+                raise TimeoutError("leitura de teste não foi liberada")
+            return original_read(path)
+
+        with patch.object(self.store, "_read_json", side_effect=hold_read), ThreadPoolExecutor(max_workers=1) as pool:
+            reader = pool.submit(self.store.get_entry, project_id)
+            try:
+                self.assertTrue(reading.wait(5))
+                acquired = self.store.stage_lock.acquire(blocking=False)
+                if acquired:
+                    self.store.stage_lock.release()
+                self.assertFalse(acquired, "a escrita poderia substituir o índice durante a leitura")
+            finally:
+                release_read.set()
+            self.assertEqual(reader.result(timeout=5)["id"], project_id)
 
     def test_create_index_failure_cleans_only_unindexed_empty_folder(self):
         with patch.object(self.store, "_write_index", side_effect=storage.StorageError("índice indisponível")):
