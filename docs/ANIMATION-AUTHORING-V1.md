@@ -123,6 +123,7 @@ Studio, com o checkout Forge preparado segundo seu lockfile:
 ```powershell
 python -m unittest discover -s tests -p "test_forge_animation.py" -v
 node --check app/static/forge-animation.js
+node --test tests/test_forge_animation_webview.mjs
 node --check tools/verify_forge_v1_electron.cjs
 node tools/verify_forge_v1_electron.cjs --electron <electron.exe> --forge <checkout-Forge> --output <diretório-novo>
 ```
@@ -140,8 +141,22 @@ recomposição e `review-revision.png`. Os arquivos de aprovação são
 fixtures para testar a vinculação, sem aprovação de distribuição real.
 O gate oficial `scripts/validation/studio-forge-v1.mjs` do Forge também
 recompôs os cinco casos no Windows e gerou um GLB de rig de teste de
-saudação com Blender 5.3.0. Não foi executado aqui o shell WebView2
-distribuído do Studio nem testado um avatar de produção.
+saudação com Blender 5.3.0.
+
+### Exportação no Studio empacotado para Windows
+
+No WebView2, o botão abre o seletor nativo de gravação. O Studio conserva a
+restrição geral de downloads do shell. O editor grava os bytes verificados no
+destino escolhido e só confirma a exportação após concluir a gravação.
+Cancelar ou falhar mantém a revisão anterior e permite tentar novamente. A
+exportação pela janela do navegador continua usando o download do navegador.
+
+O pacote de teste usou o PyInstaller 6.22.3, pywebview 6.2.1 e WebView2
+158.0.4370.45 no Windows 11. Em perfil isolado, o caso de saudação passou pelo
+cancelamento com retorno do foco, exportação CRLF com Unicode e SHA-256 igual
+ao original e gravação da revisão `1.0.1` com novo SHA-256. O pacote foi
+executado diretamente. Os cinco casos
+com recomposição no Forge foram validados separadamente no Electron.
 
 A regressão ampla `python verify_alpha.py --part N` passou nas partes
 1 a 8 e 10. A parte 10 incluiu a suíte Forge V1, a compilação sintática

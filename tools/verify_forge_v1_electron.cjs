@@ -190,12 +190,17 @@ async function verifyEditor(app, BrowserWindow) {
 
   async function download(filename, expected) {
     const destination = path.join(output, filename);
-    const onDownload = (_, item) => item.setSavePath(destination);
+    let downloadState;
+    const onDownload = (_, item) => {
+      item.once("done", (_, state) => { downloadState = state; });
+      item.setSavePath(destination);
+    };
     session.once("will-download", onDownload);
     try {
       await evaluate('document.querySelector("#forge-export").click()', true);
-      await until(async () => expected.equals(await readFile(destination).catch(() => Buffer.alloc(0))),
-        `Download divergente: ${filename}`);
+      await until(() => downloadState !== undefined, `Download não terminou: ${filename}`);
+      assert.equal(downloadState, "completed", `Download não concluído: ${filename}`);
+      assert.deepEqual(await readFile(destination), expected, `Download divergente: ${filename}`);
     } finally {
       session.removeListener("will-download", onDownload);
     }

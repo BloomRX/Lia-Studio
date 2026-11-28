@@ -11,13 +11,16 @@
   let imported = null;
   let verified = null;
   let pendingCheck = null;
+  let saving = false;
   let generation = 0;
   let loading = false;
   const renderStatus = text => { status.textContent = text; };
 
   function updateButtons() {
-    check.disabled = loading || pendingCheck !== null;
-    save.disabled = verified === null;
+    input.disabled = saving;
+    source.readOnly = saving;
+    check.disabled = saving || loading || pendingCheck !== null;
+    save.disabled = saving || verified === null;
   }
 
   function invalidate() {
@@ -170,25 +173,71 @@
       }
     }
   });
-  save.addEventListener("click", () => {
+  function recordExport(result) {
+    if (!result.preserved) {
+      imported = { bytes: result.bytes, text: result.snapshot, view: result.snapshot, meta: result.meta };
+    }
+    renderStatus(result.preserved
+      ? "JSON original exportado com os mesmos bytes."
+      : "Nova revisão exportada. Refaça a composição e a aprovação no Forge antes de publicar.");
+  }
+
+  save.addEventListener("click", async () => {
+    if (saving) return;
     if (!verified || source.value !== verified.snapshot) {
       invalidate();
       renderStatus("Conteúdo alterado. Verifique novamente antes de exportar.");
       return;
     }
-    const bytes = new Blob([verified.bytes], { type: "application/json;charset=utf-8" });
+    const result = verified;
+    const filename = result.meta.id + "-forge-v1-spec.json";
+    if (window.chrome?.webview) {
+      if (typeof window.showSaveFilePicker !== "function") {
+        renderStatus("O seletor de gravação do Studio está indisponível. Abra o editor pelo navegador local para exportar.");
+        return;
+      }
+      const restoreFocus = document.activeElement === save;
+      let picked = false;
+      saving = true;
+      updateButtons();
+      renderStatus("Escolha onde salvar o JSON verificado…");
+      try {
+        const handle = await window.showSaveFilePicker({
+          suggestedName: filename,
+          types: [{ description: "Especificação Forge V1", accept: { "application/json": [".json"] } }],
+        });
+        picked = true;
+        const writer = await handle.createWritable();
+        try {
+          await writer.write(result.bytes);
+          await writer.close();
+        } catch (error) {
+          await writer.abort().catch(() => {});
+          throw error;
+        }
+        recordExport(result);
+      } catch (error) {
+        renderStatus(!picked && error.name === "AbortError" ? "Exportação cancelada."
+          : "Não foi possível gravar o JSON verificado no destino escolhido.");
+      } finally {
+        saving = false;
+        updateButtons();
+        if (restoreFocus) {
+          requestAnimationFrame(() => {
+            if (!save.disabled) save.focus({ preventScroll: true });
+          });
+        }
+      }
+      return;
+    }
+    const bytes = new Blob([result.bytes], { type: "application/json;charset=utf-8" });
     const url = URL.createObjectURL(bytes);
     try {
       const link = document.createElement("a");
       link.href = url;
-      link.download = verified.meta.id + "-forge-v1-spec.json";
+      link.download = filename;
       link.click();
-      if (!verified.preserved) {
-        imported = { bytes: verified.bytes, text: verified.snapshot, view: verified.snapshot, meta: verified.meta };
-      }
-      renderStatus(verified.preserved
-        ? "JSON original exportado com os mesmos bytes."
-        : "Nova revisão exportada. Refaça a composição e a aprovação no Forge antes de publicar.");
+      recordExport(result);
     } finally {
       setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
