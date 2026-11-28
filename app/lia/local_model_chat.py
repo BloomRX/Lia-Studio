@@ -4,7 +4,10 @@ from __future__ import annotations
 import json
 import socket
 import threading
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPResponse
+from io import BufferedReader, RawIOBase
+from select import select
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
@@ -16,6 +19,7 @@ from .storage import StorageError
 CHAT_URL = "http://127.0.0.1:11434/api/chat"
 MAX_RESPONSE = 96 * 1024
 TIMEOUT_SECONDS = 45
+_CANCEL_CHECK_SECONDS = 0.1
 MAX_PROMPT = 2000
 MAX_ANSWER = 8000
 
@@ -29,7 +33,7 @@ class ChatTimedOut(StorageError):
 
 
 class CancelHandle:
-    """Fecha socket HTTP ativo quando possível. O status final é do worker."""
+    """Sinaliza o cancelamento e interrompe o socket ativo quando possível."""
 
     def __init__(self):
         self.event = threading.Event()
@@ -51,20 +55,48 @@ class CancelHandle:
         with self._lock:
             self.event.set()
             conn = self._connection
-        if conn is not None:
+            sock = conn.sock if conn is not None else None
+        if sock is not None:
             try:
-                if conn.sock is not None:
-                    conn.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                conn.close()
+                sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
 
     def check(self) -> None:
         if self.event.is_set():
             raise ChatCancelled("rascunho cancelado; nenhuma proposta aprovada")
+
+
+class _InterruptibleResponseReader(RawIOBase):
+    """Expõe ao HTTPResponse leituras canceláveis sem substituir seu parser."""
+
+    def __init__(self, sock: socket.socket, cancel: CancelHandle):
+        super().__init__()
+        self._sock = sock
+        self._cancel = cancel
+        sock.setblocking(False)
+
+    def makefile(self, mode: str) -> BufferedReader:
+        return BufferedReader(self)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        deadline = monotonic() + TIMEOUT_SECONDS
+        while True:
+            self._cancel.check()
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise TimeoutError("serviço local não respondeu no prazo")
+            # No Windows, shutdown pode deixar recv já iniciado aguardando o servidor.
+            readable, _, _ = select([self._sock], [], [], min(remaining, _CANCEL_CHECK_SECONDS))
+            if readable:
+                self._cancel.check()
+                try:
+                    return self._sock.recv_into(buffer)
+                except BlockingIOError:
+                    continue
 
 
 def _bounded_chat_request(request: Request, cancel: CancelHandle) -> bytes:
@@ -80,12 +112,18 @@ def _bounded_chat_request(request: Request, cancel: CancelHandle) -> bytes:
         cancel.check()
         conn.request("POST", "/api/chat", body=request.data,
                      headers={"Content-Type": "application/json", "Accept": "application/json"})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError("status do modelo inválido")
-        raw = response.read(MAX_RESPONSE + 1)
         cancel.check()
-        return raw
+        sock = conn.sock
+        if sock is None:
+            raise OSError("socket do serviço local indisponível")
+        # A conexão é usada uma só vez. O worker mantém o socket até fechar a resposta.
+        with HTTPResponse(_InterruptibleResponseReader(sock, cancel), method="POST") as response:
+            response.begin()
+            if response.status != 200:
+                raise ValueError("status do modelo inválido")
+            raw = response.read(MAX_RESPONSE + 1)
+            cancel.check()
+            return raw
     finally:
         cancel.detach(conn)
         conn.close()

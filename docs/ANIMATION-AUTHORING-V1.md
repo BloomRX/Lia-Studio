@@ -158,10 +158,18 @@ ao original e gravação da revisão `1.0.1` com novo SHA-256. O pacote foi
 executado diretamente. Os cinco casos
 com recomposição no Forge foram validados separadamente no Electron.
 
-A regressão ampla `python verify_alpha.py --part N` passou nas partes
-1 a 8 e 10. A parte 10 incluiu a suíte Forge V1, a compilação sintática
-e a UI. Com `PYTHONIOENCODING=utf-8`, a saída do verificador manteve os
-caracteres Unicode. A parte 9 apresentou falhas no cancelamento do chat
-com servidor falso e no acesso a `lia_index.json` em jobs concorrentes.
-Essas falhas também ocorreram no checkout-base `3aec3d3d` no Windows.
-A entrega do Forge V1 mantém o gate geral da parte 9 reprovado.
+### Regressão do Studio no Windows
+
+A parte 9 falhava no cancelamento do chat com servidor local de teste e
+apresentava falhas de concorrência em Jobs. Os problemas também foram
+observados na base `3aec3d3d`. O cliente HTTP passou a observar o
+cancelamento durante a leitura de cabeçalhos e do corpo. A leitura do índice
+usa o mesmo lock das gravações dentro da instância de Storage. A listagem e
+o detalhe do Job só observam a conclusão depois de o histórico e a prévia
+estarem disponíveis.
+
+As dez partes de `python verify_alpha.py --part N` passaram no reteste Windows,
+executadas em sequência. O estresse na mesma instância concluiu 1.500 leituras
+e 250 gravações do índice sem erro, com a última revisão preservada. O pacote
+PyInstaller recompilado também passou no gate WebView2 com cancelamento,
+retorno do foco e gravação do original e de uma nova revisão.
