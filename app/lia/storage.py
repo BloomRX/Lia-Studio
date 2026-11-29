@@ -113,17 +113,19 @@ class Storage:
 
     # ---- índice de projetos ----
     def _read_index(self) -> Dict[str, Any]:
-        if self._index_path.is_symlink():
-            raise StorageError("link simbólico não permitido em lia_index.json")
-        if not self._index_path.exists():
-            if self._backup_path(self._index_path).exists():
-                raise StorageError("índice ausente com backup disponível; recupere antes de continuar")
-            if any(folder.is_dir() and any((folder / name).exists()
-                   for name in ("PROJECT_BRIEF.md", "GDD.md", "modules.json"))
-                   for folder in self.projects_dir.iterdir()):
-                raise StorageError("índice ausente mas há pastas de projeto; revise os dados antes de continuar")
-            return {"version": INDEX_VERSION, "projects": []}
-        return self._read_json(self._index_path)
+        # No Windows, a leitura pode colidir com a troca atômica do índice.
+        with self.stage_lock:
+            if self._index_path.is_symlink():
+                raise StorageError("link simbólico não permitido em lia_index.json")
+            if not self._index_path.exists():
+                if self._backup_path(self._index_path).exists():
+                    raise StorageError("índice ausente com backup disponível; recupere antes de continuar")
+                if any(folder.is_dir() and any((folder / name).exists()
+                       for name in ("PROJECT_BRIEF.md", "GDD.md", "modules.json"))
+                       for folder in self.projects_dir.iterdir()):
+                    raise StorageError("índice ausente mas há pastas de projeto; revise os dados antes de continuar")
+                return {"version": INDEX_VERSION, "projects": []}
+            return self._read_json(self._index_path)
 
     def _write_index(self, data: Dict[str, Any]) -> None:
         data["version"] = INDEX_VERSION

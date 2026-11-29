@@ -4,6 +4,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -70,6 +71,45 @@ class TestDraftJobs(unittest.TestCase):
                          "applied_unverified")
         task = planning.get_modules(self.store, self.pid)[0]["tasks"][0]
         self.assertEqual((task["execution_status"], task["validation_status"]), ("not_run", "not_run"))
+
+    def test_readers_wait_for_the_preview_after_ready_history_is_written(self):
+        history_written = threading.Event()
+        publish_preview = threading.Event()
+        readers_started = threading.Barrier(3)
+        write = self.store.write_structured
+
+        def hold_after_write(project_id, name, data, **options):
+            write(project_id, name, data, **options)
+            if name == draft_jobs.NAME and data[-1]["state"] == "ready":
+                history_written.set()
+                publish_preview.wait(5)
+
+        def read(get_result):
+            readers_started.wait(timeout=2)
+            return get_result()
+
+        with (patch.object(self.store, "write_structured", side_effect=hold_after_write),
+              patch.object(code_drafts.local_model_chat, "chat", return_value={"answer": self.changed}),
+              ThreadPoolExecutor(max_workers=2) as pool):
+            job = self.start()["id"]
+            try:
+                self.assertTrue(history_written.wait(2))
+                detail = pool.submit(read, lambda: draft_jobs.get_job(self.store, self.pid, job))
+                listing = pool.submit(read, lambda: draft_jobs.list_jobs(self.store, self.pid))
+                readers_started.wait(timeout=2)
+                with self.assertRaises(TimeoutError):
+                    detail.result(timeout=0.2)
+                self.assertFalse(listing.done())
+            finally:
+                publish_preview.set()
+            snapshot = detail.result(timeout=2)
+            summary = listing.result(timeout=2)[0]
+
+        self.assertEqual(snapshot["display_state"], "ready")
+        self.assertEqual(summary["display_state"], "ready")
+        self.assertEqual(snapshot["diff_sha256"], summary["diff_sha256"])
+        self.assertIn("+    return 2", snapshot["diff"])
+        self.assertNotIn("diff", summary)
 
     def test_handoff_tracks_real_limited_operations_without_claiming_gameplay(self):
         initial = handoff.preview(self.store, self.pid, self.mid, self.tid)

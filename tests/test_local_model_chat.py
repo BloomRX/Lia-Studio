@@ -3,6 +3,7 @@ import json
 import sys
 import threading
 import unittest
+from http.client import HTTPResponse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -18,6 +19,7 @@ class FakeLocalModel(BaseHTTPRequestHandler):
     requests = []
     chat_status = 200
     chat_body = None
+    chunked = False
     hold_event = None
     started_event = None
 
@@ -31,14 +33,36 @@ class FakeLocalModel(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.requests.append(("POST", self.path, body))
-        if self.hold_event is not None:
-            self.started_event.set()
-            self.hold_event.wait(3)
+        body = self.chat_body if self.chat_body is not None else {
+            "message": {"content": "Resposta <não confiável>"},
+        }
         try:
-            self.reply(self.chat_status, self.chat_body if self.chat_body is not None else
-                       {"message": {"content": "Resposta <não confiável>"}})
+            if self.chunked:
+                self.reply_chunked(body)
+            else:
+                if self.hold_event is not None:
+                    self.started_event.set()
+                    self.hold_event.wait()
+                self.reply(self.chat_status, body)
         except OSError:
             pass  # cliente pode ter encerrado a conexão ao cancelar
+
+    def reply_chunked(self, body):
+        data = json.dumps(body).encode()
+        self.protocol_version = "HTTP/1.1"
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        def write_chunk(chunk):
+            self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+
+        write_chunk(data[:5])
+        if self.hold_event is not None:
+            self.hold_event.wait()
+        write_chunk(data[5:])
+        self.wfile.write(b"0\r\n\r\n")
 
     def reply(self, status, body):
         data = json.dumps(body).encode()
@@ -54,6 +78,7 @@ class TestLocalModelChat(unittest.TestCase):
         FakeLocalModel.requests = []
         FakeLocalModel.chat_status = 200
         FakeLocalModel.chat_body = None
+        FakeLocalModel.chunked = False
         FakeLocalModel.hold_event = None
         FakeLocalModel.started_event = None
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), FakeLocalModel)
@@ -74,9 +99,8 @@ class TestLocalModelChat(unittest.TestCase):
         self.http.server_close()
         self.thread.join(timeout=5)
 
-    def test_cancel_active_http_socket_discards_late_model_result(self):
+    def assert_cancels_before_model_replies(self, ready):
         FakeLocalModel.hold_event = threading.Event()
-        FakeLocalModel.started_event = threading.Event()
         handle = local_model_chat.CancelHandle()
         outcome = []
         def call_model():
@@ -87,12 +111,40 @@ class TestLocalModelChat(unittest.TestCase):
                 outcome.append("cancelled")
         worker = threading.Thread(target=call_model, daemon=True)
         worker.start()
-        self.assertTrue(FakeLocalModel.started_event.wait(2))
-        handle.cancel()
-        worker.join(timeout=2)
-        self.assertFalse(worker.is_alive())
-        self.assertEqual(outcome, ["cancelled"])
-        FakeLocalModel.hold_event.set()
+        try:
+            self.assertTrue(ready.wait(2))
+            handle.cancel()
+            worker.join(timeout=2)
+            self.assertFalse(worker.is_alive())
+            self.assertEqual(outcome, ["cancelled"])
+        finally:
+            FakeLocalModel.hold_event.set()
+            worker.join(timeout=2)
+
+    def test_cancel_active_http_socket_discards_late_model_result(self):
+        FakeLocalModel.started_event = threading.Event()
+        self.assert_cancels_before_model_replies(FakeLocalModel.started_event)
+
+    def test_cancel_discards_late_chunks_after_headers_and_partial_body(self):
+        FakeLocalModel.chunked = True
+        ready = threading.Event()
+        read = HTTPResponse.read
+
+        def observe_read(response, amount=None):
+            if not response.chunked:
+                return read(response, amount)
+            prefix = read(response, 5)
+            self.assertEqual(len(prefix), 5)
+            ready.set()
+            return prefix + read(response, amount - len(prefix))
+
+        with patch.object(HTTPResponse, "read", observe_read):
+            self.assert_cancels_before_model_replies(ready)
+
+    def test_cancellable_chat_reads_chunked_reply(self):
+        FakeLocalModel.chunked = True
+        result = local_model_chat.chat("oi", "test-local", True, cancel=local_model_chat.CancelHandle())
+        self.assertEqual(result["answer"], "Resposta <não confiável>")
 
     def test_prompt_limits_keep_chat_small_and_allow_bounded_task_context(self):
         with self.assertRaises(StorageError):

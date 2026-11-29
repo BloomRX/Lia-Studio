@@ -115,16 +115,19 @@ def _view(storage: Storage, project_id: str, r: Dict[str, Any], include_diff: bo
 
 
 def list_jobs(storage: Storage, project_id: str) -> List[Dict[str, Any]]:
-    return [_view(storage, project_id, r, False) for r in _load(storage, project_id)]
+    with storage.stage_lock:
+        return [_view(storage, project_id, r, False) for r in _load(storage, project_id)]
 
 
 def get_job(storage: Storage, project_id: str, job_id: str) -> Dict[str, Any]:
     if type(job_id) is not str or not ID.fullmatch(job_id):
         raise StorageError("ID de Job inválido")
-    record = next((r for r in _load(storage, project_id) if r["id"] == job_id), None)
-    if record is None:
-        raise StorageError("Job não encontrado")
-    return _view(storage, project_id, record, True)
+    # A conclusão publica o histórico e a prévia em memória sob o mesmo lock.
+    with storage.stage_lock:
+        record = next((r for r in _load(storage, project_id) if r["id"] == job_id), None)
+        if record is None:
+            raise StorageError("Job não encontrado")
+        return _view(storage, project_id, record, True)
 
 
 def _finish(storage: Storage, project_id: str, job_id: str, handle: local_model_chat.CancelHandle,
