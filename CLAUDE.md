@@ -9,5 +9,5 @@
 - Para testes automatizados: `python verify_alpha.py --part N`, **uma parte por chamada**, nunca em paralelo. Testes Windows e do gateway real pertencem ao Dev; sem executá-los, marque NÃO EXECUTADO.
 
 Sessão e planejamento: `docs/LEIA-ME-SESSAO.md` e `docs/GUIA-LIA-STUDIO.md`.
-Marca: `docs/BRAND-STANDARDS.md`. UI: `docs/UI-UX-DESIGN-SYSTEM-LIA-STUDIO.md`.
+Marca: `docs/BRAND-STANDARDS.md`. UI: `docs/UI-UX-DESIGN-SYSTEM-LIA-STUDIO.md`. Referência de design (Stitch, projeto v2, V1.2.0-FROZEN canônica, `NEEDS_REVIEW` não se implementa): seção "Referência de design (Stitch)" de `AGENTS.md`.
 Distribuição e armazenamento desktop: `docs/PADRAO-DA-MARCA.md`. Nomes: `docs/GLOSSARIO.md`.

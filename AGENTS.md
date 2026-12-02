@@ -9,6 +9,13 @@ Este arquivo é o ponto de entrada comum para Arena Agent Mode, Codex e outros a
 
 Não copie regras de produto para o padrão global. Não instale agentes, provedores ou dependências, não inicie custos nem use credenciais sem autorização explícita. Mantenha o estado de testes e funcionalidades fiel às evidências.
 
+## Referência de design (Stitch)
+
+- Projeto ativo desde 02/12/2026: [Lia Ecosystem Design Foundation v2](https://stitch.google.com/projects/16024010420848713258), ID `16024010420848713258`, modo nativo Stitch Agent. O projeto anterior (`2609333465053449490`) é só referência histórica.
+- A Lia Design Foundation V1.2.0-FROZEN continua sendo a especificação canônica até a aprovação formal de uma sucessora.
+- Não implemente automaticamente designs que ainda não foram aprovados. Direção criativa, design, UI/UX, componentes e prototipagem ficam com ChatGPT + Stitch Agent. Implementação, integração, validação funcional e testes ficam com Claude + Codex.
+- Não presuma que as capacidades do Stitch anterior valem no modo Stitch Agent. O estado da integração (MCP com 18 ferramentas, leitura ao vivo de 02/12/2026, o que foi recuperado e os limites) está em `J:\Lia\Stitch-Design-Hub\docs\LIA-STITCH-ACTIVE-PROJECT.md`, e os IDs das telas e do design system em `J:\Lia\Stitch-Design-Hub\specs\STITCH-V2-RETRIEVAL-MAP.json`, ambos fora deste repositório. Consulte só a tela ou o componente necessário (não baixe o projeto inteiro) e não implemente telas `NEEDS_REVIEW` sem aprovação humana. No Claude Code deste computador, o servidor `stitch` do perfil do usuário é um intermediário somente leitura (só `get_project`, `get_screen`, `list_screens`, `list_projects`, `list_design_systems` e `download_file`; escrita é recusada) e o subagente `stitch-reader` consulta o design sem encher o contexto; gerar, editar ou apagar no Stitch é do Dev e do Stitch Agent. Detalhes em `J:\Lia\Stitch-Design-Hub\docs\LIA-STITCH-CLAUDE-INTEGRATION.md`.
+
 # Lia Studio — orientação local para Codex
 
 - Produto: Lia Studio. `main` é a base canônica da aplicação e da documentação. Confira o HEAD e a árvore antes de editar; preserve alterações locais e não use branches removidas como base. Sessões Arena do Studio são temporárias e devem ser integradas antes de encerrar sua branch. Não faça merge, release, instalação ou publicação sem autorização específica.
