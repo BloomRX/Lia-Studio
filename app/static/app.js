@@ -295,6 +295,10 @@ async function renderRecovery() {
 const STAGE_LABELS = { preparation: "Preparação", mvp: "MVP jogável", production: "Produção", delivery: "Finalização" };
 const STAGE_ORDER = Object.keys(STAGE_LABELS);
 
+function projectLink(pid, section, stage, ...selection) {
+  return "#/project/" + [pid, section, stage, ...selection].map(encodeURIComponent).join("/");
+}
+
 const SECTIONS = [
   ["overview", "Visão geral"],
   ["bootstrap", "Etapa 0"],
@@ -336,7 +340,7 @@ function togglePanel(which) {
   }
 }
 
-async function renderProject(pid, section, visualStage, historySelection = []) {
+async function renderProject(pid, section, visualStage, selection = []) {
   const current = beginRender();
   let data;
   try { data = await api("GET", `/api/projects/${pid}`); }
@@ -374,20 +378,21 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "stage") content = renderStageContext(pid, selectedStage, data);
   else if (section === "overview") content = await projectOverview(pid, data);
   else if (section === "bootstrap") content = await projectBootstrap(pid, data);
-  else if (section === "docs") content = await projectDocs(pid, data);
+  else if (section === "docs") content = projectDocs(pid, data, selectedStage, selection[0]);
   else if (section === "decisions") content = projectDecisions(pid, data);
-  else if (section === "plan") content = await projectPlan(pid, data);
+  else if (section === "plan") content = projectPlan(pid, data, selectedStage);
   else if (section === "gameplay-loop") content = await projectGameplayLoop(pid, data);
   else if (section === "handoff") content = await projectHandoff(pid, data);
   else if (section === "execute") content = projectExecute(pid, data, selectedStage);
-  else if (section === "godot") content = await projectGodot(pid, data, selectedStage);
-  else if (section === "runs") content = await projectRunHistory(pid, data, selectedStage, historySelection);
+  else if (section === "godot") content = await projectGodot(pid, data, selectedStage, selection);
+  else if (section === "runs") content = await projectRunHistory(pid, data, selectedStage, selection);
   else if (section === "qa") {
     try { data.slice_review = await api("GET", `/api/projects/${pid}/vertical-slice`); }
     catch (e) { data.slice_error = e.message; }
-    content = projectQa(pid, data);
+    const linkedRun = selection[0] === "run" && selection[1] ? await qaRun(pid, selection[1]) : null;
+    content = projectQa(pid, data, selectedStage, linkedRun);
   }
-  else if (section === "assets") content = await projectAssets(pid, data);
+  else if (section === "assets") content = await projectAssets(pid, data, selection);
   else if (section === "evidence") content = await projectEvidence(pid, data);
   else if (section === "release") content = await projectRelease(pid, data);
   else if (section === "config") content = await projectConfig(pid, data, selectedStage);
@@ -433,7 +438,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "handoff") wireHandoff(pid, data.modules, data.resume?.handoff);
   if (section === "execute") wireExecute(pid, data.modules);
   if (section === "godot") wireGodot(pid, selectedStage, current);
-  if (section === "runs") wireRunHistory(pid, selectedStage, historySelection, current);
+  if (section === "runs") wireRunHistory(pid, selectedStage, selection, current);
   if (section === "qa") wireQa(pid, data.slice_review);
   if (section === "assets") wireAssets(pid, data);
   if (section === "evidence") wireEvidence(pid);
@@ -525,7 +530,16 @@ function renderStageContext(pid, stage, data) {
     ${otherStage ? `<div class="banner info">Você está explorando ${esc(STAGE_LABELS[stage])}. O estágio salvo continua <b>${esc(STAGE_LABELS[data.stage_gate.stage])}</b>; selecionar a fase não aprova nem avança o projeto.</div>` : ""}
     <div class="phase-summary"><span><b>${(data.docs || []).length}</b> documentos</span><span><b>${count}</b> tarefas planejadas</span><span><b>${(data.qa || []).length}</b> registros QA</span></div>
     <div class="phase-grid">${details.cards.map(([title, description, section, tag], i) => `<a class="phase-card" href="#/project/${id}/${section}/${stage}"><span class="eyebrow">${tag}</span><span class="phase-index">0${i+1}</span><h2>${title}</h2><p>${description}</p><span class="phase-arrow">Abrir área →</span></a>`).join("")}</div>
-    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>Implementar <b>→</b> Build <b>→</b> Playtest <b>→</b> Feedback <b>→</b> Ajustar <b>↺</b></p><small>Build, Run e Agent reais ainda não estão conectados. QA e evidências manuais continuam disponíveis.</small></div>
+    <nav class="iteration-strip production-path" aria-label="Percurso de planejamento e revisão">
+      <h2>Do GDD ao playtest</h2>
+      <ul class="clean">
+        ${[
+          ["docs", "GDD", "GDD.md"], ["plan", "Plano"], ["assets", "Catálogo de assets"],
+          ["godot", "Godot local"], ["runs", "Histórico"], ["qa", "QA manual"], ["evidence", "Evidências"],
+        ].map(([section, label, doc]) => `<li><a href="${esc(doc ? projectLink(pid, section, stage, doc) : projectLink(pid, section, stage))}">${label}</a></li>`).join("")}
+      </ul>
+      <p>O Godot local requer confirmação. Os registros de execução, validação e revisão têm estados separados.</p>
+    </nav>
   </div>`;
 }
 
@@ -729,15 +743,17 @@ function wireDecisions(pid, data) {
 /* ----- docs ----- */
 const documentDrafts = new Map();
 
-function projectDocs(pid, data) {
+function projectDocs(pid, data, stage, selectedDoc) {
   const docs = data.docs.length ? data.docs : ["PROJECT_BRIEF.md","GDD.md","SCOPE.md","DECISIONS.md","REFERENCIAS.md"];
   return `<h1>Documentos do projeto</h1>
-    <div class="row"><div><label for="doc-sel">Documento</label><select id="doc-sel">${docs.map(d=>`<option>${esc(d)}</option>`).join("")}</select></div></div>
+    ${selectedDoc && !docs.includes(selectedDoc) ? '<p class="banner warn" role="status">O documento solicitado não está na lista do projeto.</p>' : ""}
+    <div class="row"><div><label for="doc-sel">Documento</label><select id="doc-sel">${docs.map(d => `<option${d === selectedDoc ? " selected" : ""}>${esc(d)}</option>`).join("")}</select></div></div>
     <label for="doc-content">Conteúdo (Markdown editável)</label>
     <textarea id="doc-content" aria-describedby="doc-status" disabled></textarea>
     <div class="row" style="margin-top:10px"><button id="doc-save" disabled>Salvar</button>
       <button id="doc-retry" class="ghost" hidden>Tentar carregar novamente</button>
-      <span id="doc-status" role="status"></span></div>`;
+      <span id="doc-status" role="status"></span></div>
+    <p><a href="${esc(projectLink(pid, "plan", stage))}">Abrir plano de módulos e tarefas</a></p>`;
 }
 
 function wireDocs(pid) {
@@ -796,12 +812,12 @@ function wireDocs(pid) {
   return load();
 }
 
-function projectPlan(pid, data) {
+function projectPlan(pid, data, stage) {
   const modules = data.modules || [];
-  const modHtml = modules.length ? modules.map(m => moduleCard(m, modules, (data.module_blockers||{})[m.id]||[])).join("") :
+  const modHtml = modules.length ? modules.map(m => moduleCard(m, modules, (data.module_blockers||{})[m.id]||[], pid, stage)).join("") :
     `<div class="empty">Nenhum módulo ainda. Crie o primeiro plano abaixo.</div>`;
   return `<h1>Plano — módulos e tarefas</h1>
-    <div class="banner info">Converta os documentos aprovados em módulos/tarefas com critérios de aceite. Nada é implementado aqui.</div>
+    <p>Converta o <a href="${esc(projectLink(pid, "docs", stage, "GDD.md"))}">GDD</a> e os demais documentos revisados em módulos e tarefas com critérios de aceite.</p>
     ${modHtml}
     <div class="card"><h3>Novo módulo</h3>
       <label for="m-name">Nome</label><input id="m-name" type="text" />
@@ -812,7 +828,7 @@ function projectPlan(pid, data) {
       <div class="row" style="margin-top:10px"><button onclick="addModule('${esc(pid)}')">Adicionar módulo</button></div>
     </div>`;
 }
-function moduleCard(m, modules = [], blockers = []) {
+function moduleCard(m, modules = [], blockers = [], pid, stage) {
   const deps = modules.filter(x => x.id !== m.id);
   const depProblems = blockers.filter(b => b.code === "DEPENDENCY_NOT_READY" || b.code === "DEPENDENCY_INVALID");
   const completable = (m.tasks||[]).length && (m.acceptance||[]).length &&
@@ -833,7 +849,11 @@ function moduleCard(m, modules = [], blockers = []) {
         </form>
       </details>`;
     return `<li>${pill(t.status)} <span data-task-description>${esc(t.name)} — ${esc(t.objective || "")}</span>
-      <button class="ghost small" onclick="resetTask('${esc(m.id)}','${esc(t.id)}')">↺ pendente</button>${edit}</li>`;
+      <button class="ghost small" onclick="resetTask('${esc(m.id)}','${esc(t.id)}')">↺ pendente</button>
+      ${pid ? `<div class="task-production-links">
+        <a href="${esc(projectLink(pid, "assets", stage, "brief", m.id, t.id))}">Preparar brief para o Forge</a>
+        <a href="${esc(projectLink(pid, "godot", stage, "task", m.id, t.id))}">Abrir Godot para esta tarefa</a>
+      </div>` : ""}${edit}</li>`;
   }).join("") || "<li class='muted'>sem tarefas</li>";
   return `<div class="card"><h3>${esc(m.name)} ${pill(m.status)}</h3>
     <div class="muted">${esc(m.description||"")} · ID: ${esc(m.id)}</div>
@@ -1006,7 +1026,7 @@ function godotInspectionMessage(inspection) {
   ].filter(Boolean).join(" · ") || "Sem diagnóstico.";
 }
 
-async function projectGodot(pid, data, stage) {
+async function projectGodot(pid, data, stage, selection = []) {
   const heading = '<h1>Godot</h1>';
   let config, inspection;
   try {
@@ -1018,6 +1038,8 @@ async function projectGodot(pid, data, stage) {
   config ||= {};
   inspection ||= {};
   const tasks = historyTaskLabels(data.modules);
+  const [mode, moduleId, taskId] = selection;
+  const selectedTask = mode === "task" ? `${moduleId}/${taskId}` : "";
   const configured = Boolean(config.executable && config.project_path && config.revision);
   const options = (inspection.candidates || []).map(candidate => {
     const path = typeof candidate === "string" ? candidate : candidate.path;
@@ -1049,10 +1071,11 @@ async function projectGodot(pid, data, stage) {
     <section class="card godot-section">
       <h2>Abrir editor ou rodar jogo</h2>
       <p>O Godot usa as permissões desta conta do sistema. Prossiga só com executável e projeto confiáveis; versões antigas ou diferentes podem exigir migração, sem garantia de compatibilidade. Abrir o projeto pode alterá-lo. Faça backup antes. Finalize pelo Godot ou pelo histórico do Studio.</p>
+      ${selectedTask && !tasks.has(selectedTask) ? '<p class="banner warn" role="status">A tarefa solicitada não está mais no plano. Revise o vínculo antes de iniciar.</p>' : ""}
       <fieldset id="godot-launch"${configured && !archived ? "" : " disabled"}>
         <label for="godot-task">Vincular a uma Task (opcional)</label>
         <select id="godot-task"><option value="">Sem Task</option>${[...tasks].map(([key, name]) =>
-          `<option value="${esc(key)}">${esc(name)} · ${esc(key)}</option>`).join("")}</select>
+          `<option value="${esc(key)}"${key === selectedTask ? " selected" : ""}>${esc(name)} · ${esc(key)}</option>`).join("")}</select>
         <div class="godot-actions">
           <button type="button" id="godot-editor" class="ghost">Abrir no editor</button>
           <button type="button" id="godot-run">Rodar jogo</button>
@@ -1179,7 +1202,7 @@ const RUN_REVIEW_DECISION = new Map([
 ]);
 
 function historyLink(pid, stage, ...selection) {
-  return `#/project/${encodeURIComponent(pid)}/runs/${stage}${selection.length ? "/" + selection.map(encodeURIComponent).join("/") : ""}`;
+  return projectLink(pid, "runs", stage, ...selection);
 }
 
 function runType(kind, action) {
@@ -1297,6 +1320,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
     <h2>Revisão humana</h2>
     <p>A decisão se aplica a esta execução. Cada revisão fica no histórico. Esta revisão não aprova a Task nem avança o projeto.</p>
     <div id="history-review-list">${runReviewList(reviews)}</div>
+    ${allowWrite && godot ? `<p><a href="${esc(projectLink(pid, "qa", stage, "run", run.id))}">Registrar QA manual desta execução</a></p>` : ""}
     ${allowWrite ? `<form class="card history-form" id="history-review">
       <h3>Registrar revisão</h3>
       <fieldset>
@@ -1710,12 +1734,23 @@ function renderSliceReview(pid, report, error) {
   return `<h2>Fatia vertical · roteiro por tarefa</h2><div class="banner info">Planeje e relate: início → loop → recompensa → retomada. Critérios opcionais podem ser marcados como não aplicáveis no texto de QA após revisão. Nenhum checkbox ou relato desbloqueia o gate. <a href="#/project/${esc(pid)}/gameplay-loop">Revisar hipótese e relatos do loop</a> (registro separado de QA).</div>
     ${cards || `<div class="empty">Crie uma tarefa no Plano antes de preparar a fatia vertical. <a href="#/project/${esc(pid)}/plan">Abrir Plano</a>.</div>`}`;
 }
-function projectQa(pid, data) {
+async function qaRun(pid, runId) {
+  try {
+    const { run } = await api("GET", `/api/projects/${encodeURIComponent(pid)}/runs/${encodeURIComponent(runId)}`);
+    if (run?.kind === "godot" && run.finished_at) return run;
+  } catch (e) {
+    // O histórico existe apenas para o projeto autorizado. Sem contexto, mantém-se o formulário manual.
+  }
+  return { unavailable: true };
+}
+
+function projectQa(pid, data, stage, linkedRun) {
   const qa = data.qa || [];
   const targets = (data.modules||[]).flatMap(m => [
     { ref: `module:${m.id}`, label: `Módulo: ${m.name} (${m.id})` },
     ...(m.tasks||[]).map(t => ({ref: `task:${t.id}`, label: `Tarefa: ${t.name} (${t.id})`}))
   ]);
+  const linkedTask = (data.modules || []).find(m => m.id === linkedRun?.module_id)?.tasks?.find(t => t.id === linkedRun.task_id);
   const rows = qa.length ? `<table><tr><th>ID</th><th>Alvo</th><th>Critério</th><th>Ferramenta</th><th>Comando</th><th>Data</th><th>Evidência (relato)</th><th>Resultado relatado</th></tr>${
     qa.map(q=>`<tr><td><code>${esc(q.id)}</code></td><td>${esc(q.target)} ${q.target_ref ? `<small>(${esc(q.target_ref)})</small>` : ""}</td><td>${esc(q.criteria)}</td><td>${esc(q.tool)}</td><td><code>${esc(q.command)}</code></td><td>${esc(q.date)}</td><td>${esc(q.evidence)}</td><td>${pill(q.result)}</td></tr>`).join("")}</table>` :
     `<div class="empty">Nenhuma verificação registrada.</div>`;
@@ -1725,9 +1760,11 @@ function projectQa(pid, data) {
     ${rows}
     <p><a href="#/project/${esc(pid)}/evidence">Ver arquivos de evidência locais</a> (hash de bytes não equivale a teste aprovado).</p>
     <div class="card"><h3>Nova verificação</h3>
-      <label for="q-target">Alvo (descrição livre/critério)</label><input id="q-target" />
+      ${linkedRun?.unavailable ? '<p class="banner warn" role="status">Não foi possível carregar a execução concluída do Godot. O registro abaixo está sem vínculo.</p>' :
+        linkedRun ? `<p>Contexto do relato: <a href="${esc(historyLink(pid, stage, "run", linkedRun.id))}">${esc(runType(linkedRun.kind, linkedRun.action))} · ${esc(linkedRun.id)}</a>. Informe o que você observou e registre o resultado.</p>` : ""}
+      <label for="q-target">Alvo (descrição livre/critério)</label><input id="q-target"${linkedRun?.id ? ` value="Execução Godot ${esc(linkedRun.id)}"` : ""} />
       <label for="q-target-ref">Vincular a módulo ou tarefa por ID estável (opcional)</label>
-      <select id="q-target-ref"><option value="">Sem vínculo (critério livre)</option>${targets.map(x=>`<option value="${esc(x.ref)}">${esc(x.label)}</option>`).join("")}</select>
+      <select id="q-target-ref"><option value="">Sem vínculo (critério livre)</option>${targets.map(x => `<option value="${esc(x.ref)}"${linkedTask && x.ref === `task:${linkedTask.id}` ? " selected" : ""}>${esc(x.label)}</option>`).join("")}</select>
       <label for="q-crit">Critério</label><input id="q-crit" />
       <div class="row">
         <div><label for="q-tool">Ferramenta</label><input id="q-tool" placeholder="ex.: Unity Test, pytest" /></div>
@@ -1866,13 +1903,16 @@ function wireGameplayLoop(pid, data) {
 }
 
 /* ----- assets: catálogo local, sem upload, licença ou engine verificados ----- */
-async function projectAssets(pid, data) {
+async function projectAssets(pid, data, selection = []) {
   let records;
   try { records = (await api("GET", `/api/projects/${pid}/assets`)).assets; }
   catch(e) { return `<h1>Assets</h1><div class="banner danger">Catálogo indisponível: ${esc(e.message)}. Revise em Integridade; nada foi alterado.</div>`; }
   data._assets = records;
+  const [mode, moduleId, taskId] = selection;
+  const fromPlan = mode === "brief";
+  const forgeTask = fromPlan && (data.modules || []).find(m => m.id === moduleId)?.tasks?.find(t => t.id === taskId);
   const forgeTasks = (data.modules || []).flatMap(m => (m.tasks || []).map(t =>
-    `<option value="${esc(m.id + ':' + t.id)}">${esc(m.name + ' → ' + t.name)}</option>`)).join('');
+    `<option value="${esc(m.id + ':' + t.id)}"${m.id === moduleId && t === forgeTask ? " selected" : ""}>${esc(m.name + ' → ' + t.name)}</option>`)).join('');
   const targets = (data.modules||[]).flatMap(m => [
     {ref:`module:${m.id}`, label:`Módulo ${m.name}`},
     ...(m.tasks||[]).map(t => ({ref:`task:${t.id}`, label:`Tarefa ${t.name}`})),
@@ -1883,7 +1923,20 @@ async function projectAssets(pid, data) {
     <td>${esc(r.source_kind)} · ${esc(r.source_ref || "origem não declarada")}<br><small>${esc(r.license_note || "licença pendente")}</small></td>
     <td>${esc(r.integrity)} · licença/engine NÃO verificadas</td>
     <td><button type="button" class="ghost small" data-asset-edit="${i}">Editar metadados</button></td></tr>`).join("")}</tbody></table></div>` : `<div class="empty">Nenhum asset catalogado. Informe o caminho de um arquivo de mídia já presente na pasta do projeto.</div>`;
+  const brief = `<section class="card"><h2>Brief opcional para o Lia Forge</h2>
+      <p class="muted">Esta prévia não abre o Forge, não envia dados, não cria Job e não cadastra arquivo. Revise o texto antes de copiar manualmente.</p>
+      ${fromPlan && !forgeTask ? '<p class="banner warn" role="status">A tarefa solicitada não está mais no plano. Escolha uma tarefa disponível.</p>' : ""}
+      <label for="forge-task">Task vinculada</label><select id="forge-task"><option value="">Escolha uma Task</option>${forgeTasks}</select>
+      <label for="forge-kind">Etapa de asset desejada (disponibilidade no Forge não verificada)</label>
+      <select id="forge-kind"><option value="concept">Conceito visual</option><option value="model">Modelo 3D</option><option value="rig">Rig/animação</option><option value="spritesheet">Spritesheet</option></select>
+      <label for="forge-request">Pedido curto para o asset (não inclua segredos ou memória pessoal)</label>
+      <textarea id="forge-request" maxlength="400" placeholder="Ex.: personagem para protótipo, fundo transparente e revisão de silhueta"></textarea>
+      <div class="actions"><button type="button" id="forge-brief-preview">Preparar prévia local</button></div>
+      <p id="forge-brief-status" role="status" class="muted"></p>
+      <pre id="forge-brief-text" class="skill-content" hidden></pre>
+    </section>`;
   return `<h1>Assets do projeto</h1>
+    ${fromPlan ? brief : ""}
     <div class="banner warn">Catálogo local, não upload: informe apenas arquivos existentes no projeto (até 50 MB). Origem e licença são declarações suas, não validação jurídica. Um hash íntegro não prova integração na engine, QA, qualidade ou permissão de uso. Nenhum arquivo é enviado ou publicado.</div>
     ${rows}
     <div class="card"><h3 id="asset-form-title">Registrar arquivo local</h3>
@@ -1897,17 +1950,7 @@ async function projectAssets(pid, data) {
       <div class="actions"><button type="button" id="asset-save">Registrar (sem importar)</button><button type="button" id="asset-cancel" class="ghost" hidden>Cancelar edição</button></div>
       <p id="asset-status" role="status" aria-live="polite" class="muted"></p>
     </div>
-    <div class="card"><h3>Brief opcional para o Lia Forge</h3>
-      <p class="muted">O Studio organiza a Task; o Forge produz assets se você decidir usá-lo. Esta prévia não abre o Forge, não envia dados, não cria Job e não cadastra arquivo. Revise o texto antes de copiar manualmente.</p>
-      <label for="forge-task">Task vinculada</label><select id="forge-task"><option value="">Escolha uma Task</option>${forgeTasks}</select>
-      <label for="forge-kind">Etapa de asset desejada (disponibilidade no Forge não verificada)</label>
-      <select id="forge-kind"><option value="concept">Conceito visual</option><option value="model">Modelo 3D</option><option value="rig">Rig/animação</option><option value="spritesheet">Spritesheet</option></select>
-      <label for="forge-request">Pedido curto para o asset (não inclua segredos ou memória pessoal)</label>
-      <textarea id="forge-request" maxlength="400" placeholder="Ex.: personagem para protótipo, fundo transparente e revisão de silhueta"></textarea>
-      <div class="actions"><button type="button" id="forge-brief-preview">Preparar prévia local</button></div>
-      <p id="forge-brief-status" role="status" aria-live="polite" class="muted"></p>
-      <pre id="forge-brief-text" class="skill-content" hidden></pre>
-    </div>`;
+    ${fromPlan ? "" : brief}`;
 }
 
 function wireAssets(pid, data) {

@@ -738,7 +738,12 @@ assert.equal(reloads, 1);
     stage_gate: project.stage_gate, docs: ['GDD.md'], modules: [], qa: [],
   });
   assert.match(phase, /04 \/ FINALIZAÇÃO/);
-  assert.match(phase, /Build, Run e Agent reais ainda não estão conectados/);
+  assert.match(phase, /Do GDD ao playtest/);
+  assert.match(phase, /href="#\/project\/project-1\/docs\/delivery\/GDD.md"/);
+  assert.match(phase, /href="#\/project\/project-1\/godot\/delivery"/);
+  assert.match(phase, /O Godot local requer confirmação/);
+  assert.match(context.projectDocs('project-1', {docs:['PROJECT_BRIEF.md', 'GDD.md']}, 'delivery', 'GDD.md'),
+    /<option selected>GDD.md<\/option>/);
   assert.match(phase, /estágio salvo continua/);
   const stageNav = context.renderStagePipeline(project.stage_gate, 'project-1', 'delivery');
   assert.equal((stageNav.match(/class="stage-step/g) || []).length, 4);
@@ -840,12 +845,19 @@ assert.equal(reloads, 1);
     return {ok:true,json:async()=>({assets:[asset]})};
   };
   const assetData = {modules:[{id:'abcdef12',name:'Arte',tasks:[{id:'12345678',name:'Retrato'}]}]};
-  const assetHtml = await context.projectAssets('project-1',assetData);
+  const fromPlan = ['brief', 'abcdef12', '12345678'];
+  const assetHtml = await context.projectAssets('project-1', assetData, fromPlan);
   assert.equal(assetRequests.at(-1).url,'/api/projects/project-1/assets');
   assert.match(assetHtml,/Assets do projeto/);
   assert.match(assetHtml,/licença\/engine NÃO verificadas/);
   assert.match(assetHtml,/Brief opcional para o Lia Forge/);
-  assert.match(assetHtml,/value="abcdef12:12345678"/);
+  assert.match(assetHtml,/value="abcdef12:12345678" selected/);
+  assert.ok(assetHtml.indexOf('Brief opcional') < assetHtml.indexOf('Registrar arquivo local'));
+  assert.match(context.projectPlan('project-1', assetData, 'mvp'), /href="#\/project\/project-1\/assets\/mvp\/brief\/abcdef12\/12345678"/);
+  const missingTask = await context.projectAssets('project-1', assetData, ['brief', 'other-module', '12345678']);
+  assert.match(missingTask, /A tarefa solicitada não está mais no plano/);
+  assert.doesNotMatch(missingTask, /value="abcdef12:12345678" selected/);
+  assert.ok(assetRequests.every(r => r.options.method === 'GET'));
   assert.match(assetHtml,/não abre o Forge, não envia dados/);
   assert.match(assetHtml,/&lt;img/);
   assert.doesNotMatch(assetHtml,/<img src=x/);
@@ -1097,9 +1109,10 @@ assert.equal(reloads, 1);
     if (url === godotBase+'/runs/godot-run-1/cancel') return {ok:true, json:async () => ({status:'cancellation_pending'})};
     throw new Error('Unexpected route '+url);
   };
-  const godotHtml = await context.projectGodot('project-1', godotData, 'mvp');
+  const godotHtml = await context.projectGodot('project-1', godotData, 'mvp', ['task', 'mod', 'task']);
   assert.match(godotHtml, /C:\/&lt;Seleção&gt;\/Godot\.exe/);
   assert.match(godotHtml, /id="godot-run"/);
+  assert.match(godotHtml, /value="mod\/task" selected/);
   const godotControls = {};
   const fakeGodot = {
     'godot-config':{dataset:{revision:'rev-1'}, querySelector:() => godotControls, reportValidity:() => true},
@@ -1148,6 +1161,7 @@ assert.equal(reloads, 1);
   assert.doesNotMatch(activeGodot,/<dt>Código de saída/);
   assert.match(activeGodot,/\/godot\/mvp.*← Godot/);
   assert.match(activeGodot,/id="godot-stop-run" data-engine="godot"/);
+  assert.doesNotMatch(activeGodot, /Registrar QA manual desta execução/);
   const terminalGodot = renderGodotRun({...godotRun,status:'failed',finished_at:'2026-11-16T00:00:02Z',
     result:{code:'exit_nonzero',validation_status:'not_run',exit_code:1,warnings:1,errors:2,truncated:true,
       stdout:'<img src=x onerror=test()>',stderr:'Falhou'}});
@@ -1156,6 +1170,25 @@ assert.equal(reloads, 1);
   assert.match(terminalGodot,/Processo encerrado com erro/);
   assert.match(terminalGodot,/truncada/);
   assert.doesNotMatch(terminalGodot,/id="godot-stop-run"/);
+  assert.match(terminalGodot, /href="#\/project\/project-1\/qa\/mvp\/run\/godot-run-1"/);
+  const realRun = {...godotRun, module_id:'mod', task_id:'task', finished_at:'2026-11-16T00:00:02Z'};
+  const adapterFetch = context.fetch;
+  context.fetch = async (url, options) => {
+    assert.equal(options.method, 'GET');
+    if (url === '/api/projects/project-1/runs/godot-run-1') {
+      return {ok:true, json:async () => ({run:realRun})};
+    }
+    assert.equal(url, '/api/projects/outro-projeto/runs/godot-run-1');
+    return {ok:false, json:async () => ({error:'Execução não encontrada'})};
+  };
+  const qaWithRun = context.projectQa('project-1', godotData, 'mvp', await context.qaRun('project-1', 'godot-run-1'));
+  assert.match(qaWithRun, /value="Execução Godot godot-run-1"/);
+  assert.match(qaWithRun, /value="task:task" selected/);
+  assert.doesNotMatch(qaWithRun, /<option selected>aprovado_dev/);
+  const qaOtherProject = context.projectQa('outro-projeto', godotData, 'mvp', await context.qaRun('outro-projeto', 'godot-run-1'));
+  assert.match(qaOtherProject, /registro abaixo está sem vínculo/);
+  assert.doesNotMatch(qaOtherProject, /value="task:task" selected|value="Execução Godot/);
+  context.fetch = adapterFetch;
 
   fakeGodot['godot-refresh-run'] = {};
   fakeGodot['godot-stop-run'] = {dataset:{engine:'godot'}};

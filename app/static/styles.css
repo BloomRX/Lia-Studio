@@ -306,10 +306,12 @@ body[data-space="recovery"] .topnav [data-nav="recovery"] { background: #542b48;
 .phase-card .eyebrow { font-size:10px; }
 .phase-index { position:absolute; right:20px; top:13px; color:#775b72; font:700 28px/1 Georgia,serif; }
 .phase-arrow { color:#ffabcd; font-size:11px; font-weight:750; }
-.iteration-strip { border:1px solid #574053; border-radius:13px; background:#271e2b; margin-top:20px; padding:18px 20px; }
-.iteration-strip p { font-size:14px; font-weight:650; margin:9px 0 5px; }
-.iteration-strip b { color:#f48bb7; padding:0 2px; }
-.iteration-strip small { color:var(--muted); }
+.production-path { border:1px solid var(--line); border-radius:13px; background:var(--panel); margin-top:20px; padding:18px 20px; }
+.production-path h2 { margin:0 0 10px; }
+.production-path ul { display:flex; flex-wrap:wrap; gap:4px 16px; list-style:none; margin:0; padding:0; }
+.production-path a, .task-production-links a { display:inline-flex; align-items:center; min-height:28px; text-underline-offset:3px; }
+.production-path p { margin:10px 0 0; color:var(--muted); }
+.task-production-links { display:flex; flex-wrap:wrap; gap:0 16px; margin-bottom:6px; }
 
 /* Skills: biblioteca de conhecimento fora dos projetos. */
 .skills-shell { max-width:1700px; margin:0 auto; }
