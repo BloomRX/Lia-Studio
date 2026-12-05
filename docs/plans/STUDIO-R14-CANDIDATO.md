@@ -20,7 +20,15 @@ Windows com WebView2 `158.0.4370.61`, pywebview `6.2.1`, Python `3.11.0` e Godot
 | Vincular arquivo de evidência, registrar revisão pendente e salvar QA manual no contexto da execução | PASS Windows real |
 | Encerrar janela do Studio com código zero | PASS Windows real |
 | `python verify_alpha.py --part 8` com `LIA_TEST_GODOT_EXE` apontando para o executável local de console | PASS. 47 testes aprovados e 2 skips. Cenários Godot reais de término, saída e cancelamento aprovados. |
-| `python verify_alpha.py --part 10` | FAIL. 16 grupos aprovados, incluindo HTTP, catálogo, brief, shell simulada, compilação, UI e sintaxe JS. O grupo `dependency_layers` encontrou 2.855 bytes de `CLAUDE.md` diante do limite de 2.200, com os mesmos 2.855 bytes na base `e840f8e`. O arquivo e a asserção foram preservados. |
+| `python verify_alpha.py --part 10` | PASS. 17 grupos aprovados com um skip em rotas iniciais. O gate `dependency_layers` havia encontrado 2.855 bytes em `CLAUDE.md`, acima do limite de 2.200. Agora o arquivo tem 1.854 bytes e aponta para as regras comuns em `AGENTS.md` e para a documentação canônica. A asserção foi preservada. |
 | `node --check app/static/app.js`, `node tests/test_ui.cjs`, `git diff --check` | PASS automatizado |
 
 No Windows de desenvolvimento, o script reproduzível é `J:/Lia/_evidence/studio-r14-candidato/native-r14.mjs`, executado com Node a partir da raiz do candidato. O resultado consolidado, o log e a captura estão na pasta `2026-12-05T06-56-11-265Z` do mesmo diretório. As evidências contêm somente o exemplo e a cena de smoke. O teste cobre o caminho de desenvolvimento do desktop. Empacotamento, importação do brief no Forge, playtest de produção e aceite humano estão pendentes.
+
+## Experimentar no próprio Windows
+
+Execute `./desktop/preview_windows.ps1` na raiz do candidato. O script usa a `.venv` do worktree quando disponível. Para reaproveitar outro ambiente que já tenha as dependências da shell, execute `./desktop/preview_windows.ps1 -PythonExecutable 'C:\caminho\da\.venv\Scripts\python.exe'`.
+
+A prévia usa WebView2 em modo privado e salva projetos e configurações em `%LOCALAPPDATA%\LiaStudioPreview\<id-do-worktree>\projects`. O script exibe o caminho ao abrir. Abrir de novo o mesmo worktree reutiliza os dados da prévia. Comece com o exemplo ou um projeto descartável. Configurar no Studio a pasta de um projeto ou de um Godot existente continua sendo uma escolha explícita.
+
+O atalho local `J:/Lia/_evidence/studio-r14-candidato/Experimentar Lia Studio R14.lnk` já aponta para o candidato e para a venv existente. `preview-window-report.json` registra o PASS no Windows PowerShell 5.1 com WebView2 real, Health API em loopback, diretórios herdados ignorados, zero projetos no perfil inicial e porta fechada após encerrar a janela.

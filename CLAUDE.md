@@ -1,19 +1,15 @@
-# Lia Studio — orientação local para Claude Code
+# Lia Studio
 
-Antes de alterar UI/UX, consulte o [manifesto canônico do Stitch Design Hub](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/REVISOES-VISUAIS.md) e confira a revisão da superfície. Siga o [fluxo seletivo](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/TRANSFERENCIA-STITCH.md) para recuperar apenas as referências necessárias. Mantenha designs candidatos isolados até o aceite humano.
+Antes de alterar UI/UX, confira a superfície no [manifesto do Stitch Design Hub](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/REVISOES-VISUAIS.md). Consulte o [fluxo seletivo](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/TRANSFERENCIA-STITCH.md) só para as referências necessárias. Preserve candidatos isolados até o aceite humano. O contrato vigente está em “Referência de design (Stitch)” de `AGENTS.md`.
 
-- Produto: Lia Studio. `main` é a base canônica da aplicação e da documentação; branches Arena do Studio são temporárias. Preserve o trabalho existente e confira o estado local antes de editar. Não faça merge, release, instalação ou publicação sem autorização específica. Leia `docs/BRANCH-CLEANUP-2026-11-26.md` para a consolidação e `docs/research/README.md` antes de repetir pesquisas históricas.
-- O Core `app/lia/` usa apenas a biblioteca padrão Python. Dependências da shell/build são opcionais, fixadas e registradas em `THIRD_PARTY_NOTICES.md`.
-- O Hub distribui as Skills; o Studio lê cópias locais fixadas em `.agents/skills/` (ignoradas pelo Git). O lock cobre 16; `lia-execution-brief` aguarda revisão no Hub. Sem bundle verificado, não instalar nem prometer Skill. Junctions dos hosts são locais.
-- Tasks simuladas continuam **SIMULADAS**. O transporte CLI experimental não conecta Agent Runtime, não cria Session real e não abre gate. Deixe runtime desligado até o Dev testar `claude -p` atrás do gateway em sua máquina e aprovar contrato de execução. `--allowedTools` não é sandbox.
-- Combos do gateway são declarações do Dev, não fatos verificados. Modos `fallback`, `round-robin` e `fusion` têm riscos distintos; fusion pode somar custos. Sem composição/consentimento, não execute nem faça fallback pago oculto.
-- Não leia, copie, registre ou publique credenciais, memórias pessoais, prompts brutos ou streams do modelo sem autorização e política de retenção. Nunca atribua ao Studio testes/builds que não executou.
-- Para testes automatizados: `python verify_alpha.py --part N`, **uma parte por chamada**, nunca em paralelo. Testes Windows e do gateway real pertencem ao Dev; sem executá-los, marque NÃO EXECUTADO.
+- Leia `AGENTS.md` para regras comuns de Git, privacidade, Skills, design e retenção. `main` é canônica. Preserve trabalho existente e exija autorização específica para merge, release, instalação ou publicação.
+- Core Python usa só stdlib. Dependências opcionais estão fixadas em `THIRD_PARTY_NOTICES.md`. Use apenas Skills do Hub verificadas e fixadas em `.agents/skills/`. `lia-execution-brief` aguarda revisão no Hub.
+- Tasks simuladas não abrem gates. O transporte CLI experimental não conecta Agent Runtime nem cria Session real. Mantenha-o desligado até o Dev testar `claude -p` no gateway e aprovar o contrato. `--allowedTools` não é sandbox. Para combos e credenciais, siga as restrições de `AGENTS.md`.
+- Rode `python verify_alpha.py --part N`, uma parte por chamada, em sequência. Testes Windows e do gateway real cabem ao Dev. Sem evidência, registre NÃO EXECUTADO. Nunca atribua ao Studio testes/builds que não executou.
 
-Sessão e planejamento: `docs/LEIA-ME-SESSAO.md` e `docs/GUIA-LIA-STUDIO.md`.
-Marca: `docs/BRAND-STANDARDS.md`. UI: `docs/UI-UX-DESIGN-SYSTEM-LIA-STUDIO.md`. Referência de design (Stitch, projeto v2, V1.2.0-FROZEN canônica, `NEEDS_REVIEW` não se implementa): seção "Referência de design (Stitch)" de `AGENTS.md`.
-Distribuição e armazenamento desktop: `docs/PADRAO-DA-MARCA.md`. Nomes: `docs/GLOSSARIO.md`.
-
-## Encerramento e retenção
-
-Aplique “Git como fonte de verdade e retenção mínima” em `BloomRX/Lia-AgentHub/AGENTS.md` na preparação e no encerramento de cada missão.
+| Quando | Consulte |
+| --- | --- |
+| Iniciar a sessão ou planejar | `docs/LEIA-ME-SESSAO.md`, `docs/GUIA-LIA-STUDIO.md` |
+| Marca, UI ou identidade | `docs/BRAND-STANDARDS.md`, `docs/UI-UX-DESIGN-SYSTEM-LIA-STUDIO.md` |
+| Distribuição, armazenamento ou nomenclatura | `docs/PADRAO-DA-MARCA.md`, `docs/GLOSSARIO.md` |
+| Retomar pesquisas e branches históricas | `docs/BRANCH-CLEANUP-2026-11-26.md`, `docs/research/README.md` |
