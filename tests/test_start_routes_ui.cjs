@@ -12,15 +12,17 @@ const elements = {
   'np-loc': {value: ''},
   'np-intent': {value: 'preciso de um prompt para executor'},
   'np-suggestion': {textContent: ''},
+  'np-route-error': {hidden: true},
 };
-const radios = [{value:'guided', checked:false}, {value:'brief', checked:false}];
+let focused = null;
+const radios = [{value:'guided', checked:false}, {value:'brief', checked:false}].map(r => ({...r, focus() { focused = r.value; }}));
 const calls = [];
 const context = {
   document: {
     body: {dataset:{}},
     getElementById: id => elements[id],
     querySelectorAll: () => radios,
-    querySelector: () => radios.find(r => r.checked),
+    querySelector: selector => selector.endsWith(':checked') ? radios.find(r => r.checked) : radios[0],
   },
   window: {addEventListener() {}},
   location: {hash:'#/home'},
@@ -45,6 +47,8 @@ vm.runInNewContext(source.replace(/navigate\(\);\s*$/, ''),context);
   assert.match(elements.view.innerHTML,/value="brief"/);
   await context.createProject();
   assert.equal(calls.filter(([url,opts])=>url==='/api/projects'&&opts.method==='POST').length,0);
+  assert.equal(elements['np-route-error'].hidden,false); // o que falta aparece junto das opções
+  assert.equal(focused,'guided');
   assert.match(context.projectBootstrap('project-1',{docs:[],entry:{start_route:'brief'}}),/id="b-delivery"/);
   assert.doesNotMatch(context.projectBootstrap('project-1',{docs:[],entry:{start_route:'guided'}}),/id="b-delivery"/);
   await context.suggestStartRoute();

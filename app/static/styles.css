@@ -92,6 +92,7 @@ textarea { min-height: 220px; resize: vertical; font-family: ui-monospace, Menlo
 .banner.ok { background: #15351f; color: var(--ok); border: 1px solid #1f5132; }
 .banner.info { background: #152535; color: #8fd0ff; border: 1px solid #1f3a5a; }
 
+.field-error { color: #ffb4ab; margin: 6px 0; }
 .empty { color: var(--muted); padding: 18px; border: 1px dashed var(--line); border-radius: 10px; }
 
 table { width: 100%; border-collapse: collapse; margin-top: 8px; }
