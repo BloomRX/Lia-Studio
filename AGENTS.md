@@ -1,5 +1,7 @@
 # Lia Studio — instruções universais para agentes
 
+Antes de alterar UI/UX, consulte o [manifesto canônico do Stitch Design Hub](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/REVISOES-VISUAIS.md) e confira a revisão da superfície. Siga o [fluxo seletivo](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/TRANSFERENCIA-STITCH.md) para recuperar apenas as referências necessárias. Mantenha designs candidatos isolados até o aceite humano.
+
 Este arquivo é o ponto de entrada comum para Arena Agent Mode, Codex e outros agentes que reconheçam `AGENTS.md`.
 
 1. Leia `CLAUDE.md` para as instruções específicas de execução e convenções mantidas pelo projeto.

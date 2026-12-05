@@ -1,5 +1,7 @@
 # Lia Studio — orientação local para Claude Code
 
+Antes de alterar UI/UX, consulte o [manifesto canônico do Stitch Design Hub](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/REVISOES-VISUAIS.md) e confira a revisão da superfície. Siga o [fluxo seletivo](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/TRANSFERENCIA-STITCH.md) para recuperar apenas as referências necessárias. Mantenha designs candidatos isolados até o aceite humano.
+
 - Produto: Lia Studio. `main` é a base canônica da aplicação e da documentação; branches Arena do Studio são temporárias. Preserve o trabalho existente e confira o estado local antes de editar. Não faça merge, release, instalação ou publicação sem autorização específica. Leia `docs/BRANCH-CLEANUP-2026-11-26.md` para a consolidação e `docs/research/README.md` antes de repetir pesquisas históricas.
 - O Core `app/lia/` usa apenas a biblioteca padrão Python. Dependências da shell/build são opcionais, fixadas e registradas em `THIRD_PARTY_NOTICES.md`.
 - O Hub distribui as Skills; o Studio lê cópias locais fixadas em `.agents/skills/` (ignoradas pelo Git). O lock cobre 16; `lia-execution-brief` aguarda revisão no Hub. Sem bundle verificado, não instalar nem prometer Skill. Junctions dos hosts são locais.
