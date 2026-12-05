@@ -31,3 +31,7 @@ Não copie regras de produto para o padrão global. Não instale agentes, proved
 Consulte `docs/LEIA-ME-SESSAO.md` e `docs/GUIA-LIA-STUDIO.md` quando iniciar uma sessão ou planejar mudanças.
 Consulte `docs/PADRAO-DA-MARCA.md` quando decidir linguagem, apresentação ou identidade visual.
 Consulte `docs/GLOSSARIO.md` quando nomear conceitos, arquivos ou interfaces.
+
+## Encerramento e retenção
+
+Aplique “Git como fonte de verdade e retenção mínima” em `BloomRX/Lia-AgentHub/AGENTS.md` na preparação e no encerramento de cada missão.

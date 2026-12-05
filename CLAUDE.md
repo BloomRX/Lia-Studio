@@ -11,3 +11,7 @@
 Sessão e planejamento: `docs/LEIA-ME-SESSAO.md` e `docs/GUIA-LIA-STUDIO.md`.
 Marca: `docs/BRAND-STANDARDS.md`. UI: `docs/UI-UX-DESIGN-SYSTEM-LIA-STUDIO.md`. Referência de design (Stitch, projeto v2, V1.2.0-FROZEN canônica, `NEEDS_REVIEW` não se implementa): seção "Referência de design (Stitch)" de `AGENTS.md`.
 Distribuição e armazenamento desktop: `docs/PADRAO-DA-MARCA.md`. Nomes: `docs/GLOSSARIO.md`.
+
+## Encerramento e retenção
+
+Aplique “Git como fonte de verdade e retenção mínima” em `BloomRX/Lia-AgentHub/AGENTS.md` na preparação e no encerramento de cada missão.
