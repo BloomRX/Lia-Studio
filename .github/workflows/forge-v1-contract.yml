@@ -11,6 +11,7 @@ on:
       - "tests/fixtures/forge-v1-official/**"
       - ".github/workflows/forge-v1-contract.yml"
   push:
+    branches: [main]
     paths:
       - "app/lia/forge_animation.py"
       - "app/server.py"
@@ -22,6 +23,11 @@ on:
 
 permissions:
   contents: read
+
+# Cancela só o run anterior da mesma PR.
+concurrency:
+  group: forge-v1-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   contract:
