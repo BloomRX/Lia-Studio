@@ -40,6 +40,7 @@ PLAYTEST_LOG_LIMIT = 8 * 1024 ** 2
 CONFIGS = ("Development", "DebugGame", "Shipping", "Test", "Debug")
 SAFE = re.compile(r"[A-Za-z0-9_.\-+]{1,128}")
 FILTER = re.compile(r"[A-Za-z0-9_.\-+ ]{1,128}")
+GIT_COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 STATES = godot_runs.STATES
 _active: dict[tuple, object] = {}
 _lock = threading.Lock()
@@ -128,11 +129,40 @@ def _install_for(association: str, installs: list[dict]) -> dict | None:
 # ------------------------------------------------------------------ inspeção
 def _git(cwd: Path, *args: str) -> str | None:
     try:
-        out = subprocess.run(["git", "--no-optional-locks", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-                             timeout=15, check=False)
+        out = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.strip() if out.returncode == 0 else None
+
+
+def _source_checkpoint(uproject):
+    status = _git(uproject.parent, "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none", "--", ".")
+    git = None
+    if status is not None:
+        lines = status.splitlines()
+        head = next((line.removeprefix("# branch.oid ") for line in lines if line.startswith("# branch.oid ")), "")
+        branch = next((line.removeprefix("# branch.head ") for line in lines if line.startswith("# branch.head ")), "")
+        if GIT_COMMIT.fullmatch(head) and 0 < len(branch) <= 512:
+            git = {"commit": head, "branch": None if branch == "(detached)" else branch,
+                   "dirty": any(not line.startswith("# ") for line in lines)}
+    raw = _evidence_bytes(uproject, 256 * 1024)
+    return {"git": git, "descriptor_sha256": hashlib.sha256(raw).hexdigest() if raw is not None else None,
+            "descriptor_bytes": len(raw) if raw is not None else None}
+
+
+def _source_comparison(start, finish):
+    start_git, finish_git = start["git"], finish["git"]
+    start_hash, finish_hash = start["descriptor_sha256"], finish["descriptor_sha256"]
+    if start_hash and finish_hash and start_hash != finish_hash:
+        return "changed"
+    if start_git and finish_git:
+        if any(start_git[field] != finish_git[field] for field in ("commit", "branch", "dirty")):
+            return "changed"
+        if start_hash and finish_hash and not start_git["dirty"]:
+            return "matching_clean_checkpoints"
+        return "unconfirmed"
+    return "unavailable"
 
 
 def inspect_project(uproject: str, installs: list[dict] | None = None) -> dict:
@@ -542,7 +572,7 @@ def run_evidence(record, project_root):
             "recorded_at": record["finished_at"] or record["started_at"]}
 
 
-def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor):
+def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor, current_source):
     build = next((item for item in records if item["id"] == run_id), None)
     if (not build or build["action"] != "build" or build["state"] != "completed"
         or not build["finished_at"] or (build["result"] or {}).get("exit_code") != 0):
@@ -553,6 +583,13 @@ def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor):
         or (build["result"] or {}).get("descriptor") != descriptor
         or not build["target"].endswith("Editor")):
         raise StorageError("build incompatível com o projeto, o descritor, a engine ou a Task")
+    build_source = (build["result"] or {}).get("source_provenance") or {}
+    if build_source.get("comparison") == "changed":
+        raise StorageError("a origem mudou durante o build; compile novamente antes da Automation")
+    checked_git = (build_source.get("finish") or {}).get("git")
+    current_git = current_source["git"]
+    if checked_git and current_git and checked_git["commit"] != current_git["commit"]:
+        raise StorageError("o commit Git mudou desde o build; compile novamente antes da Automation")
     return {"id": build["id"], "target": build["target"], "configuration": build["configuration"],
             "finished_at": build["finished_at"], "descriptor_sha256": descriptor["sha256"]}
 
@@ -575,11 +612,13 @@ def _playtest_source(records, source_id, info):
     executable = godot._local_path(_package_executable(source))
     if _binary_digest(executable) != (artifact.get("sha256"), artifact.get("bytes")):
         raise StorageError("o executável não corresponde à evidência registrada do pacote")
-    return source, executable, {"id": source_id, "sha256": artifact["sha256"],
-                                "manifest_sha256": expected["sha256"]}
+    provenance = {"id": source_id, "sha256": artifact["sha256"], "manifest_sha256": expected["sha256"]}
+    if result.get("source_provenance"):
+        provenance["source_provenance"] = result["source_provenance"]
+    return source, executable, provenance
 
 
-def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequisite=None):
+def _finish(storage, pid, rid, output, failure=None, *, source_finish=None):
     with storage.stage_lock:
         records = _load(storage, pid)
         current = next((r for r in records if r["id"] == rid), None)
@@ -620,10 +659,13 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequ
             log = _evidence_bytes(playtest_dir(Path(current["uproject"]), rid) / "game.log", PLAYTEST_LOG_LIMIT)
             if log:
                 result["log"] = {"sha256": hashlib.sha256(log).hexdigest(), "bytes": len(log)}
-        if descriptor is not None:
-            result["descriptor"] = descriptor
-        if prerequisite is not None:
-            result["build_prerequisite"] = prerequisite
+        initial = current["result"] or {}
+        for key in ("descriptor", "build_prerequisite"):
+            if key in initial:
+                result[key] = initial[key]
+        if (source := initial.get("source_provenance")) is not None:
+            comparison = _source_comparison(source["start"], source_finish) if source_finish else "unavailable"
+            result["source_provenance"] = {**source, "finish": source_finish, "comparison": comparison}
         current.update(state=state, result=result,
                        finished_at=max(godot_runs._now(), current["started_at"]))
         validate_entries(records)
@@ -631,7 +673,7 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequ
         return current
 
 
-def _wait(storage, pid, rid, process, descriptor, prerequisite, timeout):
+def _wait(storage, pid, rid, process, source_path, timeout):
     output, failure = None, None
     try:
         output = process.wait(timeout=timeout)
@@ -641,7 +683,8 @@ def _wait(storage, pid, rid, process, descriptor, prerequisite, timeout):
     except Exception:
         failure = "supervision_error"
     try:
-        _finish(storage, pid, rid, output, failure, descriptor=descriptor, prerequisite=prerequisite)
+        finish = _source_checkpoint(source_path) if source_path is not None else None
+        _finish(storage, pid, rid, output, failure, source_finish=finish)
     except (OSError, StorageError):
         pass
     finally:
@@ -734,15 +777,18 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
             argv = [str(executable), "-stdout", "-FullStdOutLogOutput", f"-abslog={output / 'game.log'}",
                     f"-UserDir={output}"]
             initial_result = {"package_prerequisite": provenance}
-        descriptor = None
-        prerequisite = None
-        if action in ("build", "package") or build_run_id:
-            raw = _evidence_bytes(uproject, 256 * 1024)
-            if raw is None:
+        if not playtest:
+            checkpoint = _source_checkpoint(uproject)
+            if checkpoint["descriptor_sha256"] is None:
                 raise StorageError("não foi possível registrar o descritor Unreal")
-            descriptor = {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
-        if build_run_id:
-            prerequisite = _build_prerequisite(records, build_run_id, info, mid, tid, descriptor)
+            descriptor = {"sha256": checkpoint["descriptor_sha256"], "bytes": checkpoint["descriptor_bytes"]}
+            initial_result = {"descriptor": descriptor, "source_provenance": {
+                "schema_version": 1, "start": checkpoint, "finish": None, "comparison": "pending",
+                "engine_changelist": info["engine"].get("changelist"),
+            }}
+            if build_run_id:
+                initial_result["build_prerequisite"] = _build_prerequisite(records, build_run_id, info, mid, tid,
+                                                                            descriptor, checkpoint)
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": str(uproject), "target": target,
                   "configuration": configuration,
@@ -755,12 +801,12 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         try:
             process = engine_process.start(argv, cwd, env)
         except OSError:
-            _finish(storage, pid, rid, None, "start_error", descriptor=descriptor, prerequisite=prerequisite)
+            _finish(storage, pid, rid, None, "start_error")
             return list_runs(storage, pid)[-1]
         with _lock:
             _active[_key(storage, pid, rid)] = process
         timeout = {"test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
-        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, descriptor, prerequisite, timeout),
+        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, None if playtest else uproject, timeout),
                                   daemon=True)
         try:
             worker.start()
@@ -775,8 +821,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
             finally:
                 with _lock:
                     _active.pop(_key(storage, pid, rid), None)
-            failed = _finish(storage, pid, rid, None, "supervision_error",
-                             descriptor=descriptor, prerequisite=prerequisite)
+            failed = _finish(storage, pid, rid, None, "supervision_error")
             return public_run(storage, pid, failed)
     return {k: record[k] for k in _FIELDS if k != "result"} | {"status": "running"}
 

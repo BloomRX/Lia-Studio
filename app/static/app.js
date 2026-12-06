@@ -1276,6 +1276,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
   const godot = run.kind === "godot";
   const editor = run.kind === "unity" || run.kind === "unreal";
   const packageRun = run.result?.package_prerequisite?.id;
+  const source = run.result?.source_provenance || run.result?.package_prerequisite?.source_provenance;
   const tags = run.result?.tag_read;
   const plugins = run.result?.plugin_observation;
   const backLink = run.task_id ? historyLink(pid, stage, "task", run.module_id, run.task_id) :
@@ -1303,6 +1304,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
         <dt>Validação automática</dt><dd>${esc(RUN_VALIDATION.get(run.result?.validation_status) || "Sem resultado de validação")}</dd>
         <dt>Resultado registrado</dt><dd>${esc(RUN_RESULT.get(run.result?.code) || run.result?.code || "Sem resultado registrado")}</dd>
       </dl>
+      ${source?.schema_version === 1 ? unrealSourceDetails(source, Boolean(packageRun)) : ""}
       ${tags?.tags?.length ? `<details><summary>Nomes das Gameplay Tags consultadas</summary><ul class="clean">${tags.tags.map(tag => `<li><code>${esc(tag)}</code></li>`).join("")}</ul></details>` : ""}
       ${godot || editor ? godotRunControls(run) : ""}
       ${run.kind === "python-ast" ? '<p class="muted">O parser analisa a sintaxe do arquivo Python. O jogo não foi executado.</p>' : ""}
@@ -1337,6 +1339,27 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
       </fieldset>
       <p role="status"></p>
     </form>` : ""}`;
+}
+
+function unrealSourceDetails(source, fromPackage) {
+  const labels = new Map([
+    ["pending", "Aguardando a leitura ao término"],
+    ["matching_clean_checkpoints", "Mesmo commit e descritor nas duas leituras, sem mudanças apontadas pelo Git"],
+    ["changed", "Git ou descritor mudou durante a execução"],
+    ["unconfirmed", "A origem contém mudanças locais cuja versão não foi confirmada"],
+    ["unavailable", "Comparação Git indisponível"],
+  ]);
+  const checkpoints = [["Início", source.start], ["Término", source.finish]].filter(([, item]) => item);
+  return `<details class="history-list"${source.comparison === "changed" ? " open" : ""}>
+    <summary>${fromPackage ? "Origem registrada no pacote" : "Origem da execução"}</summary>
+    <p>${esc(labels.get(source.comparison) || "Comparação indisponível")}</p>
+    ${source.engine_changelist ? `<p>Changelist da Unreal <code>${esc(source.engine_changelist)}</code></p>` : ""}
+    ${checkpoints.map(([title, item]) => `<h3>${title}</h3><dl class="history-fields">
+      <dt>Git</dt><dd>${item.git ? `<code>${esc(item.git.commit)}</code> · ${esc(item.git.branch || "HEAD destacado")}${item.git.dirty ? " · mudanças locais" : ""}` : "Indisponível"}</dd>
+      <dt>SHA-256 do descritor</dt><dd><code>${esc(item.descriptor_sha256 || "Indisponível")}</code></dd>
+    </dl>`).join("")}
+    <p class="muted">Leituras no início e no término. Arquivos ignorados pelo Git e alterações transitórias podem ficar fora da comparação.</p>
+  </details>`;
 }
 
 

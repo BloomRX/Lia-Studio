@@ -1177,6 +1177,19 @@ assert.equal(reloads, 1);
   assert.match(runDetailsHtml, /Revisão anterior <code>review-1<\/code>/);
   assert.match(runDetailsHtml, /Evidências na revisão <code>evidence-1<\/code>/);
   assert.match(runDetailsHtml, /id="history-review"/);
+  const archivedPackageSource = {schema_version:1, comparison:'changed', engine_changelist:60738873,
+    start:{git:{commit:'b'.repeat(40), branch:'fixture<release>', dirty:false},descriptor_sha256:'3'.repeat(64)},
+    finish:{git:{commit:'c'.repeat(40), branch:null, dirty:true},descriptor_sha256:'4'.repeat(64)}};
+  const playtestDetails = context.runDetails('project-1', historyData, 'mvp', {...runDetail, run:{
+    ...run, kind:'unreal-playtest',action:'playtest',result:{package_prerequisite:{id:'source-package',
+      source_provenance:archivedPackageSource}}
+  }});
+  assert.match(playtestDetails, /Origem registrada no pacote/);
+  assert.match(playtestDetails, /Git ou descritor mudou durante a execução/);
+  assert.match(playtestDetails, /60738873/);
+  assert.match(playtestDetails, /fixture&lt;release&gt;/);
+  assert.match(playtestDetails, /HEAD destacado · mudanças locais/);
+  assert.match(playtestDetails, /\/run\/source-package/);
   assert.doesNotMatch(context.runDetails('project-1', historyData, 'mvp',
     {...runDetail, run:{...run, status:'interrupted', finished_at:null, result:null}}), /id="history-review"/);
   const missingRun = await context.projectRunHistory('project-1', historyData, 'mvp', ['run','not-found']);

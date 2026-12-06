@@ -1,6 +1,7 @@
 """Opt-in Windows smoke: build a disposable Unreal project and verify real PIE."""
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -147,6 +148,13 @@ class UnrealPieTest(unittest.TestCase):
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(
             prefix="lia-pie-", dir=os.environ.get("LIA_TEST_UNREAL_TEMP")))).resolve()
         descriptor = create_fixture(folder / "game", engine["label"])
+        (descriptor.parent / ".gitignore").write_text("/Binaries/\n/DerivedDataCache/\n/Intermediate/\n/Saved/\n", encoding="utf-8")
+        git = ["git", "-C", str(descriptor.parent)]
+        subprocess.run([*git, "init", "-q", "-b", "fixture-pie"], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.name=Lia Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "Fixture Unreal para PIE"], check=True)
+        commit = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
         storage = Storage(folder / "studio")
         pid = storage.create_project("Teste PIE")["id"]
         mid = planning.create_module(storage, pid, {"name": "PIE"})["id"]
@@ -165,7 +173,11 @@ class UnrealPieTest(unittest.TestCase):
 
         build = execute(360, action="build", target=PROJECT + "Editor")
         self.assertEqual(build["status"], "completed", build["result"])
-        print(f"UBT {build['id']}: código {build['result']['exit_code']}", flush=True)
+        start_source = build["result"]["source_provenance"]
+        self.assertEqual(start_source["start"]["git"], {"commit": commit, "branch": "fixture-pie", "dirty": False})
+        self.assertEqual(start_source["finish"], start_source["start"])
+        self.assertEqual(start_source["comparison"], "matching_clean_checkpoints")
+        print(f"UBT {build['id']}: código {build['result']['exit_code']}, commit {commit}", flush=True)
         run = execute(240, action="test", test_filter=PIE_TEST, build_run_id=build["id"])
         restarted = Storage(storage.projects_dir)
         detail = run_history.run_detail(restarted, pid, run["id"])
@@ -181,6 +193,13 @@ class UnrealPieTest(unittest.TestCase):
                          f"{result['code']} ({result['exit_code']})\n" + "\n".join(diagnostics))
         self.assertEqual((result["automation"]["total"], result["automation"]["succeeded"]), (1, 1))
         self.assertEqual(result["build_prerequisite"]["id"], build["id"])
+        observed = result["source_provenance"]
+        self.assertEqual(observed["start"], start_source["finish"])
+        self.assertEqual(observed["finish"], unreal_adapter._source_checkpoint(descriptor))
+        self.assertEqual(observed["finish"]["git"]["commit"], commit)
+        status = subprocess.check_output([*git, "status", "--porcelain=v1"], text=True).strip()
+        self.assertEqual(observed["comparison"], "changed" if status else "matching_clean_checkpoints")
+        print(f"Origem do PIE {observed['comparison']}; status Git da fixture: {status or 'limpo'}", flush=True)
         self.assertEqual(detail["evidence"][0]["integrity"], "intact")
         report_path = unreal_adapter.report_dir(descriptor, run["id"]) / "index.json"
         self.assertIn(b"with a local PlayerController", report_path.read_bytes())

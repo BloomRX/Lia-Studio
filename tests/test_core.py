@@ -1021,14 +1021,17 @@ class TestHandoff(Base):
                   "configuration": "Development", "test_filter": "", "engine_version": "5.9.0",
                   "state": "completed", "started_at": "2026-12-06T14:00:00+00:00",
                   "finished_at": "2026-12-06T14:00:10+00:00",
-                  "result": {"stdout": "LOG_PRIVADO", "validation_status": "not_run"}}
+                  "result": {"stdout": "LOG_PRIVADO", "validation_status": "not_run", "package_prerequisite": {
+                      "id": "73ab1ba1333a", "source_provenance": {"comparison": "matching_clean_checkpoints",
+                          "start": {"git": {"commit": "a" * 40, "branch": "branch-privada", "dirty": False}}}}}}
         records = [record, {**record, "id": "73ab1ba1831b", "task_id": other["id"]}]
         self.store.write_history(pid, unreal_adapter.NAME, records)
         preview = handoff.preview(self.store, pid, module["id"], task["id"])
         self.assertIn("`Fixture.uproject`", preview["content"])
         self.assertIn("R0; apenas inspeção", preview["content"])
         self.assertIn("Execução `73ab1ba1831a` (playtest)", preview["content"])
-        for omitted in ("caminho-privado", "UnrealEditor.exe", "LOG_PRIVADO", "73ab1ba1831b"):
+        self.assertIn("Git de início `" + "a" * 40 + "`", preview["content"])
+        for omitted in ("caminho-privado", "UnrealEditor.exe", "LOG_PRIVADO", "73ab1ba1831b", "branch-privada"):
             self.assertNotIn(omitted, preview["content"])
         handoff.save(self.store, pid, module["id"], task["id"], preview["digest"], confirm=True)
         (root / editor_runs.UNREAL_FIXTURE_MARKER).touch()

@@ -1,5 +1,6 @@
 """Adapter Unreal com supervisor falso; nenhuma engine é iniciada."""
 import json
+import subprocess
 import sys
 import tempfile
 import threading
@@ -56,6 +57,20 @@ class UnrealAdapterTest(unittest.TestCase):
     def payload(self, **extra):
         return {"action": "build", "uproject": str(self.uproject), "module_id": self.mid,
                 "task_id": self.tid, "target": "GameEditor", "confirm": True, **extra}
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.game), *args], text=True).strip()
+
+    def commit_fixture(self, message):
+        self.git("add", ".")
+        self.git("-c", "user.name=Lia Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def git_fixture(self):
+        (self.game / ".lia-disposable").touch()
+        (self.game / ".gitignore").write_text("/Saved/\n/Intermediate/\n/Binaries/\n")
+        self.git("init", "-q", "-b", "fixture")
+        return self.commit_fixture("Fixture inicial")
 
     def write_package(self, run_id):
         archive = ua.package_dir(self.uproject, run_id) / "Windows/Game"
@@ -127,6 +142,46 @@ class UnrealAdapterTest(unittest.TestCase):
             with self.assertRaisesRegex(StorageError, "vínculo Unreal mudou"):
                 ua.run(restarted, self.pid, {**payload, "revision": "stale"}, installs=self.installs)
             start.assert_not_called()
+
+    def test_build_records_git_change_and_automation_refuses_a_different_commit(self):
+        original = self.git_fixture()
+        proc = FakeProcess()
+        self.addCleanup(proc.done.set)
+        with patch.object(engine_process, "start", return_value=proc) as start:
+            started = ua.run(self.store, self.pid, self.payload(), installs=self.installs)
+            pending = ua.get_run(Storage(self.store.projects_dir), self.pid, started["id"])["result"]["source_provenance"]
+            self.assertEqual(pending["start"]["git"], {"commit": original, "branch": "fixture", "dirty": False})
+            self.assertEqual(pending["comparison"], "pending")
+            (self.game / "Source/GameEditor.Target.cs").write_text("// mudança durante o build")
+            changed = self.commit_fixture("Avanço durante o build")
+            proc.done.set()
+            finished = ua.wait_for(self.store, self.pid, started["id"], 10)["result"]["source_provenance"]
+            self.assertEqual(finished["finish"]["git"]["commit"], changed)
+            self.assertEqual(finished["comparison"], "changed")
+            self.assertEqual(finished["start"]["descriptor_sha256"], finished["finish"]["descriptor_sha256"])
+            self.git("checkout", "-q", "--detach", original)
+            self.assertIsNone(ua._source_checkpoint(self.uproject)["git"]["branch"])
+            test = self.payload(action="test", build_run_id=started["id"], test_filter="Project")
+            with self.assertRaisesRegex(StorageError, "origem mudou durante o build"):
+                ua.run(self.store, self.pid, test, installs=self.installs)
+            self.assertEqual(start.call_count, 1)
+            stable = FakeProcess()
+            stable.done.set()
+            start.return_value = stable
+            clean_build = ua.run(self.store, self.pid, self.payload(), installs=self.installs)
+            self.assertEqual(ua.wait_for(self.store, self.pid, clean_build["id"], 10)
+                             ["result"]["source_provenance"]["comparison"], "matching_clean_checkpoints")
+            self.git("checkout", "-q", "fixture")
+            with self.assertRaisesRegex(StorageError, "commit Git mudou"):
+                ua.run(self.store, self.pid, {**test, "build_run_id": clean_build["id"]}, installs=self.installs)
+            self.assertEqual(start.call_count, 2)
+
+    def test_unchanged_dirty_git_capture_is_not_a_confirmed_source(self):
+        self.git_fixture()
+        (self.game / "untracked.note").write_text("preserve este conteúdo")
+        started = ua._source_checkpoint(self.uproject)
+        self.assertTrue(started["git"]["dirty"])
+        self.assertEqual(ua._source_comparison(started, ua._source_checkpoint(self.uproject)), "unconfirmed")
 
     def test_invalid_and_incomplete_automation_reports(self):
         directory = self.root / "report"
