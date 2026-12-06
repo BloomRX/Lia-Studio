@@ -3,7 +3,7 @@
 Estado: **prévia executável**, não release. Relatos permanece em **R0**: o Studio só lê/inspeciona; nada abaixo modifica `J:\BloomStudios\Relatos` nem avança a R1 sem autorização do Dev.
 
 ## Abrir
-Abra `dist/previews/5e765dd/LiaStudio/LiaStudio.exe` no checkout local e mantenha os arquivos da pasta juntos. A prévia homologada usa WebView2 e tem um lote local de 16 Skills verificadas ao lado do executável. Para outras builds, o Hub materializa as Skills em `.agents/skills` com `desktop/prepare_hub_skills.ps1`. O Studio salva dados em `%USERPROFILE%\LiaStudioProjects` ou na pasta definida por `LIA_PROJECTS_DIR`. [Homologação da prévia Windows](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md#leitura-de-gameplay-tags-por-task)
+Abra `dist/previews/dab4243/LiaStudio/LiaStudio.exe` no checkout local e mantenha os arquivos da pasta juntos. A prévia usa WebView2 e tem um lote local de 16 Skills verificadas ao lado do executável. Para outras builds, o Hub materializa as Skills em `.agents/skills` com `desktop/prepare_hub_skills.ps1`. O Studio salva dados em `%USERPROFILE%\LiaStudioProjects` ou na pasta definida por `LIA_PROJECTS_DIR`. [Homologação e prévias locais](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md)
 
 ## Caminho recomendado
 1. **Criar projeto** "Relatos" (Home → Criar projeto). Documentação existente do jogo (`PROJECT_INDEX.md`, `docs\`, `decisions\`, `handoff\`) fica **no repositório do Relatos**; importe para o Studio apenas o que o Dev escolher, por cópia manual — não há importação automática. NÃO EXECUTADO: recuperação automática de documentação.
@@ -15,7 +15,7 @@ Abra `dist/previews/5e765dd/LiaStudio/LiaStudio.exe` no checkout local e mantenh
 
 ## Conferir plugins de um projeto
 
-Na versão de desenvolvimento, abra **Configurações → Engines**, selecione o projeto vinculado e procure o plugin por nome ou ID. Compare as estimativas de Editor e Shipping e expanda as dependências. **Prévia do perfil** consulta o conjunto de plugins de IA. **Prévia da seleção** calcula o impacto dos plugins que você marcar. As duas prévias preservam o descritor e podem ser consultadas com o Relatos em R0. [Contrato e limites do inventário](ENGINE-ADAPTER-ARCHITECTURE.md#inventário-local-de-unreal)
+Abra **Configurações → Engines**, selecione o projeto vinculado e procure o plugin por nome ou ID. Compare as estimativas de Editor e Shipping e expanda as dependências. **Prévia do perfil** consulta o conjunto de plugins de IA. **Prévia da seleção** calcula o impacto dos plugins que você marcar. As duas prévias preservam o descritor e podem ser consultadas com o Relatos em R0. [Contrato e limites do inventário](ENGINE-ADAPTER-ARCHITECTURE.md#inventário-local-de-unreal)
 
 ## Para habilitar o Unreal MCP no próprio Relatos (ação do Dev, fora do Studio)
 No `Relatos.uproject`, os plugins `ModelContextProtocol`, `AllToolsets` (e `AIAssistant`) estão `Enabled: false`; `.mcp.json`/`.codex/config.toml` já apontam para `http://127.0.0.1:8000/mcp`. O Studio **não** altera isso. Lembre: o servidor é experimental e **sem autenticação**.
