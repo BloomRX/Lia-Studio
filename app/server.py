@@ -17,7 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import resource_catalog, unreal_mcp_client
+from .lia import resource_catalog
 from .lia.storage import Storage, StorageError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -270,12 +270,6 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return editor_runs.cancel(storage, pid, sub[2], body)
         raise StorageError("rota do editor desconhecida")
-    if sub and sub[0] == "unreal-mcp":
-        if not _local_engine_access(handler):
-            return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
-        if method == "GET" and sub == ["unreal-mcp", "calls"]:
-            return {"calls": unreal_mcp_client.list_calls(storage, pid)}
-        raise StorageError("use a descoberta Unreal MCP no editor vinculado; chamadas diretas aguardam autorização por ferramenta")
     if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
         if not _local_engine_access(handler):
             return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
