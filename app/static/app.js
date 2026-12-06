@@ -1168,6 +1168,7 @@ const RUN_RESULT = new Map([
   ["exit_zero", "Processo encerrado com código 0"], ["exit_nonzero", "Processo encerrado com erro"],
   ["start_error", "Falha ao iniciar o processo"], ["supervision_error", "Falha no acompanhamento do processo"],
   ["cancelled", "Cancelamento confirmado"],
+  ["mcp_tags_read", "Gameplay Tags consultadas"],
 ]);
 const RUN_INTEGRITY = new Map([
   ["intact", "Hash confere"], ["changed", "Arquivo alterado"], ["unavailable", "Arquivo indisponível"],
@@ -1185,6 +1186,7 @@ function runType(kind, action) {
   if (kind === "godot") return action === "editor" ? "Editor Godot" : "Execução no Godot";
   if (kind === "unity" || kind === "unreal") return `Editor ${kind === "unity" ? "Unity" : "Unreal"}`;
   if (kind === "unreal-playtest") return "Playtest do pacote Win64";
+  if (kind === "unreal-mcp-tags") return "Gameplay Tags · Unreal MCP";
   return kind === "python-ast" ? "Análise sintática Python" : kind;
 }
 
@@ -1238,6 +1240,7 @@ function runEvidenceList(evidence) {
         item.origin === "godot-descriptor" ? "Descritor usado para iniciar o Godot" :
         ["unity-descriptor", "unreal-descriptor"].includes(item.origin) ? "Descritor do editor selecionado" :
         item.origin === "unreal-playtest-log" ? "Log do playtest Unreal" :
+        item.origin === "unreal-mcp-tags-report" ? "Relatório de leitura do Unreal MCP" :
         item.origin === "manual_local_file" ? "Arquivo local registrado manualmente" : item.origin)}</dd>
       <dt>SHA-256 registrado</dt><dd><code>${esc(item.sha256)}</code></dd>
       <dt>Tamanho registrado</dt><dd>${esc(item.bytes)} bytes</dd>
@@ -1262,6 +1265,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
   const godot = run.kind === "godot";
   const editor = run.kind === "unity" || run.kind === "unreal";
   const packageRun = run.result?.package_prerequisite?.id;
+  const tags = run.result?.tag_read;
   const backLink = run.task_id ? historyLink(pid, stage, "task", run.module_id, run.task_id) :
     godot ? godotLink(pid, stage) : editor ? `#/project/${encodeURIComponent(pid)}/config/${stage}` : historyLink(pid, stage);
   const backText = run.task_id ? "Execuções desta Task" : godot ? "Godot" : editor ? "Configuração de editores" : "Histórico de execuções";
@@ -1272,6 +1276,8 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
         <dt>Execução</dt><dd><code>${esc(run.id)}</code></dd>
         <dt>Task</dt><dd>${esc(taskLabel)}${run.task_id ? ` · <code>${esc(run.task_id)}</code>` : ""}</dd>
         ${packageRun ? `<dt>Pacote de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", packageRun))}">${esc(packageRun)}</a></dd>` : ""}
+        ${tags ? `<dt>Editor de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", tags.editor_run_id))}">${esc(tags.editor_run_id)}</a></dd>
+          <dt>Gameplay Tags</dt><dd>${esc(tags.count)} · ${esc(tags.parent_tag || "Todos os grupos")}${tags.truncated ? " · lista limitada" : ""}</dd>` : ""}
         ${(godot || editor) && run.project_path ? `<dt>Descritor</dt><dd><code>${esc(run.project_path)}</code></dd>` : ""}
         ${editor ? `<dt>Formato/versão declarada no descritor</dt><dd>${esc(run.declared_version)}</dd>` : ""}
         <dt>Estado da execução</dt><dd>${pill(RUN_STATUS.get(run.status) || run.status)}</dd>
@@ -1280,6 +1286,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
         <dt>Validação automática</dt><dd>${esc(RUN_VALIDATION.get(run.result?.validation_status) || "Sem resultado de validação")}</dd>
         <dt>Resultado registrado</dt><dd>${esc(RUN_RESULT.get(run.result?.code) || run.result?.code || "Sem resultado registrado")}</dd>
       </dl>
+      ${tags?.tags?.length ? `<details><summary>Nomes das Gameplay Tags consultadas</summary><ul class="clean">${tags.tags.map(tag => `<li><code>${esc(tag)}</code></li>`).join("")}</ul></details>` : ""}
       ${godot || editor ? godotRunControls(run) : ""}
       ${run.kind === "python-ast" ? '<p class="muted">O parser analisa a sintaxe do arquivo Python. O jogo não foi executado.</p>' : ""}
     </section>

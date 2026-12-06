@@ -1,5 +1,6 @@
 """Opt-in live smoke against an installed Unreal 5.9 editor and a disposable project."""
 from http.server import ThreadingHTTPServer
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,20 +15,20 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, unreal_adapter, unreal_mcp
+from app.lia import editor_runs, planning, run_history, unreal_adapter, unreal_mcp
 from app.lia.storage import Storage
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_MCP_ROOT"),
                      "Unreal MCP opt-in via LIA_TEST_UNREAL_MCP_ROOT")
 class LiveUnrealMCP(unittest.TestCase):
-    def _discover_through_studio(self, store, pid, rev, port, process, deadline):
+    def _request_through_studio(self, store, pid, route, data, process, deadline):
         from app import server
         with patch.object(server, "storage", store), ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as api:
             worker = threading.Thread(target=api.serve_forever, daemon=True)
             worker.start()
-            endpoint = f"http://127.0.0.1:{api.server_address[1]}/api/projects/{pid}/unreal/mcp/discover"
-            request = Request(endpoint, data=json.dumps({"revision": rev, "port": port, "confirm": True}).encode(),
+            endpoint = f"http://127.0.0.1:{api.server_address[1]}/api/projects/{pid}/unreal/mcp/{route}"
+            request = Request(endpoint, data=json.dumps(data).encode(),
                               headers={"Content-Type": "application/json"}, method="POST")
             try:
                 while time.monotonic() < deadline and process.is_running():
@@ -74,8 +75,18 @@ class LiveUnrealMCP(unittest.TestCase):
             f"bAutoStartServer=True\nServerPortNumber={port}\nServerUrlPath=/mcp\nbEnableToolSearch=True\n"
             "!AdditionalAllowedOrigins=ClearArray\n", encoding="utf-8",
         )
+        tag_config = config_dir / "DefaultGameplayTags.ini"
+        tag_config.write_text(
+            "[/Script/GameplayTags.GameplayTagsSettings]\nImportTagsFromConfig=True\n"
+            '+GameplayTagList=(Tag="LiaStudio.QA.One",DevComment="Fixture")\n'
+            '+GameplayTagList=(Tag="LiaStudio.QA.Two",DevComment="Fixture")\n'
+            '+GameplayTagList=(Tag="LiaStudio.Unrelated",DevComment="Fixture")\n', encoding="utf-8",
+        )
+        before = hashlib.sha256(tag_config.read_bytes()).hexdigest()
         store = Storage(root / "studio")
         pid = store.create_project("Unreal MCP smoke")["id"]
+        mid = planning.create_module(store, pid, {"name": "Gameplay"})["id"]
+        tid = planning.create_task(store, pid, mid, {"name": "Conferir Gameplay Tags"})["id"]
         config = editor_runs.save_config(store, pid, "unreal", {
             "executable": str(Path(engine["root"]) / unreal_adapter.EDITOR_REL),
             "project_path": str(descriptor), "confirm": True,
@@ -94,13 +105,32 @@ class LiveUnrealMCP(unittest.TestCase):
                 time.sleep(.4)
             else:
                 self.fail("porta MCP da fixture não apareceu\n" + process.tail_text()[-3000:])
-            report = self._discover_through_studio(store, pid, rev, port, process, deadline)
+            payload = {"revision": rev, "port": port, "confirm": True}
+            report = self._request_through_studio(store, pid, "discover", payload, process, deadline)
             self.assertEqual(report["editor_run_id"], rid)
             self.assertIn("list_toolsets", report["tools"])
             self.assertTrue(any("gameplaytags" in name.replace("_", "").casefold() for name in report["toolsets"]), report)
             print(f"Unreal {engine['version']} CL {engine['changelist']}; editor {rid}; "
                   f"MCP {report['protocol']}; {len(report['tools'])} ferramentas, {len(report['toolsets'])} toolset(s)",
                   flush=True)
+            called = self._request_through_studio(store, pid, "tags", {
+                **payload, "editor_run_id": rid, "module_id": mid, "task_id": tid, "parent_tag": "LiaStudio.QA",
+            }, process, deadline)
+            restarted = Storage(store.projects_dir)
+            detail = run_history.run_detail(restarted, pid, called["id"])
+            self.assertEqual(detail["run"]["kind"], "unreal-mcp-tags")
+            self.assertEqual(detail["run"]["task_id"], tid)
+            self.assertEqual(detail["run"]["result"]["tag_read"]["tags"], ["LiaStudio.QA.One", "LiaStudio.QA.Two"])
+            self.assertEqual(detail["run"]["result"]["validation_status"], "not_run")
+            self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+            self.assertEqual(hashlib.sha256(tag_config.read_bytes()).hexdigest(), before)
+            review = run_history.add_review(restarted, pid, called["id"], {
+                "reviewer": "Codex — verificação em fixture", "decision": "needs_review",
+                "comment": "Leitura MCP conferida. Avaliação de gameplay pendente.",
+            })
+            self.assertEqual(run_history.run_detail(Storage(store.projects_dir), pid, called["id"])["reviews"], [review])
+            self.assertEqual(planning.get_modules(restarted, pid)[0]["tasks"][0]["status"], "pendente")
+            print(f"ListTags {called['id']}; 2 tags; evidência {detail['evidence'][0]['sha256']}; revisão {review['id']}", flush=True)
         finally:
             if process.is_running():
                 editor_runs.cancel(store, pid, rid, {"confirm": True})

@@ -28,6 +28,7 @@ from .storage import StorageError
 
 NAME = "unreal_runs.json"
 ACTIONS = ("build", "test", "package", "playtest")
+MCP_TAGS_ACTION = "mcp-tags"
 AUTOMATION_TIMEOUT_S = 20 * 60
 PACKAGE_TIMEOUT_S = 25 * 60
 PLAYTEST_LOG_LIMIT = 8 * 1024 ** 2
@@ -255,7 +256,7 @@ def validate_entries(records) -> None:
         raise StorageError("histórico Unreal inválido")
     seen = set()
     for r in records:
-        if (type(r) is not dict or set(r) != _FIELDS or r["action"] not in ACTIONS
+        if (type(r) is not dict or set(r) != _FIELDS or r["action"] not in (*ACTIONS, MCP_TAGS_ACTION)
                 or type(r["id"]) is not str or not validation_sessions.ID.fullmatch(r["id"])
                 or r["id"] in seen or r["state"] not in STATES
                 or type(r["uproject"]) is not str or not 0 < len(r["uproject"]) <= 4096):
@@ -440,7 +441,53 @@ def _package_manifest(record):
     return {"sha256": fingerprint.hexdigest(), "files": files, "bytes": size} if files else None
 
 
-def run_evidence(record):
+def _mcp_report(project_root, rid):
+    return project_root / "qa" / f"unreal-mcp-tags-{rid}.json"
+
+
+def record_mcp_tags(storage, pid, mid, tid, uproject, engine_version, started, observation):
+    """Keep a bounded local report and an immutable Task result after an authorized MCP read."""
+    with storage.stage_lock:
+        godot_runs._validate_target(storage, pid, mid, tid)
+        if (storage.get_entry(pid) or {}).get("archived"):
+            raise StorageError("reabra o projeto antes de registrar a consulta MCP")
+        records = _load(storage, pid)
+        rid = uuid.uuid4().hex[:12]
+        root = godot._local_path(storage.project_path(pid))
+        path = _mcp_report(root, rid)
+        raw = json.dumps({"run_id": rid, "module_id": mid, "task_id": tid, "engine_version": engine_version,
+                          **observation}, ensure_ascii=False, indent=2) + "\n"
+        payload = raw.encode("utf-8")
+        result = godot_runs._result("mcp_tags_read")
+        result.update(tag_read=observation, report={"sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)})
+        record = {"id": rid, "action": MCP_TAGS_ACTION, "module_id": mid, "task_id": tid,
+                  "uproject": uproject, "target": "", "configuration": "", "test_filter": "",
+                  "engine_version": engine_version, "state": "completed", "started_at": started,
+                  "finished_at": max(started, godot_runs._now()), "result": result}
+        records.append(record)
+        validate_entries(records)
+        storage.preflight_structured_write(pid, NAME)
+        created = False
+        try:
+            path.parent.mkdir(exist_ok=True)
+            godot._local_path(path.parent)
+            with path.open("xb") as stream:
+                created = True
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            storage.write_history(pid, NAME, records)
+        except (OSError, StorageError) as exc:
+            if created:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            raise StorageError("não foi possível registrar a consulta e a evidência MCP") from exc
+        return public_run(storage, pid, record)
+
+
+def run_evidence(record, project_root):
     """Projeta a evidência disponível sem reclassificar o resultado salvo."""
     result = record["result"] or {}
     if record["action"] == "test":
@@ -467,6 +514,10 @@ def run_evidence(record):
         expected = result.get("log") or {}
         path = playtest_dir(Path(record["uproject"]), record["id"]) / "game.log"
         origin, limit = "unreal-playtest-log", PLAYTEST_LOG_LIMIT
+    elif record["action"] == MCP_TAGS_ACTION:
+        expected = result.get("report") or {}
+        path = _mcp_report(project_root, record["id"])
+        origin, limit = "unreal-mcp-tags-report", 64 * 1024
     else:
         expected = result.get("descriptor") or {}
         path = Path(record["uproject"])

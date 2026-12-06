@@ -171,3 +171,15 @@ A parte 8 de `verify_alpha.py` com `LIA_TEST_UNREAL_MCP_ROOT` executou o smoke r
 As partes 7, 8 e 10 do verificador passaram em chamadas separadas. Os testes controlados também cobriram listener público ou de outro PID, identidade divergente, paginação anunciada, confirmação, projeção sem descrições privadas e recusa de chamadas genéricas pela API.
 
 A prévia Windows de `4bc9a372efc6bb83851b3b13613b0241cb67d35a` está em `dist/previews/4bc9a37/LiaStudio/`. Abra `LiaStudio.exe` mantendo toda a pasta. A janela WebView2 abriu, as 16 Skills ficaram disponíveis e o playtest `be2a698b4d55` reapareceu com evidência íntegra. O executável serviu o painel MCP e recusou tanto a descoberta sem editor supervisionado quanto a chamada direta. A validação positiva com a Unreal real foi feita pela API a partir do código-fonte. O pacote local tem 126 arquivos e 26.871.826 bytes. SHA-256 do executável `fc532ce546d89a57f4506d58639f9eacf86c5904679bdbb51d342eb9b3748f24`.
+
+## Leitura de Gameplay Tags por Task
+
+Depois de consultar o MCP de um editor supervisionado, selecione uma Task e, se desejar, informe uma tag pai como `LiaStudio.QA`. Use **Consultar Gameplay Tags (ListTags)** e confirme projeto, editor, porta, Task e filtro. A confirmação vale para o ID do editor exibido. Depois de reiniciar o editor, faça nova descoberta.
+
+O Studio verifica o contrato de leitura anunciado por `GameplayTagsToolset.GameplayTagsToolset.ListTags` na UE 5.9. A execução registra a contagem e até 100 tags em um relatório JSON no workspace do Studio. Abra o histórico compartilhado para conferir a integridade SHA-256 e registrar uma revisão. A leitura deixa a validação automática em `not_run` e preserva o estado da Task. A API genérica removida e o acesso direto dos agentes ao MCP permanecem indisponíveis.
+
+No Windows, o teste opt-in com UE 5.9.0 CL 60738873 recuperou duas tags filhas de `LiaStudio.QA` e excluiu a tag de outro grupo. Após reabrir o armazenamento, o teste confirmou a evidência íntegra e a revisão de homologação **Necessita revisão**. O arquivo de tags da fixture permaneceu idêntico. A leitura real foi validada pela API a partir do código-fonte, com o Relatos em R0.
+
+- Leitura `a2829c497a5b` no editor `7da5be6fa6a4`, protocolo MCP `2025-11-25`.
+- SHA-256 do relatório `d688d14bb560616a282c485e01834477b0100ecfba8d54d07314218f2bdf0d55`.
+- Revisão de homologação `48ffdbf3a7d3`.

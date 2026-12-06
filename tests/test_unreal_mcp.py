@@ -1,18 +1,20 @@
 """Loopback MCP contract tests without starting an engine or a model."""
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import socket
 import sys
+import tempfile
 import threading
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import unreal_mcp
-from app.lia.storage import StorageError
+from app.lia import editor_runs, planning, run_history, unreal_adapter, unreal_mcp
+from app.lia.storage import Storage, StorageError
 
 
 class UnrealMCPTest(unittest.TestCase):
@@ -37,12 +39,88 @@ class UnrealMCPTest(unittest.TestCase):
         local = SimpleNamespace(server=SimpleNamespace(server_address=("127.0.0.1", 0)),
                                 client_address=("127.0.0.1", 9000))
         remote = SimpleNamespace(server=local.server, client_address=("192.0.2.1", 9000))
-        with patch.object(unreal_mcp, "discover") as discover:
+        with (patch.object(unreal_mcp, "discover") as discover,
+              patch.object(unreal_mcp, "read_tags") as read_tags):
             self.assertEqual(server.api_projects(remote, "p", ["unreal", "mcp", "discover"], "POST", {}, {})[1], 403)
+            self.assertEqual(server.api_projects(remote, "p", ["unreal", "mcp", "tags"], "POST", {}, {})[1], 403)
             for path in (["unreal-mcp", "call"], ["unreal-mcp", "toolsets"], ["unreal-mcp", "describe"]):
+                self.assertEqual(server.api_projects(remote, "p", path, "POST", {}, {})[1], 403)
                 with self.assertRaisesRegex(StorageError, "autorização por ferramenta"):
                     server.api_projects(local, "p", path, "POST", {}, {})
             discover.assert_not_called()
+            read_tags.assert_not_called()
+
+    def test_confirmed_editor_id_must_match_before_connecting(self):
+        with (patch.object(unreal_mcp.editor_runs, "active_unreal_editor",
+                           return_value=("112233aabbcc", "Fixture", self.process)),
+              patch.object(unreal_mcp, "_DiscoverySession") as connection):
+            with self.assertRaisesRegex(StorageError, "editor Unreal mudou"):
+                with unreal_mcp._verified_session(None, "p", {
+                    "revision": "selected", "port": 8000, "editor_run_id": "112233aabbdd",
+                }):
+                    self.fail("a sessão antiga não pode iniciar uma conexão")
+            connection.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "vínculo Unreal de Windows")
+    def test_list_tags_requires_read_schema_and_holds_task_evidence(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        store = Storage(root / "studio")
+        pid = store.create_project("Gameplay Tags")["id"]
+        mid = planning.create_module(store, pid, {"name": "Gameplay"})["id"]
+        tid = planning.create_task(store, pid, mid, {"name": "Revisar tags"})["id"]
+        descriptor = root / "Smoke.uproject"
+        descriptor.write_text('{"FileVersion":3}')
+        executable = root / unreal_adapter.EDITOR_REL
+        executable.parent.mkdir(parents=True)
+        executable.touch()
+        selection = editor_runs.save_config(store, pid, "unreal", {
+            "executable": str(executable), "project_path": str(descriptor), "confirm": True,
+        })
+        rid = "aabbcc112233"
+        session = SimpleNamespace(process=self.process, request=Mock())
+        tool_id = f"{unreal_mcp.TAG_TOOLSET}.{unreal_mcp.TAG_TOOL}"
+        contract = {"name": tool_id,
+                    "inputSchema": {"type": "object", "required": ["parentTag"], "additionalProperties": False,
+                                    "properties": {"parentTag": {"type": "string"}}},
+                    "outputSchema": {"type": "object", "required": ["returnValue"],
+                                     "properties": {"returnValue": {"type": "array", "items": {"type": "string"}}}},
+                    "annotations": {"accessMode": "write", "readOnlyHint": True}}
+        payload = {"revision": selection["revision"], "port": 8000, "confirm": True,
+                   "editor_run_id": rid, "module_id": mid, "task_id": tid, "parent_tag": "Smoke.QA"}
+
+        @contextmanager
+        def fake_session(*args):
+            yield rid, "2025-11-25", session
+
+        def tool_description():
+            return {"content": [{"type": "text", "text": json.dumps({"tools": {tool_id: contract}})}]}
+
+        with (patch.object(unreal_mcp, "_verified_session", fake_session),
+              patch.object(editor_runs, "active_unreal_editor", return_value=(rid, "Smoke", self.process)),
+              patch.object(unreal_adapter, "read_install", return_value={"version": "5.9.0", "verified": True})):
+            with self.assertRaises(StorageError):
+                unreal_mcp.read_tags(store, pid, {**payload, "tool_name": "AddTag"})
+            with self.assertRaises(StorageError):
+                unreal_mcp.read_tags(store, pid, {**payload, "task_id": ""})
+            session.request.assert_not_called()
+            session.request.return_value = tool_description()
+            with self.assertRaisesRegex(StorageError, "contrato de leitura"):
+                unreal_mcp.read_tags(store, pid, payload)
+            self.assertEqual(session.request.call_count, 1)
+            self.assertEqual(unreal_adapter.list_runs(store, pid), [])
+            contract["annotations"]["accessMode"] = "read"
+            session.request.reset_mock()
+            session.request.side_effect = [tool_description(), {"structuredContent": {"returnValue": ["Smoke.QA.Verified"]}}]
+            read = unreal_mcp.read_tags(store, pid, payload)
+            self.assertEqual(session.request.call_args.args[1], {"name": "call_tool", "arguments": {
+                "toolset_name": unreal_mcp.TAG_TOOLSET, "tool_name": "ListTags", "arguments": {"parentTag": "Smoke.QA"},
+            }})
+        detail = run_history.run_detail(Storage(store.projects_dir), pid, read["id"])
+        self.assertEqual(detail["run"]["task_id"], tid)
+        self.assertEqual(detail["run"]["result"]["validation_status"], "not_run")
+        self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+        Path(detail["evidence"][0]["path"]).write_bytes(b'{"changed":true}')
+        self.assertEqual(run_history.run_detail(store, pid, read["id"])["evidence"][0]["integrity"], "changed")
 
     @unittest.skipUnless(os.name == "nt", "tabela de sockets Windows")
     def test_discovers_with_fixed_methods_and_projects_only_names(self):

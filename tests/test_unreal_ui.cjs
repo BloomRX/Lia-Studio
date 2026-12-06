@@ -29,7 +29,7 @@ function text(element) {
 async function fixture({disposable = true, archived = false, packageAvailable = true, packageTargets = ["Test"],
   initialRuns = [], detailById = {}, projectOverrides = {}, bindingOverrides = {}, mcpReply = () => ({
     editor_run_id:"editor-fixture",protocol:"2025-03-26",tools:[],toolsets:null,tools_truncated:false,
-  })} = {}) {
+  }), tagReply = () => ({id:"tag-read-1",result:{tag_read:{tags:[],count:0,truncated:false,parent_tag:"",editor_run_id:"editor-1"}}})} = {}) {
   const host = new Element("section");
   let runStarted = false;
   let action = "build";
@@ -47,6 +47,7 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
       if (url.endsWith("/runs")) return {runs: [...initialRuns, ...(runStarted ? [{id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06"}] : [])]};
       if (url.endsWith("/run")) { runStarted = true; action = body.action; return {id:"run-1"}; }
       if (url.endsWith("/mcp/discover")) return mcpReply(body);
+      if (url.endsWith("/mcp/tags")) return tagReply(body);
       const id = url.split("/").at(-1);
       if (method === "GET" && url.includes("/runs/") && detailById[id]) return detailById[id];
       if (url.endsWith("/runs/run-1")) return {id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06",
@@ -229,5 +230,71 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
   resolveMcp({...reply,tools:["STALE_TOOL"]});
   await discovery;
   assert.doesNotMatch(text(pendingMcp.host),/STALE_TOOL/);
+
+  const readButton = f => descendants(f.host).find(node=>text(node)==="Consultar Gameplay Tags (ListTags)");
+  const fieldControl = (f,label) => descendants(f.host).find(node=>node.tagName==="label" && text(node).startsWith(label)).children.at(-1);
+  let tagResponse = {id:"tag-read-1",action:"mcp-tags",status:"completed",started_at:"2026-12-06T03:00:00Z",
+    result:{tag_read:{tags:["Gameplay.<untrusted>","Gameplay.Ability"],count:2,
+    truncated:true,parent_tag:"Gameplay",editor_run_id:"editor-1"}}};
+  const discoveredTags = {...reply,toolsets:["GameplayTagsToolset.GameplayTagsToolset"]};
+  const tags = await fixture({mcpReply:()=>discoveredTags,tagReply:()=>tagResponse});
+  assert.equal(readButton(tags).disabled,true);
+  const tagTask = fieldControl(tags,"Task que solicita");
+  tagTask.value="module/task";
+  tagTask.onchange();
+  assert.equal(readButton(tags).disabled,true);
+  await mcpButton(tags).onclick();
+  assert.equal(readButton(tags).disabled,false);
+  const parent = fieldControl(tags,"Tag pai");
+  for (const invalid of ["Gameplay..Ability","Gameplay/Ability","X".repeat(129)]) {
+    parent.value=invalid;
+    await readButton(tags).onclick();
+  }
+  assert.equal(tags.calls.filter(call=>call.url.endsWith("/mcp/tags")).length,0);
+  parent.value="Gameplay";
+  tags.context.confirm=()=>false;
+  await readButton(tags).onclick();
+  assert.equal(tags.calls.filter(call=>call.url.endsWith("/mcp/tags")).length,0);
+  let tagConsent;
+  tags.context.confirm=message=>{tagConsent=message;return true;};
+  await readButton(tags).onclick();
+  assert.match(tagConsent,/ListTags.*\nTask: Minha Task/);
+  assert.deepEqual(JSON.parse(JSON.stringify(tags.calls.at(-1))),{method:"POST",url:"/api/projects/project-1/unreal/mcp/tags",
+    body:{revision:"rev-1",port:8000,confirm:true,editor_run_id:discoveredTags.editor_run_id,module_id:"module",task_id:"task",parent_tag:"Gameplay"}});
+  assert.match(text(tags.host),/Gameplay\.<untrusted>/);
+  assert.ok(descendants(tags.host).some(node=>node.tagName==="a" && node.href.endsWith("/run/tag-read-1")));
+  assert.match(text(tags.host),/Gameplay Tags foi truncada/);
+  assert.doesNotMatch(text(tags.host),/Nenhuma execução Unreal registrada/);
+  tagResponse={...tagResponse,result:{tag_read:{...tagResponse.result.tag_read,tags:[],count:0,truncated:false}}};
+  await readButton(tags).onclick();
+  assert.match(text(tags.host),/Nenhuma Gameplay Tag encontrada/);
+  assert.doesNotMatch(text(tags.host),/Gameplay\.<untrusted>/);
+  const tagPort=descendants(tags.host).find(node=>node.type==="number");
+  tagPort.value="8002";tagPort.oninput();
+  assert.equal(readButton(tags).disabled,true);
+  assert.doesNotMatch(text(tags.host),/Abrir histórico desta leitura/);
+  const missingToolset=await fixture();
+  await mcpButton(missingToolset).onclick();
+  fieldControl(missingToolset,"Task que solicita").value="module/task";
+  fieldControl(missingToolset,"Task que solicita").onchange();
+  assert.equal(readButton(missingToolset).disabled,true);
+  const failedTags=await fixture({mcpReply:()=>discoveredTags,tagReply:()=>{throw Error("Listener ocupado");}});
+  await mcpButton(failedTags).onclick();
+  fieldControl(failedTags,"Task que solicita").value="module/task";
+  fieldControl(failedTags,"Task que solicita").onchange();
+  await readButton(failedTags).onclick();
+  assert.match(text(failedTags.host),/Não foi possível consultar Gameplay Tags.*Listener ocupado/);
+  let finishTags;
+  const tagBinding={};
+  const pendingTags=await fixture({bindingOverrides:tagBinding,mcpReply:()=>discoveredTags,tagReply:()=>new Promise(resolve=>{finishTags=resolve;})});
+  await mcpButton(pendingTags).onclick();
+  fieldControl(pendingTags,"Task que solicita").value="module/task";
+  fieldControl(pendingTags,"Task que solicita").onchange();
+  const reading=readButton(pendingTags).onclick();
+  tagBinding.revision="rev-tags-2";
+  await descendants(pendingTags.host).find(node=>text(node)==="Atualizar workspace e execuções").onclick();
+  finishTags({...tagResponse,id:"STALE_TAG_READ"});
+  await reading;
+  assert.ok(descendants(pendingTags.host).every(node=>!String(node.href).includes("STALE_TAG_READ")));
   console.log("Unreal UI regression: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });
