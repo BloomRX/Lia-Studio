@@ -241,6 +241,7 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
         base = [exe, "exec"]
         common = ["--json", "--ignore-user-config", "--ignore-rules",
                   "-c", 'approval_policy="never"', "-c", 'windows.sandbox="unelevated"',
+                  "-c", 'model_reasoning_effort="low"',
                   "-c", f'sandbox_mode="{sandbox}"']
         if model:
             common += ["-m", model]
