@@ -183,3 +183,11 @@ No Windows, o teste opt-in com UE 5.9.0 CL 60738873 recuperou duas tags filhas d
 - Leitura `a2829c497a5b` no editor `7da5be6fa6a4`, protocolo MCP `2025-11-25`.
 - SHA-256 do relatório `d688d14bb560616a282c485e01834477b0100ecfba8d54d07314218f2bdf0d55`.
 - Revisão de homologação `48ffdbf3a7d3`.
+
+### Prévia Windows de `5e765dd`
+
+Abra `dist/previews/5e765dd/LiaStudio/LiaStudio.exe` mantendo a pasta inteira. A prévia local parte do commit `5e765dd2306852b36fd827d17186914be8fa8cbb` e contém 126 arquivos, com 26.872.130 bytes no total. O SHA-256 de `LiaStudio.exe` é `33eedd748b80fcf842823422a6336f71433f0796c5b00519b25d225a9207c427`.
+
+No Windows, abri a janela em duas instâncias sucessivas com WebView2. Em ambas, o listener do processo do Studio escutou exclusivamente em `127.0.0.1`. A API do executável carregou 16 Skills do Hub verificadas, criou projeto, módulo e Task em armazenamento exclusivo, recusou a descoberta MCP sem editor ativo e abriu a fixture descartável com Unreal 5.9.0 CL 60738873. A descoberta no editor `e723611da60d` negociou MCP `2025-11-25`, com quatro ferramentas e 32 toolsets.
+
+A API da prévia registrou a leitura `d6cb6898fb8e` com `LiaStudio.QA.One` e `LiaStudio.QA.Two`. O filtro excluiu a terceira tag da fixture. Após fechar e reabrir o Studio, a API recuperou a leitura, a evidência íntegra de SHA-256 `3e9c9fd0cb10c982023311469ce4cc12bf182625ad9c9b04412d6f9003dc768e` e a revisão de homologação **Necessita revisão** `62a0bbe7c861`. A Task continuou pendente, a validação seguiu em `not_run` e o SHA-256 de `DefaultGameplayTags.ini` permaneceu idêntico. Encerrei o editor, as duas instâncias do Studio e os respectivos listeners. A fixture temporária foi removida. As operações de homologação foram acionadas pela API da prévia.
