@@ -122,4 +122,20 @@ O supervisor executa o jogo com as permissões locais da conta. O log do jogo fi
 - SHA-256 do manifesto `95f4c81f4b880fe2bb6fa5591edb73677d16000a13c485596487b13a12c80760`.
 - SHA-256 do log `0ac35f34e23abf55c16ad845c4b0b5c33ad7020b2f5090bb83a542c675961ecd`.
 
-A fixture transitória foi removida ao final. O painel foi conferido separadamente no Chrome, em desktop e 480 px, com respostas Unreal controladas. A homologação da abertura pelo botão com o binário real, o gameplay do Relatos e a prévia executável do Studio seguem pendentes.
+A fixture transitória foi removida ao final. O painel foi conferido separadamente no Chrome, em desktop e 480 px, com respostas Unreal controladas. A homologação da abertura pelo botão com o binário real e o gameplay do Relatos seguem pendentes.
+
+## Handoff supervisionado e prévia Windows
+
+Em **Handoff**, selecione a Task, gere a prévia e confirme **Salvar HANDOFF.md**. O documento inclui o nome do descritor Unreal, o estado R0 ou fixture e as últimas execuções Unreal da Task, com IDs e estados. Caminhos absolutos do vínculo, binários e logs ficam no Studio. Revise o documento e informe ao agente, separadamente, a raiz e os arquivos autorizados. Peça a devolução do diff e dos resultados. Após revisar o diff, compile e valide pela Unreal, vincule a evidência e registre sua revisão no histórico da execução. Uma mudança no vínculo ou nos metadados do histórico invalida a prévia correspondente.
+
+O Studio gerou o handoff para a Task `bdc0e234`, revisão `a749a1296340b2323567cfea5c66094115fde4f842e595b6c97b02a725b766a4`. Um subagente nativo do Codex leu esse documento e modificou apenas `Source/LiaPieSmoke/LiaPieSmoke.cpp` de uma fixture Git. Revisei o diff e `git diff --check` passou. Em Windows com UE 5.9.0 CL 60738873, o UBT `894f92dbef7a` saiu com código zero. O teste Automation `6b115932735c` passou e seu relatório confirmou um `PlayerController` local em PIE após `BeginPlay`. A asserção delegada foi incorporada à fixture reproduzível em `tests/test_unreal_pie.py`.
+
+- SHA-256 do diff `c28197061676aeec4ad258fd8718731055ee395f4b79ac19bc1e30aa1aa2b2d6`.
+- SHA-256 do relatório `27d2e5d6947cc99cbc11bf7fe3c28c3f8b1bb3c0ec4c489f76579b415bb175e0`.
+- Revisão `23edfab9498b`, **Necessita revisão**, registrada por Codex na fixture. A Task continuou pendente. O handoff foi regenerado após build e teste, com digest `c1afe3cc131268482f5d4445641882335a3212d857f6da46a2ea48c8639d2f94`.
+
+A prévia local foi construída a partir de `d9552e55f8255c3073f998c51557e4e0dd5f4015`, com Python 3.11.0, PyInstaller 6.22.3 e pywebview 6.2.1. A saída é `dist/previews/d9552e5/LiaStudio/` no workspace local. Execute `LiaStudio.exe` mantendo os arquivos da pasta juntos. São 100 arquivos, 25.155.591 bytes. SHA-256 do executável `9e47883c1890b38c39cd8c8317f7e31104aa2187ec7ec6d89912275c9b4d4e82`. O empacotamento reutilizou o launcher existente, sem instalador, sem dependências novas e sem alterar `dist/LiaStudio/`.
+
+No Windows, o WebView2 renderizou o projeto de homologação e o servidor aceitou conexões exclusivamente em `127.0.0.1`. Após fechar e reabrir, a API da prévia devolveu a execução Automation, as duas evidências íntegras, a revisão e o handoff atualizado. A prévia final também abriu um contrato legado do Agent Runtime sem `read_roots`, com zero raízes de leitura e sem gravar no arquivo original. As janelas e listeners foram encerrados. As partes 2, 5, 8 e 10 de `verify_alpha.py` passaram em execuções separadas. A evidência local compacta está em `J:\Lia\_evidence\studio-handoff-b370fc3`, com o relatório Automation, o diff, o handoff atualizado e os metadados da revisão.
+
+O handoff deste incremento foi delegado manualmente a um subagente nativo do Codex. A [homologação paralela do Agent Runtime](AGENT-RUNTIME-HOMOLOGACAO-2026-12-06.md) registra execuções reais dos dois CLIs em fixtures. O teste pelo gateway e a autorização dos modos de acesso continuam a cargo do proprietário. O Relatos permaneceu em R0 durante todo o fluxo.

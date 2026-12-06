@@ -21,6 +21,7 @@ IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, LiaPieSmoke, "LiaPieSmoke"
 #if WITH_EDITOR && WITH_DEV_AUTOMATION_TESTS
 #include "Editor.h"
 #include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "HAL/PlatformTime.h"
 #include "Misc/AutomationTest.h"
 #include "Tests/AutomationEditorCommon.h"
@@ -36,14 +37,27 @@ bool FLiaAssertPlaying::Update()
 {
     const FWorldContext* Context = GEditor ? GEditor->GetPIEWorldContext() : nullptr;
     const UWorld* World = Context ? Context->World() : nullptr;
-    if (World && World->WorldType == EWorldType::PIE && World->HasBegunPlay())
+    const bool bPlaying = World && World->WorldType == EWorldType::PIE && World->HasBegunPlay();
+    const APlayerController* PlayerController = bPlaying ? World->GetFirstPlayerController() : nullptr;
+    if (PlayerController && PlayerController->IsLocalController())
     {
-        Test->AddInfo(TEXT("A PIE world began play"));
+        Test->AddInfo(TEXT("A PIE world began play with a local PlayerController"));
         return true;
     }
     if (FPlatformTime::Seconds() >= Deadline)
     {
-        Test->AddError(TEXT("No PIE world began play before the deadline"));
+        if (!bPlaying)
+        {
+            Test->AddError(TEXT("No PIE world began play before the deadline"));
+        }
+        else if (!PlayerController)
+        {
+            Test->AddError(TEXT("PIE began play, but GetFirstPlayerController returned null before the deadline"));
+        }
+        else
+        {
+            Test->AddError(TEXT("PIE began play, but its first PlayerController was not local before the deadline"));
+        }
         return true;
     }
     return false;
@@ -168,6 +182,8 @@ class UnrealPieTest(unittest.TestCase):
         self.assertEqual((result["automation"]["total"], result["automation"]["succeeded"]), (1, 1))
         self.assertEqual(result["build_prerequisite"]["id"], build["id"])
         self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+        report_path = unreal_adapter.report_dir(descriptor, run["id"]) / "index.json"
+        self.assertIn(b"with a local PlayerController", report_path.read_bytes())
         self.assertTrue(any(PIE_TEST in line for line in diagnostics), diagnostics)
         print(f"PIE {run['id']}: {PIE_TEST}; SHA-256 {result['automation']['sha256']}", flush=True)
 
