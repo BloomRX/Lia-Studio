@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import agent_runtime as ar, engine_process, planning
+from app.lia import agent_accounts, agent_runtime as ar, engine_process, planning
 from app.lia.storage import Storage, StorageError
 
 CLAUDE_STREAM = "\n".join(json.dumps(e) for e in (
@@ -65,8 +65,8 @@ class AgentRuntimeTest(unittest.TestCase):
         (self.ws / "a.txt").write_text("um\n", encoding="utf-8")
         git(self.ws, "add", "-A")
         git(self.ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
-        sub = {"mode": "subscription", "plan": "pro", "basis": "t", "env_api_credentials_forwarded": False}
-        patcher = patch.object(ar, "classify_auth", return_value=sub)
+        fixture_billing = {"mode": "local_model", "plan": None, "basis": "t", "env_api_credentials_forwarded": False}
+        patcher = patch.object(ar, "classify_auth", return_value=fixture_billing)
         patcher.start()
         self.addCleanup(patcher.stop)
         self.exes = {}
@@ -76,9 +76,9 @@ class AgentRuntimeTest(unittest.TestCase):
             exe.chmod(0o700)
             self.exes[a] = exe
 
-    def contract(self, enabled=True, **extra):
+    def contract(self, enabled=True, billing="local_model", **extra):
         cfg = {"enabled": enabled, "agents": {"claude": {"executable": str(self.exes["claude"]),
-               "max_budget_usd": 0.5, "timeout_s": 60, "billing": "subscription", "model": ""}}, "edit_roots": [], "read_roots": [str(self.ws)], "confirm": True}
+               "max_budget_usd": 0.5, "timeout_s": 60, "billing": billing, "model": ""}}, "edit_roots": [], "read_roots": [str(self.ws)], "confirm": True}
         cfg.update(extra)
         return ar.save_config(self.store, self.pid, cfg)
 
@@ -215,6 +215,152 @@ class AgentRuntimeTest(unittest.TestCase):
         reopened = Storage(self.root / "studio")
         self.assertEqual(len(ar.list_runs(reopened, self.pid)), 3)
 
+    def managed_account(self, agent, name):
+        entry = agent_accounts.create(self.store, {"agent": agent, "name": name})
+        agent_accounts._remember_identity(self.store, entry["id"], {"state": "connected", "_identity": "a" * 64})
+        agent_accounts.update(self.store, entry["id"], {"name": name, "enabled": True, "default": False,
+                                                         "subscription_only": True})
+        return entry["id"]
+
+    def test_codex_resume_pins_account_profile_and_task(self):
+        account_id = self.managed_account("codex", "Primeira")
+        other_id = self.managed_account("codex", "Segunda")
+        cfg = self.contract(agents={"codex": {"executable": str(self.exes["codex"]), "max_budget_usd": 0.5,
+                                              "timeout_s": 60, "billing": "subscription", "model": ""}})
+        prompt = self.payload(cfg, agent="codex", account_id=account_id, model="modelo-fixture", effort="medium")
+        status = {"state": "connected", "_identity": "a" * 64, "limits": [{"used_percent": 5}], "models": [
+            {"id": "modelo-fixture", "efforts": ["medium"]}]}
+        stream = '\n'.join(json.dumps(ev) for ev in (
+            {"type": "thread.started", "thread_id": "same-native-id"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Resposta controlada"}},
+            {"type": "turn.completed"}))
+        with (patch.object(agent_accounts, "probe", return_value=status) as probe,
+              patch.object(engine_process, "start", side_effect=lambda *args: FakeProcess(stdout=stream)) as start):
+            rid = ar.run(self.store, self.pid, prompt)["id"]
+            self.assertEqual(self.finish(rid)["account"], {"id": account_id, "name": "Primeira"})
+            self.assertIn("CODEX_HOME", start.call_args.args[2])
+            self.assertNotIn("CLAUDE_CONFIG_DIR", start.call_args.args[2])
+            self.assertIn('forced_login_method="chatgpt"', start.call_args.args[0])
+            self.assertEqual(ar.read_reply(self.store, self.pid, rid), {"reply": "Resposta controlada"})
+            with self.assertRaisesRegex(StorageError, "mesma conta"):
+                ar.run(self.store, self.pid, {**prompt, "account_id": other_id, "resume_of": rid})
+            other_task = planning.create_task(self.store, self.pid, self.mid, {"name": "Outra Task"})["id"]
+            with self.assertRaisesRegex(StorageError, "anterior inválida"):
+                ar.run(self.store, self.pid, {**prompt, "task_id": other_task, "resume_of": rid})
+            self.assertEqual(probe.call_count, 1)
+            restarted = Storage(self.store.projects_dir)
+            repeated = ar.run(restarted, self.pid, {**prompt, "resume_of": rid})
+            self.assertIn("same-native-id", start.call_args.args[0])
+            self.assertEqual(self.finish(repeated["id"])["resume_of"], rid)
+            self.assertEqual(ar.account_sessions(restarted), {account_id: 1})
+            agent_accounts.operate(self.store, account_id, "logout", {"confirm": True}, {})
+            agent_accounts.update(self.store, account_id, {"name": "Primeira", "enabled": True, "default": False,
+                                                           "subscription_only": True})
+            with self.assertRaisesRegex(StorageError, "perfil de autenticação original"):
+                ar.run(restarted, self.pid, {**prompt, "resume_of": rid})
+            self.assertEqual(start.call_count, 2)
+        self.assertNotIn("Resposta controlada", json.dumps(self.store.read_structured(self.pid, ar.NAME)))
+
+    def test_managed_claude_opens_official_console_without_sending_instruction(self):
+        account_id = self.managed_account("claude", "Minha conta")
+        cfg = self.contract(billing="subscription")
+        with (patch.object(agent_accounts, "probe", return_value={"state": "connected", "plan": "pro", "_identity": "a" * 64}),
+              patch.object(engine_process, "start", return_value=FakeProcess(stdout="")) as start):
+            started = ar.run(self.store, self.pid, self.payload(cfg, account_id=account_id, model="sonnet", effort="low"))
+            self.assertEqual(started["handoff"], "faça X")
+            argv, _, env = start.call_args.args
+            self.assertEqual(start.call_args.kwargs, {"console": True})
+            self.assertIn("CLAUDE_CONFIG_DIR", env)
+            self.assertNotIn("CODEX_HOME", env)
+            self.assertNotIn("-p", argv)
+            self.assertNotIn("faça X", argv)
+            self.assertIn("plan", argv)
+            result = self.finish(started["id"])["result"]
+            self.assertEqual(result["session_id"], argv[argv.index("--session-id") + 1])
+            self.assertEqual(result["session_origin"], "assigned_by_studio")
+            self.assertEqual(result["code"], "terminal_closed")
+            self.assertFalse(result["verified_result"])
+            self.assertEqual(ar.account_sessions(self.store), {})
+
+    def test_legacy_cloud_contract_cannot_send_or_resume_without_account(self):
+        cfg = self.contract(billing="subscription")
+        with (patch.object(ar, "classify_auth") as classify, patch.object(engine_process, "start") as start):
+            for extra in ({}, {"resume_of": "legacy"}):
+                with self.assertRaisesRegex(StorageError, "perfil da assinatura"):
+                    ar.run(self.store, self.pid, self.payload(cfg, **extra))
+            classify.assert_not_called()
+            start.assert_not_called()
+        self.assertEqual(ar.auth_overview(self.store, self.pid)["agents"]["claude"]["mode"], "managed_selection_required")
+
+    def test_managed_codex_never_falls_back_on_limit_or_missing_quota(self):
+        account_id = self.managed_account("codex", "Única")
+        cfg = self.contract(agents={"codex": {"executable": str(self.exes["codex"]), "max_budget_usd": 0.5,
+                                              "timeout_s": 60, "billing": "subscription", "model": ""}})
+        prompt = self.payload(cfg, agent="codex", account_id=account_id)
+        for status in ({"state": "limited"}, {"state": "connected", "_identity": "a" * 64},
+                       {"state": "connected", "_identity": "a" * 64, "limits": [1],
+                                                                     "extra_credits_reported": True}):
+            with (patch.object(agent_accounts, "probe", return_value=status),
+                  patch.object(engine_process, "start") as start, self.assertRaises(StorageError)):
+                ar.run(self.store, self.pid, prompt)
+            start.assert_not_called()
+        self.assertEqual(ar.list_runs(self.store, self.pid), [])
+
+    def test_managed_chain_uses_each_explicit_codex_account(self):
+        first = self.managed_account("codex", "Projeto A")
+        second = self.managed_account("codex", "Projeto B")
+        cfg = self.contract(agents={"codex": {"executable": str(self.exes["codex"]), "max_budget_usd": 0.5,
+                                              "timeout_s": 60, "billing": "subscription", "model": ""}})
+        data = {"module_id": self.mid, "task_id": self.tid, "workspace": str(self.ws), "revision": cfg["revision"],
+                "confirm": True, "steps": [{"agent": "codex", "mode": "read_only", "instruction": "Revise", "account_id": first},
+                                          {"agent": "codex", "mode": "read_only", "instruction": "Confira", "account_id": second}]}
+        with (patch.object(agent_accounts, "probe", return_value={"state": "connected", "_identity": "a" * 64, "limits": [1]}),
+              patch.object(engine_process, "start", side_effect=lambda *args: FakeProcess(stdout='{"type":"turn.completed"}')) as start):
+            cid = ar.coordinate(self.store, self.pid, data)["id"]
+            for _ in range(100):
+                status = ar.get_chain(self.store, self.pid, cid)
+                if status["finished_at"]:
+                    break
+                threading.Event().wait(0.1)
+            self.assertEqual(status["state"], "completed", status.get("error"))
+            self.assertEqual([step["account_id"] for step in status["steps"]], [first, second])
+            self.assertTrue(all("profile" not in step for step in status["spec"]["steps"]))
+            self.assertEqual({run["account"]["id"] for run in ar.list_runs(self.store, self.pid)}, {first, second})
+            homes = [call.args[2]["CODEX_HOME"] for call in start.call_args_list]
+            self.assertEqual(len(set(homes)), 2)
+
+    def test_managed_profile_identity_change_blocks_execution_and_resets_billing(self):
+        account_id = self.managed_account("claude", "Conta esperada")
+        cfg = self.contract(billing="subscription")
+        with (patch.object(agent_accounts, "probe", return_value={"state": "connected", "_identity": "b" * 64}),
+              patch.object(engine_process, "start") as start):
+            with self.assertRaisesRegex(StorageError, "autenticação da conta"):
+                ar.run(self.store, self.pid, self.payload(cfg, account_id=account_id))
+            start.assert_not_called()
+        account = agent_accounts.list_accounts(self.store, {})["accounts"][0]
+        self.assertEqual(account["state"], "identity_changed")
+        self.assertFalse(account["subscription_only"])
+        self.assertNotIn("identity", account)
+        self.assertNotIn("_identity", account)
+
+    def test_edit_resume_rechecks_scope_and_review_refuses_unrecorded_staged_changes(self):
+        cfg = self.contract(edit_roots=[str(self.ws)])
+        with patch.object(engine_process, "start", side_effect=lambda _argv, cwd, _env: FakeProcess(
+                on_run=lambda: (cwd / "a.txt").write_text("mudança registrada\n", encoding="utf-8"))):
+            run = ar.run(self.store, self.pid, self.payload(cfg, mode="edit"))
+            done = self.finish(run["id"])
+        no_edits = self.contract()
+        with patch.object(engine_process, "start") as start, self.assertRaisesRegex(StorageError, "edição só"):
+            ar.run(self.store, self.pid, self.payload(no_edits, mode="edit", resume_of=run["id"]))
+        start.assert_not_called()
+        cwd = Path(done["cwd"])
+        (cwd / "a.txt").write_text("alteração posterior\n", encoding="utf-8")
+        git(cwd, "add", "a.txt")
+        with self.assertRaisesRegex(StorageError, "diff preparado"):
+            ar.review(self.store, self.pid, run["id"], {"decision": "accept", "confirm": True})
+        self.assertEqual(ar.get_run(self.store, self.pid, run["id"])["review"], "pending")
+        self.assertIn("mudança registrada", ar.read_diff(self.store, self.pid, run["id"])["diff"])
+
     def test_unmarked_workspace_is_refused_until_dev_lists_it(self):
         other = self.root / "real"
         other.mkdir()
@@ -242,7 +388,7 @@ class AgentRuntimeTest(unittest.TestCase):
         with patch.object(engine_process, "start", return_value=FakeProcess()):
             started = ar.run(self.store, self.pid, self.payload(cfg))
         bill = self.finish(started["id"])["result"]["billing"]
-        self.assertEqual(bill["auth_mode"], "subscription")
+        self.assertEqual(bill["auth_mode"], "local_model")
         self.assertEqual(bill["equivalent_cost_estimate_usd"], 0.05)
         self.assertIsNone(bill["effective_charge_usd"])
         self.assertEqual(bill["quota_consumption"], "not_reported")
@@ -294,7 +440,7 @@ class AgentRuntimeTest(unittest.TestCase):
 
     def test_coordination_chains_agents_with_short_handoff_and_stops_on_failure(self):
         both = {n: {"executable": str(self.exes[n]), "max_budget_usd": 0.5, "timeout_s": 60,
-                    "billing": "subscription", "model": ""} for n in ("claude", "codex")}
+                    "billing": "local_model", "model": ""} for n in ("claude", "codex")}
         cfg = self.contract(agents=both)
         codex_out = json.dumps({"type": "thread.started", "thread_id": "t-1"})
         prompts = []
@@ -413,7 +559,7 @@ class AgentRuntimeTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "win32", "Job Object real só no Windows")
     def test_real_process_timeout_kills_the_job_tree(self):
         cfg = self.contract(agents={"claude": {"executable": str(self.exes["claude"]), "max_budget_usd": 0.5,
-                                               "timeout_s": 10, "billing": "subscription", "model": ""}})
+                                               "timeout_s": 10, "billing": "local_model", "model": ""}})
         powershell = os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         sleeper = [powershell, "-NoProfile", "-Command", "Start-Sleep -Seconds 120"]
         with patch.object(ar, "build_argv", return_value=sleeper):

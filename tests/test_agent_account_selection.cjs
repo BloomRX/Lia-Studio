@@ -1,0 +1,183 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+class Element {
+  constructor(tag) { this.tagName = tag; this.children = []; this.disabled = false; this.hidden = false; this.isConnected = true; }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; delete this._value; }
+  set textContent(value) { this._text = value; this.children = []; }
+  get textContent() { return this._text; }
+  set value(value) { this._value = String(value); }
+  get value() {
+    if (this.tagName !== "select") return this._value || "";
+    return this._value ?? this.children.find(x => x.selected)?.value ?? this.children[0]?.value ?? "";
+  }
+  get selectedOptions() { return this.children.filter(option => option.value === this.value); }
+  focus() { this.focused = true; }
+}
+class Option extends Element {
+  constructor(label, value, defaultSelected, selected) { super("option"); this.textContent = label; this.value = value; this.selected = selected; }
+}
+
+const source = fs.readFileSync(path.join(__dirname, "../app/static/agents.js"), "utf8");
+const catalog = [{id: "model-1", label: "Modelo Oficial", efforts: ["low", "high"], default_effort: "low"}];
+const rows = [
+  {id: "one", agent: "codex", name: "Codex principal", default: true, enabled: true, subscription_only: true, state: "connected", models: catalog},
+  {id: "two", agent: "codex", name: "Codex QA", default: false, enabled: true, subscription_only: true, state: "unchecked", models: []},
+  {id: "three", agent: "claude", name: "Claude Design", default: true, enabled: true, subscription_only: true, state: "connected", models: []},
+  {id: "blocked", agent: "codex", name: "Codex bloqueado", default: false, enabled: true, subscription_only: false, state: "connected"},
+];
+const prior = {id: "prior", account: {id: "one", name: "Codex principal"}, agent: "codex", model: "model-1", effort: "high",
+  transport: "managed_cli", mode: "read_only", module_id: "mod", task_id: "task2", workspace: "J:/Fixture/Original",
+  status: "failed", result: {session_id: "original-session", error_kind: "usage_limit"}};
+
+const nodes = root => [root, ...root.children.filter(item => item instanceof Element).flatMap(nodes)];
+const text = root => (root.textContent || "") + root.children.map(child => child instanceof Element ? text(child) : child).join("");
+
+async function fixture(accounts = rows, runs = [prior], archived = false) {
+  const requests = [];
+  let available = true;
+  let liveAccounts = accounts;
+  const root = new Element("main");
+  const confirmDialog = [];
+  const context = {
+    window: {}, document: {getElementById: () => root, createElement: tag => new Element(tag)}, Option,
+    confirm: message => { confirmDialog.push(message); return true; }, toast() {},
+    setTimeout: () => null, clearTimeout() {},
+    fetch: async (url, options) => {
+      const method = options.method;
+      const body = options.body ? JSON.parse(options.body) : undefined;
+      requests.push({url, method, body});
+      let data;
+      if (url === "/api/agent-accounts") {
+        if (!available) return {ok: false, json: async () => ({error: "Cadastro offline"})};
+        data = {accounts: liveAccounts};
+      } else if (url.endsWith("/agent-runtime")) data = {revision: "rev", enabled: true, agents: {}};
+      else if (url.endsWith("/reply")) data = {reply: "Resposta literal <b>sem HTML</b>"};
+      else if (url.endsWith("/agent-runs")) {
+        if (method === "GET") data = {runs};
+        else data = body.agent === "claude" && body.account_id ?
+          {id: "run", transport: "native", account: {id: "three", name: "Claude Design"}, handoff: "Contexto <seguro>"} :
+          {id: "run", transport: "managed_cli"};
+      } else if (url.endsWith("/coordinate")) data = {id: "chain"};
+      else if (url.endsWith("/agent-chains")) data = {chains: []};
+      else if (url.endsWith("/agent-chains/chain")) data = {state: "completed", steps: []};
+      else throw Error("unexpected route " + url);
+      return {ok: true, json: async () => data};
+    },
+  };
+  vm.runInNewContext(source, context);
+  await context.window.mountAgentPanel("project", [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]], archived);
+  const field = label => nodes(root).find(node => node.tagName === "label" && node.children[0] === label);
+  const control = label => field(label).children.at(-1);
+  const button = label => nodes(root).find(node => node.tagName === "button" && text(node) === label);
+  const latest = suffix => requests.findLast(req => req.method === "POST" && req.url.endsWith(suffix));
+  return {root, requests, confirmDialog, field, control, button, latest,
+    changeAccounts: next => { liveAccounts = next; }, offline: () => { available = false; }};
+}
+
+(async () => {
+  const f = await fixture();
+  const agent = f.control("Agente");
+  const account = f.control("Conta");
+  const model = f.control("Modelo Codex");
+  const alias = f.control("Modelo ou alias do Claude Code");
+  const effort = f.control("Esforço de raciocínio");
+  const draft = f.control("Instrução");
+  const start = f.button("Delegar (execução real)");
+  const reload = f.button("Atualizar contas");
+  assert.equal(account.value, "three");
+  assert.equal(f.field("Modelo Codex").hidden, true);
+  assert.equal(f.field("Modelo ou alias do Claude Code").hidden, false);
+  alias.value = "sonnet";
+  effort.value = "medium";
+  draft.value = "Solicitação original";
+  f.control("Workspace").value = "J:/Fixture/Studio";
+  await start.onclick();
+  assert.deepEqual(f.latest("/agent-runs").body, {agent:"claude", mode:"read_only", module_id:"mod", task_id:"task1",
+    workspace:"J:/Fixture/Studio", instruction:"Solicitação original", revision:"rev", confirm:true,
+    tier:"T1", tier_reason:"", account_id:"three", model:"sonnet", effort:"medium"});
+  assert.equal(f.field("Contexto para colar no terminal Claude Code").hidden, false);
+  assert.equal(f.control("Contexto para colar no terminal Claude Code").value, "Contexto <seguro>");
+  assert.equal(f.control("Contexto para colar no terminal Claude Code").readOnly, true);
+
+  agent.value = "codex";
+  agent.onchange();
+  assert.equal(account.value, "one");
+  assert.equal(account.children.find(option => option.value === "blocked").disabled, true);
+  model.value = "model-1";
+  model.onchange();
+  assert.deepEqual(effort.children.map(option => option.value), ["", "low", "high"]);
+  effort.value = "high";
+  await reload.onclick();
+  assert.equal(model.value, "model-1");
+  assert.equal(effort.value, "high");
+  assert.equal(draft.value, "Solicitação original");
+  await start.onclick();
+  assert.equal(f.latest("/agent-runs").body.account_id, "one");
+  assert.equal(f.latest("/agent-runs").body.model, "model-1");
+  assert.equal(f.latest("/agent-runs").body.effort, "high");
+  account.value = "two";
+  account.onchange();
+  assert.equal(model.value, "");
+  assert.equal(effort.value, "");
+
+  assert.match(text(f.root), /Limite de uso atingido nesta conta/);
+  assert.match(text(f.root), /original-session/);
+  await f.button("Ler resposta do Codex").onclick();
+  assert.equal(f.control("Resposta do Codex").value, "Resposta literal <b>sem HTML</b>");
+  f.button("Retomar sessão").onclick();
+  assert.equal(account.value, "one");
+  assert.equal(account.disabled, true);
+  assert.equal(f.control("Task").value, "mod/task2");
+  assert.equal(f.control("Task").disabled, true);
+  assert.equal(f.control("Workspace").value, "J:/Fixture/Original");
+  assert.equal(model.value, "model-1");
+  assert.equal(effort.value, "high");
+  await start.onclick();
+  assert.equal(f.latest("/agent-runs").body.resume_of, "prior");
+  assert.equal(f.latest("/agent-runs").body.account_id, "one");
+  assert.equal(f.latest("/agent-runs").body.task_id, "task2");
+
+  f.changeAccounts(rows.filter(a => a.id !== "one"));
+  await reload.onclick();
+  f.button("Retomar sessão").onclick();
+  const requested = f.latest("/agent-runs");
+  await start.onclick();
+  assert.equal(f.latest("/agent-runs"), requested);
+  f.button("Cancelar retomada").onclick();
+  assert.equal(account.disabled, false);
+  assert.match(text(f.root), /Retomada cancelada/);
+  f.changeAccounts(rows);
+  await reload.onclick();
+  f.control("Conta Codex do primeiro passo").value = "one";
+  f.control("Conta Codex do segundo passo").value = "two";
+  nodes(f.root).find(node => node.placeholder?.startsWith("Passo 1")).value = "Analisar";
+  nodes(f.root).find(node => node.placeholder?.startsWith("Passo 2")).value = "Revisar";
+  await f.button("Coordenar duas etapas Codex").onclick();
+  assert.deepEqual(f.latest("/coordinate").body.steps, [
+    {agent:"codex", mode:"read_only", instruction:"Analisar", account_id:"one"},
+    {agent:"codex", mode:"read_only", instruction:"Revisar", account_id:"two"},
+  ]);
+
+  const legacy = await fixture([], []);
+  assert.equal(legacy.field("Conta").hidden, true);
+  assert.match(text(legacy.root), /login legado/);
+  await legacy.button("Delegar (execução real)").onclick();
+  assert.equal(Object.hasOwn(legacy.latest("/agent-runs").body, "account_id"), false);
+  assert.equal(Object.hasOwn(legacy.latest("/agent-runs").body, "model"), false);
+  legacy.offline();
+  await legacy.button("Atualizar contas").onclick();
+  const before = legacy.requests.length;
+  await legacy.button("Delegar (execução real)").onclick();
+  assert.equal(legacy.requests.length, before);
+
+  const archived = await fixture(rows, [prior], true);
+  assert.equal(archived.button("Delegar (execução real)").disabled, true);
+  assert.equal(archived.button("Retomar sessão"), undefined);
+  console.log("Delegação multi-contas — regressão da interface: OK");
+})().catch(error => { console.error(error); process.exitCode = 1; });

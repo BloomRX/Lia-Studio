@@ -33,6 +33,12 @@ class TestEngineProcess(unittest.TestCase):
         self.assertFalse(result["truncated"])
         self.assertEqual(process.wait(), result)
 
+    def test_native_console_is_supervised_without_capturing_the_terminal(self):
+        argv = [sys.executable, "-I", "-S", "-B", "-c", "import sys; print('terminal fixture'); sys.exit(7)"]
+        process = engine_process.start(argv, self.folder, console=True)
+        self.assertEqual(process.wait(10), {"exit_code": 7, "stdout": "", "stderr": "", "truncated": False})
+        self.assertFalse(process.is_running())
+
 
     def test_snapshot_includes_output_while_process_is_running(self):
         process = self.start("import sys,time; print('ready', flush=True); "

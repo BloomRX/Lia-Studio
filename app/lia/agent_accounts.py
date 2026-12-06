@@ -1,0 +1,559 @@
+"""Local identities for the official CLIs. Credentials are managed only by the CLI."""
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+
+from . import engine_process, godot
+from .storage import StorageError
+
+NAME = "agent_accounts.json"
+AGENTS = {
+    "codex": {"provider": "openai", "label": "Codex", "profile_env": "CODEX_HOME"},
+    "claude": {"provider": "anthropic", "label": "Claude Code", "profile_env": "CLAUDE_CONFIG_DIR"},
+}
+ID = re.compile(r"[0-9a-f]{32}\Z")
+FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
+MODEL = re.compile(r"[A-Za-z0-9._:\-]{1,64}\Z")
+EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+_OPTIONS = {"name", "enabled", "default", "subscription_only"}
+_LOCK = threading.RLock()
+_LIVE = {}
+_AUTH = {}
+_IN_USE = set()
+_SIGN_INS = set()
+
+
+def valid_id(value):
+    return isinstance(value, str) and bool(ID.fullmatch(value))
+
+
+def _name(value):
+    if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 80
+        or any(ord(ch) < 32 or 127 <= ord(ch) < 160 for ch in value)):
+        raise StorageError("use um nome de conta de 1 a 80 caracteres")
+    return value.strip()
+
+
+def validate(data):
+    if not isinstance(data, dict) or set(data) != {"accounts"} or not isinstance(data["accounts"], dict):
+        raise StorageError("cadastro de contas de agentes inválido")
+    defaults = set()
+    profiles = set()
+    for account_id, row in data["accounts"].items():
+        if (not valid_id(account_id) or not isinstance(row, dict)
+            or set(row) != _OPTIONS | {"agent", "profile", "identity"}
+            or not isinstance(row["agent"], str) or row["agent"] not in AGENTS
+            or not valid_id(row["profile"]) or row["profile"] in profiles or _name(row["name"]) != row["name"]
+            or row["identity"] is not None and (not isinstance(row["identity"], str) or not FINGERPRINT.fullmatch(row["identity"]))
+            or any(type(row[k]) is not bool for k in _OPTIONS - {"name"})
+            or row["default"] and (not row["enabled"] or row["agent"] in defaults)):
+            raise StorageError("registro de conta de agente inválido")
+        profiles.add(row["profile"])
+        if row["default"]:
+            defaults.add(row["agent"])
+
+
+def _load(storage):
+    data = storage.read_structured_global(NAME)
+    if not data:
+        data = {"accounts": {}}
+    validate(data)
+    return data
+
+
+def _save(storage, data):
+    validate(data)
+    try:
+        storage.write_structured_global(NAME, data)
+    except OSError:
+        if storage.read_structured_global(NAME) != data:
+            raise
+
+
+def _row(data, account_id):
+    row = data["accounts"].get(account_id) if valid_id(account_id) else None
+    if row is None:
+        raise StorageError("conta de agente não cadastrada")
+    return row
+
+
+def _key(storage, account_id):
+    return storage.projects_dir, account_id
+
+
+def _local_profile_base():
+    return Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "LiaStudio" / "AgentProfiles"
+
+
+def profile_path(storage, profile, *, create=False):
+    if not valid_id(profile):
+        raise StorageError("perfil de autenticação inválido")
+    namespace = hashlib.sha256(os.path.normcase(str(storage.projects_dir)).encode("utf-8")).hexdigest()[:24]
+    base = _local_profile_base()
+    path = base / namespace / profile
+    if create:
+        godot._local_path(base.parent.parent)
+        for folder in (base.parent, base, path.parent, path):
+            folder.mkdir(exist_ok=True)
+            godot._local_path(folder)
+            if not folder.is_dir():
+                raise StorageError("perfil de autenticação indisponível")
+    if path.exists() or path.is_symlink():
+        godot._local_path(path)
+        if not path.is_dir():
+            raise StorageError("perfil de autenticação indisponível")
+    return path
+
+
+def profile_env(storage, row, *, create=False):
+    return {**engine_process.build_env(), AGENTS[row["agent"]]["profile_env"]:
+            str(profile_path(storage, row["profile"], create=create))}
+
+
+def overlaps_profiles(path):
+    target = Path(path)
+    base = _local_profile_base()
+    return target == base or target in base.parents or base in target.parents
+
+
+def find_executable(agent, candidates):
+    name = f"{agent}.exe"
+    for value in (candidates.get(agent), shutil.which(name)):
+        if value:
+            try:
+                exe = godot._executable(value)
+                if exe.name.casefold() == name:
+                    return str(exe)
+            except StorageError:
+                pass
+    return None
+
+
+def _busy(key):
+    return key in _LIVE or key in _IN_USE
+
+
+def _public(storage, account_id, row):
+    key = _key(storage, account_id)
+    status = {name: value for name, value in _AUTH.get(key, {}).items() if not name.startswith("_")}
+    return {"id": account_id, "agent": row["agent"], **{k: row[k] for k in _OPTIONS},
+            "state": "unchecked", "plan": None, "models": None, "limits": None,
+            "login_expires_at": None, **status,
+            **({"state": "connecting"} if key in _LIVE else {})}
+
+
+def list_accounts(storage, candidates, sessions=None):
+    with _LOCK:
+        accounts = [_public(storage, aid, row) for aid, row in _load(storage)["accounts"].items()]
+    if sessions is not None:
+        for account in accounts:
+            account["sessions"] = sessions.get(account["id"], 0) if account["agent"] == "codex" else None
+    return {"accounts": accounts, "agents": [
+        {"id": agent, "provider": info["provider"], "label": info["label"],
+         "available": find_executable(agent, candidates) is not None, "native": agent == "claude"}
+        for agent, info in AGENTS.items()]}
+
+
+def create(storage, body):
+    if (not isinstance(body, dict) or set(body) != {"agent", "name"}
+        or not isinstance(body["agent"], str) or body["agent"] not in AGENTS):
+        raise StorageError("escolha o agente e informe o nome da conta")
+    with _LOCK:
+        data = _load(storage)
+        key = uuid.uuid4().hex
+        row = {"agent": body["agent"], "profile": uuid.uuid4().hex, "identity": None, "name": _name(body["name"]),
+               "enabled": True, "default": False, "subscription_only": False}
+        data["accounts"][key] = row
+        _save(storage, data)
+        return _public(storage, key, row)
+
+
+def update(storage, account_id, body):
+    if (not isinstance(body, dict) or set(body) != _OPTIONS
+        or any(type(body[k]) is not bool for k in _OPTIONS - {"name"})
+        or body["default"] and not body["enabled"]):
+        raise StorageError("informe nome, estado, preferência e condição de cobrança da conta")
+    with _LOCK:
+        data = _load(storage)
+        row = _row(data, account_id)
+        if _busy(_key(storage, account_id)):
+            raise StorageError("aguarde a operação ativa desta conta antes de editar")
+        if body["default"]:
+            for other in data["accounts"].values():
+                if other["agent"] == row["agent"]:
+                    other["default"] = False
+        row.update({**body, "name": _name(body["name"])})
+        _save(storage, data)
+        return _public(storage, account_id, row)
+
+
+def codex_config():
+    return ["-c", 'cli_auth_credentials_store="file"', "-c", 'forced_login_method="chatgpt"',
+            "-c", 'model_provider="openai"', "-c", "check_for_update_on_startup=false"]
+
+
+def _command(agent, exe, action):
+    if agent == "codex":
+        return [exe, *codex_config(), action]
+    return [exe, "auth", action]
+
+
+def _capture(exe_and_args, cwd, env):
+    return subprocess.run(exe_and_args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
+                          timeout=15, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
+def _native(argv, cwd, env):
+    if os.name != "nt":
+        raise StorageError("a abertura do terminal oficial requer Windows")
+    return engine_process.start(argv, cwd, env, console=True)
+
+
+def _wait_login(key, agent, process):
+    try:
+        process.wait(900)
+    except (OSError, TimeoutError):
+        pass  # the profile must always be checked by the user after a native sign-in
+    finally:
+        with _LOCK:
+            _LIVE.pop(key, None)
+            _SIGN_INS.discard(agent)
+
+
+class _Rpc:
+    """Only metadata RPCs, over a private stdio channel with a bounded response."""
+    def __init__(self, process):
+        self.process = process
+        self.lines = queue.Queue(maxsize=32)
+        self.sequence = 0
+        self.deadline = time.monotonic() + 15
+        threading.Thread(target=self._read, daemon=True).start()
+
+    def _read(self):
+        try:
+            while raw := self.process.stdout.readline(512 * 1024 + 1):
+                if not raw.endswith(b"\n"):
+                    break
+                self.lines.put_nowait(raw)
+        except (OSError, queue.Full, ValueError):
+            pass
+        finally:
+            try:
+                self.lines.put_nowait(None)
+            except queue.Full:
+                pass
+
+    def send(self, msg):
+        self.process.stdin.write(json.dumps(msg).encode("ascii") + b"\n")
+        self.process.stdin.flush()
+
+    def request(self, method, params=None):
+        self.sequence += 1
+        request_id = self.sequence
+        self.send({"method": method, "id": request_id, **({"params": params} if params is not None else {})})
+        while time.monotonic() < self.deadline:
+            raw = self.lines.get(timeout=max(0, self.deadline - time.monotonic()))
+            if raw is None:
+                break
+            message = json.loads(raw)
+            if isinstance(message, dict) and message.get("id") == request_id and "method" not in message:
+                result = message.get("result")
+                return result if isinstance(result, dict) else {}
+        raise TimeoutError("resposta do Codex indisponível")
+
+
+def _model_list(rpc):
+    models = {}
+    cursor = None
+    while True:
+        result = rpc.request("model/list", {"limit": 100, "includeHidden": False,
+                                             **({"cursor": cursor} if cursor else {})})
+        data = result.get("data")
+        if not isinstance(data, list):
+            return None
+        for row in data:
+            model = row.get("model") if isinstance(row, dict) else None
+            if not isinstance(model, str) or not MODEL.fullmatch(model) or row.get("hidden"):
+                continue
+            efforts = [item["reasoningEffort"] for item in (row.get("supportedReasoningEfforts") or [])
+                       if isinstance(item, dict) and item.get("reasoningEffort") in EFFORTS]
+            models[model] = {"id": model, "label": model, "efforts": efforts,
+                             "default_effort": row.get("defaultReasoningEffort") if row.get("defaultReasoningEffort") in efforts else None}
+        next_cursor = result.get("nextCursor")
+        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+            return list(models.values())
+        cursor = next_cursor
+
+
+def _limits(result):
+    buckets = result.get("rateLimitsByLimitId")
+    windows = list(buckets.items()) if isinstance(buckets, dict) else []
+    primary = result.get("rateLimits")
+    if isinstance(primary, dict):
+        windows.append((primary.get("limitId") or "codex", primary))
+    limits, reached, extra = [], False, False
+    listed = set()
+    for key, row in windows:
+        if not isinstance(row, dict) or not isinstance(key, str) or not MODEL.fullmatch(key):
+            continue
+        reached |= bool(row.get("rateLimitReachedType"))
+        credits = row.get("credits")
+        extra |= isinstance(credits, dict) and (credits.get("hasCredits") is True or credits.get("unlimited") is True)
+        for window in ("primary", "secondary"):
+            info = row.get(window)
+            percent = info.get("usedPercent") if isinstance(info, dict) else None
+            if type(percent) not in (int, float) or not 0 <= percent <= 100:
+                continue
+            reached |= percent >= 100
+            if (key, window) in listed:
+                continue
+            listed.add((key, window))
+            limits.append({"label": key, "used_percent": percent,
+                           "window_minutes": info.get("windowDurationMins") if type(info.get("windowDurationMins")) is int else None,
+                           "resets_at": info.get("resetsAt") if type(info.get("resetsAt")) is int else None})
+    return limits or None, reached, extra
+
+
+def _public_plan(value):
+    return value if isinstance(value, str) and MODEL.fullmatch(value) else None
+
+
+def _codex_status(exe, cwd, env):
+    argv = [exe, *codex_config(), "app-server", "--listen", "stdio://"]
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+        try:
+            rpc = _Rpc(process)
+            if not rpc.request("initialize", {"clientInfo": {"name": "lia_studio", "version": "0.1.0"}}):
+                return {"state": "unavailable"}
+            rpc.send({"method": "initialized", "params": {}})
+            answer = rpc.request("account/read", {"refreshToken": False})
+            account = answer.get("account")
+            if "account" not in answer:
+                return {"state": "unavailable"}
+            if not isinstance(account, dict):
+                return {"state": "disconnected"}
+            if account.get("type") != "chatgpt" or answer.get("requiresOpenaiAuth") is not True:
+                return {"state": "unsupported_auth"}
+            status = {"state": "connected", "plan": _public_plan(account.get("planType")),
+                      "_subject": account.get("email")}
+            try:
+                limits, reached, extra = _limits(rpc.request("account/rateLimits/read"))
+                status.update(limits=limits, extra_credits_reported=extra)
+                if reached:
+                    status["state"] = "limited"
+                status["models"] = _model_list(rpc)
+            except (OSError, ValueError, TimeoutError, queue.Empty):
+                pass  # the login remains known if optional metadata is unavailable
+            return status
+        finally:
+            if process.poll() is None:
+                process.terminate()
+
+
+def _claude_status(exe, cwd, env):
+    done = _capture([exe, "auth", "status"], cwd, env)
+    info = json.loads(done.stdout)
+    if not isinstance(info, dict) or type(info.get("loggedIn")) is not bool:
+        return {"state": "unavailable"}
+    actual = info.get("configDirectory")
+    if not isinstance(actual, str) or os.path.normcase(os.path.normpath(actual)) != os.path.normcase(str(cwd)):
+        return {"state": "unavailable"}
+    if not info["loggedIn"]:
+        return {"state": "disconnected"}
+    if info.get("authMethod") != "claude.ai" or info.get("apiProvider") != "firstParty":
+        return {"state": "unsupported_auth"}
+    expiry = info.get("loginExpiresAt")
+    state = "connected"
+    try:
+        current = datetime.fromisoformat(expiry.replace("Z", "+00:00")) if isinstance(expiry, str) else None
+        if current is not None and current.utcoffset() is not None:
+            if current <= datetime.now(timezone.utc):
+                state = "expired"
+        else:
+            expiry = None
+    except ValueError:
+        expiry = None
+    return {"state": state, "plan": _public_plan(info.get("subscriptionType")),
+            "login_expires_at": expiry, "_subject": info.get("email")}
+
+
+def probe(storage, row, exe):
+    path = profile_path(storage, row["profile"])
+    if not path.is_dir():
+        return {"state": "disconnected"}
+    try:
+        read = _codex_status if row["agent"] == "codex" else _claude_status
+        status = read(exe, path, profile_env(storage, row))
+        subject = status.pop("_subject", None)
+        if isinstance(subject, str) and 0 < len(subject.strip()) <= 320:
+            status["_identity"] = hmac.digest(bytes.fromhex(row["profile"]), subject.strip().casefold().encode("utf-8"), "sha256").hex()
+        return status
+    except (OSError, ValueError, subprocess.SubprocessError, TimeoutError, queue.Empty):
+        return {"state": "unavailable"}
+
+
+def operate(storage, account_id, action, body, candidates):
+    if (action not in ("status", "login", "logout", "remove") or not isinstance(body, dict)
+        or set(body) != {"confirm"} or body["confirm"] is not True):
+        raise StorageError("confirme a operação da conta de agente")
+    launched = False
+    with _LOCK:
+        data = _load(storage)
+        row = _row(data, account_id)
+        key = _key(storage, account_id)
+        if _busy(key):
+            raise StorageError("aguarde o fechamento do terminal ou a execução ativa desta conta")
+        agent = row["agent"]
+        if action == "login":
+            if agent in _SIGN_INS:
+                raise StorageError("conclua a autenticação já aberta para este agente")
+            _SIGN_INS.add(agent)
+        _IN_USE.add(key)
+    try:
+        exe = find_executable(row["agent"], candidates)
+        if action == "login":
+            if not exe:
+                raise StorageError("CLI oficial indisponível nesta máquina")
+            if not row["enabled"]:
+                raise StorageError("habilite a conta antes de abrir a autenticação")
+            # Keep older sessions and credentials out of a reauthentication that may choose a different identity.
+            previous = profile_path(storage, row["profile"])
+            if previous.is_dir():
+                if row["agent"] == "claude" and probe(storage, row, exe)["state"] == "unavailable":
+                    raise StorageError("o Claude Code não confirmou o diretório de autenticação deste perfil")
+                if _capture(_command(row["agent"], exe, "logout"), previous, profile_env(storage, row)).returncode != 0:
+                    raise StorageError("o CLI não confirmou a desconexão do perfil anterior")
+            with _LOCK:
+                data = _load(storage)
+                row = _row(data, account_id)
+                if previous.is_dir():
+                    row["profile"] = uuid.uuid4().hex
+                row["identity"] = None
+                row["subscription_only"] = False
+                _AUTH.pop(key, None)
+                _save(storage, data)
+            path = profile_path(storage, row["profile"], create=True)
+            if row["agent"] == "claude" and probe(storage, row, exe)["state"] != "disconnected":
+                raise StorageError("o Claude Code não confirmou um perfil de autenticação independente")
+            with _LOCK:
+                process = _native(_command(row["agent"], exe, "login"), path, profile_env(storage, row))
+                _LIVE[key] = process
+                threading.Thread(target=_wait_login, args=(key, agent, process), daemon=True).start()
+                launched = True
+        elif action == "logout":
+            path = profile_path(storage, row["profile"])
+            if path.is_dir() and row["agent"] == "claude" and exe and probe(storage, row, exe)["state"] == "unavailable":
+                raise StorageError("o Claude Code não confirmou o diretório de autenticação deste perfil")
+            if path.is_dir() and (not exe or _capture(_command(row["agent"], exe, "logout"), path,
+                                                       profile_env(storage, row)).returncode != 0):
+                raise StorageError("o CLI não confirmou a desconexão desta conta")
+            with _LOCK:
+                data = _load(storage)
+                row = _row(data, account_id)
+                row.update(profile=uuid.uuid4().hex, identity=None, subscription_only=False)
+                _save(storage, data)
+                _AUTH[key] = {"state": "disconnected"}
+        elif action == "remove":
+            path = profile_path(storage, row["profile"])
+            if path.is_dir() and (not exe or probe(storage, row, exe)["state"] != "disconnected"):
+                raise StorageError("desconecte a conta pelo CLI oficial antes de remover o cadastro")
+            with _LOCK:
+                data = _load(storage)
+                del data["accounts"][account_id]
+                _save(storage, data)
+                _AUTH.pop(key, None)
+            return {"removed": True}
+        else:
+            observed = probe(storage, row, exe) if exe else {"state": "unavailable"}
+            _remember_identity(storage, account_id, observed)
+        with _LOCK:
+            return _public(storage, account_id, _row(_load(storage), account_id))
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StorageError("não foi possível concluir a operação no CLI oficial") from exc
+    finally:
+        with _LOCK:
+            _IN_USE.discard(key)
+            if action == "login" and not launched:
+                _SIGN_INS.discard(agent)
+
+
+def acquire(storage, account_id, agent):
+    key = _key(storage, account_id)
+    with _LOCK:
+        row = _row(_load(storage), account_id)
+        if row["agent"] != agent or not row["enabled"]:
+            raise StorageError("escolha uma conta habilitada do agente selecionado")
+        if not row["subscription_only"]:
+            raise StorageError("confirme na conta que o uso adicional está desativado no provedor")
+        if _busy(key):
+            raise StorageError("esta conta tem uma autenticação ou execução ativa")
+        _IN_USE.add(key)
+        return row
+
+
+def get_selection(storage, account_id, agent):
+    with _LOCK:
+        row = _row(_load(storage), account_id)
+        if row["agent"] != agent or not row["enabled"]:
+            raise StorageError("escolha uma conta habilitada do agente selecionado")
+        return dict(row)
+
+
+def has_accounts(storage, agent):
+    with _LOCK:
+        return any(row["agent"] == agent for row in _load(storage)["accounts"].values())
+
+
+def release(storage, account_id):
+    with _LOCK:
+        _IN_USE.discard(_key(storage, account_id))
+
+
+def check_execution(storage, account_id, row, exe):
+    status = probe(storage, row, exe)
+    _remember_identity(storage, account_id, status, enroll=False)
+    if status["state"] == "limited":
+        raise StorageError("a franquia da conta selecionada atingiu o limite")
+    if status["state"] != "connected":
+        raise StorageError("verifique a assinatura e a autenticação da conta selecionada")
+    if not row["identity"] or status.get("_identity") != row["identity"]:
+        raise StorageError("o CLI não confirmou a identidade vinculada. Verifique ou reconecte a conta.")
+    if row["agent"] == "codex" and (not status.get("limits") or status.get("extra_credits_reported")):
+        raise StorageError("franquia incluída indisponível ou créditos adicionais detectados nesta conta")
+    return status
+
+
+def _remember_identity(storage, account_id, status, *, enroll=True):
+    with _LOCK:
+        data = _load(storage)
+        row = _row(data, account_id)
+        observed = status.get("_identity")
+        remembered = row["identity"]
+        if status["state"] == "connected" and not observed:
+            status["state"] = "identity_unavailable"
+        elif remembered and observed and observed != remembered:
+            status["state"] = "identity_changed"
+            if row["subscription_only"]:
+                row["subscription_only"] = False
+                _save(storage, data)
+        elif enroll and not remembered and observed:
+            row.update(identity=observed, subscription_only=False)
+            _save(storage, data)
+        _AUTH[_key(storage, account_id)] = status
+
+
+def confirm_identity(storage, account_id, row, exe):
+    status = probe(storage, row, exe)
+    _remember_identity(storage, account_id, status, enroll=False)
+    return bool(row["identity"] and status.get("_identity") == row["identity"])

@@ -1,5 +1,7 @@
 # Agent Runtime — homologação real supervisionada (2026-12-06)
 
+O cadastro de perfis independentes e a seleção de contas estão no [guia de primeiro uso de Contas e agentes](GUIA-CONTAS-E-AGENTES.md).
+
 Máquina do Dev: Windows 11, Ryzen 5 5500, 16 GB, RX 580. Claude Code 2.1.325, Codex CLI 0.164.0, UE 5.9.0.
 Fixtures sintéticas em `J:\Lia\Lia-Studio-fixtures\` (nenhum dado do Relatos foi enviado a provedor).
 

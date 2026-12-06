@@ -18,7 +18,8 @@ from typing import Any, Dict, List, Optional
 INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
 SCHEMA_VERSION = 2
-GLOBAL_FILES = {"lia_settings.json", "runtime_policy.json", "combo_declarations.json", "gateway_connection.json"}
+GLOBAL_FILES = {"lia_settings.json", "runtime_policy.json", "combo_declarations.json", "gateway_connection.json",
+                "agent_accounts.json"}
 
 # Documentos em Markdown (editáveis pelo Dev) e dados estruturados (JSON).
 MARKDOWN_DOCS = [
@@ -444,6 +445,9 @@ class Storage:
         if path.name in ("agent_chains.json", "agent_chains.json.bak"):
             from . import agent_runtime
             agent_runtime.validate_chains(data)
+        if path.name in ("agent_accounts.json", "agent_accounts.json.bak"):
+            from . import agent_accounts
+            agent_accounts.validate(data)
         if path.name in ("agent_runs.json", "agent_runs.json.bak", "agent_runtime_config.json", "agent_runtime_config.json.bak"):
             from . import agent_runtime
             (agent_runtime._config_valid if "config" in path.name else agent_runtime.validate_entries)(data)
