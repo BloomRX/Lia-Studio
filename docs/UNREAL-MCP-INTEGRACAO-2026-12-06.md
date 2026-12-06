@@ -34,3 +34,11 @@ Editor `-nullrhi` com `-ModelContextProtocolPort=8011`. Resultados:
 
 ## Limites e NÃO EXECUTADO
 Não testado: MCP no Relatos (plugins desabilitados; modificação não autorizada); agente real usando MCP; MCP via Assistente do editor; Terminal plugin. Toolsets de terceiros (Fab) não avaliados. O MCP é **experimental** e sem autenticação: qualquer processo local pode chamá-lo enquanto o editor estiver aberto.
+
+## Homologação do candidato e0c90c7 (exe empacotado, fixture descartável, 2026-12-06)
+Executado pelo Studio (LiaStudio.exe do candidato, estado isolado, `fake claude` sintético, sem LLM real):
+- Vincular projeto Unreal, Task, Skill sugerida, contrato de agente, execução `edit` em worktree (diff pendente), `reject` limpa o worktree.
+- Editor supervisionado + `POST /unreal/mcp/discover`: 4 ferramentas de nível superior; 100 toolsets listados (limite do Codex); chamada direta `/unreal-mcp/call` recusada.
+- Adapter no worktree do agente: **build exit_zero e test exit_zero** com o editor fechado. Com o editor supervisionado aberto, o build falhou com exit 6 (`Unable to build while Live Coding is active`) e o teste com exit 1: comportamento do UBT, não regressão. **Fechar o editor antes de compilar** (a UI deve avisar; ponto aberto para o adapter do Codex).
+- Reinício do exe: histórico de runs, revisão e runs Unreal recuperados do disco.
+NÃO EXECUTADO: agente LLM real, MCP no Relatos, ListTags pelo exe (WIP do Codex ainda não commitado), MCP direto do agente, instalação limpa em VM.
