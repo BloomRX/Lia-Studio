@@ -22,3 +22,13 @@ Em **Execuções**, escolha **Retomar sessão** para usar a mesma Task, workspac
 ## Validação e escopo
 
 Os testes locais usam perfis vazios, adaptadores controlados e um console Windows de teste. A homologação de login, inferência sob assinaturas reais e cobrança requer o proprietário e uma conta com uso adicional desativado. A ampliação de funcionalidades Unreal fica em pausa durante esta entrega. Relatos permanece em R0.
+
+## Prévia Windows da candidata
+
+Abra `dist/previews/86a2343/LiaStudio/LiaStudio.exe` no checkout da candidata e mantenha a pasta do executável inteira. A distribuição local foi gerada do commit `86a2343e45c588a8ad2ce9b4f06a7edb0ed3b353`, com 132 arquivos, 27.050.657 bytes e 16 Skills verificadas do Hub. O SHA-256 de `LiaStudio.exe` é `02906ddd75aa8651c72eca3aca5ea5169f8a12f86b58803253365ed15dbf55d8`.
+
+Abri a janela WebView2 duas vezes no Windows, em armazenamento exclusivo de teste. Pela API em loopback do executável, cadastrei quatro perfis Codex e dois Claude, renomeei e defini uma conta padrão, pausei outra, verifiquei a desconexão e removi um cadastro individual. As preferências foram recuperadas após o reinício, e a API recusou uma alteração com origem externa. Os dois processos e seus listeners foram encerrados, e a fixture de dados foi removida.
+
+Os executáveis reais Codex CLI 0.164.0 e Claude Code 2.1.325 reconheceram seis perfis vazios em diretórios distintos. A regressão de execução com CLIs controlados verificou a seleção de conta, a retomada com identidade vinculada, a recusa com perfil trocado ou franquia indisponível e a separação entre a abertura do terminal Claude e a conversa. A interface foi conferida no Chrome com dados controlados a 440 e 1.280 px. O login e uma conversa nas assinaturas reais seguem pendentes de autorização e validação pelo proprietário.
+
+As partes 7, 8 e 10 de `verify_alpha.py` passaram em chamadas separadas na candidata. A parte 7 também exercitou um console Windows descartável sob o supervisor e verificou que a saída interativa ficou no terminal. Os testes opt-in de engines e provedores reais permaneceram desativados neste gate.
