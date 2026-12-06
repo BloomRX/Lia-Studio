@@ -8,7 +8,7 @@
 4. Em um projeto de teste, abra **Conversas e agentes** e aprove o contrato do Agent Runtime com a forma de cobrança **Assinatura**, o executável oficial e as raízes Git autorizadas. Escolha Task, agente, conta, modo, modelo e esforço quando disponíveis. Os modos atuais são leitura ou edição em worktree para revisão. Use uma fixture descartável para validações que gravam arquivos.
 5. No Codex, acompanhe os eventos e as ferramentas na lista de **Execuções** enquanto o processo estiver ativo. Use **Cancelar** para solicitar a interrupção. A resposta fica disponível em memória, e o histórico guarda a conta, o perfil, a sessão e o resultado. No Claude Code, o Studio abre o terminal oficial para o usuário enviar o contexto preparado e conversar diretamente com o CLI. O Studio acompanha o processo e pode capturar o diff da edição sob supervisão. Fechar o terminal registra sua saída. O resultado da conversa continua no CLI. [Política de integração do Claude Code](https://code.claude.com/docs/en/legal-and-compliance).
 
-Em **Execuções**, escolha **Retomar sessão** para usar a mesma Task, workspace, conta e perfil de autenticação. O Claude Code tenta retomar a conversa se ela tiver sido criada no terminal. Para iniciar outra conversa, use uma nova delegação. Para duas etapas Codex, escolha explicitamente a conta de cada passo. O Studio executa os passos em sequência e interrompe a coordenação quando um passo falha. A abertura do Claude Code é supervisionada individualmente.
+Em **Execuções**, escolha **Retomar sessão** para usar a mesma Task, workspace, conta e perfil de autenticação. Após um timeout, o Studio oferece a retomada se o CLI já informou o identificador da sessão. A tentativa original continua registrada como falha. O Claude Code tenta retomar a conversa se ela tiver sido criada no terminal. Para iniciar outra conversa, use uma nova delegação. Para duas etapas Codex, escolha explicitamente a conta de cada passo. O Studio executa os passos em sequência e interrompe a coordenação quando um passo falha. A abertura do Claude Code é supervisionada individualmente.
 
 Em uma execução de edição ligada a uma fixture Unreal, abra **Verificação Unreal do worktree**. Informe o target Editor, compile e escolha esse build para executar a Automation com o filtro do projeto. Os links abrem a execução, os logs e as evidências no histórico da Task. O resultado da Automation e a revisão do diff são registrados separadamente.
 
@@ -46,9 +46,21 @@ Na candidata, `python tests/test_unreal_pie.py -v` passou em 194 s com a Unreal 
 
 ## Prévia Windows da candidata
 
-Abra `dist/previews/0f990ae/LiaStudio/LiaStudio.exe` na candidata e mantenha a pasta do executável inteira. A prévia foi gerada do commit `0f990ae80c78d2e80b4a894c86bed20c3f00230a`, com 132 arquivos, 27.072.947 bytes e 16 Skills verificadas do Hub. O SHA-256 do executável é `effec6860cf138ab3c69db3c6a646d7c9a385ec3d40a9d0681d79b9986e523f7`.
+Abra `dist/previews/6db730f/LiaStudio/LiaStudio.exe` na candidata e mantenha a pasta do executável inteira. A prévia foi gerada do commit `6db730fa5d14ed194c3b64807b9fb4550c7b6955`, com 132 arquivos, 27.073.243 bytes e 16 Skills verificadas do Hub. O SHA-256 do executável é `158ac3fa9da6206b5374e04a62bb31626ee339fca8cc988f103a21fe7f2c2313`.
 
-No Windows, abri a prévia no WebView2 duas vezes em armazenamento temporário. A Task persistiu após reiniciar, a API consultou os históricos e o Agent Runtime verificou as 16 Skills empacotadas. O launcher encerrou seu servidor local nas duas aberturas. As partes 2, 8 e 10 de `verify_alpha.py` passaram em chamadas independentes.
+No Windows, a prévia abriu no WebView2 e recuperou o timeout real anterior sem reescrever o registro. Passaram 33 testes do Agent Runtime, oito de Contas e agentes e as regressões da interface de seleção de conta e do painel Unreal. O teste de retomada e o teste de timeout do supervisor usaram CLIs ou processos controlados.
+
+A prévia `0f990ae80c78d2e80b4a894c86bed20c3f00230a` foi usada nas homologações abaixo. Seu executável tem SHA-256 `effec6860cf138ab3c69db3c6a646d7c9a385ec3d40a9d0681d79b9986e523f7`.
+
+No Windows, abri a prévia `0f990ae` no WebView2 duas vezes em armazenamento temporário. A Task persistiu após reiniciar, a API consultou os históricos e o Agent Runtime verificou as 16 Skills empacotadas. O launcher encerrou seu servidor local nas duas aberturas. As partes 2, 8 e 10 de `verify_alpha.py` passaram em chamadas independentes.
+
+A prévia `0f990ae` também reabriu duas vezes o histórico de uma execução PIE real em fixture descartável. As consultas locais do executável recuperaram a delegação controlada, o build UBT `92a45c7b0e3c`, o PIE `45e96ae1f8e1`, a evidência íntegra com SHA-256 `0e30dc7a78fc7854deb39433dd359fe10b9bea24b0b777d2bda7cd73951e20b5` e a revisão de teste `40cd235216db`. As duas consultas devolveram os mesmos dados.
+
+## Delegação real com o Codex
+
+Com autorização do proprietário, a prévia `0f990ae` selecionou a conta padrão Codex, o GPT-6.2 Sol e o esforço `low` devolvido pelo catálogo do CLI. A verificação oficial confirmou a identidade vinculada e a disponibilidade da franquia e não informou créditos adicionais. A execução `048a93de2144`, na Task `8d65a849` do projeto descartável `be473b0d8d9d`, abriu uma sessão e expirou após 100 s sem editar o arquivo. O cadastro das contas e o checkout de origem da fixture permaneceram intactos.
+
+A revisão `6db730f` registra no timeout os metadados da saída parcial e mantém o ID informado pelo CLI. O teste de regressão verificou a retomada com o mesmo perfil após reabrir o armazenamento e a preservação do resultado terminal anterior. O teste com processo Windows verificou que o supervisor encerrou o processo e preservou o ID emitido antes do timeout. O histórico da tentativa anterior continua sem ID de retomada, pois foi registrado pela prévia anterior. Claude Code ficou fora do teste real por falta de franquia. Após o timeout, o proprietário optou por manter a homologação com fixtures.
 
 ## Homologação da consulta Claude Code
 
