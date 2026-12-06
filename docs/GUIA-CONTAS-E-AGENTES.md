@@ -40,7 +40,13 @@ Os testes locais usam perfis vazios, adaptadores controlados e um console Window
 
 ## Prévia Windows da candidata
 
-Abra `dist/previews/4a09753/LiaStudio/LiaStudio.exe` na candidata e mantenha a pasta do executável inteira. A prévia foi gerada do commit `4a097531e83103887a53ef3a030777d2fb2da051`, com 132 arquivos, 27.056.447 bytes e 16 Skills verificadas do Hub. O SHA-256 do executável é `62dc7ab665cf07699aec88d40896704f6fc1bffeb73e9f69ebc0fb30717a5b99`.
+Abra `dist/previews/04b0e06/LiaStudio/LiaStudio.exe` na candidata e mantenha a pasta do executável inteira. A prévia foi gerada do commit `04b0e0688351fa12a842e0fb8a7f85c8214ccc4c`, com 132 arquivos, 27.058.904 bytes e 16 Skills verificadas do Hub. O SHA-256 do executável é `48f201f74201fa12c9d0e95e62631ec67fda0d18fad733171855e5d730f7d35f`.
+
+No Windows, a prévia identificou Claude Code 2.1.325 e Codex 0.174.0. A API local verificou a conta Claude já cadastrada e abriu o terminal oficial no perfil selecionado. O cadastro persistido permaneceu byte a byte idêntico. A validação verificou a abertura para consulta manual. Os valores de `/model` e `/usage` ficam no terminal e não foram coletados. Os oito testes de contas e a parte 10 de `verify_alpha.py` passaram na candidata. O Chrome verificou a interface a 440 e 1.280 px, incluindo acesso ao atalho via Tab.
+
+## Homologação do catálogo Codex
+
+A prévia do commit `4a097531e83103887a53ef3a030777d2fb2da051` teve 132 arquivos e 27.056.447 bytes. O SHA-256 do executável é `62dc7ab665cf07699aec88d40896704f6fc1bffeb73e9f69ebc0fb30717a5b99`.
 
 No Windows, o pacote npm em `%APPDATA%\npm` retornou seis modelos com o CLI 0.164.0. O pacote associado ao `codex.cmd` do terminal, no prefixo `%LOCALAPPDATA%\Programs\node-v24.22.2-win-x64`, retornou oito em cada um dos quatro perfis consultados, incluindo GPT-6.2 Astra e GPT-6.2 Sol. O catálogo oficial informou `low`, `medium`, `high`, `xhigh`, `max` e `ultra` para os dois modelos. A janela WebView2 e a API em loopback da prévia repetiram a consulta e preservaram o cadastro byte a byte. Dois perfis continuaram com limite de uso. A verificação consultou metadados e não iniciou inferência.
 
