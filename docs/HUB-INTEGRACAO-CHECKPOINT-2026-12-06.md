@@ -18,7 +18,7 @@ Custo: nenhuma execução com LLM real nesta rodada ("uso extra" da conta não c
 ## Fronteiras (honestas)
 `read_roots` é **autorização de workspace, não isolamento de leitura**; Codex lê fora do workspace (não confinável); allowlists/worktrees/Job Object não são sandbox. Novas travas: recusa de raiz de disco, perfil do usuário (e ancestrais) e pastas de credenciais/CLIs (`.ssh`, `.aws`, `.claude`, `.codex`…) ao salvar o contrato e ao delegar; recusa de repositório que **rastreia** arquivos com nome de credencial (`.env`, `*.pem`, `id_rsa`…; só nomes, nunca conteúdo). Ambiente do CLI sem chaves de API/URL base.
 
-## Homologação do percurso pelo executável novo (build de export limpo do HEAD `…` + commits seguintes)
+## Homologação do percurso pelo executável novo (build de export limpo do commit `66ca84a`)
 Dados isolados em `_studio_state3`. Percurso (via API HTTP do exe + inspeção da UI no navegador do app): projeto → módulo/Task → contrato (assinatura sintética) → sugestão → agente **sintético** em `edit` (worktree `lia/agent/…`) → diff → **build UE 5.9 `exit_zero`, 0 erros** → **Automation `System.Core.Math` `exit_zero`** → cadeia de 2 passos concluída → **reinício do exe**: execuções, vínculos Unreal e cadeia persistiram → rejeição (worktree removido).
 **NÃO EXECUTADO:** agente LLM real nesta rodada; cliques humanos na janela WebView2 (a UI foi inspecionada em navegador contra o mesmo servidor do exe); interrupção real de cadeia em voo no exe (coberta por teste unitário); instalação em VM limpa; assinatura; testes do gateway real. `verify_alpha.py` partes 1–10: PASS, uma por chamada, nesta máquina.
 
