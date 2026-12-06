@@ -695,6 +695,7 @@ assert.equal(reloads, 1);
   await context.renderGlobalConfig();
   assert.match(view.innerHTML, /Verificar serviço local/);
   assert.match(view.innerHTML, /Conexão de IA/);
+  assert.match(view.innerHTML, /href="#\/config\/engines">Engines/);
   assert.deepEqual(configCalls.map(call => call.url),
     ['/api/providers/settings', '/api/providers', '/api/combos/declarations', '/api/gateway/connection']);
   assert.match(view.innerHTML, /cota free_quota pode acabar/);
@@ -749,6 +750,104 @@ assert.equal(reloads, 1);
   assert.match(comboResult.textContent,/foto/);
   assert.equal(comboSave.disabled,false);
   assert.doesNotMatch(view.innerHTML,/Agent Runtime conectado/);
+
+  // Engines central consulta adapters locais e deixa os vínculos existentes acessíveis.
+  const globalSettingsGet = context.document.getElementById;
+  const hashBeforeEngines = context.location.hash;
+  const engineControls = new Map();
+  function engineControl(name) {
+    if (!engineControls.has(name)) engineControls.set(name, {value:'', focus(){}, querySelectorAll(){return [];}});
+    return engineControls.get(name);
+  }
+  context.document.getElementById = id => id.startsWith('engines-') ? engineControl(id.slice(8)) : globalSettingsGet(id);
+  context.location.hash = '#/config/engines/project-1';
+  const engineCalls = [];
+  const engineInventory = {
+    schema_version:1, engine:'unreal', status:'available', binding_revision:'link-a', inventory_revision:'snapshot-a',
+    installation:{root:'F:/UE_5.9', version:'5.9.0', verified:true}, project:{name:'Jogo <local>', mode:'r0'},
+    plugins:[
+      {id:'ControlRig', name:'Control Rig <local>', version:'1.2', source:'marketplace', descriptor:'F:/<meta>/ControlRig.uplugin',
+        editor:{state:'enabled', reason:'Declaração do .uproject'}, shipping:{state:'excluded', reason:'Alvo Editor'},
+        dependencies:[{id:'Core <editor>', optional:false, editor:true, shipping:false}]},
+      ...Array.from({length:24}, (_,i) => ({id:`Plugin${i}`, name:`Plugin ${i}`, source:'engine',
+        editor:{state:'disabled'}, shipping:{state:'unknown'}, dependencies:[]})),
+    ],
+    issues:[{code:'warning', message:'Metadado <local>', plugin:'ControlRig'}],
+    profile:{id:'unreal-ai-editor', name:'Perfil de desenvolvimento com IA', plugins:['ModelContextProtocol','ToolsetRegistry']},
+  };
+  const planResultFixture = {status:'ready', changes:[{id:'ControlRig', reason:'Motivo <local>'}], blockers:[],
+    affected_files:['Game<local>.uproject'], restart_required:true, risks:['Risco <local>'],
+    dependencies:[{id:'Core <editor>', state:'enabled', optional:false}]};
+  let finishEnginePlan, deferEnginePlan = false;
+  const okEngine = data => ({ok:true, json:async () => data});
+  context.fetch = async (url, opts) => {
+    engineCalls.push({url, method:opts.method, body:opts.body && JSON.parse(opts.body)});
+    if (url === '/api/engines/unreal/installs') return okEngine({installs:[
+      {root:'F:/UE_5.9',version:'5.9.0',verified:true}, {root:'G:/<candidato>',version:'5.8.1',verified:false},
+    ]});
+    if (url === '/api/projects') return okEngine({projects:[{id:'project-1',name:'Projeto <local>'},{id:'other',name:'Outro'}]});
+    if (url.endsWith('/project-1/unreal/plugins')) return okEngine(engineInventory);
+    if (url.endsWith('/other/unreal/plugins')) return okEngine({status:'unlinked',plugins:[]});
+    if (url.endsWith('/unreal/plugins/plan')) {
+      if (deferEnginePlan) return new Promise(resolve => { finishEnginePlan = resolve; });
+      return okEngine(planResultFixture);
+    }
+    if (url === '/api/apps/discover') return okEngine({candidates:[
+      {app:'godot',path:'C:/<Godot>.exe',source:'PATH'}, {app:'unity',path:'C:/Unity.exe'}, {app:'blender',path:'C:/Blender.exe'},
+    ]});
+    assert.fail(`URL inesperada em Engines: ${url}`);
+  };
+  await context.navigate();
+  assert.deepEqual(engineCalls.map(({url,method}) => [method,url]), [
+    ['GET','/api/engines/unreal/installs'], ['GET','/api/projects'], ['GET','/api/projects/project-1/unreal/plugins'],
+  ]);
+  assert.match(view.innerHTML, /href="#\/config\/engines" aria-current="page">Engines/);
+  assert.match(engineControl('installs').innerHTML, /Unreal 5\.9\.0/);
+  assert.doesNotMatch(engineControl('installs').innerHTML, /5\.8\.1|<candidato>/);
+  assert.match(engineControl('project').innerHTML, /Projeto &lt;local&gt;/);
+  assert.match(engineControl('project-links').innerHTML, /\/project-1\/godot\/preparation/);
+  assert.match(engineControl('project-links').innerHTML, /\/project-1\/config\/preparation/);
+  assert.match(engineControl('inventory-status').textContent, /Jogo <local>.*R0/);
+  assert.match(engineControl('issues').innerHTML, /Metadado &lt;local&gt;/);
+  assert.match(engineControl('plugin-list').innerHTML, /Control Rig &lt;local&gt;/);
+  assert.match(engineControl('plugin-list').innerHTML, /Pasta Marketplace da engine/);
+  assert.match(engineControl('plugin-list').innerHTML, /Core &lt;editor&gt;.*obrigatória/);
+  assert.match(engineControl('plugin-list').innerHTML, /Editor: Aplicável · Shipping: Fora dos filtros/);
+  assert.equal(engineControl('page-status').textContent,'1–12 de 25 plugins');
+  engineControl('next').onclick();
+  assert.equal(engineControl('page-status').textContent,'13–24 de 25 plugins');
+  engineControl('filter').value = 'core <editor>';
+  engineControl('filter').oninput();
+  assert.equal(engineControl('page-status').textContent,'1 plugin');
+  engineControl('plugin-list').onchange({target:{dataset:{enginePlugin:'ControlRig'},checked:true}});
+  await engineControl('plan-selection').onclick();
+  assert.deepEqual(engineCalls.at(-1), {url:'/api/projects/project-1/unreal/plugins/plan', method:'POST',
+    body:{binding_revision:'link-a', inventory_revision:'snapshot-a', plugin_ids:['ControlRig']}});
+  assert.match(engineControl('plan-result').innerHTML, /Game&lt;local&gt;\.uproject/);
+  assert.match(engineControl('plan-result').innerHTML, /Risco &lt;local&gt;/);
+  assert.match(engineControl('plan-result').innerHTML, /Dependências transitivas \(1\)/);
+  assert.match(engineControl('plan-result').innerHTML, /Core &lt;editor&gt;.*obrigatória.*Habilitado/);
+  assert.match(engineControl('plan-result').innerHTML, /reiniciar o editor/);
+  assert.doesNotMatch(engineControl('plan-result').innerHTML, /<button/);
+  await engineControl('scan').onclick();
+  assert.deepEqual(engineCalls.at(-1), {url:'/api/apps/discover',method:'POST',body:{confirm:true,roots:[]}});
+  assert.match(engineControl('candidates').innerHTML, /C:\/&lt;Godot&gt;\.exe/);
+  assert.match(engineControl('candidates').innerHTML, /Unity\.exe/);
+  assert.doesNotMatch(engineControl('candidates').innerHTML, /Blender/);
+  assert.match(engineControl('scan-status').textContent,/versões.*aguardam verificação/);
+  deferEnginePlan = true;
+  const pendingEnginePlan = engineControl('plan-profile').onclick();
+  assert.deepEqual(engineCalls.at(-1).body, {binding_revision:'link-a',inventory_revision:'snapshot-a',profile:'unreal-ai-editor'});
+  engineControl('project').value = 'other';
+  await engineControl('project').onchange();
+  finishEnginePlan(okEngine({status:'blocked',blockers:[{message:'Prévia desatualizada'}]}));
+  await pendingEnginePlan;
+  assert.match(engineControl('inventory-status').textContent,/ainda não tem vínculo Unreal/);
+  assert.equal(engineControl('inventory').hidden,true);
+  assert.equal(engineControl('plan-result').innerHTML,'');
+
+  context.document.getElementById = globalSettingsGet;
+  context.location.hash = hashBeforeEngines;
   // Alpha UI.1: contextos visuais não alteram o estágio nem duplicam a pipeline.
   const phase = context.renderStageContext('project-1', 'delivery', {
     stage_gate: project.stage_gate, docs: ['GDD.md'], modules: [], qa: [],

@@ -61,7 +61,10 @@ function navigate(event) {
   if (parts.length === 0) return renderHome();
   const [first, ...rest] = parts;
   if (first === "home") return renderHome();
-  if (first === "config") { setShellSpace("config", "Preferências globais"); return renderGlobalConfig(); }
+  if (first === "config") {
+    setShellSpace("config", "Preferências globais");
+    return rest[0] === "engines" ? renderEngineSettings(rest[1]) : renderGlobalConfig();
+  }
   if (first === "skills") { setShellSpace("skills", "Workspace de Skills"); return renderSkills(rest[0], rest[1]); }
   if (first === "recovery") { setShellSpace("recovery", "Dados locais"); return renderRecovery(); }
   if (first === "project" && rest[0]) {
@@ -2194,6 +2197,7 @@ function projectConfig(pid, data, stage = "preparation") {
   return `<h1>Configuração do projeto</h1>
     <div class="card"><h3>Perfil de engine</h3>
       <p class="muted">O perfil organiza o projeto. Para configurar e iniciar o adaptador local, abra <a href="${esc(godotLink(pid, stage))}">Godot</a>.</p>
+      <p><a href="#/config/engines/${encodeURIComponent(pid)}">Ver instalações e plugins em Engines</a></p>
       <select id="eng-sel">${engOpts}</select>
       <div class="row" style="margin-top:10px"><button onclick="setEngine('${esc(pid)}')">Salvar perfil</button></div>
       <div class="tag">Atual: ${esc(eng.name||"—")} · verificado: ${eng.verified? "sim":"não"}</div>
@@ -2477,6 +2481,306 @@ function comboDeclarationPanel(payload) {
   </div>`;
 }
 
+function settingsNavigation(section) {
+  return `<nav class="settings-nav" aria-label="Configurações">
+    <a href="#/config"${section === "providers" ? ' aria-current="page"' : ""}>Provedores de IA</a>
+    <a href="#/config/engines"${section === "engines" ? ' aria-current="page"' : ""}>Engines</a>
+  </nav>`;
+}
+
+const enginePluginSources = {
+  engine: "Instalação da engine", marketplace: "Pasta Marketplace da engine", project: "Projeto",
+  additional: "Pasta adicional", missing: "Descritor ausente", ambiguous: "Origem ambígua",
+};
+const enginePluginStates = {
+  enabled: "Habilitado", disabled: "Desabilitado", excluded: "Excluído para o alvo", missing: "Ausente",
+  ambiguous: "Ambíguo", blocked: "Bloqueado", unknown: "Indeterminado",
+};
+
+function enginePluginState(value) {
+  return Object.hasOwn(enginePluginStates, value) ? enginePluginStates[value] : enginePluginStates.unknown;
+}
+
+function enginePluginLabel(source) {
+  return Object.hasOwn(enginePluginSources, source) ? enginePluginSources[source] : "Origem indeterminada";
+}
+
+function engineDependencyFilter(value) {
+  return value === true ? "Aplicável" : value === false ? "Fora dos filtros" : "Indeterminado";
+}
+
+function enginePluginRow(plugin, selected, atSelectionLimit, canPlan) {
+  const status = ([target, record]) => `<div><dt>${target}</dt><dd>
+    <strong>${enginePluginState(record?.state)}</strong>${record?.reason ? ` · ${esc(record.reason)}` : ""}</dd></div>`;
+  const dependencies = plugin.dependencies || [];
+  return `<li class="engine-plugin">
+    <h3>${esc(plugin.name || plugin.id)}</h3>
+    <p class="muted"><code>${esc(plugin.id)}</code> · ${enginePluginLabel(plugin.source)}${plugin.version ? ` · ${esc(plugin.version)}` : ""}</p>
+    <dl class="engine-targets">${[["Editor", plugin.editor], ["Shipping", plugin.shipping]].map(status).join("")}</dl>
+    ${canPlan ? `<label class="engine-plugin-pick"><input type="checkbox" data-engine-plugin="${esc(plugin.id)}"${selected ? " checked" : atSelectionLimit ? " disabled" : ""}>
+      Incluir ${esc(plugin.name || plugin.id)} na prévia</label>` : ""}
+    ${plugin.descriptor || dependencies.length ? `<details>
+      <summary>Descritor e dependências (${dependencies.length})</summary>
+      ${plugin.descriptor ? `<p><code>${esc(plugin.descriptor)}</code></p>` : ""}
+      ${dependencies.length ? `<ul>${dependencies.map(item => `<li><code>${esc(item.id)}</code> · ${item.optional ? "opcional" : "obrigatória"}
+        · Editor: ${engineDependencyFilter(item.editor)} · Shipping: ${engineDependencyFilter(item.shipping)}</li>`).join("")}</ul>` : '<p class="muted">Sem dependências declaradas.</p>'}
+    </details>` : ""}
+  </li>`;
+}
+
+function enginePluginPlan(plan) {
+  const headings = { ready: "Prévia disponível", blocked: "Prévia bloqueada", no_changes: "Nenhuma mudança necessária" };
+  const changes = plan.changes || [], blockers = plan.blockers || [];
+  const files = plan.affected_files || [], risks = plan.risks || [], dependencies = plan.dependencies || [];
+  const heading = Object.hasOwn(headings, plan.status) ? headings[plan.status] : "Prévia indisponível";
+  return `<div class="banner ${plan.status === "blocked" ? "warn" : "info"}">
+    <h3>${heading}</h3>
+    ${changes.length ? `<h4>Alterações propostas</h4><ul>${changes.map(change => `<li><code>${esc(change.id)}</code> · ${esc(change.reason)}</li>`).join("")}</ul>` : ""}
+    ${blockers.length ? `<h4>Bloqueios</h4><ul>${blockers.map(item => `<li>${item.id ? `<code>${esc(item.id)}</code> · ` : ""}${esc(item.message)}</li>`).join("")}</ul>` : ""}
+    ${files.length ? `<h4>Arquivos afetados</h4><ul>${files.map(file => `<li><code>${esc(file)}</code></li>`).join("")}</ul>` : ""}
+    ${dependencies.length ? `<details><summary>Dependências transitivas (${dependencies.length})</summary>
+      <ul>${dependencies.map(item => `<li><code>${esc(item.id)}</code> · ${item.optional ? "opcional" : "obrigatória"} · ${enginePluginState(item.state)}</li>`).join("")}</ul></details>` : ""}
+    ${risks.length ? `<h4>Riscos</h4><ul>${risks.map(risk => `<li>${esc(risk)}</li>`).join("")}</ul>` : ""}
+    ${plan.restart_required ? "<p>A aplicação exigiria reiniciar o editor.</p>" : ""}
+    <p>Prévia somente. Nenhum arquivo foi alterado.</p>
+  </div>`;
+}
+
+async function renderEngineSettings(initialProject) {
+  const current = beginRender();
+  view.innerHTML = `<div class="engines-view">
+    <h1>Configurações — Engines</h1>
+    ${settingsNavigation("engines")}
+    <section class="card" aria-labelledby="engines-install-heading">
+      <h2 id="engines-install-heading">Instalações locais</h2>
+      <h3>Unreal</h3>
+      <div id="engines-installs" role="status">Verificando instalações Unreal…</div>
+      <div class="actions"><button id="engines-reload-installs" type="button" class="ghost">Atualizar instalações Unreal</button>
+        <button id="engines-scan" type="button" class="ghost">Buscar executáveis das engines</button></div>
+      <p id="engines-scan-status" class="muted" role="status">A busca identifica candidatos para Unreal, Godot e Unity.</p>
+      <ul id="engines-candidates" class="clean"></ul>
+    </section>
+    <section class="card" aria-labelledby="engines-plugins-heading">
+      <h2 id="engines-plugins-heading">Plugins Unreal por projeto</h2>
+      <label for="engines-project">Projeto no Studio</label>
+      <select id="engines-project" disabled><option>Carregando projetos…</option></select>
+      <div class="actions"><button id="engines-reload-projects" type="button" class="ghost" hidden>Atualizar projetos</button></div>
+      <div id="engines-project-links" class="actions"></div>
+      <p id="engines-inventory-status" role="status" class="muted"></p>
+      <div id="engines-inventory" hidden>
+        <p class="muted">Editor e Shipping mostram estimativas pelos descritores. O estado carregado depende do editor e do build.</p>
+        <div id="engines-issues"></div>
+        <div id="engines-profile" class="engine-profile" hidden>
+          <div><h3 id="engines-profile-name"></h3>
+            <p id="engines-profile-plugins" class="muted"></p></div>
+          <button id="engines-plan-profile" type="button">Prévia do perfil</button>
+        </div>
+        <div class="engine-inventory-toolbar">
+          <div class="engine-search">
+            <label for="engines-filter">Buscar plugins por nome, ID, origem ou dependência</label>
+            <input id="engines-filter" type="text" inputmode="search" autocomplete="off" maxlength="160" />
+          </div>
+          <div id="engines-selected-plugins" class="actions" hidden>
+            <button id="engines-plan-selection" type="button" class="ghost" disabled>Prévia da seleção</button>
+            <span id="engines-selection-count" class="muted" role="status"></span>
+          </div>
+        </div>
+        <div id="engines-plan-result" aria-live="polite"></div>
+        <div class="engine-pager">
+          <p id="engines-page-status" class="muted" role="status"></p>
+          <div id="engines-pages" class="actions" role="group" aria-label="Paginação de plugins" hidden>
+            <button id="engines-prev" type="button" class="ghost">Anterior</button>
+            <button id="engines-next" type="button" class="ghost">Próxima</button>
+          </div>
+        </div>
+        <ul id="engines-plugin-list"></ul>
+      </div>
+    </section>
+  </div>`;
+  const get = name => document.getElementById(`engines-${name}`);
+  const project = get("project"), inventoryStatus = get("inventory-status"), inventoryPanel = get("inventory");
+  const filter = get("filter"), list = get("plugin-list"), planResult = get("plan-result");
+  const profilePlan = get("plan-profile"), selectionPlan = get("plan-selection");
+  const previous = get("prev"), next = get("next");
+  const selection = new Set();
+  const pageSize = 12;
+  const maxSelection = 20;
+  let inventory, page = 0, inventoryVersion = 0, planVersion = 0, projectVersion = 0;
+  const inventoryEndpoint = pid => `/api/projects/${encodeURIComponent(pid)}/unreal/plugins`;
+
+  async function loadInstalls() {
+    const button = get("reload-installs"), output = get("installs");
+    button.disabled = true;
+    output.textContent = "Verificando instalações Unreal…";
+    try {
+      const { installs } = await api("GET", "/api/engines/unreal/installs");
+      if (!current()) return;
+      output.innerHTML = installs.length ? `<ul class="clean">${installs.map(item => `<li>
+        <strong>${item.verified ? `Unreal ${esc(item.version)}` : "Instalação com verificação incompleta"}</strong>
+        · <code>${esc(item.root)}</code>${item.problem ? ` · ${esc(item.problem)}` : ""}
+      </li>`).join("")}</ul>` : '<p class="empty">Nenhuma instalação Unreal identificada.</p>';
+    } catch (e) {
+      if (current()) output.textContent = `Não foi possível verificar instalações Unreal. ${e.message}`;
+    } finally { if (current()) button.disabled = false; }
+  }
+
+  get("scan").onclick = async () => {
+    const button = get("scan"), output = get("scan-status"), candidates = get("candidates");
+    button.disabled = true;
+    output.textContent = "Buscando executáveis locais…";
+    candidates.innerHTML = "";
+    try {
+      const result = await api("POST", "/api/apps/discover", { confirm: true, roots: [] });
+      if (!current()) return;
+      const engines = new Map([["godot", "Godot"], ["unity", "Unity"], ["unreal", "Unreal"]]);
+      const found = result.candidates.filter(item => engines.has(item.app));
+      candidates.innerHTML = found.map(item => `<li><strong>${engines.get(item.app)}</strong>
+        · <code>${esc(item.path)}</code>${item.source ? ` · ${esc(item.source)}` : ""}</li>`).join("");
+      output.textContent = found.length ? "Candidatos encontrados. As versões destes executáveis aguardam verificação."
+        : result.warning || "Nenhum executável de engine encontrado nas pastas consultadas.";
+    } catch (e) {
+      if (current()) output.textContent = `Não foi possível buscar executáveis. ${e.message}`;
+    } finally { if (current()) button.disabled = false; }
+  };
+
+  function hasPlanRevision() {
+    return Boolean(inventory?.binding_revision && inventory?.inventory_revision);
+  }
+
+  function updatePlanControls(busy = false) {
+    profilePlan.disabled = busy || !hasPlanRevision() || !inventory?.profile?.id;
+    selectionPlan.disabled = busy || !hasPlanRevision() || !selection.size;
+    get("selection-count").textContent = `${selection.size} de até ${maxSelection} plugins selecionados`;
+  }
+
+  function clearPlan() {
+    planVersion++;
+    planResult.innerHTML = "";
+    updatePlanControls();
+  }
+
+  function renderPage() {
+    const query = filter.value.trim().toLowerCase();
+    const plugins = inventory.plugins.filter(plugin => !query || [plugin.id, plugin.name, enginePluginLabel(plugin.source),
+      ...(plugin.dependencies || []).map(item => item.id)].join(" ").toLowerCase().includes(query));
+    const pages = Math.ceil(plugins.length / pageSize), start = page * pageSize;
+    get("page-status").textContent = plugins.length === 1 ? "1 plugin" : plugins.length ? `${start + 1}–${Math.min(start + pageSize, plugins.length)} de ${plugins.length} plugins`
+      : query ? "Nenhum plugin corresponde à busca." : "Nenhum plugin encontrado neste projeto.";
+    list.innerHTML = plugins.slice(start, start + pageSize).map(plugin =>
+      enginePluginRow(plugin, selection.has(plugin.id), selection.size === maxSelection, hasPlanRevision())).join("");
+    get("pages").hidden = pages < 2;
+    previous.disabled = page === 0;
+    next.disabled = page + 1 >= pages;
+  }
+
+  async function loadInventory() {
+    const version = ++inventoryVersion, pid = project.value;
+    const stillCurrent = () => current() && version === inventoryVersion && pid === project.value;
+    inventory = null;
+    inventoryPanel.hidden = true;
+    selection.clear();
+    filter.value = "";
+    page = 0;
+    clearPlan();
+    get("project-links").innerHTML = pid ? `<a href="${godotLink(pid, "preparation")}">Abrir Godot do projeto</a>
+      <a href="#/project/${encodeURIComponent(pid)}/config/preparation">Configurar vínculos Unreal e Unity</a>
+      <button id="engines-reload-inventory" type="button" class="ghost">Atualizar inventário</button>` : "";
+    if (!pid) {
+      inventoryStatus.textContent = "Selecione um projeto para consultar o inventário.";
+      return;
+    }
+    const retry = get("reload-inventory");
+    retry.disabled = true;
+    retry.onclick = loadInventory;
+    inventoryStatus.textContent = "Carregando inventário Unreal…";
+    try {
+      const data = await api("GET", inventoryEndpoint(pid));
+      if (!stillCurrent()) return;
+      if (data.status === "unlinked") {
+        inventoryStatus.textContent = "Este projeto ainda não tem vínculo Unreal. Configure o vínculo para consultar os plugins.";
+        return;
+      }
+      if (data.schema_version !== 1 || data.status !== "available" || !Array.isArray(data.plugins)) {
+        throw new Error("Contrato do inventário indisponível.");
+      }
+      inventory = data;
+      const projectName = data.project?.name || "Projeto Unreal";
+      const installation = data.installation?.verified ? `Unreal ${data.installation.version}` : "Instalação com verificação incompleta";
+      const mode = data.project?.mode === "r0" ? "R0 · somente leitura" : data.project?.mode === "fixture" ? "Fixture descartável" : "";
+      inventoryStatus.textContent = [projectName, installation, mode].filter(Boolean).join(" · ");
+      const issues = data.issues || [];
+      get("issues").innerHTML = issues.length ? `<details><summary>Avisos do inventário (${issues.length})</summary>
+        <ul>${issues.map(issue => `<li>${issue.plugin ? `<code>${esc(issue.plugin)}</code> · ` : ""}${esc(issue.message)}</li>`).join("")}</ul></details>` : "";
+      get("profile").hidden = !data.profile;
+      get("profile-name").textContent = data.profile?.name || "";
+      get("profile-plugins").textContent = (data.profile?.plugins || []).join(" · ");
+      get("selected-plugins").hidden = !hasPlanRevision();
+      updatePlanControls();
+      renderPage();
+      inventoryPanel.hidden = false;
+    } catch (e) {
+      if (stillCurrent()) inventoryStatus.textContent = `Inventário indisponível. ${e.message}`;
+    } finally { if (stillCurrent()) retry.disabled = false; }
+  }
+
+  async function loadProjects() {
+    const version = ++projectVersion, reload = get("reload-projects");
+    reload.disabled = true;
+    inventoryStatus.textContent = "Carregando projetos…";
+    try {
+      const { projects } = await api("GET", "/api/projects");
+      if (!current() || version !== projectVersion) return;
+      const selected = projects.find(entry => entry.id === project.value || encodeURIComponent(entry.id) === initialProject);
+      project.innerHTML = '<option value="">Selecione um projeto</option>' + projects.map(entry =>
+        `<option value="${esc(entry.id)}">${esc(entry.name)}${entry.archived ? " · arquivado" : ""}</option>`).join("");
+      project.disabled = !projects.length;
+      project.value = selected?.id || "";
+      reload.hidden = Boolean(projects.length);
+      if (projects.length) await loadInventory();
+      else inventoryStatus.textContent = "Nenhum projeto cadastrado no Studio.";
+    } catch (e) {
+      if (!current() || version !== projectVersion) return;
+      inventoryStatus.textContent = `Não foi possível listar projetos. ${e.message}`;
+      reload.hidden = false;
+    } finally { if (current() && version === projectVersion) reload.disabled = false; }
+  }
+
+  async function previewPlugins(input) {
+    if (!current() || !hasPlanRevision()) return;
+    const version = ++planVersion, pid = project.value;
+    const { binding_revision, inventory_revision } = inventory;
+    const stillCurrent = () => current() && version === planVersion && pid === project.value;
+    updatePlanControls(true);
+    planResult.textContent = "Preparando prévia…";
+    try {
+      const result = await api("POST", `${inventoryEndpoint(pid)}/plan`, { binding_revision, inventory_revision, ...input });
+      if (stillCurrent()) planResult.innerHTML = enginePluginPlan(result);
+    } catch (e) {
+      if (stillCurrent()) planResult.textContent = `Não foi possível preparar a prévia. ${e.message}`;
+    } finally { if (stillCurrent()) updatePlanControls(); }
+  }
+
+  get("reload-installs").onclick = loadInstalls;
+  get("reload-projects").onclick = loadProjects;
+  project.onchange = loadInventory;
+  filter.oninput = () => { page = 0; renderPage(); };
+  previous.onclick = () => { if (!previous.disabled) { page--; renderPage(); if (previous.disabled) next.focus(); } };
+  next.onclick = () => { if (!next.disabled) { page++; renderPage(); if (next.disabled) previous.focus(); } };
+  list.onchange = event => {
+    const id = event.target.dataset.enginePlugin;
+    if (!id) return;
+    if (event.target.checked && selection.size < maxSelection) selection.add(id);
+    else selection.delete(id);
+    for (const input of list.querySelectorAll("input[data-engine-plugin]")) {
+      input.disabled = !input.checked && selection.size === maxSelection;
+    }
+    clearPlan();
+  };
+  profilePlan.onclick = () => inventory?.profile?.id && previewPlugins({ profile: inventory.profile.id });
+  selectionPlan.onclick = () => selection.size && previewPlugins({ plugin_ids: [...selection] });
+  await Promise.all([loadInstalls(), loadProjects()]);
+}
+
 /* ----- global config ----- */
 async function renderGlobalConfig() {
   const current = beginRender();
@@ -2486,7 +2790,7 @@ async function renderGlobalConfig() {
     catalog = (await api("GET", "/api/providers")).catalog;
     comboDeclarations = await api("GET", "/api/combos/declarations");
     gateway = await api("GET", "/api/gateway/connection");
-  } catch (e) { if (!current()) return; view.innerHTML = `<div class="banner danger">Erro: ${esc(e.message)}</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`; return; }
+  } catch (e) { if (!current()) return; view.innerHTML = `${settingsNavigation("providers")}<div class="banner danger">Erro: ${esc(e.message)}</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`; return; }
   if (!current()) return;
   const cat = catalog.map(c => `<div class="card">
     <h3>${esc(c.name)} ${pill(c.kind)}</h3>
@@ -2499,6 +2803,7 @@ async function renderGlobalConfig() {
       <li>${esc(c.note)}</li>
     </ul></div>`).join("");
   view.innerHTML = `<h1>Configurações — provedores de IA</h1>
+    ${settingsNavigation("providers")}
     <div class="banner warn">A execução de tarefas continua <b>simulada</b>. Chave somente no cofre do sistema operacional (se disponível), nunca no JSON. Consultas opt-in enviam a chave ao endereço escolhido apenas para obter metadados, sem inferência. Nenhum modelo está aprovado; custo e Tools não foram verificados.</div>
     <div class="card"><h3>Modo de IA</h3>
       <select id="mode-sel">${["offline","local","cloud","combined"].map(m=>`<option ${m===settings.mode?"selected":""}>${m}</option>`).join("")}</select>

@@ -76,3 +76,24 @@ Novos adapters não devem exigir alteração da pipeline, Skills ou sistema de A
 ## 9. Regra
 
 > **Engine é uma capacidade do Studio, não a identidade do Studio.**
+
+## Inventário local de Unreal
+
+**Configurações → Engines** usa `GET /api/engines/unreal/installs` para instalações conhecidas e a descoberta local de apps para candidatos a Unreal, Godot e Unity. A versão Unreal vem do `Build.version` da instalação vinculada. Um caminho candidato, como o de um Unity Hub, ainda precisa da verificação do adapter correspondente.
+
+`GET /api/projects/<pid>/unreal/plugins` devolve a vista versionada do vínculo. A primeira vista lê `Engine/Plugins`, `Engine/Plugins/Marketplace`, `<projeto>/Plugins`, `<projeto>/Mods` e diretórios adicionais contidos no projeto. O ID vem do descritor local. Múltiplos candidatos para um mesmo ID ficam ambíguos. `Marketplace` e o campo de referência ao catálogo são indícios de localização e proveniência, sujeitos a verificação de aquisição e licença pelo Hub.
+
+Os estados `editor` e `shipping` são estimativas estáticas da configuração Win64. A leitura considera referências do `.uproject`, defaults, dependências com filtros, versões declaradas e disponibilidade dos descritores. Informações do editor, overrides de `.Target.cs`, raízes externas, extensões de plataforma e binários compilados exigem verificação própria. A descoberta local de plugins não executa engine, scripts ou UBT. [Descritores de plugins na Unreal Engine](https://dev.epicgames.com/documentation/en-us/unreal-engine/plugins-in-unreal-engine) · [Filtros de referência a plugins](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Projects/FPluginReferenceDescriptor)
+
+### Integração do inventário com o Agent Runtime
+
+O adapter é responsável pelos descritores, pelo inventário, pela resolução de dependências e pela prévia. O Claude usa os seguintes limites de integração para sua implementação no Runtime e na conversa. O Hub é responsável por registro, proveniência, compatibilidade e distribuição.
+
+| Dado | Contrato |
+| --- | --- |
+| Capacidade consultiva | `GET /api/projects/<pid>/unreal/plugins`, API local. Consumir `schema_version: 1`, `binding_revision`, `inventory_revision`, ID, origem, versão e estados necessários. Enviar ao agente apenas os dados relevantes à Task e ao escopo aprovado. |
+| Prévia de ativação | `POST /api/projects/<pid>/unreal/plugins/plan` com `binding_revision`, `inventory_revision` e `profile: "unreal-ai-editor"` ou `plugin_ids`. A resposta traz `plan_revision`, mudanças propostas, dependências, arquivos, bloqueios, reinício e riscos. `ready` indica que o cálculo da prévia foi concluído. A decisão e a aplicação ficam em etapas próprias. |
+| Pedido na conversa | A interface do Runtime fornece o motivo da solicitação e apresenta os dados retornados pelo adapter. Vincular a decisão ao projeto, à sessão quando pertinente, à capacidade e à revisão do plano. Reutilizar autorização vigente para o mesmo escopo. Nova dependência, alteração de alvo ou mudança de revisão exige reavaliação. |
+| Ação de escrita | Futura operação do adapter, limitada ao projeto elegível e ao plano aprovado. A política efetiva do Runtime precisa autorizar a ação. A homologação escreve apenas em fixtures com `.lia-disposable`. Excluir arquivos da Epic e alterações de distribuição não previstas no plano. |
+
+**Propriedade de arquivos nesta etapa.** Codex mantém `app/lia/unreal_plugins.py`, os endpoints de Engines em `app/server.py` e a superfície de Engines. Claude mantém `app/lia/agent_runtime.py`, a política de autorização e as telas do agente. Como `app/server.py`, `app/static/app.js` e `verify_alpha.py` também são usados por outras áreas, combinar antes de editar a mesma rota ou função. A interface do Agent Runtime pode usar os contratos locais acima sem criar um segundo leitor de plugins ou um segundo aprovador.
