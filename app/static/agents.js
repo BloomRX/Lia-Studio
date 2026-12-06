@@ -85,6 +85,23 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
   const task = h("select", {}, ...tasks.map(([key, label]) => new Option(label, key)));
   const workspace = h("input", { size: 58, placeholder: "Raiz absoluta do repositório Git (workspace)" });
   const skills = h("input", { size: 40, placeholder: "Skills do Hub verificadas (ex.: lia-xyz, até 3)" });
+  const tier = h("select", {}, ...["T0", "T1", "T2", "T3", "T4", "T5"].map(v => new Option(v, v, false, v === "T1")));
+  const tierReason = h("input", { size: 58, placeholder: "Motivo por evidência (obrigatório de T3 em diante)" });
+  const suggestBtn = h("button", { type: "button", className: "ghost" }, "Sugerir Skills e modo para a Task");
+  const suggestBox = h("p", { className: "muted", role: "status" },
+    "Skills do Hub entram só se verificadas por hash (pacotes NÃO REVISADOS por humano). Alethe V19 fica por referência.");
+  suggestBtn.onclick = async () => {
+    const { module_id, task_id } = target();
+    if (!task_id) return (suggestBox.textContent = "Escolha uma Task.");
+    try {
+      const s = await call("POST", "/agent-runtime/suggest", { module_id, task_id });
+      skills.value = s.skills.map(x => x.id).join(", ");
+      mode.value = s.mode;
+      suggestBox.textContent = `Sugestão (${s.considered_verified_skills} Skills verificadas consideradas): ` +
+        (s.skills.length ? s.skills.map(x => `${x.id} [${x.matched_terms.join(", ")}]`).join("; ") : "nenhuma Skill compatível") +
+        ` · modo ${s.mode}: ${s.mode_reason}. Confirme antes de delegar.`;
+    } catch (e) { suggestBox.textContent = "Sem sugestão: " + e.message; }
+  };
   const instruction = h("textarea", { rows: 3, placeholder: "Instrução (contexto da Task é anexado como dado)" });
   const resumeOf = h("input", { type: "hidden", value: "" });
   const start = h("button", { type: "button", disabled: archived }, "Delegar (execução real)");
@@ -102,6 +119,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
         instruction: instruction.value, revision: cfg.revision, confirm: true };
       const ids = skills.value.split(",").map(s => s.trim()).filter(Boolean);
       if (ids.length) body.skills = ids;
+      body.tier = tier.value; body.tier_reason = tierReason.value.trim();
       if (resumeOf.value) body.resume_of = resumeOf.value;
       const run = await call("POST", "/agent-runs", body);
       startStatus.textContent = `Execução ${run.id} iniciada.`; resumeOf.value = "";
@@ -133,6 +151,26 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
     } catch (e) { chainStatus.textContent = "Não iniciou: " + e.message; }
   };
 
+  const chainList = h("div", { className: "agent-chains" });
+  async function refreshChains() {
+    try {
+      const chains = (await call("GET", "/agent-chains")).chains.slice().reverse();
+      chainList.replaceChildren(...chains.slice(0, 5).map(c => {
+        const row = h("div", { className: "muted" }, `Coordenação ${c.id}: ${c.state} · ` +
+          c.steps.map(s => `${s.agent} ${s.state}`).join(" → ") + (c.error ? ` · ${c.error}` : ""));
+        if (c.state === "interrupted" || c.state === "failed") {
+          const b = h("button", { type: "button", className: "ghost" }, "Retomar do primeiro passo não concluído");
+          b.onclick = async () => {
+            if (!confirm("Retomar a coordenação? Os passos pendentes serão executados de novo (resumo do passo anterior se perdeu).")) return;
+            try { await call("POST", `/agent-chains/${c.id}/resume`, { workspace: workspace.value.trim(), revision: cfg.revision, confirm: true }); refreshChains(); refresh(); }
+            catch (e) { notify(e.message); }
+          };
+          row.append(" ", b);
+        }
+        return row;
+      }));
+    } catch (e) { chainList.textContent = "Coordenações indisponíveis: " + e.message; }
+  }
   const list = h("div", { className: "agent-runs" });
   const diffBox = h("pre", { className: "diff", hidden: true });
   let timer = null;
@@ -215,8 +253,9 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
       field("Raízes liberadas para leitura", readRoots), save),
     h("fieldset", {}, h("legend", {}, "Delegar Task"),
       field("Agente", agent), field("Modo", mode), field("Task", task), field("Workspace", workspace),
-      field("Skills do Hub (opcional)", skills), field("Instrução", instruction), resumeOf, start, startStatus),
-    h("fieldset", {}, h("legend", {}, "Coordenação multiagente (leitura)"), stepA, stepB, chainBtn, chainStatus),
+      suggestBtn, suggestBox, field("Skills do Hub (opcional)", skills),
+      field("Faixa de capacidade (T0–T2 baratas; T3+ exige motivo)", tier), field("Motivo da faixa", tierReason), field("Instrução", instruction), resumeOf, start, startStatus),
+    h("fieldset", {}, h("legend", {}, "Coordenação multiagente (leitura)"), stepA, stepB, chainBtn, chainStatus, chainList),
     h("h4", {}, "Execuções"), list, diffBox);
-  refresh();
+  refresh(); refreshChains();
 };
