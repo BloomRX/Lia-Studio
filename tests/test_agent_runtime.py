@@ -103,6 +103,22 @@ class AgentRuntimeTest(unittest.TestCase):
         with self.assertRaises(StorageError):
             ar.save_config(self.store, self.pid, {"enabled": True, "agents": {}, "edit_roots": [], "read_roots": [], "confirm": False})
 
+    def test_legacy_contract_opens_without_adding_read_permissions_or_rewriting_file(self):
+        configured = self.contract()
+        legacy = {key: configured[key] for key in ("enabled", "agents", "edit_roots")}
+        self.store.write_history(self.pid, ar.CONFIG, legacy)
+        path = self.store.project_path(self.pid) / ar.CONFIG
+        original = path.read_bytes()
+        restarted = Storage(self.store.projects_dir)
+        config = ar.get_config(restarted, self.pid)
+        self.assertTrue(config["enabled"])
+        self.assertEqual(config["read_roots"], [])
+        self.assertFalse(ar._read_allowed(self.ws, config))
+        self.assertEqual(ar.get_config(restarted, self.pid)["revision"], config["revision"])
+        self.assertEqual(path.read_bytes(), original)
+        with self.assertRaises(StorageError):
+            ar.save_config(restarted, self.pid, {**legacy, "confirm": True})
+
     def test_contract_limits_and_executable_name(self):
         bad = {"claude": {"executable": str(self.exes["claude"]), "max_budget_usd": 50, "timeout_s": 60, "billing": "subscription", "model": ""}}
         with self.assertRaises(StorageError):

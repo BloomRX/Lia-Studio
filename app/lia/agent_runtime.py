@@ -60,13 +60,16 @@ def _default_config() -> dict:
 
 
 def _config_valid(cfg) -> None:
-    if (type(cfg) is not dict or set(cfg) != {"enabled", "agents", "edit_roots", "read_roots"}
-            or type(cfg["enabled"]) is not bool or type(cfg["agents"]) is not dict
+    keys = {"enabled", "agents", "edit_roots"}
+    if type(cfg) is not dict or set(cfg) not in (keys, keys | {"read_roots"}):
+        raise StorageError("configuração do Agent Runtime inválida")
+    read_roots = cfg.get("read_roots", [])
+    if (type(cfg["enabled"]) is not bool or type(cfg["agents"]) is not dict
             or set(cfg["agents"]) - set(AGENTS) or type(cfg["edit_roots"]) is not list
-            or len(cfg["edit_roots"]) > 16 or type(cfg["read_roots"]) is not list
-            or len(cfg["read_roots"]) > 16
+            or len(cfg["edit_roots"]) > 16 or type(read_roots) is not list
+            or len(read_roots) > 16
             or any(type(r) is not str or not 0 < len(r) <= 4096
-                   for r in cfg["edit_roots"] + cfg["read_roots"])):
+                   for r in cfg["edit_roots"] + read_roots)):
         raise StorageError("configuração do Agent Runtime inválida")
     for item in cfg["agents"].values():
         if (type(item) is not dict
@@ -83,7 +86,7 @@ def _config_valid(cfg) -> None:
 def _load_config(storage, pid) -> dict:
     cfg = storage.read_structured(pid, CONFIG) or _default_config()
     _config_valid(cfg)
-    return cfg
+    return {**cfg, "read_roots": cfg.get("read_roots", [])}
 
 
 def _revision(cfg) -> str:
