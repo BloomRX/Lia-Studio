@@ -1151,16 +1151,19 @@ assert.equal(reloads, 1);
       sha256:'a'.repeat(64), bytes:128, integrity:'unavailable', recorded_at:'2026-11-15T12:02:00Z'}],
     reviews:[{id:'review-1', decision:'rejected', reviewer:'Dev', comment:'<observação>', recorded_at:'2026-11-15T12:03:00Z'},
       {id:'review-2', decision:'approved', reviewer:'Dev 2', comment:'Reavaliado', recorded_at:'2026-11-15T12:04:00Z',
-        supersedes:'review-1', evidence_ids:['evidence-1']}],
+        supersedes:'review-1', evidence_ids:['evidence-1'], criterion:{id:'task-verify', text:'Aceite <anterior>'}}],
+    review_context:{revision:'a'.repeat(64), criteria:[{id:'task-verify', text:'Aceite <atual>'}]},
   };
   const runRequests = [];
   const runHost = '/api/projects/project-1/runs';
+  let staleCriterion = false;
   context.fetch = async (url, options) => {
     runRequests.push({url, options});
     if (url === runHost) return {ok:true, json:async () => ({runs:[{...run, id:'elsewhere', task_id:'other'}, run]})};
     if (url === runHost+'/run-1') return {ok:true, json:async () => runDetail};
     if (url.endsWith('/not-found')) return {ok:false, json:async () => ({error:'<Inexistente>'})};
-    if (url.endsWith('/reviews')) return {ok:true, json:async () => ({id:'review-3'})};
+    if (url.endsWith('/reviews')) return staleCriterion ?
+      {ok:false, json:async () => ({error:'Os critérios mudaram.'})} : {ok:true, json:async () => ({id:'review-3'})};
     return {ok:false, json:async () => ({error:'Arquivo ausente'})};
   };
   const runListHtml = await context.projectRunHistory('project-1', historyData, 'mvp', ['task','m','t']);
@@ -1177,6 +1180,9 @@ assert.equal(reloads, 1);
   assert.match(runDetailsHtml, /Revisão anterior <code>review-1<\/code>/);
   assert.match(runDetailsHtml, /Evidências na revisão <code>evidence-1<\/code>/);
   assert.match(runDetailsHtml, /id="history-review"/);
+  assert.match(runDetailsHtml, /Aceite &lt;anterior&gt;/);
+  assert.match(runDetailsHtml, /id="history-criterion".*a{64}/);
+  assert.match(runDetailsHtml, /Aceite &lt;atual&gt;/);
   const archivedPackageSource = {schema_version:1, comparison:'changed', engine_changelist:60738873,
     start:{git:{commit:'b'.repeat(40), branch:'fixture<release>', dirty:false},descriptor_sha256:'3'.repeat(64)},
     finish:{git:{commit:'c'.repeat(40), branch:null, dirty:true},descriptor_sha256:'4'.repeat(64)}};
@@ -1225,6 +1231,25 @@ assert.equal(reloads, 1);
   assert.match(evidenceList.innerHTML, /evidence-1/);
   assert.equal(reviewForm.resets, 1);
   assert.equal(evidenceForm.resets, 0);
+  const criterion = {value:'task-verify', dataset:{revision:'b'.repeat(64)}, form:reviewForm,
+    selectedOptions:[{textContent:'Aceite <atual>'}], set innerHTML(value) { this.optionsHtml = value; this.value = ''; }};
+  const criterionText = {}, refreshCriteria = {};
+  const formsGet = context.document.getElementById;
+  context.document.getElementById = id => ({'history-criterion':criterion, 'history-criterion-text':criterionText,
+    'history-refresh-criteria':refreshCriteria})[id] ?? formsGet(id);
+  context.wireRunHistory('project-1', 'mvp', ['run','run-1'], () => true);
+  criterion.onchange();
+  assert.equal(criterionText.textContent, 'Aceite <atual>');
+  staleCriterion = true;
+  await reviewForm.onsubmit({preventDefault() {}});
+  assert.deepEqual(JSON.parse(runRequests.at(-1).options.body).criterion, {id:'task-verify', revision:'b'.repeat(64)});
+  assert.match(reviewForm.status.textContent, /Os critérios mudaram/);
+  assert.equal(reviewForm.resets, 1);
+  await refreshCriteria.onclick();
+  assert.equal(criterion.dataset.revision, 'a'.repeat(64));
+  assert.match(criterion.optionsHtml, /Aceite &lt;atual&gt;/);
+  assert.equal(criterionText.hidden, true);
+  assert.equal(reviewForm.resets, 1);
   context.document.getElementById = originalGet;
   context.fetch = originalFetch;
 

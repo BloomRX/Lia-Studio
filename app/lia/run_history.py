@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import re
 import stat
 import uuid
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
-from . import editor_runs, evidence, godot_runs, unreal_adapter, validation_sessions
+from . import editor_runs, evidence, godot_runs, planning, unreal_adapter, validation_sessions
 from .storage import MARKDOWN_DOCS, STRUCTURED_FILES, StorageError
 
 NAME = "run_history.json"
 KINDS = ("file", "log", "screenshot")
 DECISIONS = ("approved", "rejected", "needs_review")
 COMMON = {"id", "run_id", "type", "recorded_at"}
+REVIEW_FIELDS = {"decision", "comment", "reviewer"}
+CRITERION_KEY = re.compile(r"task-verify|module-acceptance-[1-9][0-9]*")
 
 
 def _id(value):
@@ -22,6 +26,38 @@ def _id(value):
 
 def _text(value, limit):
     return isinstance(value, str) and 0 < len(value.strip()) <= limit and len(value) <= limit
+
+
+def _valid_criterion(criterion, *, stored):
+    fields = {"id", "revision", "text"} if stored else {"id", "revision"}
+    return (isinstance(criterion, dict) and criterion.keys() == fields
+            and _text(criterion["id"], 40) and bool(CRITERION_KEY.fullmatch(criterion["id"]))
+            and isinstance(criterion["revision"], str) and bool(validation_sessions.HASH.fullmatch(criterion["revision"]))
+            and (not stored or isinstance(criterion["text"], str) and bool(criterion["text"].strip())))
+
+
+def _review_context(storage, pid, run):
+    module_id, task_id = run["module_id"], run["task_id"]
+    if not module_id or not task_id:
+        return None
+    module = next((item for item in planning.get_modules(storage, pid) if item["id"] == module_id), None)
+    if module is None:
+        return None
+    task = next((item for item in module.get("tasks", []) if item.get("id") == task_id), None)
+    if task is None:
+        return None
+    choices = []
+    verify = task.get("verify")
+    if isinstance(verify, str) and verify.strip():
+        choices.append({"id": "task-verify", "text": verify})
+    acceptance = module.get("acceptance")
+    if isinstance(acceptance, list):
+        choices.extend({"id": f"module-acceptance-{index}", "text": text}
+                       for index, text in enumerate(acceptance, 1) if isinstance(text, str) and text.strip())
+    if not choices:
+        return None
+    canonical = json.dumps([module_id, task_id, choices], sort_keys=True, separators=(",", ":"))
+    return {"revision": hashlib.sha256(canonical.encode("ascii")).hexdigest(), "criteria": choices}
 
 
 def _relative_path(value):
@@ -63,10 +99,12 @@ def validate_entries(events):
             evidence_ids.setdefault(run_id, []).append(event["id"])
         elif event["type"] == "review":
             expected_ids = [f"source-{run_id}", *evidence_ids.get(run_id, ())]
-            if (event.keys() != COMMON | {"decision", "comment", "reviewer", "supersedes", "evidence_ids"}
+            fields = COMMON | REVIEW_FIELDS | {"supersedes", "evidence_ids"}
+            if (event.keys() not in (fields, fields | {"criterion"})
                 or event["decision"] not in DECISIONS or not _text(event["comment"], 4000)
                 or not _text(event["reviewer"], 120) or event["supersedes"] != previous_reviews.get(run_id)
-                or event["evidence_ids"] != expected_ids):
+                or event["evidence_ids"] != expected_ids
+                or "criterion" in event and not _valid_criterion(event["criterion"], stored=True)):
                 raise StorageError("revisão inválida no histórico de execuções")
             previous_reviews[run_id] = event["id"]
         else:
@@ -161,6 +199,7 @@ def run_detail(storage, pid, run_id, *, include_engine=True):
                   editor_runs.public_run(storage, pid, run, logs=True) if "engine" in run else
                   godot_runs.public_run(storage, pid, run, logs=True) if engine else
                   _public_run(run, validation_sessions.is_active(pid, run_id)))
+        review_context = _review_context(storage, pid, run) if run["finished_at"] else None
     if unreal:
         source = unreal_adapter.run_evidence(run, storage.project_path(pid))
     elif engine:
@@ -176,6 +215,7 @@ def run_detail(storage, pid, run_id, *, include_engine=True):
         "evidence": [source, *(_with_integrity(storage, pid, item)
                               for item in related if item["type"] == "evidence")],
         "reviews": [event for event in related if event["type"] == "review"],
+        "review_context": review_context,
     }
 
 
@@ -197,6 +237,14 @@ def _append(storage, pid, run_id, event_type, data, *, include_engine):
             event.update(data, supersedes=previous, evidence_ids=[
                 f"source-{run_id}", *(item["id"] for item in related if item["type"] == "evidence")
             ])
+            if "criterion" in data:
+                context = _review_context(storage, pid, run)
+                if context is None or context["revision"] != data["criterion"]["revision"]:
+                    raise StorageError("Os critérios mudaram. Atualize a lista e selecione o critério novamente.")
+                selected = next((item for item in context["criteria"] if item["id"] == data["criterion"]["id"]), None)
+                if selected is None:
+                    raise StorageError("Selecione um critério da Task ou do módulo desta execução.")
+                event["criterion"] = {**selected, "revision": context["revision"]}
         events.append(event)
         validate_entries(events)
         storage.write_history(pid, NAME, events)
@@ -210,9 +258,13 @@ def register_evidence(storage, pid, run_id, data, *, include_engine=True):
 
 
 def add_review(storage, pid, run_id, data, *, include_engine=True):
-    if (not isinstance(data, dict) or set(data) != {"decision", "comment", "reviewer"}
+    if (not isinstance(data, dict) or data.keys() not in (REVIEW_FIELDS, REVIEW_FIELDS | {"criterion"})
         or data["decision"] not in DECISIONS or not _text(data["reviewer"], 120)
         or not _text(data["comment"], 4000)):
         raise StorageError("envie decisão, nome declarado do responsável e comentário")
-    return _append(storage, pid, run_id, "review", {key: value.strip() for key, value in data.items()},
-                   include_engine=include_engine)
+    review = {key: data[key].strip() for key in REVIEW_FIELDS}
+    if "criterion" in data:
+        if not _valid_criterion(data["criterion"], stored=False):
+            raise StorageError("envie a referência e a revisão do critério selecionado")
+        review["criterion"] = data["criterion"]
+    return _append(storage, pid, run_id, "review", review, include_engine=include_engine)

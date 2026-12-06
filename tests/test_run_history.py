@@ -28,9 +28,9 @@ class TestRunHistory(unittest.TestCase):
     def execute_run(self):
         return validation_sessions.run_syntax_check(self.store, self.pid, self.mid, self.tid, "loop.py", True)["id"]
 
-    def review(self, rid, decision="approved"):
+    def review(self, rid, decision="approved", **fields):
         return run_history.add_review(self.store, self.pid, rid, {
-            "decision": decision, "comment": "Revisei o registro", "reviewer": "Dev"})
+            "decision": decision, "comment": "Revisei o registro", "reviewer": "Dev", **fields})
 
     def test_legacy_projection_and_successive_runs_survive_restart(self):
         old = self.execute_run()
@@ -80,6 +80,57 @@ class TestRunHistory(unittest.TestCase):
                                                      ".scripts/check.py", True)
         detail = run_history.run_detail(self.store, self.pid, record["id"])
         self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+
+    def test_reviews_keep_the_selected_criterion_after_edits_and_restart(self):
+        planning.update_task(self.store, self.pid, self.mid, self.tid, {"verify": "Verificar entrada\nVerificar saída"})
+        planning.update_module(self.store, self.pid, self.mid, {"acceptance": ["Validar o módulo"]})
+        rid = self.execute_run()
+        legacy = self.review(rid, "needs_review")
+        context = run_history.run_detail(self.store, self.pid, rid)["review_context"]
+        self.assertEqual(context["criteria"], [
+            {"id": "task-verify", "text": "Verificar entrada\nVerificar saída"},
+            {"id": "module-acceptance-1", "text": "Validar o módulo"},
+        ])
+        reference = {"id": "task-verify", "revision": context["revision"]}
+        initial = self.review(rid, criterion=reference)
+        self.assertEqual(initial["criterion"], {**reference, "text": "Verificar entrada\nVerificar saída"})
+        self.assertEqual(initial["supersedes"], legacy["id"])
+        self.assertEqual(initial["evidence_ids"], [f"source-{rid}"])
+        planning.update_task(self.store, self.pid, self.mid, self.tid, {"verify": "Novo critério"})
+        history_file = self.folder / run_history.NAME
+        recorded = history_file.read_bytes()
+        with self.assertRaisesRegex(storage.StorageError, "critérios mudaram"):
+            self.review(rid, criterion=reference)
+        self.assertEqual(history_file.read_bytes(), recorded)
+        new_context = run_history.run_detail(self.store, self.pid, rid)["review_context"]
+        for invalid in ({**reference, "revision": new_context["revision"], "text": "Texto fornecido pelo cliente"},
+                        {"id": "module-acceptance-2", "revision": new_context["revision"]}, None):
+            with self.subTest(criterion=invalid), self.assertRaises(storage.StorageError):
+                self.review(rid, criterion=invalid)
+        self.assertEqual(history_file.read_bytes(), recorded)
+        latest = self.review(rid, "rejected", criterion={"id": "module-acceptance-1", "revision": new_context["revision"]})
+        planning.update_task(self.store, self.pid, self.mid, self.tid, {"verify": ""})
+        planning.update_module(self.store, self.pid, self.mid, {"acceptance": []})
+        detail = run_history.run_detail(storage.Storage(self.store.projects_dir), self.pid, rid)
+        self.assertIsNone(detail["review_context"])
+        self.assertEqual(detail["reviews"], [legacy, initial, latest])
+        self.assertEqual(latest["criterion"]["text"], "Validar o módulo")
+        self.assertEqual(latest["supersedes"], initial["id"])
+        self.assertEqual(detail["run"]["result"]["validation_status"], "passed")
+
+    def test_criterion_reference_from_another_task_is_rejected(self):
+        planning.update_task(self.store, self.pid, self.mid, self.tid, {"verify": "Mesmo texto"})
+        first = self.execute_run()
+        revision = run_history.run_detail(self.store, self.pid, first)["review_context"]["revision"]
+        self.tid = planning.create_task(self.store, self.pid, self.mid, {"name": "Outra Task", "verify": "Mesmo texto",
+                                                                          "files": ["loop.py"]})["id"]
+        for capability in ("project.python.read", "python.syntax.parse"):
+            runtime_policy.change_task(self.store, self.pid, self.mid, self.tid, capability, "allow",
+                                       runtime_policy.snapshot(self.store, self.pid)["revision"], True)
+        second = self.execute_run()
+        with self.assertRaisesRegex(storage.StorageError, "critérios mudaram"):
+            self.review(second, criterion={"id": "task-verify", "revision": revision})
+        self.assertEqual(run_history.run_detail(self.store, self.pid, second)["reviews"], [])
 
     def test_parser_finishes_after_first_backup_failure(self):
         real_write = storage.Storage._atomic_write
