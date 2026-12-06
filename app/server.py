@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, editor_runs, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
+from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, editor_runs, unreal_adapter, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia.storage import Storage, StorageError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -267,6 +267,22 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return editor_runs.cancel(storage, pid, sub[2], body)
         raise StorageError("rota do editor desconhecida")
+    if sub and sub[0] == "unreal":
+        if not _local_engine_access(handler):
+            return {"error": "o adapter Unreal requer o Studio local em loopback"}, 403
+        if method == "GET" and sub == ["unreal", "installs"]:
+            return {"installs": unreal_adapter.discover_installs()}
+        if method == "POST" and sub == ["unreal", "inspect"]:
+            if set(body) != {"uproject"} or type(body["uproject"]) is not str:
+                raise StorageError("informe o caminho do .uproject")
+            return unreal_adapter.inspect_project(body["uproject"])
+        if method == "GET" and sub == ["unreal", "runs"]:
+            return {"runs": unreal_adapter.list_runs(storage, pid)}
+        if method == "POST" and sub == ["unreal", "run"]:
+            return unreal_adapter.run(storage, pid, body), 201
+        if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
+            return unreal_adapter.cancel(storage, pid, sub[2], body)
+        raise StorageError("rota Unreal desconhecida")
     if sub and sub[0] == "godot":
         if not _local_engine_access(handler):
             return {"error": "a integração Godot requer o Studio local"}, 403

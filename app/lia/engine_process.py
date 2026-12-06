@@ -69,6 +69,23 @@ def minimal_env() -> dict[str, str]:
     return {key: os.environ[key] for key in keys if os.environ.get(key)}
 
 
+_BUILD_KEYS = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "APPDATA",
+               "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+               "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "ALLUSERSPROFILE", "PUBLIC",
+               "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "COMPUTERNAME", "COMSPEC",
+               "PATHEXT", "PATH", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS")
+
+
+def build_env() -> dict[str, str]:
+    """Ambiente para UBT/MSVC: caminhos do sistema e do usuário, sem variáveis arbitrárias.
+
+    Não repassa chaves de API, tokens nem o restante do ambiente do Studio; o PATH é
+    necessário às ferramentas do compilador. Não é sandbox: o processo ainda lê o disco
+    como o usuário.
+    """
+    return {key: os.environ[key] for key in _BUILD_KEYS if os.environ.get(key)}
+
+
 def _check_win32(success):
     if not success:
         raise ctypes.WinError(ctypes.get_last_error())
@@ -212,7 +229,7 @@ class EngineProcess:
                     _winapi.CloseHandle(self._stderr.pipe)
 
 
-def start(argv: list[str], cwd: Path) -> EngineProcess:
+def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -248,7 +265,7 @@ def start(argv: list[str], cwd: Path) -> EngineProcess:
                 )
                 process, thread, _, _ = _winapi.CreateProcess(
                     argv[0], subprocess.list2cmdline(argv), None, None, True,
-                    _CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW, minimal_env(), str(cwd), startup,
+                    _CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW, minimal_env() if env is None else env, str(cwd), startup,
                 )
                 temporary.callback(_winapi.CloseHandle, thread)
                 failure.callback(_winapi.CloseHandle, process)
