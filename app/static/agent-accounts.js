@@ -1,0 +1,244 @@
+"use strict";
+
+const agentAccountsPath = "/api/agent-accounts";
+const agentAccountStates = new Map([
+  ["unchecked", "Autenticação ainda não verificada"],
+  ["connecting", "Login em andamento"],
+  ["connected", "Autenticação confirmada"],
+  ["disconnected", "Desconectada"],
+  ["unavailable", "Autenticação indisponível"],
+  ["expired", "Autenticação expirada"],
+  ["limited", "Limite de uso atingido"],
+  ["api_paid", "Autenticada por API paga"],
+  ["unsupported_auth", "Modo de autenticação incompatível"],
+  ["identity_unavailable", "O CLI não informou a identidade da conta"],
+  ["identity_changed", "Identidade alterada. Reconecte a conta."],
+]);
+const agentAccountProviders = new Map([["openai", "OpenAI"], ["anthropic", "Anthropic"]]);
+
+function agentAccountDate(value) {
+  if (!value) return "Indisponível";
+  const date = new Date(typeof value === "number" ? value * 1000 : value);
+  return Number.isNaN(date.getTime()) ? "Indisponível" : date.toLocaleString("pt-BR");
+}
+
+function agentAccountDetails(account) {
+  const models = Array.isArray(account.models) ? account.models : [];
+  const limits = Array.isArray(account.limits) ? account.limits : [];
+  const sessions = Array.isArray(account.sessions) ? account.sessions.length : account.sessions;
+  return `<dl class="history-fields">
+    <dt>Plano</dt><dd>${esc(account.plan || "Indisponível")}</dd>
+    <dt>Expiração do login</dt><dd>${esc(agentAccountDate(account.login_expires_at))}</dd>
+    <dt>Modelos</dt><dd>${models.length ? `<details><summary>${models.length} ${models.length === 1 ? "modelo informado" : "modelos informados"}</summary>
+      <ul class="clean">${models.map(model => `<li>${esc(typeof model === "string" ? model : model.label || model.id)}</li>`).join("")}</ul></details>` : "Indisponível"}</dd>
+    <dt>Franquia informada</dt><dd>${limits.length ? `<ul class="clean">${limits.map(limit => `<li>${esc(limit.label || "Limite do plano")}
+      ${Number.isFinite(limit.used_percent) ? ` · ${esc(limit.used_percent)}% usado` : ""}
+      ${limit.window_minutes ? ` · janela de ${esc(limit.window_minutes)} min` : ""}
+      ${limit.resets_at ? ` · renova em ${esc(agentAccountDate(limit.resets_at))}` : ""}</li>`).join("")}</ul>` : "Indisponível"}</dd>
+    <dt>Sessões associadas</dt><dd>${Number.isInteger(sessions) ? esc(sessions) : "Indisponível"}</dd>
+  </dl>`;
+}
+
+function agentAccountCard(account, agent, draft = {}) {
+  const id = esc(account.id);
+  const values = { ...account, ...draft };
+  const state = agentAccountStates.get(account.state) || "Estado de autenticação indisponível";
+  const login = ["connected", "expired", "limited", "api_paid", "unsupported_auth", "identity_changed",
+    "identity_unavailable"].includes(account.state) ? "Reautenticar" : "Conectar";
+  const cli = agent.available ? "" : " disabled";
+  return `<form class="card history-form history-list" data-account-id="${id}" aria-labelledby="account-heading-${id}">
+    <h3 id="account-heading-${id}">${esc(account.name)}</h3>
+    <p>${esc(agent.label)} · ${esc(state)}${account.default ? " · Padrão" : ""}${account.enabled ? "" : " · Desabilitada no Studio"}</p>
+    ${agent.available ? "" : '<p class="muted">CLI oficial indisponível neste computador.</p>'}
+    ${agent.native ? '<p class="muted">As sessões são abertas no CLI oficial.</p>' : ""}
+    ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}
+    ${agentAccountDetails(account)}
+    <fieldset>
+      <label for="account-name-${id}">Nome da conta</label>
+      <input id="account-name-${id}" name="name" type="text" value="${esc(values.name)}" maxlength="80" required />
+      <label><input type="checkbox" name="enabled"${values.enabled ? " checked" : ""} /> Habilitar no Studio</label>
+      <label><input type="checkbox" name="default"${values.enabled ? (values.default ? " checked" : "") : " disabled"} /> Usar como padrão para ${esc(agent.label)}</label>
+      <label><input type="checkbox" name="subscription_only" aria-describedby="account-billing-note"${values.subscription_only ? " checked" : ""} /> Confirmei o uso exclusivo da franquia incluída</label>
+      <div class="actions">
+        <button type="submit" id="account-save-${id}">Salvar alterações</button>
+        <button type="button" id="account-login-${id}" class="ghost" data-account-action="login"${account.state === "connecting" ? " disabled" : cli}>${login}</button>
+        <button type="button" id="account-status-${id}" class="ghost" data-account-action="status"${cli}>Verificar autenticação</button>
+        <button type="button" id="account-logout-${id}" class="ghost" data-account-action="logout"${cli}>Desconectar</button>
+        <button type="button" id="account-remove-${id}" class="ghost" data-account-action="remove">Remover perfil</button>
+      </div>
+    </fieldset>
+    <p data-account-message role="status" class="muted"></p>
+  </form>`;
+}
+
+function agentAccountValues(form) {
+  return {
+    name: form.elements.namedItem("name").value.trim(),
+    enabled: form.elements.namedItem("enabled").checked,
+    default: form.elements.namedItem("enabled").checked && form.elements.namedItem("default").checked,
+    subscription_only: form.elements.namedItem("subscription_only").checked,
+  };
+}
+
+function agentAccountsGroups(data, drafts) {
+  const providers = new Map();
+  for (const agent of data.agents) {
+    const provider = agentAccountProviders.get(agent.provider) || agent.provider;
+    if (!providers.has(provider)) providers.set(provider, []);
+    providers.get(provider).push(agent);
+  }
+  return [...providers].map(([provider, agents]) => `<section>
+    <h2>${esc(provider)}</h2>
+    ${agents.map(agent => {
+      const accounts = data.accounts.filter(account => account.agent === agent.id);
+      return accounts.length ? accounts.map(account => agentAccountCard(account, agent, drafts.get(account.id))).join("") :
+        `<p class="muted">Nenhuma conta de ${esc(agent.label)} cadastrada.</p>`;
+    }).join("")}
+  </section>`).join("");
+}
+
+async function renderAgentAccounts() {
+  const current = beginRender();
+  view.innerHTML = `<h1>Configurações — Contas e agentes</h1>${settingsNavigation("accounts")}
+    <p id="account-billing-note">Desative créditos extras e recargas automáticas nas configurações do provedor antes de confirmar o uso exclusivo da franquia incluída.</p>
+    <section class="card" aria-labelledby="account-add-heading">
+      <h2 id="account-add-heading">Adicionar conta</h2>
+      <form id="account-add" class="history-form">
+        <fieldset disabled>
+          <label for="account-agent">Agente</label>
+          <select id="account-agent" name="agent" required></select>
+          <label for="account-add-name">Nome da conta</label>
+          <input id="account-add-name" name="name" type="text" maxlength="80" required />
+          <button id="account-add-submit" type="submit">Cadastrar perfil</button>
+        </fieldset>
+      </form>
+    </section>
+    <p id="account-list-status" role="status">Carregando contas…</p>
+    <button id="account-list-retry" class="ghost" type="button" hidden>Recarregar contas</button>
+    <div id="account-list"></div>`;
+  const form = document.getElementById("account-add");
+  const list = document.getElementById("account-list");
+  const status = document.getElementById("account-list-status");
+  const retry = document.getElementById("account-list-retry");
+  const agentSelect = form.elements.namedItem("agent");
+  let data = { accounts: [], agents: [] };
+  let busy = false;
+
+  function focusAccountControl(id) {
+    if (!id) return;
+    const control = document.getElementById(id);
+    (control && !control.disabled ? control : agentSelect).focus();
+  }
+
+  async function load(keepFocus, savedId, message) {
+    const response = await api("GET", agentAccountsPath);
+    if (!current()) return;
+    const drafts = new Map();
+    for (const editor of list.querySelectorAll("form[data-account-id]")) {
+      const id = editor.dataset.accountId;
+      if (id === savedId) continue;
+      const saved = data.accounts.find(account => account.id === id);
+      const values = {...agentAccountValues(editor), name: editor.elements.namedItem("name").value};
+      const changed = Object.entries(values).filter(([key, value]) => value !== saved?.[key]);
+      if (changed.length) drafts.set(id, Object.fromEntries(changed));
+    }
+    data = response;
+    if (!agentSelect.options.length) {
+      agentSelect.innerHTML = data.agents.map(agent => `<option value="${esc(agent.id)}">${esc(agent.label)}</option>`).join("");
+      form.querySelector("fieldset").disabled = !data.agents.length;
+    }
+    list.innerHTML = agentAccountsGroups(data, drafts);
+    status.textContent = message || (data.accounts.length ? "" : "Nenhuma conta cadastrada.");
+    retry.hidden = true;
+    focusAccountControl(keepFocus);
+  }
+
+  async function change(editor, method, path, body, message, {focusId, nextFocusId, savedId, reset = false} = {}) {
+    if (busy || !current()) return;
+    busy = true;
+    const activeFieldset = editor.querySelector("fieldset");
+    const progress = editor.querySelector("[data-account-message]") || status;
+    let restoreFocus = focusId;
+    activeFieldset.disabled = true;
+    progress.textContent = "Executando solicitação…";
+    try {
+      const result = await api(method, path, body);
+      if (!current()) return;
+      if (reset) editor.reset();
+      try {
+        await load(null, savedId, message);
+        restoreFocus = reset && result?.id ? `account-login-${result.id}` : nextFocusId || focusId;
+      }
+      catch (error) {
+        if (current()) {
+          status.textContent = `${message} Não foi possível recarregar a lista. ${error.message}`;
+          if (progress !== status) progress.textContent = "";
+          retry.hidden = false;
+        }
+      }
+    } catch (error) {
+      if (current()) progress.textContent = error.message;
+    } finally {
+      activeFieldset.disabled = false;
+      if (current()) focusAccountControl(restoreFocus);
+      busy = false;
+    }
+  }
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    const name = form.elements.namedItem("name").value.trim();
+    if (!name) { status.textContent = "Informe o nome da conta."; return; }
+    return change(form, "POST", agentAccountsPath, {agent: agentSelect.value, name},
+      "Perfil cadastrado. Use Conectar para abrir o login oficial.", {focusId: "account-add-submit", reset: true});
+  };
+  list.onsubmit = event => {
+    const editor = event.target;
+    event.preventDefault();
+    const id = editor.dataset.accountId;
+    const values = agentAccountValues(editor);
+    if (!values.name) { editor.querySelector("[data-account-message]").textContent = "Informe o nome da conta."; return; }
+    return change(editor, "PUT", `${agentAccountsPath}/${encodeURIComponent(id)}`, values,
+      "Alterações salvas.", {focusId: `account-save-${id}`, savedId: id});
+  };
+  list.onchange = event => {
+    if (event.target.name !== "enabled") return;
+    const preferred = event.target.form.elements.namedItem("default");
+    preferred.disabled = !event.target.checked;
+    if (preferred.disabled) preferred.checked = false;
+  };
+  const actions = {
+    login: "Conclua a autenticação no terminal oficial e depois selecione Verificar autenticação.",
+    status: "Consulta de autenticação concluída.",
+    logout: "Solicitação de desconexão concluída.",
+    remove: "Perfil removido do cadastro.",
+  };
+  list.onclick = event => {
+    const button = event.target.closest("[data-account-action]");
+    if (!button || button.disabled || busy || !current()) return;
+    const action = button.dataset.accountAction;
+    if (!Object.hasOwn(actions, action)) return;
+    const editor = button.closest("form[data-account-id]");
+    const id = editor.dataset.accountId;
+    if (action === "logout" && !confirm("Desconectar esta conta do CLI oficial?")) return;
+    if (action === "remove" && !confirm("Remover este perfil do cadastro do Studio?")) return;
+    const nextFocusId = action === "remove" ? "account-add-name" : action === "login" ? `account-status-${id}` : button.id;
+    return change(editor, "POST", `${agentAccountsPath}/${encodeURIComponent(id)}/${action}`, {confirm: true}, actions[action],
+      {focusId: button.id, nextFocusId});
+  };
+  retry.onclick = async () => {
+    if (busy || !current()) return;
+    busy = retry.disabled = true;
+    try { await load("account-agent"); }
+    catch (error) {
+      if (current()) status.textContent = `Não foi possível carregar contas. ${error.message}`;
+    } finally { busy = retry.disabled = false; }
+  };
+  try { await load(); }
+  catch (error) {
+    if (current()) {
+      status.textContent = `Não foi possível carregar contas. ${error.message}`;
+      retry.hidden = false;
+    }
+  }
+}

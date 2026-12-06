@@ -75,6 +75,7 @@ CHECKS = {
     "godot_runs": ("API e histórico Godot com processo controlado", [sys.executable, "tests/test_godot_runs.py"]),
     "agent_brief": ("Brief de 8 campos, faixas por evidência e sugestão de Skills", [sys.executable, "tests/test_agent_brief.py"]),
     "agent_runtime": ("Agent Runtime supervisionado: contrato, worktree, revisão, retomada (CLI falso)", [sys.executable, "tests/test_agent_runtime.py"]),
+    "agent_accounts": ("Contas independentes dos CLIs e persistência local", [sys.executable, "tests/test_agent_accounts.py"]),
     "unreal_package": ("Empacotamento Unreal Win64 (opt-in)", [sys.executable, "tests/test_unreal_package.py"]),
     "unreal_pie": ("Smoke real PIE Unreal (opt-in)", [sys.executable, "tests/test_unreal_pie.py"]),
     "unreal_mcp": ("Descoberta Unreal MCP com servidor controlado", [sys.executable, "tests/test_unreal_mcp.py"]),
@@ -100,6 +101,8 @@ CHECKS = {
     "compile": ("Compilação sintática", [sys.executable, "-m", "compileall", "-q", "app", "desktop.py"]),
     "unreal_ui": ("Painel de build e Automation da Unreal", ["node", "tests/test_unreal_ui.cjs"]),
     "ui": ("Regressão da UI", ["node", "tests/test_ui.cjs"]),
+    "agent_accounts_ui": ("Contas e agentes nas configurações", ["node", "tests/test_agent_accounts_ui.cjs"]),
+    "agent_account_selection": ("Seleção de conta, conversa e coordenação", ["node", "tests/test_agent_account_selection.cjs"]),
     "js": ("Sintaxe JS", ["node", "--check", "app/static/app.js"]),
 }
 
@@ -111,9 +114,9 @@ PARTS = (
     ("HTTP: jornada, documentos, evidências e provedores", ("core-5",)),
     ("HTTP: Sessions, recuperação e descoberta local", ("core-6",)),
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "unreal_plugins", "godot", "engine_process")),
-    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_brief")),
+    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
-    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "unreal_ui", "js")),
+    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "agent_accounts_ui", "agent_account_selection", "unreal_ui", "js")),
 )
 
 
@@ -129,7 +132,7 @@ def run_check(key: str) -> bool:
         index = int(key.split("-")[1]) - 1
         return check(PARTS[index][0], [sys.executable, "tests/test_core.py", "-q", *CORE_PARTS[index]])
     label, command = CHECKS[key]
-    if key in ("ui", "js", "start_routes_ui", "animation_ui", "unreal_ui"):
+    if key in ("ui", "js", "start_routes_ui", "animation_ui", "unreal_ui", "agent_accounts_ui", "agent_account_selection"):
         node = shutil.which("node")
         if not node:
             print(f"\n== {label}: NÃO EXECUTADO (Node.js indisponível) ==", flush=True)

@@ -63,6 +63,7 @@ function navigate(event) {
   if (first === "home") return renderHome();
   if (first === "config") {
     setShellSpace("config", "Preferências globais");
+    if (rest[0] === "accounts") return renderAgentAccounts();
     return rest[0] === "engines" ? renderEngineSettings(rest[1]) : renderGlobalConfig();
   }
   if (first === "skills") { setShellSpace("skills", "Workspace de Skills"); return renderSkills(rest[0], rest[1]); }
@@ -307,6 +308,7 @@ const SECTIONS = [
   ["gameplay-loop", "Loop do jogo"],
   ["handoff", "Handoff"],
   ["execute", "Execução"],
+  ["agents", "Conversas e agentes"],
   ["godot", "Godot"],
   ["runs", "Histórico de execuções"],
   ["assets", "Assets"],
@@ -383,6 +385,8 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   else if (section === "gameplay-loop") content = await projectGameplayLoop(pid, data);
   else if (section === "handoff") content = await projectHandoff(pid, data);
   else if (section === "execute") content = projectExecute(pid, data, selectedStage);
+  else if (section === "agents") content = `<h2>Conversas e agentes</h2>
+    <div id="agent-panel"><p role="status">Carregando Agent Runtime…</p></div>`;
   else if (section === "godot") content = await projectGodot(pid, data, selectedStage);
   else if (section === "runs") content = await projectRunHistory(pid, data, selectedStage, historySelection);
   else if (section === "qa") {
@@ -403,14 +407,12 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
       <p class="lia-message">${gate.blockers.length ? `Há ${gate.blockers.length} pendência(s) no gate. Você pode revisar os critérios na Visão geral.` : "Nenhum bloqueio no gate atual. A decisão de avançar ainda é sua."}</p>
       <a class="quick-link" href="#/project/${esc(pid)}/overview/${selectedStage}">Ver bloqueios e decisões →</a>
       <div class="agent-status"><span class="nav-group-title">AGENT / STATUS</span>
-        <p>Agent Runtime: não conectado · Parser de sintaxe Python: local e limitado · Skills: opcionais · Tools/MCP: indisponíveis para execução do jogo.</p>
-        <p>Single Agent, Smart Delegation e Multi-Agent manual são modos futuros, não ações ativas.</p>
-        <a class="quick-link" href="#/project/${esc(pid)}/config/${selectedStage}">Ver perfil e provedores →</a></div>
+        <a class="quick-link" href="#/project/${esc(pid)}/agents/${selectedStage}">Conversar ou delegar uma Task →</a></div>
       <div class="lia-separator"></div><span class="nav-group-title">SESSIONS E RESULTADOS</span>
       <p>${recent.length ? `${recent.length} Session(s) recente(s). A simulação não valida o resultado.` : "Ainda não há Sessions neste projeto."}</p>
       <a class="quick-link" href="#/project/${esc(pid)}/execute/${selectedStage}">Acompanhar execução →</a>
       <div class="lia-separator"></div><span class="nav-group-title">FEEDBACK / PLAYTEST</span>
-      <p>Registre verificações e feedback manual em QA. Não há Agent nem Chat conectado nesta versão.</p>
+      <p>Registre verificações e feedback manual em QA.</p>
       <a class="quick-link" href="#/project/${esc(pid)}/qa/${selectedStage}">Abrir QA / Playtest →</a>
       <div class="lia-chat" aria-label="Chat opcional com serviço local"><strong>Conversa opcional com serviço local</strong>
         <p class="muted">Apenas sua mensagem é enviada ao modelo escolhido. Um modelo anunciado pode usar nuvem; confirme antes de cada envio. Resposta não executa tarefas.</p>
@@ -435,6 +437,9 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "gameplay-loop") wireGameplayLoop(pid, data);
   if (section === "handoff") wireHandoff(pid, data.modules, data.resume?.handoff);
   if (section === "execute") wireExecute(pid, data.modules);
+  if (section === "agents" && window.mountAgentPanel) {
+    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(entry.archived));
+  }
   if (section === "godot") wireGodot(pid, selectedStage, current);
   if (section === "runs") wireRunHistory(pid, selectedStage, historySelection, current);
   if (section === "qa") wireQa(pid, data.slice_review);
@@ -2258,10 +2263,7 @@ function projectConfig(pid, data, stage = "preparation") {
       </fieldset>`).join("")}
     </div>
     <section class="card" id="unreal-workspace" aria-label="Build e Automation da Unreal"><p role="status">Carregando vínculo Unreal…</p></section>
-    <div class="card"><h3>Delegação a agentes (Claude Code / Codex, supervisionada)</h3>
-      <p class="muted">Desligada por padrão. Cada execução pede confirmação, usa sua conta do CLI (pode haver custo) e nunca faz merge. Edição só em fixture descartável ou raiz liberada por você. Flags e Job Object não são sandbox.</p>
-      <div id="agent-panel"><span class="muted">Carregando…</span></div>
-    </div>
+    <p><a href="#/project/${esc(pid)}/agents/${esc(stage)}">Abrir conversas, delegação e contrato de agentes</a></p>
     <div class="card"><h3>Provedores de IA (offline / simulado)</h3>
       <div class="banner warn">${esc(prov.message||"Sem conexão.")}</div>
       <p class="muted">Modo: <b>${esc(prov.mode||"offline")}</b> · conectado: <b>${prov.connected?"sim":"não"}</b> · simulado: <b>${prov.simulated?"sim":"não"}</b></p>
@@ -2396,9 +2398,6 @@ async function wireConfig(pid, data, stage = "preparation") {
       });
     }
   }
-  if (window.mountAgentPanel) {
-    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(data.entry?.archived));
-  }
   const scan = document.getElementById("godot-scan");
   const version = document.getElementById("godot-version");
   const select = document.getElementById("godot-candidate");
@@ -2493,6 +2492,7 @@ function comboDeclarationPanel(payload) {
 function settingsNavigation(section) {
   return `<nav class="settings-nav" aria-label="Configurações">
     <a href="#/config"${section === "providers" ? ' aria-current="page"' : ""}>Provedores de IA</a>
+    <a href="#/config/accounts"${section === "accounts" ? ' aria-current="page"' : ""}>Contas e agentes</a>
     <a href="#/config/engines"${section === "engines" ? ' aria-current="page"' : ""}>Engines</a>
   </nav>`;
 }

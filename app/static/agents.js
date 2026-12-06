@@ -4,13 +4,14 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
   const root = document.getElementById("agent-panel");
   if (!root) return;
   const base = `/api/projects/${encodeURIComponent(pid)}`;
-  const call = async (method, path, body) => {
-    const res = await fetch(base + path, { method, headers: { "Content-Type": "application/json" },
+  const request = async (method, url, body) => {
+    const res = await fetch(url, { method, headers: { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body) });
     let data = null; try { data = await res.json(); } catch (e) { /* sem JSON */ }
     if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
     return data;
   };
+  const call = (method, path, body) => request(method, base + path, body);
   const h = (tag, props = {}, ...kids) => {
     const node = Object.assign(document.createElement(tag), props);
     kids.forEach(k => node.append(k));
@@ -35,7 +36,8 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
   checkAuth.onclick = async () => {
     try {
       const r = await call("GET", "/agent-runtime/auth");
-      const parts = Object.entries(r.agents).map(([a, v]) =>
+      const parts = Object.entries(r.agents).map(([a, v]) => v.mode === "managed_selection_required" ?
+        `${a}: confira o perfil da assinatura em Contas e agentes.` :
         `${a}: ${v.mode}${v.plan ? " (" + v.plan + ")" : ""} · contrato ${v.contract_billing} · ${v.allowed ? "PERMITIDO" : "RECUSADO"}`);
       authBox.textContent = parts.length ? parts.join(" | ") : "Nenhum agente configurado.";
     } catch (e) { authBox.textContent = "Não foi possível conferir: " + e.message; }
@@ -81,7 +83,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
 
   const agent = h("select", {}, new Option("Claude Code", "claude"), new Option("Codex", "codex"));
   const mode = h("select", {}, new Option("Somente leitura (análise)", "read_only"),
-    new Option("Edição em worktree isolado (diff para revisão)", "edit"));
+    new Option("Edição em worktree próprio (diff para revisão)", "edit"));
   const task = h("select", {}, ...tasks.map(([key, label]) => new Option(label, key)));
   const workspace = h("input", { size: 58, placeholder: "Raiz absoluta do repositório Git (workspace)" });
   const skills = h("input", { size: 40, placeholder: "Skills do Hub verificadas (ex.: lia-xyz, até 3)" });
@@ -96,22 +98,143 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
     try {
       const s = await call("POST", "/agent-runtime/suggest", { module_id, task_id });
       skills.value = s.skills.map(x => x.id).join(", ");
-      mode.value = s.mode;
+      if (!resumeRun) mode.value = s.mode;
       suggestBox.textContent = `Sugestão (${s.considered_verified_skills} Skills verificadas consideradas): ` +
         (s.skills.length ? s.skills.map(x => `${x.id} [${x.matched_terms.join(", ")}]`).join("; ") : "nenhuma Skill compatível") +
         ` · modo ${s.mode}: ${s.mode_reason}. Confirme antes de delegar.`;
     } catch (e) { suggestBox.textContent = "Sem sugestão: " + e.message; }
   };
   const instruction = h("textarea", { rows: 3, placeholder: "Instrução (contexto da Task é anexado como dado)" });
-  const resumeOf = h("input", { type: "hidden", value: "" });
+  const account = h("select");
+  const model = h("select");
+  const alias = h("input", { type: "text", maxLength: 64, placeholder: "Vazio usa o padrão do CLI" });
+  const effort = h("select");
+  const accountField = field("Conta", account);
+  const modelField = field("Modelo Codex", model);
+  const aliasField = field("Modelo ou alias do Claude Code", alias);
+  const effortField = field("Esforço de raciocínio", effort);
+  const accountStatus = h("p", { className: "muted", role: "status" });
+  const reloadAccounts = h("button", { type: "button", className: "ghost" }, "Atualizar contas");
+  const clearResume = h("button", { type: "button", className: "ghost", hidden: true }, "Cancelar retomada");
+  const handoff = h("textarea", { readOnly: true, rows: 6 });
+  const handoffField = field("Contexto para colar no terminal Claude Code", handoff);
+  handoffField.hidden = true;
+  let inventory = null;
+  let catalogUnavailable = false;
+  let resumeRun = null;
+  const unusableStates = new Set(["connecting", "disconnected", "expired", "limited", "unavailable", "unsupported_auth"]);
+  const effortLabels = { minimal: "Mínimo", low: "Baixo", medium: "Médio", high: "Alto", xhigh: "Muito alto", max: "Máximo", ultracode: "Ultracode" };
+  const useAccount = a => a && !accountReason(a);
+  const byAgent = id => (inventory || []).filter(a => a.agent === id);
+  const accountById = id => (inventory || []).find(a => a.id === id);
+  const accountReason = a => {
+    if (!a.enabled) return "desabilitada";
+    if (!a.subscription_only) return "confirme a franquia incluída";
+    if (a.extra_credits_reported) return "créditos adicionais informados";
+    if (!unusableStates.has(a.state)) return "";
+    return typeof agentAccountStates !== "undefined" ? agentAccountStates.get(a.state) || "indisponível" : "indisponível";
+  };
+  const fillAccounts = (select, entries, selected = "", missing = "Conta indisponível") => {
+    const options = entries.map(a => {
+      const reason = accountReason(a);
+      return Object.assign(new Option(reason ? `${a.name} · ${reason}` : a.name, a.id), { disabled: Boolean(reason) });
+    });
+    if (selected && !entries.some(a => a.id === selected)) options.push(Object.assign(new Option(missing, selected), {disabled: true}));
+    select.replaceChildren(new Option("Selecione uma conta", ""), ...options);
+    select.value = selected;
+  };
+  const fillEffort = (selected = "") => {
+    const accountModels = accountById(account.value)?.models || [];
+    const modelInfo = accountModels.find(item => item.id === model.value);
+    const choices = agent.value === "claude" ? ["low", "medium", "high", "xhigh", "max", "ultracode"] : modelInfo?.efforts || [];
+    const defaultEffort = modelInfo?.default_effort;
+    effort.replaceChildren(new Option(defaultEffort ? `Padrão do modelo (${effortLabels[defaultEffort] || defaultEffort})` : "Padrão do CLI", ""),
+      ...choices.map(id => new Option(effortLabels[id] || id, id)));
+    if (selected && !choices.includes(selected)) effort.append(Object.assign(new Option(`${effortLabels[selected] || selected} · indisponível`, selected), {disabled: true}));
+    effort.value = selected;
+    effort.disabled = !choices.length && !selected;
+  };
+  const setModel = (modelId = "", effortId = "") => {
+    const selectedAccount = accountById(account.value);
+    const show = Boolean(selectedAccount || resumeRun?.account);
+    aliasField.hidden = !show || agent.value !== "claude";
+    modelField.hidden = !show || agent.value !== "codex";
+    effortField.hidden = !show;
+    alias.value = agent.value === "claude" ? modelId : "";
+    const choices = selectedAccount?.models || [];
+    model.replaceChildren(new Option("Padrão da conta", ""), ...choices.map(item => new Option(item.label || item.id, item.id)));
+    if (agent.value === "codex" && modelId && !choices.some(item => item.id === modelId)) {
+      model.append(Object.assign(new Option(`${modelId} · indisponível`, modelId), {disabled: true}));
+    }
+    model.value = agent.value === "codex" ? modelId : "";
+    fillEffort(effortId);
+  };
+  const updateAccountHint = () => {
+    const selected = accountById(account.value);
+    if (!selected && cfg.agents?.[agent.value]?.billing === "subscription") {
+      return (startStatus.textContent = "Cadastre e selecione um perfil da assinatura em Contas e agentes.");
+    }
+    if (catalogUnavailable) accountStatus.textContent = "Cadastro de contas indisponível. Atualize as contas para delegar.";
+    else if (inventory === null) accountStatus.textContent = "Carregando perfis de conta…";
+    else if (resumeRun && (!resumeRun.account && byAgent(agent.value).length || resumeRun.account && !useAccount(selected))) {
+      accountStatus.textContent = "A conta original da sessão não está disponível para retomada. Confira o cadastro em Contas e agentes.";
+    } else if (!byAgent(agent.value).length) {
+      accountStatus.textContent = "Sem contas cadastradas para este agente. A delegação usa o login legado do CLI definido no contrato.";
+    } else if (selected && agent.value === "claude") {
+      accountStatus.textContent = "O Claude Code abrirá no terminal oficial. Revise e cole o contexto da Task no terminal.";
+    } else if (selected) {
+      accountStatus.textContent = selected.models?.length ? "As opções de modelo e esforço foram informadas pelo Codex." : "Catálogo de modelos indisponível. Use o padrão da conta ou verifique a autenticação em Contas e agentes.";
+    } else accountStatus.textContent = "Escolha uma conta habilitada com a franquia incluída confirmada.";
+  };
+  const setAccount = ({preferDefault = false, keepModel = false} = {}) => {
+    const listed = byAgent(agent.value);
+    const old = accountById(account.value);
+    const picked = resumeRun?.account?.id || (!resumeRun && old?.agent === agent.value ? old.id : "");
+    const chosen = picked || (preferDefault && !resumeRun ? listed.find(a => a.default && useAccount(a))?.id : "");
+    const oldModel = agent.value === "claude" ? alias.value : model.value;
+    const oldEffort = effort.value;
+    fillAccounts(account, listed, chosen || "", resumeRun?.account?.name || "Conta indisponível");
+    accountField.hidden = !listed.length && !resumeRun?.account;
+    account.disabled = Boolean(resumeRun) || inventory === null;
+    setModel(keepModel && chosen && chosen === picked ? oldModel : resumeRun?.model || "",
+      keepModel && chosen && chosen === picked ? oldEffort : resumeRun?.effort || "");
+    updateAccountHint();
+  };
+  agent.onchange = () => setAccount({preferDefault: true});
+  account.onchange = () => { setModel(); updateAccountHint(); };
+  model.onchange = () => fillEffort();
+  const lockResume = locked => {
+    agent.disabled = mode.disabled = task.disabled = workspace.readOnly = locked;
+    clearResume.hidden = !locked;
+  };
+  clearResume.onclick = () => {
+    if (start.disabled) return;
+    resumeRun = null;
+    lockResume(false);
+    setAccount();
+    startStatus.textContent = "Retomada cancelada. A próxima delegação iniciará uma sessão.";
+  };
   const start = h("button", { type: "button", disabled: archived }, "Delegar (execução real)");
   const startStatus = h("p", { className: "muted", role: "status" });
   const target = () => { const [module_id, task_id] = task.value ? task.value.split("/") : ["", ""]; return { module_id, task_id }; };
   start.onclick = async () => {
+    if (start.disabled) return;
     const { module_id, task_id } = target();
     if (!task_id) return (startStatus.textContent = "Escolha uma Task.");
+    if (inventory === null || catalogUnavailable) return (startStatus.textContent = "Atualize as contas antes de delegar.");
+    const selected = accountById(account.value);
+    if ((byAgent(agent.value).length || resumeRun?.account) && !useAccount(selected)) {
+      return (startStatus.textContent = "Escolha uma conta habilitada e confira a autenticação em Contas e agentes.");
+    }
+    if (resumeRun && (resumeRun.account?.id || "") !== (selected?.id || "")) {
+      return (startStatus.textContent = "A sessão exige a conta original. Cancele a retomada para iniciar outra sessão.");
+    }
+    if (selected && (model.selectedOptions[0]?.disabled || effort.selectedOptions[0]?.disabled)) {
+      return (startStatus.textContent = "Escolha um modelo e esforço disponíveis ou use o padrão da conta.");
+    }
     if (!confirm(`Executar ${agent.value} em modo ${mode.value}?\nWorkspace: ${workspace.value}\n` +
-      `Usa o login do CLI (cobrança conforme contrato; API paga é recusada). Permissões do usuário; não é sandbox. ` +
+      (selected ? `Conta: ${selected.name}. Uso pela franquia incluída. ` : `Login legado do CLI, conforme contrato. `) +
+      `As permissões do processo seguem o ambiente do usuário. ` +
       `${mode.value === "edit" ? "Edições ficam num worktree/branch próprio, sem merge." : "Somente leitura."}`)) return;
     start.disabled = true;
     try {
@@ -120,9 +243,17 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
       const ids = skills.value.split(",").map(s => s.trim()).filter(Boolean);
       if (ids.length) body.skills = ids;
       body.tier = tier.value; body.tier_reason = tierReason.value.trim();
-      if (resumeOf.value) body.resume_of = resumeOf.value;
+      if (resumeRun) body.resume_of = resumeRun.id;
+      if (selected) Object.assign(body, { account_id: selected.id, model: agent.value === "claude" ? alias.value.trim() : model.value, effort: effort.value });
       const run = await call("POST", "/agent-runs", body);
-      startStatus.textContent = `Execução ${run.id} iniciada.`; resumeOf.value = "";
+      handoff.value = run.handoff || "";
+      handoffField.hidden = !handoff.value;
+      startStatus.textContent = run.result?.code === "start_error" ? "O CLI não iniciou. Confira o executável e o histórico." :
+        run.transport === "native" ? `Terminal aberto para ${run.account?.name || selected?.name}. Cole o contexto abaixo.` : `Execução ${run.id} iniciada.`;
+      if (handoff.value) handoff.focus();
+      resumeRun = null;
+      lockResume(false);
+      setAccount({keepModel: true});
       refresh();
     } catch (e) { startStatus.textContent = "Não iniciou: " + e.message; }
     finally { start.disabled = archived; }
@@ -130,25 +261,75 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
 
   const stepA = h("input", { size: 40, placeholder: "Passo 1 (Claude, leitura): instrução" });
   const stepB = h("input", { size: 40, placeholder: "Passo 2 (Codex, leitura): instrução" });
+  const accountA = h("select");
+  const accountB = h("select");
+  const accountFieldA = field("Conta Codex do primeiro passo", accountA);
+  const accountFieldB = field("Conta Codex do segundo passo", accountB);
+  accountFieldA.hidden = accountFieldB.hidden = true;
   const chainBtn = h("button", { type: "button", className: "ghost", disabled: archived }, "Coordenar Claude → Codex");
   const chainStatus = h("p", { className: "muted", role: "status" });
+  const setChainAccounts = () => {
+    const accounts = byAgent("codex");
+    const managed = Boolean(inventory?.length);
+    accountFieldA.hidden = accountFieldB.hidden = !managed;
+    fillAccounts(accountA, accounts, accountA.value);
+    fillAccounts(accountB, accounts, accountB.value);
+    accountA.disabled = accountB.disabled = !accounts.some(useAccount);
+    stepA.placeholder = managed ? "Passo 1 (Codex, leitura): instrução" : "Passo 1 (Claude, leitura): instrução";
+    chainBtn.textContent = managed ? "Coordenar duas etapas Codex" : "Coordenar Claude → Codex";
+  };
+  const loadAccounts = async () => {
+    if (reloadAccounts.disabled) return;
+    reloadAccounts.disabled = true;
+    accountStatus.textContent = "Atualizando contas…";
+    try {
+      const response = await request("GET", "/api/agent-accounts");
+      if (!root.isConnected) return;
+      const firstLoad = inventory === null;
+      inventory = response.accounts;
+      catalogUnavailable = false;
+      setAccount({preferDefault: firstLoad, keepModel: !firstLoad});
+      setChainAccounts();
+    } catch (e) {
+      catalogUnavailable = true;
+      accountStatus.textContent = `Cadastro de contas indisponível. ${e.message}`;
+    } finally { reloadAccounts.disabled = false; }
+  };
+  reloadAccounts.onclick = loadAccounts;
+  async function pollChain(id) {
+    if (!root.isConnected) return;
+    try {
+      const state = await call("GET", `/agent-chains/${id}`);
+      chainStatus.textContent = `Coordenação ${state.state}: ` + state.steps.map(x => `${x.account?.name || x.agent} ${x.state}`).join(" → ") + (state.error ? ` · ${state.error}` : "");
+      refresh();
+      if (state.state === "running") setTimeout(() => pollChain(id), 2000);
+      else refreshChains();
+    } catch (e) { chainStatus.textContent = `Não foi possível acompanhar a coordenação. ${e.message}`; }
+  }
   chainBtn.onclick = async () => {
+    if (chainBtn.disabled) return;
+    if (inventory === null || catalogUnavailable) return (chainStatus.textContent = "Atualize as contas antes de coordenar.");
     const { module_id, task_id } = target();
     if (!task_id || !stepA.value.trim() || !stepB.value.trim()) return (chainStatus.textContent = "Task e os dois passos são obrigatórios.");
-    if (!confirm("Executar Claude e depois Codex em leitura, em sequência? O 2º recebe só um resumo curto do 1º.")) return;
+    const managed = Boolean(inventory.length);
+    if (!managed && ["claude", "codex"].some(id => cfg.agents?.[id]?.billing === "subscription")) {
+      return (chainStatus.textContent = "Cadastre e selecione contas Codex para coordenar com assinaturas.");
+    }
+    const accounts = [accountA, accountB].map(select => accountById(select.value));
+    if (managed && !accounts.every(useAccount)) return (chainStatus.textContent = "Escolha uma conta Codex habilitada para cada passo. Claude Code abre uma sessão individual no terminal.");
+    const steps = [stepA, stepB].map((input, index) => ({
+      agent: managed || index === 1 ? "codex" : "claude", mode: "read_only", instruction: input.value.trim(),
+      ...(managed ? {account_id: accounts[index].id} : {}),
+    }));
+    const route = managed ? accounts.map(a => a.name).join(" → ") : "Claude → Codex pelos logins legados";
+    if (!confirm(`Executar ${route} em leitura, em sequência? O segundo passo recebe um resumo curto do primeiro.`)) return;
+    chainBtn.disabled = true;
     try {
       const c = await call("POST", "/agent-runs/coordinate", { module_id, task_id, workspace: workspace.value.trim(),
-        revision: cfg.revision, confirm: true, steps: [
-          { agent: "claude", mode: "read_only", instruction: stepA.value.trim() },
-          { agent: "codex", mode: "read_only", instruction: stepB.value.trim() }] });
-      const poll = async () => {
-        const s = await call("GET", `/agent-chains/${c.id}`);
-        chainStatus.textContent = `Coordenação ${s.state}: ` + s.steps.map(x => `${x.agent} ${x.state}`).join(" → ") + (s.error ? ` · ${s.error}` : "");
-        refresh();
-        if (s.state === "running") setTimeout(poll, 2000);
-      };
-      poll();
+        revision: cfg.revision, confirm: true, steps });
+      pollChain(c.id);
     } catch (e) { chainStatus.textContent = "Não iniciou: " + e.message; }
+    finally { chainBtn.disabled = archived; }
   };
 
   const chainList = h("div", { className: "agent-chains" });
@@ -157,7 +338,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
       const chains = (await call("GET", "/agent-chains")).chains.slice().reverse();
       chainList.replaceChildren(...chains.slice(0, 5).map(c => {
         const row = h("div", { className: "muted" }, `Coordenação ${c.id}: ${c.state} · ` +
-          c.steps.map(s => `${s.agent} ${s.state}`).join(" → ") + (c.error ? ` · ${c.error}` : ""));
+          c.steps.map(s => `${s.account?.name || s.agent} ${s.state}`).join(" → ") + (c.error ? ` · ${c.error}` : ""));
         if (c.state === "interrupted" || c.state === "failed") {
           const b = h("button", { type: "button", className: "ghost" }, "Retomar do primeiro passo não concluído");
           b.onclick = async () => {
@@ -173,19 +354,35 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
   }
   const list = h("div", { className: "agent-runs" });
   const diffBox = h("pre", { className: "diff", hidden: true });
+  const replyText = h("textarea", { readOnly: true, rows: 8 });
+  const replyStatus = h("p", { className: "muted", role: "status" });
+  const replyBox = h("section", { className: "card", hidden: true }, replyStatus, field("Resposta do Codex", replyText));
+  let replyRun = "";
   let timer = null;
   const STATE_LABEL = { running: "em execução", cancellation_pending: "cancelando", completed: "concluída (não verificada)",
     failed: "falhou", cancelled: "cancelada", interrupted: "interrompida (Studio reiniciado)" };
+  const ERROR_LABEL = { usage_limit: "Limite de uso atingido nesta conta.", authentication_required: "A conta precisa de autenticação." };
+  const terminalStates = ["completed", "failed", "cancelled", "interrupted"];
   const renderRun = r => {
     const p = r.progress || {};
     const info = r.result || {};
     const bill = info.billing || {};
+    const stateLabel = r.transport === "native" && info.code === "terminal_closed" ? "terminal encerrado" : STATE_LABEL[r.status] || r.status;
     const card = h("div", { className: "card" },
-      h("b", {}, `${r.agent} · ${r.mode} · ${STATE_LABEL[r.status] || r.status}`),
+      h("b", {}, `${r.agent} · ${r.mode} · ${stateLabel}`),
       ` (id ${r.id}${r.branch ? ", branch " + r.branch : ""}${r.resume_of ? ", retoma " + r.resume_of : ""})`,
       h("div", { className: "muted" },
         `eventos: ${(p.events ?? info.events) ?? 0} · ferramentas: ${JSON.stringify(p.tools || info.tools || {})}` +
         (info.code ? ` · resultado: ${info.code}` : "") + " · resultado NÃO verificado pelo Studio"));
+    if (r.account) {
+      const modelLabel = r.model || "padrão da conta";
+      const effortLabel = effortLabels[r.effort] || "padrão do CLI";
+      card.append(h("div", { className: "muted" }, `Conta ${r.account.name} · modelo ${modelLabel} · esforço ${effortLabel}`));
+      if (info.session_id) card.append(h("div", { className: "muted" }, r.transport === "native" ? "Sessão atribuída pelo Studio " : "Sessão informada pelo Codex ", h("code", {}, info.session_id)));
+    }
+    if (ERROR_LABEL[info.error_kind]) card.append(h("p", { className: "banner warn" }, ERROR_LABEL[info.error_kind]));
+    if (info.identity_confirmed === false) card.append(h("p", { className: "banner warn" },
+      "O CLI não confirmou a identidade ao fechar o terminal. A retomada fica indisponível."));
     if (bill.auth_mode) {
       card.append(h("div", { className: "muted" },
         `Cobrança — modo: ${bill.auth_mode}${bill.plan ? " (" + bill.plan + ")" : ""} · ` +
@@ -228,15 +425,48 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
         }
       } else card.append(h("span", { className: "muted" }, ` revisão: ${r.review}`));
     }
-    if (["completed", "failed", "cancelled"].includes(r.status) && info.session_id && !(r.mode === "edit" && r.review && r.review !== "pending")) {
-      const b = h("button", { type: "button", className: "ghost" }, "Retomar sessão");
-      b.onclick = () => { resumeOf.value = r.id; agent.value = r.agent; mode.value = r.mode; workspace.value = r.workspace; startStatus.textContent = `Próxima delegação retoma ${r.id}.`; };
+    if (r.transport === "managed_cli" && terminalStates.includes(r.status)) {
+      const showReply = h("button", { type: "button", className: "ghost" }, "Ler resposta do Codex");
+      showReply.onclick = async () => {
+        replyRun = r.id;
+        replyBox.hidden = false;
+        replyText.hidden = true;
+        replyText.value = "";
+        replyStatus.textContent = `Carregando resposta da execução ${r.id}…`;
+        try {
+          const result = await call("GET", `/agent-runs/${encodeURIComponent(r.id)}/reply`);
+          if (!root.isConnected || replyRun !== r.id) return;
+          replyText.value = result.reply || "";
+          replyText.hidden = !replyText.value;
+          replyStatus.textContent = replyText.value ? `Execução ${r.id} · ${r.account.name}. A resposta fica disponível em memória.` : `Resposta indisponível em memória para a execução ${r.id}.`;
+          if (replyText.value) replyText.focus();
+        } catch (e) {
+          if (root.isConnected && replyRun === r.id) replyStatus.textContent = `Não foi possível ler a resposta. ${e.message}`;
+        }
+      };
+      card.append(showReply);
+    }
+    if (!archived && terminalStates.includes(r.status) && info.session_id && !(r.mode === "edit" && r.review && r.review !== "pending")) {
+      const b = h("button", { type: "button", className: "ghost" }, r.transport === "native" ? "Tentar retomar no Claude Code" : "Retomar sessão");
+      b.onclick = () => {
+        if (start.disabled) return;
+        resumeRun = r;
+        agent.value = r.agent;
+        mode.value = r.mode;
+        workspace.value = r.workspace;
+        task.value = `${r.module_id}/${r.task_id}`;
+        lockResume(true);
+        setAccount();
+        startStatus.textContent = `Retomada da execução ${r.id}${r.account ? ` pela conta ${r.account.name}` : " pelo login legado"}.`;
+        instruction.focus();
+      };
       card.append(b);
     }
     return card;
   };
   async function refresh() {
     clearTimeout(timer);
+    if (!root.isConnected) return;
     try {
       const runs = (await call("GET", "/agent-runs")).runs.slice().reverse();
       list.replaceChildren(...(runs.length ? runs.map(renderRun) : [h("p", { className: "muted" }, "Nenhuma delegação ainda.")]));
@@ -251,11 +481,16 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
       field("Teto de custo EQUIVALENTE por execução (US$; não é cobrança, orçamento adicional = zero)", budget),
       field("Tempo limite (s)", timeout), field("Raízes liberadas para edição", editRoots),
       field("Raízes liberadas para leitura", readRoots), save),
-    h("fieldset", {}, h("legend", {}, "Delegar Task"),
-      field("Agente", agent), field("Modo", mode), field("Task", task), field("Workspace", workspace),
+    h("fieldset", {}, h("legend", {}, "Conversa com agente"),
+      field("Agente", agent), accountField, modelField, aliasField, effortField,
+      reloadAccounts, " ", h("a", { href: "#/config/accounts" }, "Contas e agentes"), accountStatus,
+      field("Modo de permissão", mode), field("Task", task), field("Workspace", workspace),
       suggestBtn, suggestBox, field("Skills do Hub (opcional)", skills),
-      field("Faixa de capacidade (T0–T2 baratas; T3+ exige motivo)", tier), field("Motivo da faixa", tierReason), field("Instrução", instruction), resumeOf, start, startStatus),
-    h("fieldset", {}, h("legend", {}, "Coordenação multiagente (leitura)"), stepA, stepB, chainBtn, chainStatus, chainList),
-    h("h4", {}, "Execuções"), list, diffBox);
-  refresh(); refreshChains();
+      field("Faixa de capacidade (T0–T2 baratas; T3+ exige motivo)", tier), field("Motivo da faixa", tierReason), field("Instrução", instruction), clearResume, start, startStatus, handoffField),
+    h("fieldset", {}, h("legend", {}, "Coordenação multiagente (leitura)"), accountFieldA, stepA, accountFieldB, stepB, chainBtn, chainStatus, chainList),
+    h("h4", {}, "Execuções"), replyBox, list, diffBox);
+  setAccount();
+  refresh();
+  refreshChains();
+  await loadAccounts();
 };

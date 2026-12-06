@@ -128,7 +128,7 @@ class _Capture:
         self.data = bytearray()
         self.truncated = False
         self.tail = bytearray()  # últimos bytes: o evento final pode vir após o limite do início
-        self.eof = False
+        self.eof = pipe is None
 
     def read(self):
         if self.eof:
@@ -239,11 +239,12 @@ class EngineProcess:
                 finally:
                     _winapi.CloseHandle(self._process)
                     self._process = None
-                    _winapi.CloseHandle(self._stdout.pipe)
-                    _winapi.CloseHandle(self._stderr.pipe)
+                    for capture in (self._stdout, self._stderr):
+                        if capture.pipe is not None:
+                            _winapi.CloseHandle(capture.pipe)
 
 
-def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> EngineProcess:
+def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -254,9 +255,12 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> Engi
     with ExitStack() as failure, ExitStack() as temporary:
         job = _new_job()
         failure.callback(_winapi.CloseHandle, job)
-        with _LAUNCH_LOCK:
-            child_handles = ExitStack()
-            with child_handles:
+        with _LAUNCH_LOCK, ExitStack() as child_handles:
+            if console:
+                stdout = stderr = None
+                startup = subprocess.STARTUPINFO()
+                window = subprocess.CREATE_NEW_CONSOLE
+            else:
                 stdin_fd = os.open(os.devnull, os.O_RDONLY | os.O_BINARY)
                 child_handles.callback(os.close, stdin_fd)
                 stdin = _inheritable(msvcrt.get_osfhandle(stdin_fd))
@@ -277,13 +281,14 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> Engi
                     hStdOutput=child_stdout, hStdError=child_stderr,
                     lpAttributeList={"handle_list": [stdin, child_stdout, child_stderr]},
                 )
-                process, thread, pid, _ = _winapi.CreateProcess(
-                    argv[0], subprocess.list2cmdline(argv), None, None, True,
-                    _CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW, minimal_env() if env is None else env, str(cwd), startup,
-                )
-                temporary.callback(_winapi.CloseHandle, thread)
-                failure.callback(_winapi.CloseHandle, process)
-                failure.callback(_terminate_startup, process)
+                window = subprocess.CREATE_NO_WINDOW
+            process, thread, pid, _ = _winapi.CreateProcess(
+                argv[0], subprocess.list2cmdline(argv), None, None, not console,
+                _CREATE_SUSPENDED | window, minimal_env() if env is None else env, str(cwd), startup,
+            )
+            temporary.callback(_winapi.CloseHandle, thread)
+            failure.callback(_winapi.CloseHandle, process)
+            failure.callback(_terminate_startup, process)
         _check_win32(_kernel.AssignProcessToJobObject(job, process))
         result = EngineProcess(process, pid, job, stdout, stderr)
         resume_count = _kernel.ResumeThread(thread)

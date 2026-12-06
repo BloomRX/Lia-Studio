@@ -24,7 +24,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from . import agent_brief, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
+from . import agent_accounts, agent_brief, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
 from .storage import StorageError
 
 NAME = "agent_runs.json"
@@ -51,6 +51,7 @@ _live: dict[tuple, dict] = {}
 _handoff: dict[tuple, str] = {}   # só memória: texto final curto p/ encadear passos; some ao reiniciar
 _chains: dict[tuple, dict] = {}   # coordenação multiagente em andamento (só memória)
 MAX_HANDOFF = 1500
+MAX_REPLY = 8000
 _lock = threading.Lock()
 BRANCH = "lia/agent/{}"
 
@@ -223,7 +224,7 @@ def boundary_problem(path) -> str:
     if _norm(p) == _norm(home) or _norm(p) in {_norm(a) for a in home.parents}:
         return "o perfil do usuário (ou um ancestral) não pode ser liberado"
     parts = {x.casefold() for x in p.parts}
-    if any(d in parts for d in SENSITIVE_DIRS):
+    if any(d in parts for d in SENSITIVE_DIRS) or agent_accounts.overlaps_profiles(p):
         return "pasta de credenciais/configuração de ferramentas não pode ser liberada"
     return ""
 
@@ -252,10 +253,10 @@ def _edit_allowed(workspace: Path, cfg: dict) -> bool:
 # --------------------------------------------------------------- comandos
 def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budget: float,
                resume: str | None = None, model: str = "", effort: str = "low",
-               mcp_url: str = "", mcp_write: bool = False) -> list[str]:
+               mcp_url: str = "", mcp_write: bool = False, managed=False) -> list[str]:
     if (type(prompt) is not str or not prompt.strip() or len(prompt) > MAX_PROMPT
             or "\x00" in prompt or prompt.lstrip().startswith("-") or mode not in MODES
-            or not MODEL.fullmatch(model) or effort not in ("low", "medium", "high")):
+            or not MODEL.fullmatch(model) or effort not in ("", *agent_accounts.EFFORTS, "ultracode")):
         raise StorageError("prompt/modelo inválido (vazio, longo demais ou iniciado por '-')")
     if resume is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", resume):
         raise StorageError("sessão para retomada inválida")
@@ -284,11 +285,14 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
         return argv
     if agent == "codex":
         sandbox = "workspace-write" if mode == "edit" else "read-only"
-        base = [exe, "exec"]
+        base = [exe, *(agent_accounts.codex_config() if managed else []), "exec"]
         common = ["--json", "--ignore-user-config", "--ignore-rules",
                   "-c", 'approval_policy="never"', "-c", 'windows.sandbox="unelevated"',
-                  "-c", f'model_reasoning_effort="{effort}"',
                   "-c", f'sandbox_mode="{sandbox}"']
+        if effort:
+            common += ["-c", f'model_reasoning_effort="{effort}"']
+        if managed:
+            common += ["-c", 'service_tier="default"']
         if mcp_url:
             enabled = MCP_DISCOVERY_TOOLS + (("call_tool",) if mcp_write else ())
             common += ["-c", f'mcp_servers.unreal-mcp.url="{mcp_url}"',
@@ -358,6 +362,7 @@ def compose_prompt(storage, pid, mid: str, tid: str, instruction: str) -> str:
 def summarize_stream(agent: str, head: str, tail: str) -> dict:
     """Só metadados estruturais; nenhum texto do modelo é devolvido."""
     events, tools, session, cost, error, turns = 0, {}, None, None, None, None
+    error_kind = None
     seen = set()
     for chunk in (head, tail):
         for line in chunk.splitlines():
@@ -398,7 +403,16 @@ def summarize_stream(agent: str, head: str, tail: str) -> dict:
                     error = False if error is None else error
                 if kind in ("turn.failed", "error"):
                     error = True
-    return {"events": events, "tools": tools, "session_id": session,
+                    payload = ev.get("error") or ev.get("message")
+                    if isinstance(payload, dict):
+                        payload = payload.get("message")
+                    if isinstance(payload, str):
+                        message = payload.casefold()
+                        if any(text in message for text in ("rate limit", "usage limit", "quota", "credits", "429")):
+                            error_kind = "usage_limit"
+                        elif any(text in message for text in ("unauthorized", "sign in", "logged in", "token expired", "401")):
+                            error_kind = "authentication_required"
+    return {"events": events, "tools": tools, "session_id": session, "error_kind": error_kind,
             "reported_cost_usd": cost, "reported_error": error, "turns": turns}
 
 
@@ -418,12 +432,24 @@ def final_text(agent: str, head: str, tail: str) -> str:
             item = ev.get("item") if isinstance(ev, dict) and isinstance(ev.get("item"), dict) else {}
             if agent == "codex" and ev.get("type") == "item.completed" and item.get("type") == "agent_message"                     and isinstance(item.get("text"), str):
                 last = item["text"]
-    return last[:MAX_HANDOFF]
+    return last[:MAX_REPLY]
 
 
 # ------------------------------------------------------------------ registros
 _FIELDS = {"id", "agent", "mode", "module_id", "task_id", "workspace", "cwd", "branch",
            "resume_of", "prompt_sha256", "state", "review", "started_at", "finished_at", "result"}
+_ACCOUNT_FIELDS = {"account", "model", "effort", "transport"}
+
+
+def _managed_record(r):
+    account = r["account"]
+    return (isinstance(account, dict) and account.keys() == {"id", "profile", "name", "identity"}
+            and agent_accounts.valid_id(account["id"]) and agent_accounts.valid_id(account["profile"])
+            and isinstance(account["identity"], str) and bool(agent_accounts.FINGERPRINT.fullmatch(account["identity"]))
+            and isinstance(account["name"], str) and 1 <= len(account["name"]) <= 80
+            and isinstance(r["model"], str) and bool(MODEL.fullmatch(r["model"]))
+            and r["effort"] in ("", *agent_accounts.EFFORTS, "ultracode")
+            and r["transport"] == ("native" if r["agent"] == "claude" else "managed_cli"))
 
 
 def validate_entries(records) -> None:
@@ -431,11 +457,12 @@ def validate_entries(records) -> None:
         raise StorageError("histórico do Agent Runtime inválido")
     seen = set()
     for r in records:
-        if (type(r) is not dict or set(r) != _FIELDS or r["agent"] not in AGENTS
+        if (type(r) is not dict or r.keys() not in (_FIELDS, _FIELDS | _ACCOUNT_FIELDS) or r["agent"] not in AGENTS
                 or r["mode"] not in MODES or type(r["id"]) is not str
                 or not validation_sessions.ID.fullmatch(r["id"]) or r["id"] in seen
                 or r["state"] not in STATES or r["review"] not in REVIEWS
-                or any(type(r[k]) is not str for k in ("workspace", "cwd"))):
+                or any(type(r[k]) is not str for k in ("workspace", "cwd"))
+                or "account" in r and not _managed_record(r)):
             raise StorageError("registro do Agent Runtime inválido")
         seen.add(r["id"])
 
@@ -460,6 +487,9 @@ def _public(storage, pid, r, *, detail=False) -> dict:
         alive = _key(storage, pid, r["id"]) in _active
         live = dict(_live.get(_key(storage, pid, r["id"]), {}))
     item = {k: r[k] for k in _FIELDS if k not in ("result",)}
+    if "account" in r:
+        item.update(model=r["model"], effort=r["effort"], transport=r["transport"],
+                    account={k: r["account"][k] for k in ("id", "name")})
     item["status"] = r["state"] if (alive or r["finished_at"]) else "interrupted"  # reinício do Studio
     item["result"] = r["result"]
     if alive:
@@ -472,6 +502,28 @@ def list_runs(storage, pid) -> list[dict]:
     with storage.stage_lock:
         records = _load(storage, pid)
     return [_public(storage, pid, r) for r in records]
+
+
+def account_sessions(storage):
+    sessions = {}
+    try:
+        with storage.stage_lock:
+            for project in storage.list_projects():
+                for run in _load(storage, project["id"]):
+                    account = run.get("account")
+                    result = run["result"] or {}
+                    session_id = result.get("session_id")
+                    if account and isinstance(session_id, str) and session_id and result.get("session_origin") != "assigned_by_studio":
+                        sessions.setdefault(account["id"], set()).add((account["profile"], session_id))
+    except StorageError:
+        return None
+    return {account_id: len(items) for account_id, items in sessions.items()}
+
+
+def read_reply(storage, pid, rid):
+    get_run(storage, pid, rid)
+    with _lock:
+        return {"reply": _handoff.get(_key(storage, pid, rid)) or None}
 
 
 def get_run(storage, pid, rid) -> dict:
@@ -516,7 +568,7 @@ def _capture_diff(storage, pid, rid, cwd: Path) -> dict | None:
             "diff_truncated": len(patch) >= MAX_DIFF}
 
 
-def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth):
+def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth, account=None, native_session=None):
     result: dict = {}
     state = "failed"
     try:
@@ -527,18 +579,28 @@ def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth):
                 cur = next(x for x in _load(storage, pid) if x["id"] == rid)
             cancelled = cur["state"] == "cancellation_pending" and code == engine_process.CANCEL_EXIT_CODE
             state = "cancelled" if cancelled else "completed" if code == 0 else "failed"
-            summary = summarize_stream(cur["agent"], out["stdout"], process.tail_text())
-            if summary["reported_error"]:
+            if native_session:
+                identity_confirmed = agent_accounts.confirm_identity(storage, account["id"],
+                    {**account, "agent": cur["agent"]}, cfg_agent["executable"])
+                summary = {"session_id": native_session if identity_confirmed else None,
+                           "session_origin": "assigned_by_studio", "identity_confirmed": identity_confirmed}
+            else:
+                summary = summarize_stream(cur["agent"], out["stdout"], process.tail_text())
+            if summary.get("reported_error"):
                 state = "failed" if state == "completed" else state
             result = {"code": "cancelled" if cancelled else "exit_zero" if code == 0 else "exit_nonzero",
                       "exit_code": code, "stream_truncated": out["truncated"], **summary,
                       "stream_sha256": hashlib.sha256(
                           (out["stdout"] + process.tail_text()).encode("utf-8", "replace")).hexdigest(),
                       "verified_result": False}
+            if native_session and not cancelled:
+                result["code"] = "terminal_closed"
             with _lock:
+                if len(_handoff) >= 64:
+                    _handoff.pop(next(iter(_handoff)), None)
                 _handoff[_key(storage, pid, rid)] = final_text(cur["agent"], out["stdout"], process.tail_text())
             bill = billing_record(auth)
-            bill["equivalent_cost_estimate_usd"] = summary["reported_cost_usd"]
+            bill["equivalent_cost_estimate_usd"] = summary.get("reported_cost_usd")
             result["billing"] = bill
         except TimeoutError:
             process.cancel()
@@ -564,18 +626,42 @@ def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth):
     finally:
         with _lock:
             _active.pop(_key(storage, pid, rid), None)
+        if account:
+            agent_accounts.release(storage, account["id"])
 
 
-def run(storage, pid, data: dict) -> dict:
+def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
     if os.name != "nt":
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
-               "resume_of", "skills", "tier", "tier_reason", "unreal_mcp_port", "mcp_toolsets", "confirm"}
+               "resume_of", "skills", "tier", "tier_reason", "unreal_mcp_port", "mcp_toolsets", "confirm",
+               "account_id", "model", "effort"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace", "revision"))
-            or type(data.get("resume_of", "")) is not str):
+            or type(data.get("resume_of", "")) is not str
+            or "account_id" in data and not agent_accounts.valid_id(data["account_id"])
+            or type(data.get("model", "")) is not str or not MODEL.fullmatch(data.get("model", ""))
+            or data.get("effort", "") not in ("", *agent_accounts.EFFORTS, "ultracode")
+            or "account_id" not in data and bool({"model", "effort"} & data.keys())):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
+    account_id = data.get("account_id")
+    if account_id is None:
+        if agent_accounts.has_accounts(storage, data["agent"]):
+            raise StorageError("selecione explicitamente uma conta deste agente")
+        return _run(storage, pid, data, None)
+    account = agent_accounts.acquire(storage, account_id, data["agent"])
+    try:
+        if expected_profile is not None and expected_profile != account["profile"]:
+            raise StorageError("o perfil da conta mudou desde a criação da coordenação")
+        result = _run(storage, pid, data, account)
+    except Exception:
+        agent_accounts.release(storage, account_id)
+        raise
+    return result
+
+
+def _run(storage, pid, data, account):
     agent, mode = data["agent"], data["mode"]
     if data.get("unreal_mcp_port") is not None or data.get("mcp_toolsets"):
         raise StorageError("MCP direto para agentes aguarda autorização por ferramenta; consulte o painel Unreal")
@@ -601,12 +687,9 @@ def run(storage, pid, data: dict) -> dict:
         if has_active(storage, pid) or godot_runs.has_active(storage, pid):
             raise StorageError("encerre a execução ativa do projeto antes de delegar")
     agent_cfg = cfg["agents"][agent]
+    if account is None and agent_cfg["billing"] == "subscription":
+        raise StorageError("cadastre e selecione um perfil da assinatura em Contas e agentes")
     exe = godot._executable(agent_cfg["executable"])
-    auth = classify_auth(agent, str(exe))
-    if auth["mode"] not in BILLING_ALLOWED or auth["mode"] != agent_cfg["billing"]:
-        raise StorageError(
-            f"cobrança não permitida: login detectado = {auth['mode']}, contrato = {agent_cfg['billing']}. "
-            "API paga e modo desconhecido são recusados (orçamento adicional zero)")
     workspace = godot._local_path(Path(data["workspace"]))
     if not workspace.is_dir() or _norm(_git_out(workspace, "rev-parse", "--show-toplevel")) != _norm(workspace):
         raise StorageError("o workspace deve ser a raiz de um repositório Git")
@@ -621,52 +704,117 @@ def run(storage, pid, data: dict) -> dict:
         raise StorageError("o repositório rastreia arquivos que parecem credenciais ("
                            + ", ".join(found) + "): remova-os do Git antes de delegar a um agente")
     rid = uuid.uuid4().hex[:12]
-    cwd, branch, resume = workspace, "", None
+    cwd, branch, resume, prior = workspace, "", None, None
     if data.get("resume_of"):
         with storage.stage_lock:
-            prev = next((x for x in _load(storage, pid) if x["id"] == data["resume_of"]), None)
-        if (prev is None or prev["agent"] != agent or prev["finished_at"] is None or prev["mode"] != mode
-                or _norm(prev["workspace"]) != _norm(workspace)):
+            prior = next((x for x in _load(storage, pid) if x["id"] == data["resume_of"]), None)
+        if (prior is None or prior["agent"] != agent or prior["finished_at"] is None or prior["mode"] != mode
+                or (prior["module_id"], prior["task_id"]) != (mid, tid) or _norm(prior["workspace"]) != _norm(workspace)):
             raise StorageError("execução anterior inválida para retomada")
-        resume = (prev["result"] or {}).get("session_id")
-        if not resume:
+        identity_fields = ("id", "profile", "identity")
+        identity = {"id": data["account_id"], "profile": account["profile"], "identity": account["identity"]} if account else {}
+        previous_identity = prior.get("account", {})
+        if identity != {k: previous_identity[k] for k in identity_fields if k in previous_identity}:
+            raise StorageError("a sessão exige a mesma conta e o perfil de autenticação original")
+        resume = (prior["result"] or {}).get("session_id")
+        if not isinstance(resume, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", resume):
             raise StorageError("a execução anterior não registrou sessão para retomar")
         if mode == "edit":
-            cwd, branch = Path(prev["cwd"]), prev["branch"]
-            if not cwd.is_dir() or prev["review"] in ("accepted", "rejected"):
+            cwd, branch = godot._local_path(Path(prior["cwd"])), prior["branch"]
+            if not cwd.is_dir() or prior["review"] in ("accepted", "rejected"):
                 raise StorageError("worktree anterior já foi revisado ou não existe mais")
+
+    if mode == "edit" and not _edit_allowed(workspace, cfg):
+        raise StorageError("edição só em fixture .lia-disposable ou raiz liberada pelo Dev (Relatos: R0)")
+
+    env = engine_process.build_env()
+    if account:
+        if agent_cfg["billing"] != "subscription":
+            raise StorageError("selecione assinatura como forma de cobrança no contrato do agente")
+        status = agent_accounts.check_execution(storage, data["account_id"], account, str(exe))
+        model = data.get("model", prior["model"] if prior else agent_cfg["model"])
+        effort = data.get("effort", prior["effort"] if prior else "")
+        if agent == "codex" and (model or effort):
+            selected = next((item for item in status.get("models") or [] if item["id"] == model), None)
+            if selected is None or effort and effort not in selected["efforts"]:
+                raise StorageError("o modelo ou esforço escolhido não consta no catálogo desta conta")
+        elif agent == "claude" and effort == "minimal":
+            raise StorageError("esforço não suportado pelo Claude Code")
+        auth = {"mode": "subscription", "plan": status.get("plan")}
+        env = agent_accounts.profile_env(storage, account)
+    else:
+        model = agent_cfg["model"] or (agent_brief.TIER_MODEL[tier] if agent == "claude" else "")
+        effort = agent_brief.TIER_EFFORT[tier]
+        auth = classify_auth(agent, str(exe))
+        if auth["mode"] not in BILLING_ALLOWED or auth["mode"] != agent_cfg["billing"]:
+            raise StorageError(
+                f"cobrança não permitida: login detectado = {auth['mode']}, contrato = {agent_cfg['billing']}. "
+                "API paga e modo desconhecido são recusados (orçamento adicional zero)")
+
+    native_session = None
+    prompt = skills_text + data["prompt"]
+    if account and agent == "claude":
+        native_session = resume or str(uuid.uuid4())
+        tools = "Read,Grep,Glob" + (",Edit,Write" if mode == "edit" else "")
+        argv = [str(exe), "--resume" if resume else "--session-id", native_session,
+                "--permission-mode", "acceptEdits" if mode == "edit" else "plan",
+                "--tools", tools, "--disallowedTools", CLAUDE_DENY, "--strict-mcp-config",
+                "--restricted", "--disable-slash-commands", "--settings", '{"disableAllHooks":true}']
+        if model:
+            argv += ["--model", model]
+        if effort:
+            argv += ["--effort", effort]
     elif mode == "edit":
-        if not _edit_allowed(workspace, cfg):
-            raise StorageError("edição só em fixture .lia-disposable ou raiz liberada pelo Dev (Relatos: R0)")
+        argv = None  # o argumento cwd será finalizado após preparar o worktree
+    else:
+        argv = build_argv(agent, str(exe), prompt, mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
+                          resume=resume, effort=effort, model=model, managed=account is not None)
+
+    if mode == "edit" and not resume:
         branch = BRANCH.format(rid)
         cwd = storage.project_path(pid) / "agent_worktrees" / rid
-        cwd.parent.mkdir(exist_ok=True)
-        _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
-    argv = build_argv(agent, str(exe), skills_text + data["prompt"], mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
-                      resume=resume, effort=agent_brief.TIER_EFFORT[tier],
-                      model=agent_cfg["model"] or (agent_brief.TIER_MODEL[tier] if agent == "claude" else ""))
+    if argv is None:
+        argv = build_argv(agent, str(exe), prompt, mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
+                          resume=resume, effort=effort, model=model, managed=account is not None)
     record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
               "workspace": str(workspace), "cwd": str(cwd), "branch": branch,
               "resume_of": data.get("resume_of", ""),
               "prompt_sha256": hashlib.sha256(data["prompt"].encode()).hexdigest(),
               "state": "running", "review": None, "started_at": godot_runs._now(),
               "finished_at": None, "result": None}
+    if account:
+        record.update(account={"id": data["account_id"], **{k: account[k] for k in ("profile", "name", "identity")}},
+                      model=model, effort=effort, transport="native" if native_session else "managed_cli")
     with storage.stage_lock:
+        if _revision(_load_config(storage, pid)) != data["revision"] or (storage.get_entry(pid) or {}).get("archived"):
+            raise StorageError("o contrato ou estado do projeto mudou durante a preparação")
+        if has_active(storage, pid) or godot_runs.has_active(storage, pid):
+            raise StorageError("encerre a execução ativa do projeto antes de delegar")
         records = _load(storage, pid)
+        if mode == "edit" and resume:
+            latest = next((item for item in reversed(records) if item["cwd"] == str(cwd)), None)
+            if latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected"):
+                raise StorageError("retome a execução mais recente no worktree de edição ainda aberto")
+        if mode == "edit" and not resume:
+            cwd.parent.mkdir(exist_ok=True)
+            _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
         records.append(record)
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
-            process = engine_process.start(argv, cwd, engine_process.build_env())
+            process = engine_process.start(argv, cwd, env, console=True) if native_session else engine_process.start(argv, cwd, env)
         except OSError:
             _update(storage, pid, rid, state="failed", result={"code": "start_error"},
                     finished_at=godot_runs._now())
+            if account:
+                agent_accounts.release(storage, data["account_id"])
             return get_run(storage, pid, rid)
         with _lock:
             _active[_key(storage, pid, rid)] = process
-    threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, mode, cwd, auth),
+    threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, mode, cwd, auth,
+                                        record.get("account"), native_session),
                      daemon=True).start()
-    return _public(storage, pid, record)
+    return {**_public(storage, pid, record), **({"handoff": prompt} if native_session else {})}
 
 
 def cancel(storage, pid, rid, data) -> dict:
@@ -689,8 +837,11 @@ def read_diff(storage, pid, rid) -> dict:
     path = storage.project_path(pid) / "agent_diffs" / f"{rid}.diff"
     if run_["mode"] != "edit" or not path.is_file():
         raise StorageError("não há diff registrado para esta execução")
+    content = path.read_bytes()
+    if hashlib.sha256(content).hexdigest() != (run_["result"] or {}).get("diff", {}).get("diff_sha256"):
+        raise StorageError("o arquivo de diff não corresponde ao registro da execução")
     return {"id": rid, "branch": run_["branch"], "review": run_["review"],
-            "diff": path.read_bytes().decode("utf-8", errors="replace")}
+            "diff": content.decode("utf-8", errors="replace")}
 
 
 def review(storage, pid, rid, data) -> dict:
@@ -699,23 +850,33 @@ def review(storage, pid, rid, data) -> dict:
             or data["decision"] not in ("accept", "reject")):
         raise StorageError("informe decisão (accept/reject) e confirmação")
     with storage.stage_lock:
-        r = next((x for x in _load(storage, pid) if x["id"] == rid), None)
-    if r is None or r["review"] != "pending" or r["finished_at"] is None:
-        raise StorageError("não há alteração pendente de revisão")
-    cwd, workspace = Path(r["cwd"]), Path(r["workspace"])
-    if data["decision"] == "accept":
-        done = _git(cwd, "-c", "user.name=Lia Studio", "-c", "user.email=studio@lia.local", "commit",
-                    "-q", "-m", f"agent({r['agent']}): {r['task_id']} [{rid}]\n\nRevisado e aceito pelo Dev no Lia Studio.")
-        if done.returncode != 0:
-            raise StorageError("commit da revisão falhou")
-        sha = _git_out(cwd, "rev-parse", "--short", "HEAD")
-        _update(storage, pid, rid, review="accepted")
-        return {"id": rid, "review": "accepted", "branch": r["branch"], "commit": sha,
-                "note": "Nada foi mesclado: o Dev decide o merge da branch."}
-    _git(workspace, "worktree", "remove", "--force", str(cwd))
-    _git(workspace, "branch", "-D", r["branch"])
-    _update(storage, pid, rid, review="rejected")
-    return {"id": rid, "review": "rejected"}
+        records = _load(storage, pid)
+        r = next((x for x in records if x["id"] == rid), None)
+        if r is None or r["review"] != "pending" or r["finished_at"] is None:
+            raise StorageError("não há alteração pendente de revisão")
+        if next(x for x in reversed(records) if x["cwd"] == r["cwd"])["id"] != rid:
+            raise StorageError("revise a execução mais recente deste worktree")
+        cwd, workspace = godot._local_path(Path(r["cwd"])), Path(r["workspace"])
+        if data["decision"] == "accept":
+            evidence = (r["result"] or {}).get("diff") or {}
+            current = _git(cwd, "diff", "--cached", "--binary")
+            if (current.returncode != 0 or evidence.get("diff_truncated")
+                or hashlib.sha256(current.stdout).hexdigest() != evidence.get("diff_sha256")):
+                raise StorageError("o diff preparado para commit mudou ou está incompleto")
+            done = _git(cwd, "-c", "user.name=Lia Studio", "-c", "user.email=studio@lia.local", "commit",
+                        "-q", "-m", f"agent({r['agent']}): {r['task_id']} [{rid}]\n\nRevisado e aceito pelo Dev no Lia Studio.")
+            if done.returncode != 0:
+                raise StorageError("commit da revisão falhou")
+            sha = _git_out(cwd, "rev-parse", "--short", "HEAD")
+            _update(storage, pid, rid, review="accepted")
+            return {"id": rid, "review": "accepted", "branch": r["branch"], "commit": sha,
+                    "note": "Nada foi mesclado: o Dev decide o merge da branch."}
+        if _git(workspace, "worktree", "remove", "--force", str(cwd)).returncode != 0:
+            raise StorageError("o Git não confirmou a remoção do worktree")
+        if _git(workspace, "branch", "-D", r["branch"]).returncode != 0:
+            raise StorageError("o Git não confirmou a remoção da branch de agente")
+        _update(storage, pid, rid, review="rejected")
+        return {"id": rid, "review": "rejected"}
 
 
 # ------------------------------------------------- coordenação multiagente
@@ -760,9 +921,11 @@ def _coordinate_check(data: dict) -> list:
     steps = data.get("steps") if type(data) is dict else None
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or type(steps) is not list or not 2 <= len(steps) <= 4
-            or any(type(x) is not dict or set(x) != {"agent", "mode", "instruction"}
+            or any(type(x) is not dict or x.keys() not in ({"agent", "mode", "instruction"},
+                                                          {"agent", "mode", "instruction", "account_id"})
                    or x["agent"] not in AGENTS or x["mode"] not in MODES
                    or type(x["instruction"]) is not str or not 1 <= len(x["instruction"]) <= MAX_HANDOFF
+                   or "account_id" in x and not agent_accounts.valid_id(x["account_id"])
                    for x in steps)
             or any(x["mode"] == "edit" for x in steps[:-1])):
         raise StorageError("informe 2 a 4 passos válidos; edição só no último passo")
@@ -801,7 +964,11 @@ def _drive(storage, pid, chain, data, start_at=0) -> None:
             body = {"agent": spec["agent"], "mode": spec["mode"], "prompt": prompt, "confirm": True,
                     "module_id": data["module_id"], "task_id": data["task_id"],
                     "workspace": data["workspace"], "revision": data["revision"]}
-            started = run(storage, pid, body)
+            if "account_id" in spec:
+                body["account_id"] = spec["account_id"]
+                started = run(storage, pid, body, expected_profile=spec["profile"])
+            else:
+                started = run(storage, pid, body)
             chain["steps"][i].update(run_id=started["id"], state="running")
             _chain_save(storage, pid, chain)
             while True:
@@ -815,7 +982,7 @@ def _drive(storage, pid, chain, data, start_at=0) -> None:
                 chain["error"] = f"passo {i + 1} terminou como {r['state']}"
                 break
             with _lock:
-                carry = _handoff.get(_key(storage, pid, started["id"]), "")
+                carry = _handoff.get(_key(storage, pid, started["id"]), "")[:MAX_HANDOFF]
         chain["state"] = "failed" if chain["error"] else "completed"
     except Exception as exc:
         chain.update(state="failed", error=type(exc).__name__ + ": " + str(exc)[:200])
@@ -829,11 +996,18 @@ def _drive(storage, pid, chain, data, start_at=0) -> None:
 
 
 def _start_driver(storage, pid, chain, data, start_at=0) -> None:
+    key = storage.projects_dir, pid, chain["id"]
     with _lock:
         if any(k[:2] == (storage.projects_dir, pid) for k in _chains):
             raise StorageError("já existe uma coordenação em andamento neste projeto")
-        _chains[(storage.projects_dir, pid, chain["id"])] = chain
-    threading.Thread(target=_drive, args=(storage, pid, chain, data, start_at), daemon=True).start()
+        _chains[key] = chain
+    try:
+        _chain_save(storage, pid, chain)
+        threading.Thread(target=_drive, args=(storage, pid, chain, data, start_at), daemon=True).start()
+    except Exception:
+        with _lock:
+            _chains.pop(key, None)
+        raise
 
 
 def coordinate(storage, pid, data: dict) -> dict:
@@ -843,18 +1017,26 @@ def coordinate(storage, pid, data: dict) -> dict:
     interrompe a cadeia. A cadeia é persistida a cada passo: após reinício aparece como
     ``interrupted`` e pode ser retomada do primeiro passo não concluído com ``resume_chain``
     (o resumo curto do passo anterior se perde por não ser persistido)."""
-    steps = _coordinate_check(data)
+    steps = [dict(step) for step in _coordinate_check(data)]
+    for step in steps:
+        if "account_id" in step:
+            if step["agent"] == "claude":
+                raise StorageError("use o terminal oficial do Claude Code para o passo supervisionado individual")
+            selected = agent_accounts.get_selection(storage, step["account_id"], step["agent"])
+            step["profile"] = selected["profile"]
+        elif agent_accounts.has_accounts(storage, step["agent"]):
+            raise StorageError("selecione a conta em cada passo da coordenação")
     chain = {"id": uuid.uuid4().hex[:12], "state": "running", "error": None,
              "spec": {"module_id": data["module_id"], "task_id": data["task_id"],
                       "workspace": data["workspace"], "steps": steps},
-             "steps": [{"agent": x["agent"], "mode": x["mode"], "run_id": None, "state": "pending"} for x in steps],
+             "steps": [{"agent": x["agent"], "mode": x["mode"], "run_id": None, "state": "pending",
+                        **({"account_id": x["account_id"]} if "account_id" in x else {})} for x in steps],
              "started_at": godot_runs._now(), "finished_at": None}
     _start_driver(storage, pid, chain, data)
-    _chain_save(storage, pid, chain)
     return {"id": chain["id"], "state": "running", "steps": chain["steps"]}
 
 
-def get_chain(storage, pid, cid) -> dict:
+def get_chain(storage, pid, cid, *, internal=False) -> dict:
     with storage.stage_lock:
         chain = next((c for c in _chains_load(storage, pid) if c["id"] == cid), None)
     if chain is None:
@@ -862,6 +1044,9 @@ def get_chain(storage, pid, cid) -> dict:
     out = dict(chain)
     if out["state"] == "running" and not _chain_active(storage, pid, cid):
         out["state"] = "interrupted"  # Studio reiniciado: nenhum driver está executando esta cadeia
+    if not internal:
+        out["spec"] = {**chain["spec"], "steps": [
+            {k: v for k, v in step.items() if k != "profile"} for step in chain["spec"].get("steps", [])]}
     return out
 
 
@@ -875,7 +1060,7 @@ def resume_chain(storage, pid, cid, data: dict) -> dict:
     """Retoma uma cadeia interrompida/falha do primeiro passo não concluído."""
     if type(data) is not dict or set(data) != {"workspace", "revision", "confirm"} or data["confirm"] is not True:
         raise StorageError("informe workspace, revisão do contrato e confirmação")
-    chain = get_chain(storage, pid, cid)
+    chain = get_chain(storage, pid, cid, internal=True)
     if chain["state"] not in ("interrupted", "failed"):
         raise StorageError("só cadeias interrompidas ou falhas podem ser retomadas")
     start_at = next((i for i, s in enumerate(chain["steps"]) if s["state"] != "completed"), None)
@@ -885,10 +1070,11 @@ def resume_chain(storage, pid, cid, data: dict) -> dict:
         s.update(run_id=None, state="pending")
     chain.update(state="running", error=None, finished_at=None)
     spec = chain["spec"]
+    if not isinstance(data["workspace"], str) or _norm(data["workspace"]) != _norm(spec["workspace"]):
+        raise StorageError("retome a coordenação no workspace que foi confirmado ao iniciar")
     body = {"module_id": spec["module_id"], "task_id": spec["task_id"],
-            "workspace": data["workspace"], "revision": data["revision"]}
+            "workspace": spec["workspace"], "revision": data["revision"]}
     _start_driver(storage, pid, chain, body, start_at)
-    _chain_save(storage, pid, chain)
     return {"id": cid, "state": "running", "resumed_from_step": start_at + 1}
 
 
@@ -955,7 +1141,8 @@ def auth_overview(storage, pid) -> dict:
         cfg = _load_config(storage, pid)
     out = {}
     for agent, item in cfg["agents"].items():
-        auth = classify_auth(agent, item["executable"])
+        auth = ({"mode": "managed_selection_required", "plan": None} if item["billing"] == "subscription"
+                else classify_auth(agent, item["executable"]))
         out[agent] = {**auth, "contract_billing": item["billing"],
                       "allowed": auth["mode"] in BILLING_ALLOWED and auth["mode"] == item["billing"]}
-    return {"agents": out, "policy": "API paga e modo desconhecido são sempre recusados."}
+    return {"agents": out, "policy": "Assinaturas usam uma conta cadastrada. API paga e modo desconhecido são recusados."}

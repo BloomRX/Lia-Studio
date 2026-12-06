@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .lia import animation_authoring, forge_animation, app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp,  engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import resource_catalog, unreal_plugins
+from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
+from .lia import agent_accounts, animation_authoring, forge_animation, resource_catalog, unreal_plugins
 from .lia.storage import Storage, StorageError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -348,6 +348,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                 return agent_runtime.get_run(storage, pid, sub[1])
             if method == "GET" and sub[2:] == ["diff"]:
                 return agent_runtime.read_diff(storage, pid, sub[1])
+            if method == "GET" and sub[2:] == ["reply"]:
+                return agent_runtime.read_reply(storage, pid, sub[1])
             if method == "POST" and sub[2:] == ["cancel"]:
                 return agent_runtime.cancel(storage, pid, sub[1], body)
             if method == "POST" and sub[2:] == ["review"]:
@@ -549,6 +551,19 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parts == ["api", "health"]:
                 return {"ok": True, "app": "Lia Studio", "offline": True}, 200
+            if parts[:2] == ["api", "agent-accounts"]:
+                if not _local_engine_access(self):
+                    return {"error": "contas de agentes requerem o Studio local em loopback"}, 403
+                if len(parts) == 2 and method == "GET":
+                    return agent_accounts.list_accounts(storage, agent_runtime.discover_clis(),
+                                                        agent_runtime.account_sessions(storage)), 200
+                if len(parts) == 2 and method == "POST":
+                    return agent_accounts.create(storage, body), 201
+                if len(parts) == 3 and method == "PUT":
+                    return agent_accounts.update(storage, parts[2], body), 200
+                if len(parts) == 4 and method == "POST":
+                    return agent_accounts.operate(storage, parts[2], parts[3], body, agent_runtime.discover_clis()), 200
+                raise StorageError("rota de contas de agentes desconhecida")
             if parts == ["api", "start-routes", "recommend"] and method == "POST":
                 if set(body) != {"intent"}:
                     raise StorageError("descreva apenas a intenção; a sugestão não cria projeto")
