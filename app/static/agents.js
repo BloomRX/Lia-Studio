@@ -509,9 +509,24 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   }
   const agentRows = Object.entries(rows).map(([name, r]) => h("div", {},
     h("b", {}, name), " ", r.use, " usar · ", r.exe, " · cobrança ", r.billing, " · modelo ", r.model));
+  const codexNotice = h("p", {className: "muted", role: "status"});
+  const updateCodex = h("button", {type: "button", className: "ghost", disabled: archived}, "Usar o Codex detectado");
+  const detected = cfg.codex_cli?.detected;
+  const configured = cfg.codex_cli?.configured;
+  const differentCli = configured && detected && configured.path.toLowerCase() !== detected.path.toLowerCase();
+  if (configured) codexNotice.textContent = `Codex do contrato ${configured.version || "· versão indisponível"}.` +
+    (configured.outdated ? ` GPT-6.2 exige ${configured.minimum_version} ou superior.` : "") +
+    (differentCli ? ` Contas e agentes usa ${detected.version || "outro executável"}.` : "");
+  updateCodex.hidden = !differentCli;
+  updateCodex.onclick = () => {
+    rows.codex.exe.value = detected.path;
+    codexNotice.textContent = `Codex ${detected.version || "detectado"} selecionado. Aprove e salve o contrato para aplicar.`;
+    save.focus();
+  };
   root.replaceChildren(
     status, authBox, checkAuth,
     h("fieldset", {}, h("legend", {}, "Contrato do Dev"), field("Habilitar runtime ", enabled), ...agentRows,
+      codexNotice, updateCodex,
       field("Teto de custo EQUIVALENTE por execução (US$; não é cobrança, orçamento adicional = zero)", budget),
       field("Tempo limite (s)", timeout), field("Raízes liberadas para edição", editRoots),
       field("Raízes liberadas para leitura", readRoots), save),

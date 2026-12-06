@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import agent_accounts as accounts
+from app.lia import agent_accounts as accounts, agent_runtime
 from app.lia.storage import Storage, StorageError
 
 
@@ -138,6 +138,58 @@ class TestAgentAccounts(unittest.TestCase):
         summary = {"rateLimits": {"credits": {"hasCredits": True}, "rateLimitReachedType": "planLimit"},
                    "rateLimitsByLimitId": {"codex": {"primary": {"usedPercent": 70}}}}
         self.assertEqual(accounts._limits(summary)[1:], (True, True))
+
+    def test_codex_catalog_keeps_picker_order_and_provider_efforts_across_pages(self):
+        class Catalog:
+            def request(self, method, params):
+                self.calls.append((method, params))
+                if "cursor" in params:
+                    return {"data": [{"model": "fixture-second", "hidden": False}], "nextCursor": None}
+                return {"nextCursor": "next", "data": [
+                    {"model": "fixture-first", "displayName": "Modelo Oficial", "defaultReasoningEffort": "ultra",
+                     "supportedReasoningEfforts": [{"reasoningEffort": "ultra"}, {"reasoningEffort": "medium"},
+                                                   {"reasoningEffort": 'invalid"'}]},
+                    {"model": "fixture-hidden", "hidden": True},
+                ]}
+        catalog = Catalog()
+        catalog.calls = []
+        models = accounts._model_list(catalog)
+        self.assertEqual([model["id"] for model in models], ["fixture-first", "fixture-second"])
+        self.assertEqual(models[0], {"id": "fixture-first", "label": "Modelo Oficial",
+                                     "efforts": ["ultra", "medium"], "default_effort": "ultra"})
+        self.assertEqual(catalog.calls[1], ("model/list", {"limit": 100, "includeHidden": False, "cursor": "next"}))
+
+    def test_terminal_npm_install_precedes_roaming_and_catalog_expires_on_binary_change(self):
+        def package_exe(prefix):
+            exe = prefix / "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/fixture/bin/codex.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"cli")
+            exe.chmod(0o700)
+            return str(exe)
+        appdata, terminal = self.root / "roaming", self.root / "terminal"
+        old, new = package_exe(appdata / "npm"), package_exe(terminal)
+        def version(argv, **_kwargs):
+            return subprocess.CompletedProcess(argv, 0, b"codex-cli 0.164.0" if argv[0] == old else b"codex-cli 0.174.0")
+        with (patch.dict(os.environ, {"APPDATA": str(appdata)}), patch.object(accounts.shutil, "which",
+                side_effect=lambda command: str(terminal / "codex.cmd") if command == "codex.cmd" else None),
+              patch.object(accounts.subprocess, "run", side_effect=version)):
+            discovered = agent_runtime.discover_clis()
+            self.assertEqual(discovered["codex"], new)
+            self.assertTrue(accounts.cli_info("codex", old)["outdated"])
+            self.assertFalse(accounts.cli_info("codex", new)["outdated"])
+            account_id = self.add("codex", "Catálogo")
+            accounts._remember_identity(self.store, account_id, {"state": "connected", "_identity": "a" * 64,
+                "models": [{"id": "model-old"}], "_cli_stamp": accounts._executable_stamp(old)})
+            registry = self.store.read_structured_global(accounts.NAME)
+            projected = accounts.list_accounts(self.store, discovered)["accounts"][0]
+            self.assertTrue(projected["catalog_stale"])
+            self.assertIsNone(projected["models"])
+            accounts._remember_identity(self.store, account_id, {"state": "connected", "_identity": "a" * 64,
+                "models": [{"id": "model-new"}], "_cli_stamp": accounts._executable_stamp(new)})
+            self.assertEqual(accounts.list_accounts(self.store, discovered)["accounts"][0]["models"], [{"id": "model-new"}])
+            self.assertEqual(self.store.read_structured_global(accounts.NAME), registry)
+            Path(new).write_bytes(b"upgraded CLI")
+            self.assertTrue(accounts.list_accounts(self.store, discovered)["accounts"][0]["catalog_stale"])
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """Local identities for the official CLIs. Credentials are managed only by the CLI."""
 from datetime import datetime, timezone
+from functools import lru_cache
 import hashlib
 import hmac
 import json
@@ -25,6 +26,9 @@ ID = re.compile(r"[0-9a-f]{32}\Z")
 FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
 MODEL = re.compile(r"[A-Za-z0-9._:\-]{1,64}\Z")
 EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
+_CODEX_EFFORT = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
+CODEX_GPT62_MIN_VERSION = (0, 166, 0)
+_CLI_VERSION = re.compile(r"\b(\d+)\.(\d+)\.(\d+)(-[A-Za-z0-9.-]+)?\b")
 _OPTIONS = {"name", "enabled", "default", "subscription_only"}
 _LOCK = threading.RLock()
 _LIVE = {}
@@ -35,6 +39,13 @@ _SIGN_INS = set()
 
 def valid_id(value):
     return isinstance(value, str) and bool(ID.fullmatch(value))
+
+
+def valid_effort(agent, value):
+    if not isinstance(value, str):
+        return False
+    return not value or (bool(_CODEX_EFFORT.fullmatch(value)) if agent == "codex"
+                         else value in (*EFFORTS, "ultracode"))
 
 
 def _name(value):
@@ -126,17 +137,55 @@ def overlaps_profiles(path):
     return target == base or target in base.parents or base in target.parents
 
 
+def validate_executable(agent, value):
+    try:
+        exe = godot._executable(value)
+    except StorageError:
+        return None
+    return str(exe) if exe.name.casefold() == f"{agent}.exe" else None
+
+
 def find_executable(agent, candidates):
-    name = f"{agent}.exe"
-    for value in (candidates.get(agent), shutil.which(name)):
-        if value:
-            try:
-                exe = godot._executable(value)
-                if exe.name.casefold() == name:
-                    return str(exe)
-            except StorageError:
-                pass
-    return None
+    return validate_executable(agent, candidates.get(agent)) or validate_executable(agent, shutil.which(f"{agent}.exe"))
+
+
+def _executable_stamp(executable):
+    if not executable:
+        return None
+    try:
+        info = Path(executable).stat()
+    except OSError:
+        return None
+    return (os.path.normcase(executable), info.st_mtime_ns, info.st_size, info.st_ino)
+
+
+@lru_cache(maxsize=16)
+def _cli_version(executable, stamp):
+    if stamp is None:
+        return None
+    try:
+        done = subprocess.run([executable, "--version"], cwd=Path(executable).parent, env=engine_process.build_env(),
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=3, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = _CLI_VERSION.search(done.stdout[:512].decode("utf-8", errors="replace")) if done.returncode == 0 else None
+    return match.group() if match else None
+
+
+def cli_info(agent, executable, *, inspect_version=True):
+    valid = validate_executable(agent, executable)
+    if not executable:
+        return None
+    version = _cli_version(valid, _executable_stamp(valid)) if valid and inspect_version else None
+    info = {"path": executable, "version": version, "available": valid is not None}
+    if agent == "codex":
+        minimum = CODEX_GPT62_MIN_VERSION
+        match = _CLI_VERSION.fullmatch(version) if version else None
+        parts = tuple(int(part) for part in match.groups()[:3]) if match else None
+        info.update(minimum_version=".".join(map(str, minimum)),
+                    outdated=parts < minimum or parts == minimum and bool(match.group(4)) if match else None)
+    return info
 
 
 def _busy(key):
@@ -153,14 +202,22 @@ def _public(storage, account_id, row):
 
 
 def list_accounts(storage, candidates, sessions=None):
+    clis = {agent: find_executable(agent, candidates) for agent in AGENTS}
+    stamps = {agent: _executable_stamp(exe) for agent, exe in clis.items()}
     with _LOCK:
-        accounts = [_public(storage, aid, row) for aid, row in _load(storage)["accounts"].items()]
+        accounts = []
+        for aid, row in _load(storage)["accounts"].items():
+            account = _public(storage, aid, row)
+            seen = _AUTH.get(_key(storage, aid), {}).get("_cli_stamp")
+            if seen is not None and seen != stamps[row["agent"]]:
+                account.update(models=None, catalog_stale=True)
+            accounts.append(account)
     if sessions is not None:
         for account in accounts:
             account["sessions"] = sessions.get(account["id"], 0) if account["agent"] == "codex" else None
     return {"accounts": accounts, "agents": [
         {"id": agent, "provider": info["provider"], "label": info["label"],
-         "available": find_executable(agent, candidates) is not None, "native": agent == "claude"}
+         "available": clis[agent] is not None, "cli": cli_info(agent, clis[agent]), "native": agent == "claude"}
         for agent, info in AGENTS.items()]}
 
 
@@ -275,6 +332,7 @@ class _Rpc:
 def _model_list(rpc):
     models = {}
     cursor = None
+    seen_cursors = set()
     while True:
         result = rpc.request("model/list", {"limit": 100, "includeHidden": False,
                                              **({"cursor": cursor} if cursor else {})})
@@ -285,13 +343,20 @@ def _model_list(rpc):
             model = row.get("model") if isinstance(row, dict) else None
             if not isinstance(model, str) or not MODEL.fullmatch(model) or row.get("hidden"):
                 continue
-            efforts = [item["reasoningEffort"] for item in (row.get("supportedReasoningEfforts") or [])
-                       if isinstance(item, dict) and item.get("reasoningEffort") in EFFORTS]
-            models[model] = {"id": model, "label": model, "efforts": efforts,
+            levels = row.get("supportedReasoningEfforts")
+            efforts = list(dict.fromkeys(item["reasoningEffort"] for item in (levels if isinstance(levels, list) else [])
+                       if isinstance(item, dict) and item.get("reasoningEffort") and valid_effort("codex", item["reasoningEffort"])))
+            label = row.get("displayName")
+            if not isinstance(label, str) or not 0 < len(label.strip()) <= 120 or not label.isprintable():
+                label = model
+            models[model] = {"id": model, "label": label, "efforts": efforts,
                              "default_effort": row.get("defaultReasoningEffort") if row.get("defaultReasoningEffort") in efforts else None}
         next_cursor = result.get("nextCursor")
-        if not isinstance(next_cursor, str) or not next_cursor or next_cursor == cursor:
+        if not isinstance(next_cursor, str) or not next_cursor:
             return list(models.values())
+        if next_cursor in seen_cursors:
+            return None
+        seen_cursors.add(next_cursor)
         cursor = next_cursor
 
 
@@ -348,11 +413,14 @@ def _codex_status(exe, cwd, env):
             status = {"state": "connected", "plan": _public_plan(account.get("planType")),
                       "_subject": account.get("email")}
             try:
+                status["models"] = _model_list(rpc)
+            except (OSError, ValueError, TimeoutError, queue.Empty):
+                pass
+            try:
                 limits, reached, extra = _limits(rpc.request("account/rateLimits/read"))
                 status.update(limits=limits, extra_credits_reported=extra)
                 if reached:
                     status["state"] = "limited"
-                status["models"] = _model_list(rpc)
             except (OSError, ValueError, TimeoutError, queue.Empty):
                 pass  # the login remains known if optional metadata is unavailable
             return status
@@ -394,7 +462,10 @@ def probe(storage, row, exe):
         return {"state": "disconnected"}
     try:
         read = _codex_status if row["agent"] == "codex" else _claude_status
+        stamp = _executable_stamp(exe)
         status = read(exe, path, profile_env(storage, row))
+        if stamp is not None:
+            status["_cli_stamp"] = stamp
         subject = status.pop("_subject", None)
         if isinstance(subject, str) and 0 < len(subject.strip()) <= 320:
             status["_identity"] = hmac.digest(bytes.fromhex(row["profile"]), subject.strip().casefold().encode("utf-8"), "sha256").hex()

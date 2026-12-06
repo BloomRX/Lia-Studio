@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import threading
 import uuid
@@ -94,22 +95,40 @@ def _revision(cfg) -> str:
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def _npm_executables(agent):
+    appdata = os.environ.get("APPDATA")
+    fallback = Path(appdata) / "npm" if appdata else None
+    terminal = shutil.which("codex.cmd") if agent == "codex" else None
+    prefixes = dict.fromkeys((Path(terminal).parent if terminal else None, fallback))
+    pattern = ("@openai/codex/node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe" if agent == "codex"
+               else "@anthropic-ai/claude-code/bin/claude.exe")
+    for prefix in prefixes:
+        if prefix is not None and prefix.is_absolute():
+            for path in sorted((prefix / "node_modules").glob(pattern)):
+                if exe := agent_accounts.validate_executable(agent, str(path)):
+                    yield exe
+
+
 def discover_clis() -> dict:
-    """Candidatos instalados via npm (apenas sugestão; nada é executado)."""
-    base = Path(os.environ.get("APPDATA", "")) / "npm" / "node_modules"
+    """Resolve native binaries behind npm entry points, with the Codex terminal install first."""
     found = {}
-    for agent, pattern in (("claude", "@anthropic-ai/claude-code/bin/claude.exe"),
-                           ("codex", "@openai/codex/node_modules/@openai/codex-win32-x64/vendor/*/bin/codex.exe")):
-        hits = sorted(base.glob(pattern)) if base.is_dir() else []
-        if hits:
-            found[agent] = str(hits[0])
+    for agent in AGENTS:
+        exe = next(_npm_executables(agent), None) or agent_accounts.find_executable(agent, {})
+        if exe:
+            found[agent] = exe
     return found
 
 
 def get_config(storage, pid) -> dict:
     with storage.stage_lock:
         cfg = _load_config(storage, pid)
-    return {**cfg, "revision": _revision(cfg), "candidates": discover_clis(),
+    candidates = discover_clis()
+    configured = cfg["agents"].get("codex", {}).get("executable")
+    installed = candidates.get("codex")
+    recognized = configured == installed or configured in set(_npm_executables("codex"))
+    return {**cfg, "revision": _revision(cfg), "candidates": candidates,
+            "codex_cli": {"detected": agent_accounts.cli_info("codex", installed),
+                          "configured": agent_accounts.cli_info("codex", configured, inspect_version=recognized)},
             "warning": "Execução real usa conta/custos do CLI do Dev; não é sandbox."}
 
 
@@ -255,7 +274,7 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
                mcp_url: str = "", mcp_write: bool = False, managed=False) -> list[str]:
     if (type(prompt) is not str or not prompt.strip() or len(prompt) > MAX_PROMPT
             or "\x00" in prompt or prompt.lstrip().startswith("-") or mode not in MODES
-            or not MODEL.fullmatch(model) or effort not in ("", *agent_accounts.EFFORTS, "ultracode")):
+            or not MODEL.fullmatch(model) or not agent_accounts.valid_effort(agent, effort)):
         raise StorageError("prompt/modelo inválido (vazio, longo demais ou iniciado por '-')")
     if resume is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", resume):
         raise StorageError("sessão para retomada inválida")
@@ -449,7 +468,7 @@ def _managed_record(r):
             and isinstance(account["identity"], str) and bool(agent_accounts.FINGERPRINT.fullmatch(account["identity"]))
             and isinstance(account["name"], str) and 1 <= len(account["name"]) <= 80
             and isinstance(r["model"], str) and bool(MODEL.fullmatch(r["model"]))
-            and r["effort"] in ("", *agent_accounts.EFFORTS, "ultracode")
+            and agent_accounts.valid_effort(r["agent"], r["effort"])
             and r["transport"] == ("native" if r["agent"] == "claude" else "managed_cli"))
 
 
@@ -674,7 +693,7 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
             or type(data.get("resume_of", "")) is not str
             or "account_id" in data and not agent_accounts.valid_id(data["account_id"])
             or type(data.get("model", "")) is not str or not MODEL.fullmatch(data.get("model", ""))
-            or data.get("effort", "") not in ("", *agent_accounts.EFFORTS, "ultracode")
+            or not agent_accounts.valid_effort(data["agent"], data.get("effort", ""))
             or "account_id" not in data and bool({"model", "effort"} & data.keys())):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
     account_id = data.get("account_id")
@@ -770,7 +789,8 @@ def _run(storage, pid, data, account):
         if agent == "codex" and (model or effort):
             selected = next((item for item in status.get("models") or [] if item["id"] == model), None)
             if selected is None or effort and effort not in selected["efforts"]:
-                raise StorageError("o modelo ou esforço escolhido não consta no catálogo desta conta")
+                raise StorageError("o modelo ou esforço não consta no catálogo desta conta para o executável Codex do contrato. "
+                                   "Confira a versão no contrato e atualize o catálogo em Contas e agentes.")
         elif agent == "claude" and effort == "minimal":
             raise StorageError("esforço não suportado pelo Claude Code")
         auth = {"mode": "subscription", "plan": status.get("plan")}

@@ -7,7 +7,8 @@ const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "../app/static/agent-accounts.js"), "utf8");
 const providers = [
-  {id: "codex", provider: "openai", label: "Codex", available: true},
+  {id: "codex", provider: "openai", label: "Codex", available: true,
+    cli: {version: "0.164.0", path: "C:/CLI <antigo>/codex.exe", minimum_version: "0.166.0", outdated: true}},
   {id: "claude", provider: "anthropic", label: "Claude Code", available: true},
   {id: "future", provider: "Futuro", label: "Agente futuro", available: false},
 ];
@@ -16,7 +17,7 @@ const profiles = [
     state: "connected", plan: "Pro", models: [{id: "test-model", label: "Modelo <controlado>"}],
     limits: [{label: "Codex", used_percent: 0, window_minutes: 60, resets_at: 1_800_000_000}], sessions: 0},
   {id: "two", agent: "codex", name: "Codex QA", enabled: false, default: false, subscription_only: false,
-    state: "disconnected", plan: null, models: null, limits: null, sessions: null},
+    state: "disconnected", plan: null, models: null, limits: null, sessions: null, catalog_stale: true},
   {id: "three", agent: "claude", name: "Claude Design", enabled: true, default: true, subscription_only: true,
     state: "expired", plan: "Max", models: [], limits: [], sessions: 3},
 ];
@@ -91,6 +92,10 @@ function fixture(serve, accounts = profiles, agents = providers) {
   assert.equal((f.list.html.match(/data-account-id=/g) || []).length, 3);
   assert.match(f.list.html, /<h2>OpenAI<\/h2>[\s\S]*Principal &lt;dev&gt;[\s\S]*Codex QA[\s\S]*<h2>Anthropic<\/h2>[\s\S]*Claude Design/);
   assert.match(f.list.html, /Modelo &lt;controlado&gt;/);
+  assert.match(f.list.html, /Versão do CLI<\/dt><dd>0\.164\.0/);
+  assert.match(f.list.html, /C:\/CLI &lt;antigo&gt;\/codex\.exe/);
+  assert.match(f.list.html, /Codex CLI desatualizado.*0\.166\.0/);
+  assert.match(f.list.html, /O executável do CLI mudou/);
   assert.match(f.list.html, /0% usado/);
   assert.match(f.list.html, /Desabilitada no Studio/);
   assert.match(f.list.html, /Autenticação expirada/);
