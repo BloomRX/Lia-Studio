@@ -1,11 +1,12 @@
-"""Opt-in package smoke: UAT build/cook/stage and a Win64 artifact in history."""
+"""Opt-in Win64 smoke: build, cook, stage and start a packaged game."""
+import hashlib
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from test_unreal_pie import PROJECT, create_fixture
-from app.lia import planning, run_history, unreal_adapter
+from app.lia import engine_process, planning, run_history, unreal_adapter
 from app.lia.storage import Storage
 
 GAME_TARGET = r"""
@@ -22,6 +23,38 @@ public class LiaPieSmokeTarget : TargetRules
     }
 }
 """
+BEGIN_PLAY = "LIA_PACKAGED_BEGINPLAY"
+GAME_MODE_HEADER = r"""
+#pragma once
+
+#include "GameFramework/GameModeBase.h"
+#include "LiaPackagedProbe.generated.h"
+
+UCLASS()
+class ALiaPackagedProbe : public AGameModeBase
+{
+    GENERATED_BODY()
+
+public:
+    virtual void StartPlay() override;
+};
+"""
+GAME_MODE_SOURCE = r"""
+#include "LiaPackagedProbe.h"
+#include "Engine/World.h"
+#include "HAL/PlatformMisc.h"
+
+void ALiaPackagedProbe::StartPlay()
+{
+    Super::StartPlay();
+    const UWorld* World = GetWorld();
+    if (World && World->WorldType == EWorldType::Game && World->HasBegunPlay())
+    {
+        UE_LOG(LogTemp, Display, TEXT("LIA_PACKAGED_BEGINPLAY"));
+    }
+    FPlatformMisc::RequestExit(false);
+}
+"""
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_ROOT"),
@@ -32,8 +65,12 @@ class UnrealPackageTest(unittest.TestCase):
         self.assertTrue(engine["verified"] and engine["package_available"], engine)
         folder = Path(self.enterContext(tempfile.TemporaryDirectory(
             prefix="lia-package-", dir=os.environ.get("LIA_TEST_UNREAL_TEMP")))).resolve()
-        descriptor = create_fixture(folder / "game", engine["label"])
-        (descriptor.parent / "Source" / (PROJECT + ".Target.cs")).write_text(GAME_TARGET, encoding="utf-8")
+        descriptor = create_fixture(folder / "game", engine["label"],
+                                    game_mode=f"/Script/{PROJECT}.LiaPackagedProbe")
+        source = descriptor.parent / "Source"
+        (source / (PROJECT + ".Target.cs")).write_text(GAME_TARGET, encoding="utf-8")
+        (source / PROJECT / "LiaPackagedProbe.h").write_text(GAME_MODE_HEADER, encoding="utf-8")
+        (source / PROJECT / "LiaPackagedProbe.cpp").write_text(GAME_MODE_SOURCE, encoding="utf-8")
         store = Storage(folder / "studio")
         pid = store.create_project("UAT Win64")["id"]
         mid = planning.create_module(store, pid, {"name": "Release da fixture"})["id"]
@@ -65,6 +102,21 @@ class UnrealPackageTest(unittest.TestCase):
         self.assertEqual(detail["evidence"][0]["sha256"], artifact["sha256"])
         print(f"Win64: {artifact['bytes']} bytes, {len(artifact['cooked_containers'])} containers; "
               f"SHA-256 {artifact['sha256']}", flush=True)
+
+        executable = Path(artifact["path"])
+        log = folder / "packaged-game.log"
+        process = engine_process.start([
+            str(executable), "-unattended", "-nullrhi", "-nosound", "-stdout", "-FullStdOutLogOutput",
+            f"-abslog={log}", f"-UserDir={folder / 'runtime'}",
+        ], cwd=executable.parent)
+        outcome = process.wait(timeout=90)
+        diagnostics = process.tail_text()[-6000:] + "\n" + outcome["stderr"][-2000:]
+        self.assertEqual(outcome["exit_code"], 0, diagnostics)
+        self.assertTrue(log.is_file(), diagnostics)
+        log_bytes = log.read_bytes()
+        self.assertIn(BEGIN_PLAY.encode("ascii"), log_bytes, diagnostics)
+        print(f"Win64 executado: {BEGIN_PLAY}, código {outcome['exit_code']}; "
+              f"SHA-256 do log {hashlib.sha256(log_bytes).hexdigest()}", flush=True)
 
 
 if __name__ == "__main__":

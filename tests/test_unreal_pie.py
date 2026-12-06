@@ -95,16 +95,18 @@ public class LiaPieSmokeEditorTarget : TargetRules
 """
 
 
-def create_fixture(root, association):
+def create_fixture(root, association, *, game_mode=None):
     source = root / "Source"
     module = source / PROJECT
     module.mkdir(parents=True)
     (root / "Content").mkdir()
     config = root / "Config"
     config.mkdir()
+    game_mode_setting = f"GlobalDefaultGameMode={game_mode}\n" if game_mode else ""
     (config / "DefaultEngine.ini").write_text(
         "[/Script/EngineSettings.GameMapsSettings]\n"
         "EditorStartupMap=/Engine/Maps/Entry\nGameDefaultMap=/Engine/Maps/Entry\n"
+        f"{game_mode_setting}"
         "[/Script/WindowsTargetPlatform.WindowsTargetSettings]\n"
         "DefaultGraphicsRHI=DefaultGraphicsRHI_DX11\n", encoding="utf-8")
     (root / ".lia-disposable").touch()

@@ -92,4 +92,18 @@ Para homologar em uma fixture gerada pelo teste, defina `LIA_TEST_UNREAL_ROOT` p
 
 Validação real no Windows com Unreal 5.9.0 CL 60738873. O UAT `8d6ab8b987b6` compilou os targets Game e Editor, fez o cook, preparou e arquivou a fixture com saída zero em cerca de 249 s. O executável Win64 tinha 344.233.472 bytes, SHA-256 `7296e4a8069a2e1e9708ad5937e2c9f3605c9d7cc96e237b85b774976c6b6e54` e 5 contêineres de conteúdo cozido. O histórico recuperou a evidência íntegra após reabrir o armazenamento. O smoke apagou a fixture e o pacote transitório após a conferência. A primeira tentativa mostrou que o recibo do target Editor é necessário em uma fixture nova. A tentativa aprovada deixou o UAT construir os dois targets.
 
-Os testes das partes 8 e 10 passaram no Windows. A parte 10 inicialmente encontrou uma instabilidade no teste de colisão de evidências se as gravações atravessassem um segundo. O teste passou após fixar o relógio no caso de colisão. O smoke cobre a produção do pacote Unreal. A execução do jogo empacotado, a homologação pelo botão em WebView2 e a prévia executável do Studio seguem pendentes.
+Os testes das partes 8 e 10 passaram no Windows. A parte 10 inicialmente encontrou uma instabilidade no teste de colisão de evidências se as gravações atravessassem um segundo. O teste passou após fixar o relógio no caso de colisão.
+
+## Proteção R0 ao abrir o editor
+
+É possível vincular um `.uproject` em **Configuração → Editor Unity / Unreal** e consultar o projeto com sua seleção persistida. Abrir o editor pode executar código e gravar no projeto. O Studio agora exige o mesmo arquivo local `.lia-disposable` para abertura, build, Automation e empacotamento. O vínculo de um projeto em R0 continua disponível para inspeção. A verificação vale também para chamadas diretas à API e rejeita marcadores ausentes, diretórios e pontos de redirecionamento.
+
+Verificado separadamente no Chrome em Windows com armazenamento temporário. Após salvar e reabrir um vínculo sem marcador, o caminho foi preservado e a interface mostrou R0 com **Abrir editor** desabilitado. O botão ficou disponível para a fixture marcada após recarregar. Nessas verificações de interface não houve chamada de abertura nem de execução de engine. A suíte automatizada também confirmou a recusa no backend após a remoção do marcador, sem iniciar processo ou gravar um falso histórico.
+
+## Inicialização do pacote Win64
+
+O teste opt-in do UAT executa diretamente o binário Win64 registrado no histórico, com o supervisor de processos do Studio e prazo de 90 segundos. A fixture usa um Game Mode C++ que grava `LIA_PACKAGED_BEGINPLAY` só quando o mundo de jogo confirma `HasBegunPlay()` e então solicita encerramento. O smoke exige o marcador no log e código de saída zero. Ele também reabre o armazenamento para conferir a evidência do pacote antes de executar o binário.
+
+Em Windows, com Unreal 5.9.0 CL 60738873, o UAT `020b73b9d7c9` produziu um executável de 344.238.080 bytes e cinco contêineres cozidos, com evidência íntegra no histórico. SHA-256 do executável `29fc4119de243d95534a172402f237bf131166843cebdb96eb49977d6cc61485`. O binário gravou `LIA_PACKAGED_BEGINPLAY` e encerrou com código zero. SHA-256 do log `060150cbae2e88061983677d68da474defd403e217fd4537a898188b62f2a98d`. Empacotamento e smoke passaram em 272 s. A fixture, o pacote e o log transitório foram removidos ao fim do teste. As partes 8 e 10 de `verify_alpha.py` passaram em execuções separadas.
+
+A execução usou NullRHI e áudio desativado. Renderização, controles, gameplay do Relatos, abertura do pacote pela interface e prévia executável do Studio continuam pendentes.
