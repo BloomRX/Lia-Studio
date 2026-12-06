@@ -52,6 +52,7 @@ function agentAccountCard(account, agent, draft = {}) {
     ${agent.available ? "" : '<p class="muted">CLI oficial indisponível neste computador.</p>'}
     ${agent.native ? '<p class="muted">As sessões são abertas no CLI oficial.</p>' : ""}
     ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}
+    ${account.catalog_stale ? '<p class="banner warn">O executável do CLI mudou. Atualize o catálogo desta conta.</p>' : ""}
     ${agentAccountDetails(account)}
     <fieldset>
       <label for="account-name-${id}">Nome da conta</label>
@@ -62,7 +63,7 @@ function agentAccountCard(account, agent, draft = {}) {
       <div class="actions">
         <button type="submit" id="account-save-${id}">Salvar alterações</button>
         <button type="button" id="account-login-${id}" class="ghost" data-account-action="login"${account.state === "connecting" ? " disabled" : cli}>${login}</button>
-        <button type="button" id="account-status-${id}" class="ghost" data-account-action="status"${cli}>Verificar autenticação</button>
+        <button type="button" id="account-status-${id}" class="ghost" data-account-action="status"${cli}>${agent.id === "codex" ? "Verificar e atualizar catálogo" : "Verificar autenticação"}</button>
         <button type="button" id="account-logout-${id}" class="ghost" data-account-action="logout"${cli}>Desconectar</button>
         <button type="button" id="account-remove-${id}" class="ghost" data-account-action="remove">Remover perfil</button>
       </div>
@@ -91,8 +92,12 @@ function agentAccountsGroups(data, drafts) {
     <h2>${esc(provider)}</h2>
     ${agents.map(agent => {
       const accounts = data.accounts.filter(account => account.agent === agent.id);
-      return accounts.length ? accounts.map(account => agentAccountCard(account, agent, drafts.get(account.id))).join("") :
-        `<p class="muted">Nenhuma conta de ${esc(agent.label)} cadastrada.</p>`;
+      const cli = agent.cli;
+      const build = cli ? `<dl class="history-fields"><dt>Versão do CLI</dt><dd>${esc(cli.version || "Indisponível")}</dd>
+        <dt>Executável</dt><dd><code>${esc(cli.path)}</code></dd></dl>` : "";
+      const update = cli?.outdated ? `<p class="banner warn">Codex CLI desatualizado. GPT-6.2 Astra e Sol exigem ${esc(cli.minimum_version)} ou superior.</p>` : "";
+      return build + update + (accounts.length ? accounts.map(account => agentAccountCard(account, agent, drafts.get(account.id))).join("") :
+        `<p class="muted">Nenhuma conta de ${esc(agent.label)} cadastrada.</p>`);
     }).join("")}
   </section>`).join("");
 }

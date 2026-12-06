@@ -19,6 +19,12 @@ Em **Execuções**, escolha **Retomar sessão** para usar a mesma Task, workspac
 - As configurações e execuções antigas continuam disponíveis. Registros anteriores à identificação da conta permanecem legados e seus IDs de sessão não são transferidos para perfis cadastrados. O chat de modelo local mantém o fluxo próprio. APIs pagas continuam recusadas pelo contrato.
 - Perfis distintos controlam a autenticação. A execução mantém as restrições existentes de workspace, ferramentas e Job Object. Valide somente repositórios e operações confiáveis e aprovados pelo Dev.
 
+## Atualizar o catálogo Codex
+
+**Contas e agentes** mostra a versão e o caminho do executável que consulta o catálogo. No Windows, o Studio procura o binário do pacote npm associado ao `codex.cmd` do `PATH` antes da instalação em `%APPDATA%\npm`. Se o CLI mudar, use **Verificar e atualizar catálogo** em cada conta. O Studio consulta o `model/list` para o perfil escolhido e usa os modelos e níveis de esforço retornados pelo provedor. GPT-6.2 Astra e Sol exigem Codex CLI 0.166.0 ou superior e acesso no plano ou workspace. [Documentação oficial do Codex](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex).
+
+Em **Conversas e agentes**, o contrato do projeto mantém o caminho aprovado para executar. Se o Studio detectar outro Codex, selecione **Usar o Codex detectado** e confirme o contrato para alinhar os dois. O caminho do executável é independente do perfil autenticado.
+
 ## Validação e escopo
 
 Os testes locais usam perfis vazios, adaptadores controlados e um console Windows de teste. A homologação de login, inferência sob assinaturas reais e cobrança requer o proprietário e uma conta com uso adicional desativado. A ampliação de funcionalidades Unreal fica em pausa durante esta entrega. Relatos permanece em R0.
