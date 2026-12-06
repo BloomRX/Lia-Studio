@@ -162,7 +162,7 @@ def run_detail(storage, pid, run_id, *, include_engine=True):
                   godot_runs.public_run(storage, pid, run, logs=True) if engine else
                   _public_run(run, validation_sessions.is_active(pid, run_id)))
     if unreal:
-        source = unreal_adapter.run_evidence(run)
+        source = unreal_adapter.run_evidence(run, storage.project_path(pid))
     elif engine:
         source = (editor_runs.descriptor_evidence(storage, pid, run) if "engine" in run else
                   godot_runs.descriptor_evidence(storage, pid, run))

@@ -171,3 +171,33 @@ A parte 8 de `verify_alpha.py` com `LIA_TEST_UNREAL_MCP_ROOT` executou o smoke r
 As partes 7, 8 e 10 do verificador passaram em chamadas separadas. Os testes controlados também cobriram listener público ou de outro PID, identidade divergente, paginação anunciada, confirmação, projeção sem descrições privadas e recusa de chamadas genéricas pela API.
 
 A prévia Windows de `4bc9a372efc6bb83851b3b13613b0241cb67d35a` está em `dist/previews/4bc9a37/LiaStudio/`. Abra `LiaStudio.exe` mantendo toda a pasta. A janela WebView2 abriu, as 16 Skills ficaram disponíveis e o playtest `be2a698b4d55` reapareceu com evidência íntegra. O executável serviu o painel MCP e recusou tanto a descoberta sem editor supervisionado quanto a chamada direta. A validação positiva com a Unreal real foi feita pela API a partir do código-fonte. O pacote local tem 126 arquivos e 26.871.826 bytes. SHA-256 do executável `fc532ce546d89a57f4506d58639f9eacf86c5904679bdbb51d342eb9b3748f24`.
+
+## Leitura de Gameplay Tags por Task
+
+Depois de consultar o MCP de um editor supervisionado, selecione uma Task e, se desejar, informe uma tag pai como `LiaStudio.QA`. Use **Consultar Gameplay Tags (ListTags)** e confirme projeto, editor, porta, Task e filtro. A confirmação vale para o ID do editor exibido. Depois de reiniciar o editor, faça nova descoberta.
+
+O Studio verifica o contrato de leitura anunciado por `GameplayTagsToolset.GameplayTagsToolset.ListTags` na UE 5.9. A execução registra a contagem e até 100 tags em um relatório JSON no workspace do Studio. Abra o histórico compartilhado para conferir a integridade SHA-256 e registrar uma revisão. A leitura deixa a validação automática em `not_run` e preserva o estado da Task. A API genérica removida e o acesso direto dos agentes ao MCP permanecem indisponíveis.
+
+No Windows, o teste opt-in com UE 5.9.0 CL 60738873 recuperou duas tags filhas de `LiaStudio.QA` e excluiu a tag de outro grupo. Após reabrir o armazenamento, o teste confirmou a evidência íntegra e a revisão de homologação **Necessita revisão**. O arquivo de tags da fixture permaneceu idêntico. A leitura real foi validada pela API a partir do código-fonte, com o Relatos em R0.
+
+- Leitura `a2829c497a5b` no editor `7da5be6fa6a4`, protocolo MCP `2025-11-25`.
+- SHA-256 do relatório `d688d14bb560616a282c485e01834477b0100ecfba8d54d07314218f2bdf0d55`.
+- Revisão de homologação `48ffdbf3a7d3`.
+
+### Prévia Windows de `5e765dd`
+
+Abra `dist/previews/5e765dd/LiaStudio/LiaStudio.exe` mantendo a pasta inteira. A prévia local parte do commit `5e765dd2306852b36fd827d17186914be8fa8cbb` e contém 126 arquivos, com 26.872.130 bytes no total. O SHA-256 de `LiaStudio.exe` é `33eedd748b80fcf842823422a6336f71433f0796c5b00519b25d225a9207c427`.
+
+No Windows, abri a janela em duas instâncias sucessivas com WebView2. Em ambas, o listener do processo do Studio escutou exclusivamente em `127.0.0.1`. A API do executável carregou 16 Skills do Hub verificadas, criou projeto, módulo e Task em armazenamento exclusivo, recusou a descoberta MCP sem editor ativo e abriu a fixture descartável com Unreal 5.9.0 CL 60738873. A descoberta no editor `e723611da60d` negociou MCP `2025-11-25`, com quatro ferramentas e 32 toolsets.
+
+A API da prévia registrou a leitura `d6cb6898fb8e` com `LiaStudio.QA.One` e `LiaStudio.QA.Two`. O filtro excluiu a terceira tag da fixture. Após fechar e reabrir o Studio, a API recuperou a leitura, a evidência íntegra de SHA-256 `3e9c9fd0cb10c982023311469ce4cc12bf182625ad9c9b04412d6f9003dc768e` e a revisão de homologação **Necessita revisão** `62a0bbe7c861`. A Task continuou pendente, a validação seguiu em `not_run` e o SHA-256 de `DefaultGameplayTags.ini` permaneceu idêntico. Encerrei o editor, as duas instâncias do Studio e os respectivos listeners. A fixture temporária foi removida. As operações de homologação foram acionadas pela API da prévia.
+
+## Configurações → Engines e prévia do perfil de IA
+
+A API local consultou a instalação UE 5.9.0 CL 60738873 pelo registro e pelo vínculo. Encontrou 956 descritores nativos legíveis e uma referência sem descritor nas pastas examinadas. Enhanced Input, Control Rig, Niagara, MetaSounds, GAS, Motion Warping, Pose Search, Chooser e PCG apareceram no inventário.
+
+Para a fixture com os defaults de plugins da engine desativados, a prévia propôs quatro referências restritas ao alvo Editor e encontrou 144 dependências transitivas. A consulta ao Relatos em R0 apontou possíveis conflitos de Shipping. O descritor da fixture, o SHA-256 de `Relatos.uproject` e o status Git do Relatos permaneceram idênticos. Este teste consultou descritores sem abrir a Unreal. A conferência visual do painel usou dados controlados no Chrome a 1.280 e 390 px.
+
+As partes 7, 8 e 10 de `verify_alpha.py` passaram em chamadas separadas. A parte 8 repetiu o smoke opt-in com a Unreal real a partir do código-fonte. A leitura `741e04829f68` retornou duas tags e recuperou a revisão de homologação `24be21a785da`. O SHA-256 da evidência é `dabeb7d717fe2b62a13095979e00acd4bed87457d75ecf3ae37e7f812fd315aa`.
+
+A prévia Windows do commit `dab42431343ef0206cc67f650d1ff6b2565fb569` está em `dist/previews/dab4243/LiaStudio/`. São 126 arquivos, 26.911.577 bytes. SHA-256 de `LiaStudio.exe` `4069c54a09a905361a482235525fc3a2ddce6268a50aa369bc9d2c69ddd38c7c`. A janela WebView2 abriu a tela Engines por navegação de interface. A API em loopback do executável confirmou as 16 Skills, 956 descritores nativos e a referência sem descritor `UAFVerseTypeEditor`. Na fixture, o perfil retornou quatro mudanças para Editor e 144 dependências, sem bloqueios. A reconsulta devolveu o mesmo inventário e plano, e o hash do descritor coincidiu. A leitura e a prévia foram exercitadas pela API do executável. O editor Unreal permaneceu fechado nesse smoke. A janela e seu listener foram encerrados e a fixture temporária foi removida. A prévia `5e765dd` permanece disponível como referência do teste MCP pelo executável.

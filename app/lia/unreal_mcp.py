@@ -1,16 +1,17 @@
 """Discover capabilities from a supervised Unreal fixture over local MCP."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import ctypes
 from ctypes import wintypes
 import http.client
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import struct
 import time
 
-from . import editor_runs
+from . import editor_runs, godot, godot_runs, unreal_adapter, validation_sessions
 from .storage import StorageError
 
 LOOPBACK = "127.0.0.1"
@@ -19,6 +20,10 @@ SUPPORTED = {PROTOCOL, "2025-06-18", "2025-11-25"}
 MAX_RESPONSE = 256 * 1024
 NAME = re.compile(r"[A-Za-z0-9_.:-]{1,160}\Z")
 SESSION_ID = re.compile(r"[\x21-\x7e]{1,160}\Z")
+TAG = re.compile(r"(?=.{1,128}\Z)[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\Z")
+TAG_TOOLSET = "GameplayTagsToolset.GameplayTagsToolset"
+TAG_TOOL = "ListTags"
+TAG_LIMIT = 100
 
 
 def _listeners(family):
@@ -134,13 +139,17 @@ class _DiscoverySession:
                 pass
 
 
-def _toolset_names(result):
+def _require_tool_result(result):
     if result.get("isError") is True:
         content = result.get("content")
         if (isinstance(content, list) and any(isinstance(item, dict) and isinstance(item.get("text"), str)
             and item["text"].startswith("Not run: the Unreal Editor is running a slow task") for item in content)):
             raise StorageError("o editor Unreal ainda está ocupado; aguarde e consulte novamente")
-        raise StorageError("Unreal MCP não conseguiu listar os toolsets")
+        raise StorageError("Unreal MCP recusou a consulta")
+
+
+def _toolset_names(result):
+    _require_tool_result(result)
     content = result.get("content")
     if not isinstance(content, list) or any(not isinstance(item, dict) for item in content):
         raise StorageError("formatos de toolsets Unreal incompatíveis")
@@ -151,13 +160,19 @@ def _toolset_names(result):
     return sorted(names)[:100]
 
 
-def discover(storage, pid, data):
+def _validate_request(data, extra=frozenset()):
     if os.name != "nt":
-        raise StorageError("a descoberta Unreal MCP requer Studio local em Windows")
-    if (type(data) is not dict or set(data) != {"revision", "port", "confirm"} or data["confirm"] is not True
+        raise StorageError("Unreal MCP requer Studio local em Windows")
+    if (type(data) is not dict or set(data) != {"revision", "port", "confirm"} | extra or data["confirm"] is not True
         or not isinstance(data["revision"], str) or type(data["port"]) is not int or not 1024 <= data["port"] <= 65535):
         raise StorageError("confirme o vínculo Unreal e informe a porta MCP local")
+
+
+@contextmanager
+def _verified_session(storage, pid, data):
     run_id, project, process = editor_runs.active_unreal_editor(storage, pid, data["revision"])
+    if "editor_run_id" in data and data["editor_run_id"] != run_id:
+        raise StorageError("o editor Unreal mudou; descubra a sessão atual e confirme novamente")
     session = _DiscoverySession(process, data["port"])
     try:
         hello = session.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
@@ -173,6 +188,22 @@ def discover(storage, pid, data):
             raise StorageError("o Unreal MCP não confirmou a identidade do editor vinculado")
         session.headers["MCP-Protocol-Version"] = protocol
         session.request("notifications/initialized", notify=True)
+        yield run_id, protocol, session
+    except (OSError, http.client.HTTPException, ValueError, RecursionError, struct.error) as exc:
+        raise StorageError("não foi possível consultar o Unreal MCP da sessão vinculada") from exc
+    finally:
+        session.close()
+
+
+def _confirm_editor(storage, pid, revision, run_id, process):
+    confirmed_run, _, confirmed_process = editor_runs.active_unreal_editor(storage, pid, revision)
+    if confirmed_run != run_id or confirmed_process is not process:
+        raise StorageError("o editor Unreal mudou durante a consulta")
+
+
+def discover(storage, pid, data):
+    _validate_request(data)
+    with _verified_session(storage, pid, data) as (run_id, protocol, session):
         result = session.request("tools/list")
         listed = result.get("tools")
         if not isinstance(listed, list):
@@ -182,12 +213,76 @@ def discover(storage, pid, data):
         toolsets = None
         if "list_toolsets" in tools:
             toolsets = _toolset_names(session.request("tools/call", {"name": "list_toolsets", "arguments": {}}))
-        confirmed_run, _, confirmed_process = editor_runs.active_unreal_editor(storage, pid, data["revision"])
-        if confirmed_run != run_id or confirmed_process is not process:
-            raise StorageError("o editor Unreal mudou durante a descoberta")
+        _confirm_editor(storage, pid, data["revision"], run_id, session.process)
         return {"editor_run_id": run_id, "protocol": protocol, "tools": sorted(tools)[:100],
                 "toolsets": toolsets, "tools_truncated": len(tools) > 100 or bool(result.get("nextCursor"))}
-    except (OSError, http.client.HTTPException, ValueError, RecursionError, struct.error) as exc:
-        raise StorageError("não foi possível consultar o Unreal MCP da sessão vinculada") from exc
-    finally:
-        session.close()
+
+
+def _require_tag_contract(result):
+    _require_tool_result(result)
+    content = result.get("content")
+    if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
+        or content[0].get("type") != "text" or not isinstance(content[0].get("text"), str)):
+        raise StorageError("schema de Gameplay Tags incompatível")
+    metadata = json.loads(content[0]["text"])
+    tool_id = f"{TAG_TOOLSET}.{TAG_TOOL}"
+    try:
+        tool = metadata["tools"][tool_id]
+        input_schema, output_schema = tool["inputSchema"], tool["outputSchema"]
+        authorized = (tool["name"] == tool_id and tool["annotations"]["accessMode"] == "read"
+                      and tool["annotations"]["readOnlyHint"] is True
+                      and input_schema["type"] == "object" and input_schema["required"] == ["parentTag"]
+                      and input_schema["additionalProperties"] is False
+                      and set(input_schema["properties"]) == {"parentTag"}
+                      and input_schema["properties"]["parentTag"]["type"] == "string"
+                      and output_schema["type"] == "object" and output_schema["required"] == ["returnValue"]
+                      and set(output_schema["properties"]) == {"returnValue"}
+                      and output_schema["properties"]["returnValue"]["type"] == "array"
+                      and output_schema["properties"]["returnValue"]["items"]["type"] == "string")
+    except (KeyError, TypeError):
+        authorized = False
+    if not authorized:
+        raise StorageError("ListTags não anunciou o contrato de leitura esperado; nenhuma ferramenta foi executada")
+
+
+def read_tags(storage, pid, data):
+    _validate_request(data, {"module_id", "task_id", "parent_tag", "editor_run_id"})
+    mid, tid, parent = data["module_id"], data["task_id"], data["parent_tag"]
+    if not isinstance(data["editor_run_id"], str) or not validation_sessions.ID.fullmatch(data["editor_run_id"]):
+        raise StorageError("informe a sessão de editor confirmada na descoberta MCP")
+    if not all(isinstance(value, str) and value for value in (mid, tid)):
+        raise StorageError("selecione uma Task para registrar a consulta")
+    if not isinstance(parent, str) or (parent and not TAG.fullmatch(parent)):
+        raise StorageError("informe uma Gameplay Tag válida para filtrar")
+    godot_runs._validate_target(storage, pid, mid, tid)
+    config = editor_runs.get_config(storage, pid).get("unreal")
+    if not config or config["revision"] != data["revision"]:
+        raise StorageError("vínculo Unreal mudou; confirme novamente")
+    installed = godot._local_path(Path(config["executable"]))
+    if len(installed.parents) < 4 or installed != installed.parents[3] / unreal_adapter.EDITOR_REL:
+        raise StorageError("configure um Unreal Editor 5.9 verificado")
+    engine = unreal_adapter.read_install(installed.parents[3])
+    if not engine["verified"] or not engine["version"].startswith("5.9."):
+        raise StorageError("ListTags requer uma instalação verificada da Unreal 5.9")
+    started = godot_runs._now()
+    with _verified_session(storage, pid, data) as (run_id, protocol, session):
+        contract = session.request("tools/call", {"name": "describe_tools", "arguments": {
+            "tool_names": [f"{TAG_TOOLSET}.{TAG_TOOL}"],
+        }})
+        _require_tag_contract(contract)
+        _confirm_editor(storage, pid, data["revision"], run_id, session.process)
+        result = session.request("tools/call", {"name": "call_tool", "arguments": {
+            "toolset_name": TAG_TOOLSET, "tool_name": TAG_TOOL, "arguments": {"parentTag": parent},
+        }})
+        _require_tool_result(result)
+        content = result.get("structuredContent")
+        tags = content.get("returnValue") if isinstance(content, dict) else None
+        if (not isinstance(tags, list) or any(not isinstance(value, str) or not TAG.fullmatch(value)
+            or (parent and not value.casefold().startswith(parent.casefold() + ".")) for value in tags)):
+            raise StorageError("ListTags retornou dados incompatíveis com o filtro confirmado")
+        with storage.stage_lock:
+            _confirm_editor(storage, pid, data["revision"], run_id, session.process)
+            return unreal_adapter.record_mcp_tags(storage, pid, mid, tid, config["project_path"], engine["version"], started, {
+                "editor_run_id": run_id, "protocol": protocol, "tool": f"{TAG_TOOLSET}.{TAG_TOOL}",
+                "parent_tag": parent, "tags": tags[:TAG_LIMIT], "count": len(tags), "truncated": len(tags) > TAG_LIMIT,
+            })

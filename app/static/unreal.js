@@ -16,6 +16,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   const field = (title, control) => node("label", {}, title, control);
   const option = (label, value) => node("option", {textContent: label, value});
   const actionName = action => ({build: "Build UBT", test: "Automation", package: "Pacote Win64 Development",
+    "mcp-tags": "Gameplay Tags · Unreal MCP",
     playtest: "Playtest do pacote Win64"})[action] || action;
   const statusNames = new Map([
     ["running", "Em andamento"], ["completed", "Concluída"], ["failed", "Falhou"],
@@ -126,10 +127,36 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     const query = node("button", {type: "button", className: "ghost"}, "Confirmar e consultar MCP");
     const message = node("p", {role: "status", className: "muted"}, "Aguardando consulta explícita.");
     const results = node("div");
+    const tagTask = node("select", {}, option("Selecione uma Task", ""));
+    (tasks || []).forEach(([key, title]) => tagTask.append(option(title, key)));
+    const parentTag = node("input", {type: "text", maxLength: 128, placeholder: "Ex.: Gameplay.Ability (opcional)"});
+    const readTags = node("button", {type: "button", className: "ghost", disabled: true}, "Consultar Gameplay Tags (ListTags)");
+    const tagStatus = node("p", {role: "status", className: "muted"}, "Consulte o MCP para conferir o toolset de Gameplay Tags.");
+    const tagResults = node("div");
+    let discoveredPort = null, editorRunId = null, tagRequest = 0;
+    const tagControls = () => { readTags.disabled = !editorRunId || !tagTask.value || query.disabled; };
+    const invalidateTags = () => {
+      discoveredPort = null;
+      editorRunId = null;
+      ++tagRequest;
+      tagResults.replaceChildren();
+      tagStatus.textContent = "Consulte o MCP para conferir o toolset de Gameplay Tags.";
+      tagControls();
+    };
+    port.oninput = invalidateTags;
+    tagTask.onchange = () => {
+      ++tagRequest;
+      tagResults.replaceChildren();
+      tagStatus.textContent = discoveredPort === null ? "Consulte o MCP para conferir o toolset de Gameplay Tags."
+        : "Escolha o filtro e confirme a leitura para esta Task.";
+      tagControls();
+    };
     const section = node("section", {}, node("h3", {}, "Descoberta MCP da fixture"),
       node("p", {className: "muted"}, "Primeiro abra o editor desta fixture pelo Studio. No console do editor, inicie o MCP local opcional com ",
         node("code", {}, "ModelContextProtocol.StartServer 8000"), ". Use a mesma porta abaixo."),
-      field("Porta MCP local (1024 a 65535)", port), query, message, results);
+      field("Porta MCP local (1024 a 65535)", port), query, message, results,
+      node("h4", {}, "Leitura de Gameplay Tags por Task"), field("Task que solicita a leitura", tagTask),
+      field("Tag pai (opcional)", parentTag), readTags, tagStatus, tagResults);
     section.style.overflowWrap = "anywhere";
     workspace.append(section);
     query.onclick = async () => {
@@ -143,6 +170,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
       if (!confirm("Consultar os nomes disponíveis no MCP local da fixture?\nProjeto: " + binding.project_path
         + "\nPorta: " + number + "\nO editor deve ter sido aberto pelo Studio e o servidor iniciado no console.")) return;
       query.disabled = port.disabled = true;
+      invalidateTags();
       results.replaceChildren();
       message.textContent = "Consultando descoberta MCP…";
       try {
@@ -159,11 +187,58 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
         names("Toolsets anunciados", response.toolsets,
           response.toolsets === null ? "Toolsets não informados por este servidor." : "Nenhum toolset anunciado.");
         if (response.tools_truncated) results.append(node("p", {className: "banner warn"}, "A lista de ferramentas atingiu o limite de consulta."));
+        if (Number(port.value) === number && response.toolsets?.includes("GameplayTagsToolset.GameplayTagsToolset")) {
+          discoveredPort = number;
+          editorRunId = response.editor_run_id;
+          tagStatus.textContent = "Gameplay Tags disponível. Escolha uma Task para autorizar a leitura.";
+        } else tagStatus.textContent = "Toolset de Gameplay Tags indisponível nesta descoberta.";
         message.textContent = "Descoberta concluída.";
       } catch (error) {
         if (fresh()) message.textContent = "Não foi possível consultar o MCP. " + error.message;
       } finally {
         query.disabled = port.disabled = false;
+        tagControls();
+      }
+    };
+    readTags.onclick = async () => {
+      if (readTags.disabled || !fresh() || Number(port.value) !== discoveredPort) return;
+      const parent = parentTag.value.trim();
+      if (parent.length > 128 || (parent && !/^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(parent))) {
+        tagStatus.textContent = "Use segmentos de letras, números, hífen ou sublinhado separados por ponto (até 128 caracteres).";
+        parentTag.focus();
+        return;
+      }
+      const taskKey = tagTask.value;
+      const taskTitle = (tasks || []).find(([key]) => key === taskKey)?.[1];
+      if (!taskTitle || !confirm("Autorizar uma leitura ListTags de Gameplay Tags?\nTask: " + taskTitle
+        + "\nProjeto: " + binding.project_path + "\nPorta: " + discoveredPort
+        + "\nEditor: " + editorRunId
+        + "\nTag pai: " + (parent || "todas") + "\nA leitura ficará registrada no histórico desta Task.")) return;
+      const number = discoveredPort;
+      const version = ++tagRequest;
+      const [module_id, task_id] = taskKey.split("/");
+      readTags.disabled = query.disabled = port.disabled = tagTask.disabled = parentTag.disabled = true;
+      tagResults.replaceChildren();
+      tagStatus.textContent = "Consultando Gameplay Tags…";
+      try {
+        const response = await api("POST", base + "/mcp/tags", {
+          revision, port: number, confirm: true, editor_run_id: editorRunId, module_id, task_id, parent_tag: parent,
+        });
+        if (!fresh() || version !== tagRequest || Number(port.value) !== number) return;
+        const read = response.result.tag_read;
+        runs = [response, ...runs.filter(run => run.id !== response.id)];
+        renderList();
+        tagResults.append(node("p", {}, read.count + " tag(s) retornada(s) · Editor ", node("code", {}, read.editor_run_id)));
+        if (read.tags.length) tagResults.append(node("ul", {}, ...read.tags.map(name => node("li", {}, name))));
+        else tagResults.append(node("p", {className: "muted"}, "Nenhuma Gameplay Tag encontrada neste filtro."));
+        if (read.truncated) tagResults.append(node("p", {className: "banner warn"}, "A lista de Gameplay Tags foi truncada pelo limite de consulta."));
+        tagResults.append(node("a", {href: historyLink(pid, stage, "run", response.id)}, "Abrir histórico desta leitura"));
+        tagStatus.textContent = "Leitura registrada para a Task selecionada.";
+      } catch (error) {
+        if (fresh() && version === tagRequest) tagStatus.textContent = "Não foi possível consultar Gameplay Tags. " + error.message;
+      } finally {
+        query.disabled = port.disabled = tagTask.disabled = parentTag.disabled = false;
+        tagControls();
       }
     };
   }
@@ -188,7 +263,8 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     try {
       const run = await api("GET", base + "/runs/" + encodeURIComponent(id));
       if (!current() || selectedRun !== id) return;
-      const output = run.finished_at ? run.result : run.live;
+      const tagRead = run.result?.tag_read;
+      const output = tagRead ? null : (run.finished_at ? run.result : run.live);
       const panel = node("section", {className: "card"},
         node("h3", {}, actionName(run.action) + " · " + run.id),
         node("p", {}, statusNames.get(run.status) || run.status),
@@ -197,7 +273,12 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
       if (run.target) panel.append(node("p", {}, "Target " + run.target + " · " + run.configuration));
       if (run.test_filter) panel.append(node("p", {}, "Filtro " + run.test_filter));
       if (run.result) {
-        if (run.finished_at) panel.append(node("p", {}, "Resultado " + run.result.code + " · Saída " + (run.result.exit_code ?? "indisponível")));
+        if (tagRead) {
+          panel.append(node("p", {}, tagRead.count + " tag(s) retornada(s) · Tag pai " + (tagRead.parent_tag || "todas")),
+            node("p", {}, "Editor ", node("code", {}, tagRead.editor_run_id)));
+        } else if (run.finished_at) {
+          panel.append(node("p", {}, "Resultado " + run.result.code + " · Saída " + (run.result.exit_code ?? "indisponível")));
+        }
         if (run.result.automation) {
           const report = run.result.automation;
           panel.append(node("p", {}, "Relatório Automation · " + report.total + " teste(s), "

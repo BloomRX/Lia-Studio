@@ -358,8 +358,14 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             return {"error": "o adapter Unreal requer o Studio local em loopback"}, 403
         if method == "POST" and sub == ["unreal", "mcp", "discover"]:
             return unreal_mcp.discover(storage, pid, body)
+        if method == "POST" and sub == ["unreal", "mcp", "tags"]:
+            return unreal_mcp.read_tags(storage, pid, body), 201
         if method == "GET" and sub == ["unreal", "installs"]:
             return {"installs": unreal_adapter.discover_installs()}
+        if method == "GET" and sub == ["unreal", "plugins"]:
+            return unreal_plugins.inventory(storage, pid)
+        if method == "POST" and sub == ["unreal", "plugins", "plan"]:
+            return unreal_plugins.plan(storage, pid, body)
         if method == "POST" and sub == ["unreal", "inspect"]:
             if set(body) != {"uproject"} or type(body["uproject"]) is not str:
                 raise StorageError("informe o caminho do .uproject")
@@ -596,6 +602,10 @@ class Handler(BaseHTTPRequestHandler):
                                             confirm=body.get("confirm")), 200
             if parts == ["api", "projects"]:
                 return api_projects(self, None, [], method, self._body, query)
+            if parts == ["api", "engines", "unreal", "installs"] and method == "GET":
+                if not _local_engine_access(self):
+                    return {"error": "o inventário de engines requer Studio local em loopback"}, 403
+                return {"installs": unreal_adapter.discover_installs()}, 200
             if len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
                 pid = parts[2]
                 sub = parts[3:]
