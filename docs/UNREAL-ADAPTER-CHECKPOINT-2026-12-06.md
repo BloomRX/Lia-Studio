@@ -23,3 +23,17 @@ Máquina: Windows 11, Ryzen 5 5500, 16 GB, RX 580. Engine real: **UE 5.9.0 (CL 6
 - Integração real supervisionada com Claude Code/Codex (delegação, sessões, cancelamento, diffs): **não implementada**; transporte CLI continua experimental e runtime desligado, conforme `CLAUDE.md`.
 - Hub/Skills/MCP, PIE, empacotamento, UBT para o Relatos real (exige R1), Unreal MCP, QA/evidências ligadas às execuções, worktrees/checkpoints Git, Resource Catalog/Forge.
 - Testes do gateway real: NÃO EXECUTADO.
+
+---
+# Adendo — Agent Runtime supervisionado (Claude, 2026-12-06)
+Divisão com o Codex: `docs/COORDENACAO-PARALELA-CODEX-CLAUDE-2026-12-06.md`.
+
+**Implementado** (`app/lia/agent_runtime.py`, rotas `/agent-runtime` e `/agent-runs/*`, painel em Configuração do projeto):
+- Contrato do Dev (desligado por padrão): executáveis `claude.exe`/`codex.exe`, orçamento máx. (US$ 5), tempo máx., raízes liberadas para edição.
+- Delegação por Task, com contexto da Task anexado como dado; progresso ao vivo (eventos/ferramentas), cancelamento, retomada de sessão Claude (`--resume`), histórico persistido e `interrupted` após reinício.
+- Modo `read_only` (Claude: Read/Grep/Glob, Bash/Web/Agent negados; Codex: sandbox read-only). Modo `edit` só em fixture `.lia-disposable` ou raiz liberada: roda em **git worktree próprio** (`lia/agent/<id>`), gera diff para revisão; aceitar = commit na branch, rejeitar = descarta. **Nunca faz merge.**
+- Persiste só metadados e o diff; texto do modelo não é gravado.
+
+**Verificado:** suíte `agent_runtime` (8 testes, CLI falso, repositório Git real) e `verify_alpha` partes 1, 8 e 10 em PASS; painel renderizado no Studio real (Windows); `claude 2.1.325` e `codex-cli 0.164.0` localizados e flags conferidas em `--help`.
+
+**NÃO EXECUTADO:** nenhuma execução real de `claude`/`codex` (custo/conta do Dev; CLAUDE.md exige que o Dev teste atrás do gateway e aprove). Teste sugerido (leitura, ~US$ 0,10): habilitar contrato na UI e delegar uma análise `read_only` em uma fixture. Também não feito: Codex com retomada, coordenação multiagente, Hub/Skills/MCP na delegação, integração do diff do agente com build/teste do adapter Unreal, executável Windows regerado.

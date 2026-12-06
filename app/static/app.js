@@ -2128,6 +2128,10 @@ function projectConfig(pid, data, stage = "preparation") {
         <p id="editor-status-${kind}" class="muted" role="status" aria-live="polite">Sem seleção confirmada.</p>
       </fieldset>`).join("")}
     </div>
+    <div class="card"><h3>Delegação a agentes (Claude Code / Codex, supervisionada)</h3>
+      <p class="muted">Desligada por padrão. Cada execução pede confirmação, usa sua conta do CLI (pode haver custo) e nunca faz merge. Edição só em fixture descartável ou raiz liberada por você. Flags e Job Object não são sandbox.</p>
+      <div id="agent-panel"><span class="muted">Carregando…</span></div>
+    </div>
     <div class="card"><h3>Provedores de IA (offline / simulado)</h3>
       <div class="banner warn">${esc(prov.message||"Sem conexão.")}</div>
       <p class="muted">Modo: <b>${esc(prov.mode||"offline")}</b> · conectado: <b>${prov.connected?"sim":"não"}</b> · simulado: <b>${prov.simulated?"sim":"não"}</b></p>
@@ -2250,6 +2254,9 @@ async function wireConfig(pid, data) {
         finally { launch.disabled = !revision || Boolean(data.entry?.archived); }
       });
     }
+  }
+  if (window.mountAgentPanel) {
+    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(data.entry?.archived));
   }
   const scan = document.getElementById("godot-scan");
   const version = document.getElementById("godot-version");
