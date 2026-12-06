@@ -1,0 +1,20 @@
+# Guia de primeiro uso — Lia Studio com o Relatos
+
+Estado: **prévia executável**, não release. Relatos permanece em **R0**: o Studio só lê/inspeciona; nada abaixo modifica `J:\BloomStudios\Relatos` nem avança a R1 sem autorização do Dev.
+
+## Abrir
+`LiaStudio.exe` (pasta inteira `dist\LiaStudio\`; WebView2 Runtime obrigatório). Dados em `%USERPROFILE%\LiaStudioProjects` (ou `LIA_PROJECTS_DIR`). Para as Skills do Hub, materialize o lote ao lado do executável (`.agents\skills`, via `desktop\prepare_hub_skills.ps1`); o pacote do Studio não embute Skills.
+
+## Caminho recomendado
+1. **Criar projeto** "Relatos" (Home → Criar projeto). Documentação existente do jogo (`PROJECT_INDEX.md`, `docs\`, `decisions\`, `handoff\`) fica **no repositório do Relatos**; importe para o Studio apenas o que o Dev escolher, por cópia manual — não há importação automática. NÃO EXECUTADO: recuperação automática de documentação.
+2. **Organizar Tasks** (Plano → módulos e Tasks com objetivo, arquivos, verificação).
+3. **Vincular o Unreal** (Configuração → editores): `Relatos.uproject` e `UnrealEditor.exe` de `F:\UE_5.9`. Com o Relatos, a aba **Unreal** serve para **inspeção estática**; build, Automation, pacote, abertura do editor, MCP e agentes em `edit` exigem **fixture descartável** (`.lia-disposable`) e, para agentes, o workspace precisa estar em `read_roots`/`edit_roots`.
+4. **Experimentar capacidades em fixture**: copie o projeto para uma pasta descartável (decisão e ação do Dev), marque `.lia-disposable`, habilite lá os plugins `ModelContextProtocol`/`AllToolsets`, abra o editor **pelo Studio** (aba Unreal) e use "Consultar MCP" (descoberta; `ListTags` por Task).
+5. **Delegar** (aba Agentes): habilite o contrato (assinatura existente; API paga é recusada), escolha Task, use "Sugerir Skills", faixa T0–T2, modo leitura primeiro; edição só em fixture; revise o **diff** antes de aceitar (aceite = commit na branch, sem merge).
+6. **Compilar/Testar** pelo adapter Unreal; o veredito é do adapter, não do agente. **Evidências** ficam no histórico de execuções; **retomada**: reabrir o Studio recupera execuções, cadeias (`interrompida` → retomar) e vínculos.
+
+## Para habilitar o Unreal MCP no próprio Relatos (ação do Dev, fora do Studio)
+No `Relatos.uproject`, os plugins `ModelContextProtocol`, `AllToolsets` (e `AIAssistant`) estão `Enabled: false`; `.mcp.json`/`.codex/config.toml` já apontam para `http://127.0.0.1:8000/mcp`. O Studio **não** altera isso. Lembre: o servidor é experimental e **sem autenticação**.
+
+## Limites
+Allowlists, worktrees, Job Objects e `read_roots` **não são sandbox**; `read_roots` é autorização de workspace, não isolamento de leitura (Codex lê fora do workspace). Agentes reais só com assinatura existente; uso extra da conta **não confirmado como desativado**, então nenhum teste com LLM real foi feito nesta rodada (NÃO EXECUTADO). Sem instalador, assinatura ou VM limpa.
