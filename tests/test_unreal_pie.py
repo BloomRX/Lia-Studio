@@ -205,7 +205,7 @@ class UnrealPieTest(unittest.TestCase):
         self.assertEqual(start_source["start"]["git"], {"commit": accepted, "branch": edit["branch"], "dirty": False})
         self.assertEqual(start_source["finish"], start_source["start"])
         self.assertEqual(start_source["comparison"], "matching_clean_checkpoints")
-        print(f"UBT {build['id']}: código {build['result']['exit_code']}, commit {commit}", flush=True)
+        print(f"UBT {build['id']}: código {build['result']['exit_code']}, commit {accepted}", flush=True)
         run = execute(240, action="test", test_filter=PIE_TEST, build_run_id=build["id"])
         restarted = Storage(storage.projects_dir)
         detail = run_history.run_detail(restarted, pid, run["id"])
