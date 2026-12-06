@@ -275,6 +275,38 @@ class AgentRuntimeTest(unittest.TestCase):
         with self.assertRaises(StorageError):
             ar.skill_context(["lia-a", "lia-b", "lia-c", "lia-d"])
 
+    def test_coordination_chains_agents_with_short_handoff_and_stops_on_failure(self):
+        both = {n: {"executable": str(self.exes[n]), "max_budget_usd": 0.5, "timeout_s": 60,
+                    "billing": "subscription", "model": ""} for n in ("claude", "codex")}
+        cfg = self.contract(agents=both)
+        codex_out = json.dumps({"type": "thread.started", "thread_id": "t-1"})
+        prompts = []
+        def fake_start(argv, cwd, env=None):
+            prompts.append(argv)
+            return FakeProcess(stdout=CLAUDE_STREAM if "claude" in argv[0] else codex_out)
+        base = {"module_id": self.mid, "task_id": self.tid, "workspace": str(self.ws),
+                "revision": cfg["revision"], "confirm": True}
+        steps = [{"agent": "claude", "mode": "read_only", "instruction": "analise"},
+                 {"agent": "codex", "mode": "read_only", "instruction": "revise"}]
+        with patch.object(engine_process, "start", side_effect=fake_start):
+            chain = ar.coordinate(self.store, self.pid, {**base, "steps": steps})
+            for _ in range(100):
+                state = ar.get_chain(self.store, self.pid, chain["id"])
+                if state["state"] != "running":
+                    break
+                threading.Event().wait(0.1)
+        self.assertEqual(state["state"], "completed")
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("Resumo do passo anterior", prompts[0][2])
+        self.assertIn("Resumo do passo anterior", prompts[1][-1])   # handoff curto em memória
+        self.assertIn("TEXTO PRIVADO DO MODELO", prompts[1][-1])
+        self.assertNotIn("TEXTO PRIVADO", json.dumps(self.store.read_structured(self.pid, ar.NAME)))
+        bad = [{"agent": "claude", "mode": "edit", "instruction": "a"}, steps[1]]
+        with self.assertRaises(StorageError):
+            ar.coordinate(self.store, self.pid, {**base, "steps": bad})
+        with self.assertRaises(StorageError):
+            ar.coordinate(self.store, self.pid, {**base, "steps": steps[:1]})
+
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])
         with self.assertRaises(StorageError):
