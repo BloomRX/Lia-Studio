@@ -22,10 +22,10 @@ import uuid
 from pathlib import Path
 
 from . import editor_runs, engine_process, godot, godot_runs, validation_sessions
+from .editor_runs import UNREAL_FIXTURE_MARKER as DISPOSABLE_MARKER
 from .storage import StorageError
 
 NAME = "unreal_runs.json"
-DISPOSABLE_MARKER = ".lia-disposable"
 ACTIONS = ("build", "test", "package")
 AUTOMATION_TIMEOUT_S = 20 * 60
 PACKAGE_TIMEOUT_S = 25 * 60
@@ -156,7 +156,7 @@ def inspect_project(uproject: str, installs: list[dict] | None = None) -> dict:
         "git": {"branch": _git(root, "branch", "--show-current"),
                 "head": _git(root, "rev-parse", "--short", "HEAD"),
                 "dirty": None if porcelain is None else bool(porcelain)},
-        "disposable": (root / DISPOSABLE_MARKER).is_file(),
+        "disposable": editor_runs.is_unreal_fixture(root),
         "engine_verified": False, "gameplay_verified": False,
     }
 
@@ -222,13 +222,10 @@ def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
 
 
 def _require_disposable(info: dict) -> None:
-    if not info["disposable"]:
+    if not editor_runs.is_unreal_fixture(Path(info["root"])):
         raise StorageError(
             "operações Unreal modificam Intermediate/Binaries/Saved; só em fixture descartável "
             f"(arquivo {DISPOSABLE_MARKER} na raiz). Projeto real permanece em R0 sem autorização de R1")
-    marker = Path(info["root"]) / DISPOSABLE_MARKER
-    if not godot._local_path(marker).is_file():
-        raise StorageError("o marcador de fixture precisa ser um arquivo local")
     if not info["engine_found"]:
         raise StorageError("engine associada ao .uproject não encontrada/verificada neste Windows")
 
@@ -553,8 +550,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         _selected_project(storage, pid, data)  # revalida a revisão sob o lock de gravação
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
+        _require_disposable(info)
         if action == "package":
-            _require_disposable(info)
             output = package_dir(uproject, rid)
             for parent in (output.parent.parent, output.parent):
                 if os.path.lexists(parent) and not godot._local_path(parent).is_dir():

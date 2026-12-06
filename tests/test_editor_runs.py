@@ -45,6 +45,8 @@ class EditorRunsTest(unittest.TestCase):
         self.unity.write_text('m_EditorVersion: 2017.4.40f1\n')
         self.unreal = self.game / 'Older.uproject'
         self.unreal.write_text('{"FileVersion":3}')
+        self.fixture_marker = self.game / editor_runs.UNREAL_FIXTURE_MARKER
+        self.fixture_marker.touch()
         self.binaries = {}
         for engine, name in (('unity', 'Unity.exe'), ('unreal', 'UE4Editor.exe')):
             exe = root / name
@@ -93,6 +95,24 @@ class EditorRunsTest(unittest.TestCase):
         config = self.config('unity')
         with patch('app.lia.engine_process.start') as start, self.assertRaises(StorageError):
             editor_runs.launch(self.store, self.pid, 'unity', self.payload(config))
+        start.assert_not_called()
+        self.assertEqual(editor_runs._load(self.store, self.pid), [])
+
+    def test_unreal_launch_requires_a_current_disposable_fixture_marker(self):
+        config = self.config('unreal')
+        self.assertTrue(config['disposable'])
+        self.fixture_marker.unlink()
+        self.fixture_marker.mkdir()
+        with patch.object(editor_runs, '_platform', return_value=True), \
+             patch.object(engine_process, 'start') as start:
+            self.assertFalse(editor_runs.get_config(self.store, self.pid)['unreal']['disposable'])
+            with self.assertRaisesRegex(StorageError, 'Unreal em R0'):
+                editor_runs.launch(self.store, self.pid, 'unreal', self.payload(config))
+            self.fixture_marker.rmdir()
+            config = self.config('unreal')
+            self.assertFalse(config['disposable'])
+            with self.assertRaisesRegex(StorageError, 'Unreal em R0'):
+                editor_runs.launch(self.store, self.pid, 'unreal', self.payload(config))
         start.assert_not_called()
         self.assertEqual(editor_runs._load(self.store, self.pid), [])
 

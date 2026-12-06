@@ -2228,11 +2228,13 @@ async function wireConfig(pid, data, stage = "preparation") {
       const exe = get("exe"), project = get("project"), task = get("task");
       const save = get("save"), launch = get("launch"), status = get("status");
       let revision = stored[kind]?.revision || "";
+      let canOpen = kind !== "unreal" || stored[kind]?.disposable === true;
+      const r0Status = "Vínculo salvo em R0. Para abrir a Unreal pelo Studio, selecione uma fixture descartável.";
       if (stored[kind]) {
         exe.value = stored[kind].executable;
         project.value = stored[kind].project_path;
-        launch.disabled = Boolean(data.entry?.archived);
-        status.textContent = "Seleção anterior carregada. Confira os caminhos antes de abrir.";
+        launch.disabled = !canOpen || Boolean(data.entry?.archived);
+        status.textContent = canOpen ? "Seleção anterior carregada. Confira os caminhos antes de abrir." : r0Status;
       }
       const changed = () => { revision = ""; launch.disabled = true; status.textContent = "Seleção alterada. Confira e salve novamente."; };
       exe.addEventListener("input", changed); project.addEventListener("input", changed);
@@ -2244,8 +2246,9 @@ async function wireConfig(pid, data, stage = "preparation") {
         try {
           const updated = await api("PUT", `${base}/${kind}`, {executable, project_path, confirm:true});
           revision = updated.revision;
-          launch.disabled = false;
-          status.textContent = "Seleção salva. Editor e compatibilidade ainda não verificados.";
+          canOpen = kind !== "unreal" || updated.disposable === true;
+          launch.disabled = !canOpen;
+          status.textContent = canOpen ? "Seleção salva. Editor e compatibilidade ainda não verificados." : r0Status;
           if (kind === "unreal") refreshUnreal();
         } catch (e) { status.textContent = "Não foi possível salvar: " + e.message; }
         finally { save.disabled = Boolean(data.entry?.archived); }
@@ -2260,7 +2263,7 @@ async function wireConfig(pid, data, stage = "preparation") {
           const run = await api("POST", `${base}/${kind}/launch`, {revision, module_id, task_id, action:"editor", confirm:true});
           location.hash = historyLink(pid, "preparation", "run", run.id);
         } catch (e) { status.textContent = "Não foi possível abrir: " + e.message; }
-        finally { launch.disabled = !revision || Boolean(data.entry?.archived); }
+        finally { launch.disabled = !canOpen || !revision || Boolean(data.entry?.archived); }
       });
     }
   }

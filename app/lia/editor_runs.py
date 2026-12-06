@@ -21,6 +21,7 @@ NAME = "editor_runs.json"
 ENGINES = ("unity", "unreal")
 # Names are a sanity check, not a signature or proof of vendor/compatibility.
 BINARIES = {"unity": ("unity.exe",), "unreal": ("unrealeditor.exe", "ue4editor.exe")}
+UNREAL_FIXTURE_MARKER = ".lia-disposable"
 _active: dict[tuple, object] = {}
 _lock = threading.Lock()
 
@@ -50,10 +51,23 @@ def _revision(engine, config):
     return hashlib.sha256(json.dumps({"engine": engine, **config}, sort_keys=True).encode()).hexdigest()
 
 
+def is_unreal_fixture(root: Path) -> bool:
+    try:
+        return godot._local_path(root / UNREAL_FIXTURE_MARKER).is_file()
+    except (OSError, StorageError):
+        return False
+
+
+def _public_config(engine, config):
+    result = {**config, "revision": _revision(engine, config)}
+    if engine == "unreal":
+        result["disposable"] = is_unreal_fixture(Path(config["project_path"]).parent)
+    return result
+
+
 def get_config(storage, pid):
     with storage.stage_lock:
-        return {engine: {**item, "revision": _revision(engine, item)}
-                for engine, item in _configs(storage, pid).items()}
+        return {engine: _public_config(engine, item) for engine, item in _configs(storage, pid).items()}
 
 
 def _inspect(storage, pid, engine, config):
@@ -85,7 +99,7 @@ def save_config(storage, pid, engine, data):
         all_configs[engine] = config
         _config_valid(all_configs)
         storage.write_history(pid, CONFIG, all_configs)
-    return {**config, "revision": _revision(engine, config), "engine_verified": False}
+    return {**_public_config(engine, config), "engine_verified": False}
 
 
 def validate_entries(records):
@@ -215,6 +229,8 @@ def launch(storage, pid, engine, data):
         if (checked != descriptor or current_signature != signature
             or (current["sha256"], current["bytes"]) != (metadata["sha256"], metadata["bytes"])):
             raise StorageError("executável ou descritor mudou durante a preparação")
+        if engine == "unreal" and not is_unreal_fixture(descriptor.parent):
+            raise StorageError("Projeto Unreal em R0: abrir o editor exige uma fixture com .lia-disposable")
         ids = {r["id"] for r in _load(storage, pid)} | {
             r["id"] for r in godot_runs._load(storage, pid)} | {
             r["id"] for r in validation_sessions._load(storage, pid)}
