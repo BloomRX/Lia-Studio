@@ -63,3 +63,11 @@ Na fixture descartável e UE 5.9.0, a execução real `532566d22656` registrou 4
 A API aceita `build_run_id` ao iniciar Automation. O adapter confere se o build anterior terminou com código zero, se usou um target Editor e se pertence ao mesmo projeto, versão da engine, Task e SHA-256 do descritor. Se o descritor mudou, é necessário selecionar um novo build. A execução iniciada sem `build_run_id` continua disponível. O vínculo registra o build usado como pré-requisito, sem provar que todos os fontes, assets e binários continuaram iguais até o teste.
 
 Na fixture `LiaFixture`, sob UE 5.9.0 no Windows, o build UBT `69689ab051d8` de `LiaFixtureEditor` em Development terminou com saída zero. A Automation `f5bd92da735c` usou esse build e passou 40 testes de `System.Core.Math`. Após reabrir o armazenamento, o histórico retornou o build de origem e a evidência íntegra. SHA-256 do relatório `39ffce15616a58a48175ccc6d2b5eeafb17f4da3351a739d854c123d5ca38b4e`, 18.276 bytes. O teste real cobre a fixture e a suíte da engine. Playtest e validação do gameplay do Relatos permanecem pendentes.
+
+## Build e Automation pela interface
+
+Em **Configuração**, salve o executável e o descritor em **Editor Unity / Unreal**. Em **Unreal · Build e Automation**, selecione a Task e o target Editor. Depois de compilar com UBT, informe o filtro Automation, selecione o build anterior e execute. Consulte logs e resultado nos detalhes. Use o histórico compartilhado para evidências e revisão. No Relatos R0 só fica disponível a consulta desse painel.
+
+Verificação no Windows pela interface web do Studio e Unreal 5.9.0. Os controles de build e Automation ficaram desabilitados para o Relatos R0. Na fixture, o UBT concluiu o build `8b56ab9ae4e3` de `LiaFixtureEditor`. A Automation `b7955ddd3154`, vinculada ao build, mostrou 40 sucessos em `System.Core.Math`, zero falhas e zero não executados. O histórico mostrou **Hash confere**. Um registro de teste identificado como Codex com decisão **Necessita revisão** reapareceu após recarregar. Esse registro temporário exercita a interface. A avaliação humana permanece pendente.
+
+SHA-256 do relatório Automation: fa399271e9c60d8b362c85138f6b85e221864e8e1fa4f57a2bb4c92694350445.

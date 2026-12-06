@@ -88,6 +88,7 @@ CHECKS = {
     "dependency_layers": ("Dependências por camada e Skills sem cópia", [sys.executable, "tests/test_dependency_layers.py"]),
     "parts": ("Cobertura dos blocos curtos", [sys.executable, "tests/test_verify_parts.py"]),
     "compile": ("Compilação sintática", [sys.executable, "-m", "compileall", "-q", "app", "desktop.py"]),
+    "unreal_ui": ("Painel de build e Automation da Unreal", ["node", "tests/test_unreal_ui.cjs"]),
     "ui": ("Regressão da UI", ["node", "tests/test_ui.cjs"]),
     "js": ("Sintaxe JS", ["node", "--check", "app/static/app.js"]),
 }
@@ -102,7 +103,7 @@ PARTS = (
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "godot", "engine_process")),
     ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "agent_runtime")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
-    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "js")),
+    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "unreal_ui", "js")),
 )
 
 
@@ -118,7 +119,7 @@ def run_check(key: str) -> bool:
         index = int(key.split("-")[1]) - 1
         return check(PARTS[index][0], [sys.executable, "tests/test_core.py", "-q", *CORE_PARTS[index]])
     label, command = CHECKS[key]
-    if key in ("ui", "js", "start_routes_ui"):
+    if key in ("ui", "js", "start_routes_ui", "unreal_ui"):
         node = shutil.which("node")
         if not node:
             print(f"\n== {label}: NÃO EXECUTADO (Node.js indisponível) ==", flush=True)

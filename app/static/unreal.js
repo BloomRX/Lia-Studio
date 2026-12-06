@@ -1,0 +1,250 @@
+"use strict";
+
+/* Unreal UBT / Automation: renderer local, com histórico compartilhado. */
+window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, stage = "preparation") {
+  const host = document.getElementById("unreal-workspace");
+  if (!host) return;
+  const token = {};
+  host.unrealMount = token;
+  const current = () => document.getElementById("unreal-workspace") === host && host.unrealMount === token;
+  const base = "/api/projects/" + encodeURIComponent(pid) + "/unreal";
+  const node = (tag, props = {}, ...children) => {
+    const element = Object.assign(document.createElement(tag), props);
+    children.forEach(child => element.append(child));
+    return element;
+  };
+  const field = (title, control) => node("label", {}, title, control);
+  const option = (label, value) => node("option", {textContent: label, value});
+  const statusNames = new Map([
+    ["running", "Em andamento"], ["completed", "Concluída"], ["failed", "Falhou"],
+    ["cancelled", "Cancelada"], ["cancellation_pending", "Cancelamento solicitado"],
+    ["interrupted", "Interrompida; desfecho desconhecido"],
+  ]);
+  const status = node("p", {role: "status", className: "muted"}, "Carregando workspace Unreal…");
+  const workspace = node("div");
+  const list = node("div", {className: "history-list"});
+  const details = node("div");
+  const refresh = node("button", {type: "button", className: "ghost"}, "Atualizar workspace e execuções");
+  host.replaceChildren(
+    node("h2", {}, "Unreal · Build e Automation"),
+    node("p", {}, "Build e testes Automation usam a engine vinculada. Os resultados e logs ficam no histórico."),
+    status, refresh, workspace, node("h3", {}, "Execuções recentes"), list, details,
+  );
+
+  let binding = null, project = null, runs = [], busy = false, request = 0, selectedRun = "";
+  let launchControls, task, target, testFilter, prerequisite, build, test;
+  const writable = () => !archived && binding && project?.disposable && project.engine_found;
+
+  function eligibleBuilds() {
+    const [mid, tid] = task.value ? task.value.split("/") : ["", ""];
+    const selected = prerequisite.value;
+    prerequisite.replaceChildren(option("Sem vínculo com build anterior", ""));
+    runs.filter(run => run.action === "build" && run.status === "completed"
+      && run.finished_at && run.result?.exit_code === 0 && run.target?.endsWith("Editor")
+      && run.module_id === mid && run.task_id === tid
+      && run.uproject === binding.project_path && run.engine_version === project.engine?.version)
+      .forEach(run => prerequisite.append(option(run.id + " · " + run.target + " · " + run.finished_at, run.id)));
+    if ([...prerequisite.options].some(item => item.value === selected)) prerequisite.value = selected;
+  }
+
+  function controls() {
+    if (!launchControls) return;
+    const active = runs.some(run => ["running", "cancellation_pending"].includes(run.status));
+    launchControls.disabled = busy || !writable() || active;
+    build.disabled = !(project?.targets || []).length;
+  }
+
+  function renderWorkspace() {
+    workspace.replaceChildren();
+    if (!binding || !project) {
+      workspace.append(node("p", {className: "empty"}, "Vincule um projeto Unreal nas configurações de editores para consultar o workspace."));
+      launchControls = null;
+      return;
+    }
+    workspace.append(
+      node("p", {}, "Projeto ", node("code", {}, binding.project_path)),
+      node("p", {}, "Engine ", project.engine_found ? project.engine?.version || "encontrada" : "associação não encontrada"),
+    );
+    if (archived) workspace.append(node("p", {className: "banner info"}, "Projeto arquivado. Consulta em modo somente leitura."));
+    else if (!project.disposable) workspace.append(node("p", {className: "banner info"},
+      "R0 · Somente leitura. Build e Automation exigem um projeto descartável autorizado."));
+    else if (!project.engine_found) workspace.append(node("p", {className: "banner warn"},
+      "Confira a instalação associada ao .uproject antes de executar."));
+    workspace.append(node("p", {className: "muted"},
+      "Build e testes alteram Binaries, Intermediate e Saved. A engine executa com as permissões da sua conta."));
+
+    task = node("select", {}, option("Sem Task", ""));
+    (tasks || []).forEach(([key, title]) => task.append(option(title, key)));
+    target = node("select");
+    (project.targets || []).forEach(name => target.append(option(name, name)));
+    if (!target.options.length) target.append(option("Nenhum target C++ declarado", ""));
+    testFilter = node("input", {type: "text", maxLength: 128, placeholder: "Ex.: MinhaSuite.Smoke"});
+    prerequisite = node("select");
+    build = node("button", {type: "button"}, "Compilar target (UBT)");
+    test = node("button", {type: "button"}, "Executar Automation");
+    launchControls = node("fieldset", {},
+      field("Task vinculada (opcional)", task), field("Target de build · Win64 Development", target),
+      build, field("Filtro de testes Automation", testFilter), field("Build Editor anterior (opcional)", prerequisite), test);
+    launchControls.style.border = "0";
+    launchControls.style.padding = "0";
+    task.onchange = eligibleBuilds;
+    build.onclick = () => launch("build");
+    test.onclick = () => launch("test");
+    workspace.append(launchControls);
+    eligibleBuilds();
+    controls();
+  }
+
+  function renderList() {
+    list.replaceChildren();
+    if (!runs.length) list.append(node("p", {className: "empty"}, "Nenhuma execução Unreal registrada."));
+    [...runs].sort((a, b) => String(b.started_at).localeCompare(String(a.started_at))).slice(0, 30).forEach(run => {
+      const open = node("button", {type: "button", className: "ghost small"}, "Abrir detalhes");
+      open.onclick = () => loadDetails(run.id);
+      list.append(node("article", {className: "card"},
+        node("strong", {}, run.action === "build" ? "Build UBT" : "Automation"),
+        node("p", {}, (statusNames.get(run.status) || run.status) + " · " + run.started_at),
+        node("code", {}, run.id), node("div", {className: "actions"}, open,
+          node("a", {href: historyLink(pid, stage, "run", run.id)}, "Histórico, evidências e revisões"))));
+    });
+  }
+
+  async function loadDetails(id) {
+    selectedRun = id;
+    details.replaceChildren(node("p", {role: "status"}, "Carregando execução…"));
+    try {
+      const run = await api("GET", base + "/runs/" + encodeURIComponent(id));
+      if (!current() || selectedRun !== id) return;
+      const output = run.result || run.live;
+      const panel = node("section", {className: "card"},
+        node("h3", {}, (run.action === "build" ? "Build UBT" : "Automation") + " · " + run.id),
+        node("p", {}, statusNames.get(run.status) || run.status),
+        node("p", {}, "Início " + run.started_at + " · Término " + (run.finished_at || "pendente")));
+      if (run.target) panel.append(node("p", {}, "Target " + run.target + " · " + run.configuration));
+      if (run.test_filter) panel.append(node("p", {}, "Filtro " + run.test_filter));
+      if (run.result) {
+        panel.append(node("p", {}, "Resultado " + run.result.code + " · Saída " + (run.result.exit_code ?? "indisponível")));
+        if (run.result.automation) {
+          const report = run.result.automation;
+          panel.append(node("p", {}, "Relatório Automation · " + report.total + " teste(s), "
+            + report.succeeded + " sucesso(s), " + report.failed + " falha(s), "
+            + report.not_run + " não executado(s)"));
+        }
+        if (run.result.build_prerequisite) panel.append(node("p", {}, "Build vinculado " + run.result.build_prerequisite.id));
+      }
+      panel.append(node("p", {className: "muted"},
+        "O resultado descreve esta execução e os testes relatados. Aceite humano e gameplay seguem registrados separadamente."));
+      if (output) {
+        if (output.truncated) panel.append(node("p", {className: "banner warn"}, "Saída truncada pelo limite de captura."));
+        [["Saída padrão", output.stdout], ["Saída de erros", output.stderr]].forEach(([label, text]) => {
+          const pre = node("pre", {}, text || "Nenhuma saída capturada.");
+          pre.style.whiteSpace = "pre-wrap";
+          pre.style.overflowWrap = "anywhere";
+          pre.style.maxHeight = "20rem";
+          pre.style.overflow = "auto";
+          panel.append(node("details", {}, node("summary", {}, label + (run.result ? "" : " · parcial")), pre));
+        });
+      }
+      const update = node("button", {type: "button", className: "ghost"}, "Atualizar detalhes");
+      update.onclick = () => loadDetails(id);
+      panel.append(update);
+      if (run.status === "running" && writable()) {
+        const stop = node("button", {type: "button", className: "danger", disabled: busy}, "Solicitar encerramento");
+        stop.onclick = () => cancel(id, stop);
+        panel.append(stop);
+      }
+      panel.append(node("p", {}, node("a", {href: historyLink(pid, stage, "run", id)}, "Abrir histórico compartilhado")));
+      details.replaceChildren(panel);
+    } catch (error) {
+      if (current() && selectedRun === id) details.replaceChildren(node("p", {role: "alert", className: "banner danger"},
+        "Não foi possível consultar a execução. " + error.message));
+    }
+  }
+
+  async function reload(initial = false) {
+    if (busy) return;
+    const version = ++request;
+    refresh.disabled = true;
+    try {
+      const [snapshot, history] = await Promise.all([
+        api("GET", base + "/workspace"), api("GET", base + "/runs"),
+      ]);
+      if (!current() || request !== version) return;
+      const changed = binding?.revision !== snapshot.binding?.revision
+        || project?.disposable !== snapshot.project?.disposable
+        || project?.engine_found !== snapshot.project?.engine_found;
+      binding = snapshot.binding;
+      project = snapshot.project;
+      runs = history.runs;
+      if (initial || changed) renderWorkspace();
+      else if (launchControls) { eligibleBuilds(); controls(); }
+      renderList();
+      status.textContent = "Workspace e histórico atualizados.";
+      if (selectedRun) await loadDetails(selectedRun);
+    } catch (error) {
+      if (current()) status.textContent = "Não foi possível atualizar. " + error.message;
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+
+  async function launch(action) {
+    if (busy || !current() || !writable() || launchControls.disabled) return;
+    if (action === "build" && !target.value) return;
+    const filter = testFilter.value.trim();
+    if (action === "test" && !filter) {
+      status.textContent = "Informe o filtro de testes Automation.";
+      testFilter.focus();
+      return;
+    }
+    if (!confirm((action === "build" ? "Compilar com UBT" : "Executar Automation") + "?\nProjeto: "
+      + binding.project_path + "\nEngine: " + (project.engine?.root || binding.executable)
+      + "\nEsta ação escreve no projeto descartável e executa código com as permissões da sua conta.")) return;
+    const [module_id, task_id] = task.value ? task.value.split("/") : ["", ""];
+    const body = {revision: binding.revision, confirm: true, action, module_id, task_id};
+    if (action === "build") body.target = target.value;
+    else {
+      body.test_filter = filter;
+      if (prerequisite.value) body.build_run_id = prerequisite.value;
+    }
+    busy = true;
+    controls();
+    status.textContent = "Solicitando início…";
+    let recorded = false;
+    try {
+      const run = await api("POST", base + "/run", body);
+      if (!current()) return;
+      selectedRun = run.id;
+      recorded = true;
+      status.textContent = "Solicitação registrada. Consulte o estado e a saída nos detalhes.";
+    } catch (error) {
+      if (current()) status.textContent = "Não foi possível iniciar. " + error.message;
+    } finally {
+      busy = false;
+      controls();
+    }
+    if (current() && recorded) await reload();
+  }
+
+  async function cancel(id, button) {
+    if (busy || !current() || !writable()) return;
+    if (!confirm("Solicitar encerramento desta execução Unreal? A compilação ou os testes serão interrompidos.")) return;
+    busy = button.disabled = true;
+    controls();
+    let requested = false;
+    try {
+      await api("POST", base + "/cancel/" + encodeURIComponent(id), {confirm: true});
+      requested = true;
+      if (current()) status.textContent = "Encerramento solicitado. Atualize o estado para conferir o resultado.";
+    } catch (error) {
+      if (current()) status.textContent = "Não foi possível solicitar o encerramento. " + error.message;
+    } finally {
+      busy = button.disabled = false;
+      controls();
+    }
+    if (current() && requested) await reload();
+  }
+
+  refresh.onclick = () => reload();
+  await reload(true);
+};

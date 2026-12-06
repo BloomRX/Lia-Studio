@@ -437,7 +437,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "assets") wireAssets(pid, data);
   if (section === "evidence") wireEvidence(pid);
   if (section === "release") wireRelease(pid, data.release);
-  if (section === "config") wireConfig(pid, data);
+  if (section === "config") wireConfig(pid, data, selectedStage);
   wireChat();
 }
 
@@ -2128,6 +2128,7 @@ function projectConfig(pid, data, stage = "preparation") {
         <p id="editor-status-${kind}" class="muted" role="status" aria-live="polite">Sem seleção confirmada.</p>
       </fieldset>`).join("")}
     </div>
+    <section class="card" id="unreal-workspace" aria-label="Build e Automation da Unreal"><p role="status">Carregando vínculo Unreal…</p></section>
     <div class="card"><h3>Delegação a agentes (Claude Code / Codex, supervisionada)</h3>
       <p class="muted">Desligada por padrão. Cada execução pede confirmação, usa sua conta do CLI (pode haver custo) e nunca faz merge. Edição só em fixture descartável ou raiz liberada por você. Flags e Job Object não são sandbox.</p>
       <div id="agent-panel"><span class="muted">Carregando…</span></div>
@@ -2138,7 +2139,14 @@ function projectConfig(pid, data, stage = "preparation") {
       <p>Veja e configure provedores em <a href="#/config">Configurações globais</a>.</p>
     </div>`;
 }
-async function wireConfig(pid, data) {
+async function wireConfig(pid, data, stage = "preparation") {
+  const unrealHost = document.getElementById("unreal-workspace");
+  const refreshUnreal = () => {
+    if (unrealHost?.isConnected) {
+      window.mountUnrealPanel?.(pid, [...historyTaskLabels(data.modules || [])], Boolean(data.entry?.archived), stage);
+    }
+  };
+  refreshUnreal();
   const descriptor = document.getElementById("engine-descriptor");
   const inspect = document.getElementById("engine-inspect");
   const output = document.getElementById("engine-inspect-result");
@@ -2238,6 +2246,7 @@ async function wireConfig(pid, data) {
           revision = updated.revision;
           launch.disabled = false;
           status.textContent = "Seleção salva. Editor e compatibilidade ainda não verificados.";
+          if (kind === "unreal") refreshUnreal();
         } catch (e) { status.textContent = "Não foi possível salvar: " + e.message; }
         finally { save.disabled = Boolean(data.entry?.archived); }
       });
