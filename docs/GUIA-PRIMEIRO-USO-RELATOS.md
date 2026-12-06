@@ -3,7 +3,7 @@
 Estado: **prévia executável**, não release. Relatos permanece em **R0**: o Studio só lê/inspeciona; nada abaixo modifica `J:\BloomStudios\Relatos` nem avança a R1 sem autorização do Dev.
 
 ## Abrir
-Abra `dist/previews/dab4243/LiaStudio/LiaStudio.exe` no checkout local e mantenha os arquivos da pasta juntos. A prévia usa WebView2 e tem um lote local de 16 Skills verificadas ao lado do executável. Para outras builds, o Hub materializa as Skills em `.agents/skills` com `desktop/prepare_hub_skills.ps1`. O Studio salva dados em `%USERPROFILE%\LiaStudioProjects` ou na pasta definida por `LIA_PROJECTS_DIR`. [Homologação e prévias locais](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md)
+Abra `dist/previews/3e04d97/LiaStudio/LiaStudio.exe` no checkout local e mantenha os arquivos da pasta juntos. A prévia usa WebView2 e tem um lote local de 16 Skills verificadas ao lado do executável. Para outras builds, o Hub materializa as Skills em `.agents/skills` com `desktop/prepare_hub_skills.ps1`. O Studio salva dados em `%USERPROFILE%\LiaStudioProjects` ou na pasta definida por `LIA_PROJECTS_DIR`. [Homologação e prévias locais](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md)
 
 ## Caminho recomendado
 1. **Criar projeto** "Relatos" (Home → Criar projeto). Documentação existente do jogo (`PROJECT_INDEX.md`, `docs\`, `decisions\`, `handoff\`) fica **no repositório do Relatos**; importe para o Studio apenas o que o Dev escolher, por cópia manual — não há importação automática. NÃO EXECUTADO: recuperação automática de documentação.
