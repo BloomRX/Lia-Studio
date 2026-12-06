@@ -127,6 +127,9 @@ def run_check(key: str) -> bool:
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    for stream in (sys.stdout, sys.stderr):  # Windows: pipes usam cp1252 e quebram em '→'
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     if sys.version_info < (3, 9):
         print("A Alpha exige Python 3.9 ou posterior.")
         return 1

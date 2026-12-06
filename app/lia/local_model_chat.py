@@ -76,19 +76,39 @@ def _bounded_chat_request(request: Request, cancel: CancelHandle) -> bytes:
         raise StorageError("endpoint do modelo não é loopback fixo; rascunho bloqueado")
     conn = HTTPConnection("127.0.0.1", parsed.port, timeout=TIMEOUT_SECONDS)
     cancel.attach(conn)
+    box: dict = {}
+    done = threading.Event()
+
+    def work() -> None:
+        try:
+            conn.request("POST", "/api/chat", body=request.data,
+                         headers={"Content-Type": "application/json", "Accept": "application/json"})
+            response = conn.getresponse()
+            if response.status != 200:
+                raise ValueError("status do modelo inválido")
+            box["raw"] = response.read(MAX_RESPONSE + 1)
+        except BaseException as exc:  # repassada à thread chamadora
+            box["exc"] = exc
+        finally:
+            done.set()
+
     try:
         cancel.check()
-        conn.request("POST", "/api/chat", body=request.data,
-                     headers={"Content-Type": "application/json", "Accept": "application/json"})
-        response = conn.getresponse()
-        if response.status != 200:
-            raise ValueError("status do modelo inválido")
-        raw = response.read(MAX_RESPONSE + 1)
+        threading.Thread(target=work, daemon=True).start()
+        # No Windows, shutdown() de outra thread nem sempre desbloqueia recv();
+        # por isso a thread chamadora sonda o cancelamento e abandona o worker.
+        while not done.wait(0.05):
+            cancel.check()
         cancel.check()
-        return raw
+        if "exc" in box:
+            raise box["exc"]
+        return box["raw"]
     finally:
         cancel.detach(conn)
-        conn.close()
+        try:
+            conn.close()
+        except OSError:
+            pass
 
 
 def chat(prompt: str, model: str, confirm: bool, *, max_prompt: int = MAX_PROMPT,
