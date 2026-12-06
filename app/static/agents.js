@@ -1,6 +1,6 @@
 /* Painel de delegação supervisionada a Claude Code / Codex.
    Só DOM por textContent (nunca innerHTML com dados). Mostra estados reais, não promessas. */
-window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
+window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, stage = "preparation") {
   const root = document.getElementById("agent-panel");
   if (!root) return;
   const base = `/api/projects/${encodeURIComponent(pid)}`;
@@ -368,6 +368,51 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
     failed: "falhou", cancelled: "cancelada", interrupted: "interrompida (Studio reiniciado)" };
   const ERROR_LABEL = { usage_limit: "Limite de uso atingido nesta conta.", authentication_required: "A conta precisa de autenticação." };
   const terminalStates = ["completed", "failed", "cancelled", "interrupted"];
+  const unrealDrafts = new Map();
+  const unrealActive = run => ["running", "cancellation_pending"].includes(run.status);
+  const unrealHistory = id => `#/project/${encodeURIComponent(pid)}/runs/${stage}/run/${encodeURIComponent(id)}`;
+  function unrealChecks(r, links) {
+    const items = links.map(link => h("li", {}, h("a", {href: unrealHistory(link.unreal_run_id)},
+      `${link.action === "build" ? "Compilação" : "Automation"} ${link.unreal_run_id}`),
+      ` · ${link.status === "completed" ? "concluída" : STATE_LABEL[link.status] || "Ver detalhes"}${link.validation_status === "passed" ? " · Automation aprovada" : ""}`));
+    const section = h("div", {}, h("h4", {}, "Verificação Unreal do worktree"));
+    if (items.length) section.append(h("ul", {}, ...items));
+    if (archived || links.some(unrealActive)) return section;
+    if (!unrealDrafts.has(r.id)) unrealDrafts.set(r.id, { target: "", filter: "", build: "" });
+    const draft = unrealDrafts.get(r.id);
+    const target = h("input", { type: "text", value: draft.target, placeholder: "MeuJogoEditor" });
+    const filter = h("input", { type: "text", value: draft.filter, placeholder: "Project.Smoke" });
+    const builds = links.filter(run => run.action === "build" && run.status === "completed" && run.exit_code === 0 && run.target.endsWith("Editor"));
+    const prerequisite = h("select", {}, new Option("Selecione um build concluído", ""), ...builds.map(run =>
+      new Option(`${run.target} · ${run.unreal_run_id}`, run.unreal_run_id)));
+    prerequisite.value = builds.some(run => run.unreal_run_id === draft.build) ? draft.build : "";
+    target.oninput = () => { draft.target = target.value; };
+    filter.oninput = () => { draft.filter = filter.value; };
+    prerequisite.onchange = () => { draft.build = prerequisite.value; };
+    const status = h("p", {role: "status", className: "muted"});
+    const compile = h("button", {type: "button", className: "ghost"}, "Compilar no worktree");
+    const test = h("button", {type: "button", className: "ghost"}, "Executar Automation");
+    async function startCheck(body) {
+      if (compile.disabled || !confirm("Executar a verificação no worktree desta Task?")) return;
+      compile.disabled = test.disabled = true;
+      try {
+        const started = await call("POST", `/agent-runs/${r.id}/unreal`, { ...body, confirm: true });
+        status.replaceChildren(h("a", {href: unrealHistory(started.unreal_run_id)}, "Abrir execução Unreal"));
+        refresh();
+      } catch (e) {
+        status.textContent = e.message;
+      } finally {
+        compile.disabled = test.disabled = false;
+      }
+    }
+    compile.onclick = () => target.value.trim() ? startCheck({action: "build", target: target.value.trim()}) :
+      (status.textContent = "Informe o target Editor do projeto.");
+    test.onclick = () => prerequisite.value && filter.value.trim() ? startCheck({action: "test", build_run_id: prerequisite.value, test_filter: filter.value.trim()}) :
+      (status.textContent = "Escolha o build anterior e informe o filtro de Automation.");
+    section.append(field("Target Editor", target), compile, field("Build para Automation", prerequisite),
+      field("Filtro de Automation", filter), test, status);
+    return section;
+  }
   const renderRun = r => {
     const p = r.progress || {};
     const info = r.result || {};
@@ -406,18 +451,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
       view.onclick = async () => { try { diffBox.textContent = (await call("GET", `/agent-runs/${r.id}/diff`)).diff; diffBox.hidden = false; } catch (e) { notify(e.message); } };
       card.append(view);
       if (r.review === "pending" || r.review === "accepted") {
-        for (const [action, label] of [["build", "Compilar no worktree (Unreal)"], ["test", "Testar no worktree (Unreal)"]]) {
-          const b = h("button", { type: "button", className: "ghost" }, label);
-          b.onclick = async () => {
-            const body = { action, confirm: true };
-            if (action === "build") body.target = prompt("Target Unreal (ex.: MeuJogoEditor):") || "";
-            else body.test_filter = prompt("Filtro de testes (ex.: Project ou System.Core.Math):") || "";
-            if (!(body.target || body.test_filter)) return;
-            try { await call("POST", `/agent-runs/${r.id}/unreal`, body); notify("Execução Unreal iniciada; veja a aba Unreal."); refresh(); } catch (e) { notify(e.message); }
-          };
-          card.append(b);
-        }
-        (info.unreal_runs || []).forEach(u => card.append(h("div", { className: "muted" }, `Unreal ${u.action}: execução ${u.unreal_run_id} (veredito no adapter Unreal)`)));
+        card.append(unrealChecks(r, info.unreal_runs || []));
       }
       if (r.review === "pending") {
         for (const [decision, label] of [["accept", "Aceitar (commit na branch, sem merge)"], ["reject", "Rejeitar (descarta worktree)"]]) {
@@ -475,7 +509,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived) {
     try {
       const runs = (await call("GET", "/agent-runs")).runs.slice().reverse();
       list.replaceChildren(...(runs.length ? runs.map(renderRun) : [h("p", { className: "muted" }, "Nenhuma delegação ainda.")]));
-      if (runs.some(r => r.status === "running" || r.status === "cancellation_pending")) timer = setTimeout(refresh, 2000);
+      if (runs.some(r => unrealActive(r) || r.result?.unreal_runs?.some(unrealActive))) timer = setTimeout(refresh, 2000);
     } catch (e) { list.textContent = "Histórico indisponível: " + e.message; }
   }
   const agentRows = Object.entries(rows).map(([name, r]) => h("div", {},

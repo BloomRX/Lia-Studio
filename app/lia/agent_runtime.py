@@ -509,23 +509,41 @@ def _process_for(storage, pid, record):
         return _active.get(_key(storage, pid, record["id"]))
 
 
-def _public(r, process=None) -> dict:
+def _public(r, process=None, *, unreal_runs=()) -> dict:
     item = {k: r[k] for k in _FIELDS if k not in ("result",)}
     if "account" in r:
         item.update(model=r["model"], effort=r["effort"], transport=r["transport"],
                     account={k: r["account"][k] for k in ("id", "name")})
     item["status"] = r["state"]
     item["result"] = r["result"]
+    links = _unreal_links(r, unreal_runs)
+    if links:
+        item["result"] = {**(r["result"] or {}), "unreal_runs": links}
     if process is not None and r.get("transport") != "native":
         item["progress"] = summarize_stream(r["agent"], process.snapshot()["stdout"], process.tail_text())
     return item
 
 
+def _unreal_links(record, unreal_runs):
+    legacy = {item["unreal_run_id"]: item for item in (record["result"] or {}).get("unreal_runs", [])}
+    links = dict(legacy)
+    for run in unreal_runs:
+        result = run["result"] or {}
+        if result.get("agent_run_id") != record["id"] and run["id"] not in legacy:
+            continue
+        links[run["id"]] = {"unreal_run_id": run["id"], "action": run["action"], "status": run["status"],
+                            "target": run["target"], "exit_code": result.get("exit_code"),
+                            "validation_status": result.get("validation_status")}
+    return list(links.values())
+
+
 def list_runs(storage, pid) -> list[dict]:
+    from . import unreal_adapter
     with storage.stage_lock:
         reconcile(storage, pid)
         observed = [(record, _process_for(storage, pid, record)) for record in _load(storage, pid)]
-    return [_public(record, process) for record, process in observed]
+        unreal_runs = unreal_adapter.list_runs(storage, pid) if any(r["mode"] == "edit" for r, _ in observed) else ()
+    return [_public(record, process, unreal_runs=unreal_runs) for record, process in observed]
 
 
 def account_sessions(storage):
@@ -551,13 +569,15 @@ def read_reply(storage, pid, rid):
 
 
 def get_run(storage, pid, rid) -> dict:
+    from . import unreal_adapter
     with storage.stage_lock:
         reconcile(storage, pid)
         r = next((x for x in _load(storage, pid) if x["id"] == rid), None)
         if r is None:
             raise StorageError("execução de agente não encontrada")
         process = _process_for(storage, pid, r)
-    return _public(r, process)
+        unreal_runs = unreal_adapter.list_runs(storage, pid) if r["mode"] == "edit" else ()
+    return _public(r, process, unreal_runs=unreal_runs)
 
 
 def _update(storage, pid, rid, **changes) -> dict:
@@ -693,6 +713,7 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
 
 
 def _run(storage, pid, data, account):
+    from . import unreal_adapter
     agent, mode = data["agent"], data["mode"]
     if data.get("unreal_mcp_port") is not None or data.get("mcp_toolsets"):
         raise StorageError("MCP direto para agentes aguarda autorização por ferramenta; consulte o painel Unreal")
@@ -715,7 +736,7 @@ def _run(storage, pid, data, account):
             raise StorageError("contrato alterado; recarregue e confirme novamente")
         if agent not in cfg["agents"]:
             raise StorageError(f"{agent} não está configurado")
-        if has_active(storage, pid) or godot_runs.has_active(storage, pid):
+        if has_active(storage, pid) or godot_runs.has_active(storage, pid) or unreal_adapter.has_active(storage, pid):
             raise StorageError("encerre a execução ativa do projeto antes de delegar")
     agent_cfg = cfg["agents"][agent]
     if account is None and agent_cfg["billing"] == "subscription":
@@ -820,7 +841,7 @@ def _run(storage, pid, data, account):
     with storage.stage_lock:
         if _revision(_load_config(storage, pid)) != data["revision"] or (storage.get_entry(pid) or {}).get("archived"):
             raise StorageError("o contrato ou estado do projeto mudou durante a preparação")
-        if has_active(storage, pid) or godot_runs.has_active(storage, pid):
+        if has_active(storage, pid) or godot_runs.has_active(storage, pid) or unreal_adapter.has_active(storage, pid):
             raise StorageError("encerre a execução ativa do projeto antes de delegar")
         records = _load(storage, pid)
         if mode == "edit" and resume:
@@ -891,6 +912,7 @@ def review(storage, pid, rid, data) -> dict:
     if (type(data) is not dict or set(data) != {"decision", "confirm"} or data["confirm"] is not True
             or data["decision"] not in ("accept", "reject")):
         raise StorageError("informe decisão (accept/reject) e confirmação")
+    from . import unreal_adapter
     with storage.stage_lock:
         records = _load(storage, pid)
         r = next((x for x in records if x["id"] == rid), None)
@@ -898,6 +920,8 @@ def review(storage, pid, rid, data) -> dict:
             raise StorageError("não há alteração pendente de revisão")
         if next(x for x in reversed(records) if x["cwd"] == r["cwd"])["id"] != rid:
             raise StorageError("revise a execução mais recente deste worktree")
+        if unreal_adapter.has_active(storage, pid):
+            raise StorageError("aguarde a execução Unreal do projeto antes de revisar o worktree")
         cwd, workspace = godot._local_path(Path(r["cwd"])), Path(r["workspace"])
         if data["decision"] == "accept":
             evidence = (r["result"] or {}).get("diff") or {}
@@ -1146,29 +1170,34 @@ def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
     """Constrói/testa o resultado de uma edição de agente NO worktree dela, via API pública do
     ``unreal_adapter`` (mantido pelo Codex). As travas do adapter (fixture .lia-disposable,
     engine verificada) continuam valendo; aqui só se vincula o resultado à execução do agente."""
-    from . import unreal_adapter, unreal_preflight  # import tardio: o adapter evolui em paralelo
-    allowed = {"action", "target", "configuration", "test_filter", "confirm"}
+    from . import unreal_adapter, unreal_preflight
+    allowed = {"action", "target", "configuration", "test_filter", "confirm", "build_run_id"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
-            or data.get("action") not in ("build", "test")):
+            or data.get("action") not in ("build", "test")
+            or "build_run_id" in data and data["action"] != "test"):
         raise StorageError("confirme a ação (build/test) a executar no worktree do agente")
     with storage.stage_lock:
-        r = next((x for x in _load(storage, pid) if x["id"] == rid), None)
-    if r is None or r["mode"] != "edit" or r["finished_at"] is None or r["review"] not in ("pending", "accepted"):
-        raise StorageError("só execuções de edição finalizadas e não rejeitadas podem ser verificadas")
-    projects = sorted(Path(r["cwd"]).glob("*.uproject"))
-    if len(projects) != 1:
-        raise StorageError("o worktree do agente não contém exatamente um .uproject")
-    body = {k: data[k] for k in ("target", "configuration", "test_filter") if k in data}
-    body.update(action=data["action"], uproject=str(projects[0]), module_id=r["module_id"],
-                task_id=r["task_id"], confirm=True)
-    unreal_preflight.check(body.get("action", ""))
-    started = unreal_adapter.run(storage, pid, body)
+        records = _load(storage, pid)
+        r = next((x for x in records if x["id"] == rid), None)
+        if r is None or r["mode"] != "edit" or r["finished_at"] is None or r["review"] not in ("pending", "accepted"):
+            raise StorageError("só execuções de edição finalizadas e não rejeitadas podem ser verificadas")
+        if next(x for x in reversed(records) if x["cwd"] == r["cwd"])["id"] != rid:
+            raise StorageError("verifique a execução mais recente do worktree de agente")
+        if has_active(storage, pid):
+            raise StorageError("aguarde a execução de agente antes de verificar o worktree")
+        projects = sorted(godot._local_path(Path(r["cwd"])).glob("*.uproject"))
+        if len(projects) != 1:
+            raise StorageError("o worktree do agente não contém exatamente um .uproject")
+        body = {k: data[k] for k in ("target", "configuration", "test_filter", "build_run_id") if k in data}
+        if "build_run_id" in body:
+            links = _unreal_links(r, unreal_adapter.list_runs(storage, pid))
+            if not any(link["unreal_run_id"] == body["build_run_id"] and link["action"] == "build" for link in links):
+                raise StorageError("selecione um build desta execução de agente")
+        body.update(action=data["action"], uproject=str(projects[0]), module_id=r["module_id"],
+                    task_id=r["task_id"], confirm=True)
+        unreal_preflight.check(body["action"])
+        started = unreal_adapter.run(storage, pid, body, agent_run_id=rid)
     link = {"unreal_run_id": started["id"], "action": data["action"]}
-    with storage.stage_lock:
-        current = next(x for x in _load(storage, pid) if x["id"] == rid)
-        result = dict(current["result"] or {})
-        result["unreal_runs"] = (result.get("unreal_runs") or []) + [link]
-    _update(storage, pid, rid, result=result)
     return {**link, "agent_run_id": rid, "note": "O veredito vem do adapter Unreal, não do agente."}
 
 

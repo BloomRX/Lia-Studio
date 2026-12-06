@@ -64,6 +64,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false) {
           {id: "run", transport: "native", account: {id: "three", name: "Claude Design"}, handoff: "Contexto <seguro>"} :
           {id: "run", transport: "managed_cli"};
       } else if (url.endsWith("/coordinate")) data = {id: "chain"};
+      else if (url.endsWith("/unreal")) data = {unreal_run_id: "started-unreal"};
       else if (url.endsWith("/agent-chains")) data = {chains: []};
       else if (url.endsWith("/agent-chains/chain")) data = {state: "completed", steps: []};
       else throw Error("unexpected route " + url);
@@ -180,5 +181,20 @@ async function fixture(accounts = rows, runs = [prior], archived = false) {
   const archived = await fixture(rows, [prior], true);
   assert.equal(archived.button("Delegar (execução real)").disabled, true);
   assert.equal(archived.button("Retomar sessão"), undefined);
+  const qa = await fixture(rows, [{...prior, status: "completed", mode: "edit", review: "accepted", result: {
+    diff: {files: ["Source/Game.cpp"]}, unreal_runs: [
+      {action: "build", status: "completed", exit_code: 0, target: "GameEditor", unreal_run_id: "editor-build"},
+      {action: "build", status: "failed", exit_code: 1, target: "GameEditor", unreal_run_id: "failed-build"},
+    ],
+  }}]);
+  const build = qa.control("Build para Automation");
+  assert.deepEqual(build.children.map(option => option.value), ["", "editor-build"]);
+  assert.ok(nodes(qa.root).some(node => node.href === "#/project/project/runs/preparation/run/editor-build"));
+  qa.control("Filtro de Automation").value = "Project.Smoke";
+  await qa.button("Executar Automation").onclick();
+  assert.equal(qa.latest("/unreal"), undefined);
+  build.value = "editor-build";
+  await qa.button("Executar Automation").onclick();
+  assert.deepEqual(qa.latest("/unreal").body, {action: "test", build_run_id: "editor-build", test_filter: "Project.Smoke", confirm: true});
   console.log("Delegação multi-contas — regressão da interface: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

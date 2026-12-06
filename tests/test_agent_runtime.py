@@ -621,13 +621,27 @@ class AgentRuntimeTest(unittest.TestCase):
         from app.lia import unreal_adapter
         with self.assertRaises(StorageError):  # leitura nao pode ser verificada como edição
             ar.verify_with_unreal(self.store, self.pid, "naoexiste", {"action": "build", "confirm": True})
-        with patch.object(unreal_adapter, "run", return_value={"id": "u1"}) as adapter:
+        build_id = "a" * 12
+        linked_build = {"id": build_id, "action": "build", "status": "completed", "target": "GEditor",
+                        "result": {"agent_run_id": started["id"], "exit_code": 0}}
+        with patch.object(unreal_adapter, "run", return_value={"id": build_id}) as adapter:
             out = ar.verify_with_unreal(self.store, self.pid, started["id"],
                                         {"action": "build", "target": "GEditor", "confirm": True})
         self.assertEqual(adapter.call_args.args[2]["uproject"], str(Path(done["cwd"]) / "G.uproject"))
-        self.assertEqual(out["unreal_run_id"], "u1")
-        linked = ar.get_run(self.store, self.pid, started["id"])["result"]["unreal_runs"]
-        self.assertEqual(linked, [{"unreal_run_id": "u1", "action": "build"}])
+        self.assertEqual(adapter.call_args.kwargs["agent_run_id"], started["id"])
+        self.assertEqual(out["unreal_run_id"], build_id)
+        with (patch.object(unreal_adapter, "list_runs", return_value=[linked_build]),
+              patch.object(unreal_adapter, "run", return_value={"id": "b" * 12}) as adapter):
+            with self.assertRaisesRegex(StorageError, "build desta execução"):
+                ar.verify_with_unreal(self.store, self.pid, started["id"], {"action": "test", "test_filter": "Project",
+                                                                           "build_run_id": "f" * 12, "confirm": True})
+            adapter.assert_not_called()
+            ar.verify_with_unreal(self.store, self.pid, started["id"], {"action": "test", "test_filter": "Project",
+                                                                       "build_run_id": build_id, "confirm": True})
+            self.assertEqual(adapter.call_args.args[2]["build_run_id"], build_id)
+            linked = ar.get_run(Storage(self.store.projects_dir), self.pid, started["id"])["result"]["unreal_runs"]
+            self.assertEqual(linked, [{"unreal_run_id": build_id, "action": "build", "status": "completed",
+                                       "target": "GEditor", "exit_code": 0, "validation_status": None}])
 
     def _chain_state(self, cid):
         for _ in range(100):

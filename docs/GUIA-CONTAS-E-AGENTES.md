@@ -10,6 +10,8 @@
 
 Em **Execuções**, escolha **Retomar sessão** para usar a mesma Task, workspace, conta e perfil de autenticação. O Claude Code tenta retomar a conversa se ela tiver sido criada no terminal. Para iniciar outra conversa, use uma nova delegação. Para duas etapas Codex, escolha explicitamente a conta de cada passo. O Studio executa os passos em sequência e interrompe a coordenação quando um passo falha. A abertura do Claude Code é supervisionada individualmente.
 
+Em uma execução de edição ligada a uma fixture Unreal, abra **Verificação Unreal do worktree**. Informe o target Editor, compile e escolha esse build para executar a Automation com o filtro do projeto. Os links abrem a execução, os logs e as evidências no histórico da Task. O resultado da Automation e a revisão do diff são registrados separadamente.
+
 ## Autenticação e dados
 
 - O Codex usa `CODEX_HOME` por perfil e o armazenamento de credenciais gerenciado pelo próprio CLI. Status, modelos e franquia vêm das chamadas oficiais `account/read`, `model/list` e `account/rateLimits/read` do App Server por stdio. [Autenticação do Codex](https://learn.chatgpt.com/docs/auth) e [Codex App Server](https://learn.chatgpt.com/docs/app-server).
@@ -37,6 +39,8 @@ Em **Configurações → Contas e agentes**, confira a versão e o caminho do Cl
 ## Validação e escopo
 
 Os testes locais usam perfis vazios, adaptadores controlados e um console Windows de teste. A homologação de login, inferência sob assinaturas reais e cobrança requer o proprietário e uma conta com uso adicional desativado. A ampliação de funcionalidades Unreal fica em pausa durante esta entrega. Relatos permanece em R0.
+
+Na Arena, a prova da ligação entre Task e QA usou uma edição controlada em worktree Git descartável. Após a revisão do diff, o UBT `4c115b1f7aae` compilou o commit `cb4b5dee08d4aab4449a4ba73ae50dfcd790d656` com código zero. A Unreal 5.9.0 executou o PIE `64bf386e4aea` com esse build. A Automation confirmou `BeginPlay` e `PlayerController`, com SHA-256 `7d99d2203fa8e5e4090540ff99e711312538948f73a0b7c11a93d4b26cbbcb13`. O histórico recuperou a evidência, a revisão de fixture `14cb7c8c9bb6` e a relação com a Task após reabrir o armazenamento. A engine atualizou arquivos de configuração da fixture durante o teste. O commit do checkout de origem permaneceu igual.
 
 ## Prévia Windows da candidata
 

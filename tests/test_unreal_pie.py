@@ -6,9 +6,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import planning, run_history, unreal_adapter
+from app.lia import agent_runtime, engine_process, planning, run_history, unreal_adapter
 from app.lia.storage import Storage
 
 PIE_TEST = "LiaStudio.Fixture.PlayInEditor"
@@ -160,11 +161,37 @@ class UnrealPieTest(unittest.TestCase):
         mid = planning.create_module(storage, pid, {"name": "PIE"})["id"]
         criterion = "Confirmar BeginPlay com PlayerController local"
         tid = planning.create_task(storage, pid, mid, {"name": "Confirmar BeginPlay", "verify": criterion})["id"]
-        common = {"uproject": str(descriptor), "module_id": mid, "task_id": tid, "confirm": True}
+        fake_executable = folder / "codex.exe"
+        fake_executable.touch()
+        config = agent_runtime.save_config(storage, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(fake_executable), "max_budget_usd": 0.1, "timeout_s": 30,
+            "billing": "local_model", "model": ""}}, "edit_roots": [], "read_roots": [], "confirm": True})
+        marker = "Registrar prova da revisão"
+        child = [sys.executable, "-I", "-S", "-B", "-c",
+                 "from pathlib import Path; Path('qa-fixture.txt').write_text('Revisao do worktree\\n', encoding='utf-8')"]
+        with (patch.object(agent_runtime, "classify_auth", return_value={"mode": "local_model", "plan": None}),
+              patch.object(agent_runtime, "build_argv", return_value=child)):
+            agent = agent_runtime.run(storage, pid, {"agent": "codex", "prompt": marker, "mode": "edit",
+                "module_id": mid, "task_id": tid, "workspace": str(descriptor.parent),
+                "revision": config["revision"], "confirm": True})
+        from time import monotonic, sleep
+        deadline = monotonic() + 15
+        while agent_runtime.has_active(storage, pid) and monotonic() < deadline:
+            sleep(0.05)
+        edit = agent_runtime.get_run(storage, pid, agent["id"])
+        self.assertEqual((edit["status"], edit["review"]), ("completed", "pending"))
+        self.assertIn("Revisao do worktree", agent_runtime.read_diff(storage, pid, agent["id"])["diff"])
+        agent_runtime.review(storage, pid, agent["id"], {"decision": "accept", "confirm": True})
+        original = descriptor
+        descriptor = Path(edit["cwd"]) / descriptor.name
+        worktree_git = ["git", "-C", str(descriptor.parent)]
+        accepted = subprocess.check_output([*worktree_git, "rev-parse", "HEAD"], text=True).strip()
+        real_run = unreal_adapter.run
 
         def execute(timeout, **options):
-            run = unreal_adapter.run(storage, pid, {**common, **options}, installs=[engine])
-            rid = run["id"]
+            with patch.object(unreal_adapter, "run", side_effect=lambda *args, **kwargs: real_run(*args, **kwargs, installs=[engine])):
+                link = agent_runtime.verify_with_unreal(storage, pid, agent["id"], {**options, "confirm": True})
+            rid = link["unreal_run_id"]
             try:
                 return unreal_adapter.wait_for(storage, pid, rid, timeout)
             finally:
@@ -175,7 +202,7 @@ class UnrealPieTest(unittest.TestCase):
         build = execute(360, action="build", target=PROJECT + "Editor")
         self.assertEqual(build["status"], "completed", build["result"])
         start_source = build["result"]["source_provenance"]
-        self.assertEqual(start_source["start"]["git"], {"commit": commit, "branch": "fixture-pie", "dirty": False})
+        self.assertEqual(start_source["start"]["git"], {"commit": accepted, "branch": edit["branch"], "dirty": False})
         self.assertEqual(start_source["finish"], start_source["start"])
         self.assertEqual(start_source["comparison"], "matching_clean_checkpoints")
         print(f"UBT {build['id']}: código {build['result']['exit_code']}, commit {commit}", flush=True)
@@ -197,8 +224,8 @@ class UnrealPieTest(unittest.TestCase):
         observed = result["source_provenance"]
         self.assertEqual(observed["start"], start_source["finish"])
         self.assertEqual(observed["finish"], unreal_adapter._source_checkpoint(descriptor))
-        self.assertEqual(observed["finish"]["git"]["commit"], commit)
-        status = subprocess.check_output([*git, "status", "--porcelain=v1"], text=True).strip()
+        self.assertEqual(observed["finish"]["git"]["commit"], accepted)
+        status = subprocess.check_output([*worktree_git, "status", "--porcelain=v1"], text=True).strip()
         self.assertEqual(observed["comparison"], "changed" if status else "matching_clean_checkpoints")
         print(f"Origem do PIE {observed['comparison']}; status Git da fixture: {status or 'limpo'}", flush=True)
         self.assertEqual(detail["evidence"][0]["integrity"], "intact")
@@ -217,6 +244,11 @@ class UnrealPieTest(unittest.TestCase):
         self.assertEqual(review["criterion"]["text"], criterion)
         self.assertEqual(review["evidence_ids"], [detail["evidence"][0]["id"]])
         self.assertEqual(reopened["run"]["result"]["validation_status"], "passed")
+        self.assertEqual(reopened["run"]["result"]["agent_run_id"], agent["id"])
+        persisted_edit = agent_runtime.get_run(Storage(storage.projects_dir), pid, agent["id"])
+        self.assertEqual([item["unreal_run_id"] for item in persisted_edit["result"]["unreal_runs"]], [build["id"], run["id"]])
+        self.assertEqual(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip(), commit)
+        self.assertFalse((original.parent / "qa-fixture.txt").exists())
         self.assertEqual(planning.get_modules(restarted, pid)[0]["tasks"][0]["status"], "pendente")
         print(f"Revisão de fixture {review['id']}: critério preservado após editar e reabrir", flush=True)
 
