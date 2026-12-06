@@ -272,6 +272,10 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
         if not _local_engine_access(handler):
             return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
+        if method == "POST" and sub == ["agent-runtime", "suggest"]:
+            if set(body) != {"module_id", "task_id"}:
+                raise StorageError("informe module_id e task_id")
+            return agent_runtime.suggest(storage, pid, body["module_id"], body["task_id"])
         if method == "GET" and sub == ["agent-runtime", "auth"]:
             return agent_runtime.auth_overview(storage, pid)
         if sub == ["agent-runtime"]:
@@ -285,8 +289,9 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "POST":
                 if set(body) >= {"mode", "instruction"} and "prompt" not in body:
                     body = dict(body)
-                    body["prompt"] = agent_runtime.compose_prompt(
-                        storage, pid, body.get("module_id", ""), body.get("task_id", ""), body.pop("instruction"))
+                    body["prompt"] = agent_runtime.compose_brief(
+                        storage, pid, body.get("module_id", ""), body.get("task_id", ""), body.pop("instruction"),
+                        mode=body["mode"], tier=body.get("tier", "T1"))
                 return agent_runtime.run(storage, pid, body), 201
         if method == "POST" and sub == ["agent-runs", "coordinate"]:
             return agent_runtime.coordinate(storage, pid, body), 201

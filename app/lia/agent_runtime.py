@@ -24,7 +24,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from . import engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
+from . import agent_brief, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
 from .storage import StorageError
 
 NAME = "agent_runs.json"
@@ -214,10 +214,10 @@ def _edit_allowed(workspace: Path, cfg: dict) -> bool:
 
 # --------------------------------------------------------------- comandos
 def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budget: float,
-               resume: str | None = None, model: str = "") -> list[str]:
+               resume: str | None = None, model: str = "", effort: str = "low") -> list[str]:
     if (type(prompt) is not str or not prompt.strip() or len(prompt) > MAX_PROMPT
             or "\x00" in prompt or prompt.lstrip().startswith("-") or mode not in MODES
-            or not MODEL.fullmatch(model)):
+            or not MODEL.fullmatch(model) or effort not in ("low", "medium", "high")):
         raise StorageError("prompt/modelo inválido (vazio, longo demais ou iniciado por '-')")
     if resume is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", resume):
         raise StorageError("sessão para retomada inválida")
@@ -244,7 +244,7 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
         base = [exe, "exec"]
         common = ["--json", "--ignore-user-config", "--ignore-rules",
                   "-c", 'approval_policy="never"', "-c", 'windows.sandbox="unelevated"',
-                  "-c", 'model_reasoning_effort="low"',
+                  "-c", f'model_reasoning_effort="{effort}"',
                   "-c", f'sandbox_mode="{sandbox}"']
         if model:
             common += ["-m", model]
@@ -267,6 +267,30 @@ def skill_context(skill_ids) -> str:
         text = files["SKILL.md"].read_text(encoding="utf-8", errors="replace")[:MAX_SKILL_CHARS]
         parts.append(f"[Skill do Hub verificada: {sid}]\n{text}\n[fim da Skill {sid}]\n")
     return "".join(parts)
+
+
+def task_of(storage, pid, mid: str, tid: str) -> dict:
+    for m in planning.get_modules(storage, pid):
+        if m["id"] == mid:
+            for t in m["tasks"]:
+                if t["id"] == tid:
+                    return t
+    raise StorageError("Task não encontrada no módulo deste projeto")
+
+
+def compose_brief(storage, pid, mid: str, tid: str, instruction: str, *, mode: str, tier: str = "T1",
+                  read_paths=(), write_paths=(), test_command: str = "") -> str:
+    return agent_brief.compose_brief(task_of(storage, pid, mid, tid), instruction, mode=mode, tier=tier,
+                                     read_paths=read_paths, write_paths=write_paths, test_command=test_command)
+
+
+def suggest(storage, pid, mid: str, tid: str) -> dict:
+    from . import skills as skills_lib
+    verified = [x for x in skills_lib.list_skills(storage) if x.get("origin") == "hub"
+                and hub_skills.verified_paths(x["id"])]
+    out = agent_brief.suggest(task_of(storage, pid, mid, tid), verified)
+    out["considered_verified_skills"] = len(verified)
+    return out
 
 
 def compose_prompt(storage, pid, mid: str, tid: str, instruction: str) -> str:
@@ -497,15 +521,16 @@ def run(storage, pid, data: dict) -> dict:
     if os.name != "nt":
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
-               "resume_of", "skills", "confirm"}
+               "resume_of", "skills", "tier", "tier_reason", "confirm"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace", "revision"))
             or type(data.get("resume_of", "")) is not str):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
     agent, mode = data["agent"], data["mode"]
-    if len(data["prompt"]) > MAX_INSTRUCTION + 1200:
+    if len(data["prompt"]) > MAX_INSTRUCTION + 2500:
         raise StorageError("instrução longa demais")
+    tier = agent_brief.validate_tier(data.get("tier", "T1"), data.get("tier_reason", ""))
     skills_text = skill_context(data.get("skills", [])) if data.get("skills") else ""
     mid, tid = data["module_id"], data["task_id"]
     if not mid or not tid:
@@ -560,7 +585,8 @@ def run(storage, pid, data: dict) -> dict:
         cwd.parent.mkdir(exist_ok=True)
         _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
     argv = build_argv(agent, str(exe), skills_text + data["prompt"], mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
-                      resume=resume, model=agent_cfg["model"])
+                      resume=resume, effort=agent_brief.TIER_EFFORT[tier],
+                      model=agent_cfg["model"] or (agent_brief.TIER_MODEL[tier] if agent == "claude" else ""))
     record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
               "workspace": str(workspace), "cwd": str(cwd), "branch": branch,
               "resume_of": data.get("resume_of", ""),
