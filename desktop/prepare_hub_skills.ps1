@@ -41,9 +41,16 @@ if ($locked.locks.Count -ne 16 -or @($locked.locks.file | Select-Object -Unique)
     throw 'Lock de Skills incompleto ou duplicado; revisão necessária.'
 }
 foreach ($entry in $locked.locks) {
-    if ($entry.file -cnotmatch '^lia-[a-z0-9-]+\.lock\.json$' -or
-        (Get-FileHash -LiteralPath (Join-Path $bundle $entry.file)).Hash -ine $entry.sha256) {
+    if ($entry.file -cnotmatch '^lia-[a-z0-9-]+\.lock\.json$') {
+        throw "Nome de manifesto de Skill inválido: $($entry.file)"
+    }
+    $skillLock = Join-Path $bundle $entry.file
+    if ((Get-FileHash -LiteralPath $skillLock).Hash -ine $entry.sha256) {
         throw "Manifesto de Skill divergente: $($entry.file)"
+    }
+    $pinned = Get-Content -Raw -LiteralPath $skillLock -Encoding utf8 | ConvertFrom-Json
+    if ($entry.treeSha256 -cnotmatch '^[a-f0-9]{64}$' -or $pinned.treeSha256 -cne $entry.treeSha256) {
+        throw "Árvore de Skill divergente do lock: $($entry.file)"
     }
 }
 # Proveniência: cada pacote declara o commit/repositório de origem do conteúdo.

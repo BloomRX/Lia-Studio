@@ -14,67 +14,83 @@
   "locks": [
     {
       "file": "lia-game-audio-plan.lock.json",
-      "sha256": "4826b0b9294b20538057513780f1e702c6db470fa1a3969fd5ba3778874ea822"
+      "sha256": "4826b0b9294b20538057513780f1e702c6db470fa1a3969fd5ba3778874ea822",
+      "treeSha256": "8d16846dc02dc0656e9ca18dc9550d3379b9c4c2e516c88ef807137b3005abbd"
     },
     {
       "file": "lia-game-balance-review.lock.json",
-      "sha256": "30856f4db9055eedb02e5d33644de6a434c12e82435b2b851e72f53e357292cc"
+      "sha256": "30856f4db9055eedb02e5d33644de6a434c12e82435b2b851e72f53e357292cc",
+      "treeSha256": "8f3e9952aa58f7cd47fc571ec70bbc393d8cd06ea014778583b095e326f8700b"
     },
     {
       "file": "lia-game-bug-triage.lock.json",
-      "sha256": "cb9fc6044023f4db3cb1f5642a9c81001887dbc91249c7b1fd5f949cefe222d9"
+      "sha256": "cb9fc6044023f4db3cb1f5642a9c81001887dbc91249c7b1fd5f949cefe222d9",
+      "treeSha256": "8d405ef7908effd8dfa8c3d4e9961a77ee00191d47b7b9ae8e0e5b37da3707bd"
     },
     {
       "file": "lia-game-design-review.lock.json",
-      "sha256": "98bf3ab36d5a6ec2d42215d8d377362f9b1390605648d23babf8beb7e162f344"
+      "sha256": "98bf3ab36d5a6ec2d42215d8d377362f9b1390605648d23babf8beb7e162f344",
+      "treeSha256": "1a4b2cd91999be9183767244d01af9fc47c1150e0a15259368cc57bbb773b652"
     },
     {
       "file": "lia-game-level-design.lock.json",
-      "sha256": "fd6047859e27869b546d954db30c01534515db58b77e4d251e351321f5523a19"
+      "sha256": "fd6047859e27869b546d954db30c01534515db58b77e4d251e351321f5523a19",
+      "treeSha256": "61c4957044b7d2c29d97f3992e81c4c9ad4820b3d2af9f7a6b77be5370c1d517"
     },
     {
       "file": "lia-game-playtest-report.lock.json",
-      "sha256": "08a02ce567e281eed6729f236c5f630b33bbf32b5d96e492a995da035e91fc0f"
+      "sha256": "08a02ce567e281eed6729f236c5f630b33bbf32b5d96e492a995da035e91fc0f",
+      "treeSha256": "a9466af3c0ddaa231e987c6f9088a4236b8f1c7ce39fd5f17bcb940e1777b8fb"
     },
     {
       "file": "lia-game-project-bootstrap.lock.json",
-      "sha256": "bdec4b853e1dfca5631705e99b4f76bd1795ed8c652ff83883bdc3bf3c4b0622"
+      "sha256": "bdec4b853e1dfca5631705e99b4f76bd1795ed8c652ff83883bdc3bf3c4b0622",
+      "treeSha256": "60fd56bd587a53bdb6983bb46bf16854b9a73dc8bb4e114db685bd7612457882"
     },
     {
       "file": "lia-game-qa-plan.lock.json",
-      "sha256": "d1aaabba55443ca6a44b338697deefcfab2b138cdeb23bc7732ec52faf06de05"
+      "sha256": "d1aaabba55443ca6a44b338697deefcfab2b138cdeb23bc7732ec52faf06de05",
+      "treeSha256": "f3ea0279f796bfcb047b3a1dcc28d4e4c476b404d050b76255d522a6ac3739a8"
     },
     {
       "file": "lia-game-story-readiness.lock.json",
-      "sha256": "d0304817e362563ddc7d42e3a8b277dc0c03a55d8fc195864a9806ef90708946"
+      "sha256": "d0304817e362563ddc7d42e3a8b277dc0c03a55d8fc195864a9806ef90708946",
+      "treeSha256": "177ad5d12a444eb907880bd1e6111c3544cb2fc53cf859c1232919d3e8414e42"
     },
     {
       "file": "lia-game-test-evidence-review.lock.json",
-      "sha256": "aef817eadcd5c3c41ee8eafbbbcbb0474557b459c267da2014b1002402297dde"
+      "sha256": "aef817eadcd5c3c41ee8eafbbbcbb0474557b459c267da2014b1002402297dde",
+      "treeSha256": "3c9c2b148608f286ebfccedacdf3c24c8adb1acfece1c9e6e8a38fed35e710cc"
     },
     {
       "file": "lia-game-ui-plan.lock.json",
-      "sha256": "f3be69b9d90143e4444125947e8b6f1d5e0cb4072e210b278aed1bd38f642972"
+      "sha256": "f3be69b9d90143e4444125947e8b6f1d5e0cb4072e210b278aed1bd38f642972",
+      "treeSha256": "5658589aebbc79302d994084b84b612c1ac3d9f31820bbb6a0b7ec978b652d6a"
     },
     {
       "file": "lia-game-vfx-plan.lock.json",
-      "sha256": "5c103536ddf92b44314b629b6846955c08978bd06c978691402ac8789a17eade"
+      "sha256": "5c103536ddf92b44314b629b6846955c08978bd06c978691402ac8789a17eade",
+      "treeSha256": "39f2d9011185b7cd46fad766dd4a1a4a46c247cb0653992a230532e72dd927c5"
     },
     {
       "file": "lia-game-visual-review.lock.json",
-      "sha256": "f48c0649df07e88bf394bc9ea94435ef1017fe0e57e1672892cac8ba2e9db0df"
+      "sha256": "f48c0649df07e88bf394bc9ea94435ef1017fe0e57e1672892cac8ba2e9db0df",
+      "treeSha256": "ca7149129853001f31ad87e322e4aa3761f9b2bb20dd59b84c719a71d1596d94"
     },
     {
       "file": "lia-module-planning.lock.json",
-      "sha256": "411965d78d390fd53e2514fc4896a48c23ac9a395cb2a80cbb7f96119cc32ec3"
+      "sha256": "411965d78d390fd53e2514fc4896a48c23ac9a395cb2a80cbb7f96119cc32ec3",
+      "treeSha256": "d7a678f8f603e594cb67c36c9f5fa135f76b828ac36207b9ff4a7fd06236c53a"
     },
     {
       "file": "lia-project-resume.lock.json",
-      "sha256": "4a785f68483a61d21afcb688f021d3ff2ae853f636b08e65b7ef0bb1b6834790"
+      "sha256": "4a785f68483a61d21afcb688f021d3ff2ae853f636b08e65b7ef0bb1b6834790",
+      "treeSha256": "e73632918b7fd04d6883496743480e2685b884a78081aff8ac7aa0c2c1ad6561"
     },
     {
       "file": "lia-task-handoff.lock.json",
-      "sha256": "70f18473d8166956d4bf861bea4b8b74953a24c5fa00999f507ebe0396f132aa"
+      "sha256": "70f18473d8166956d4bf861bea4b8b74953a24c5fa00999f507ebe0396f132aa",
+      "treeSha256": "1be92a07e8dbf85e41837a07fc84fdf1ba65d82f49af8500f9e129324e58c6e4"
     }
   ]
 }
