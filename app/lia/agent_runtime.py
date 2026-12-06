@@ -414,8 +414,10 @@ def summarize_stream(agent: str, head: str, tail: str) -> dict:
                     cost = float(c) if type(c) in (int, float) else None
                     turns = ev.get("num_turns") if type(ev.get("num_turns")) is int else None
             else:
-                if kind == "thread.started" and isinstance(ev.get("thread_id"), str):
-                    session = ev["thread_id"]
+                if kind == "thread.started":
+                    thread_id = ev.get("thread_id")
+                    if isinstance(thread_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", thread_id):
+                        session = thread_id
                 item = ev.get("item") if isinstance(ev.get("item"), dict) else {}
                 if kind == "item.completed" and isinstance(item.get("type"), str):
                     tools[item["type"][:40]] = tools.get(item["type"][:40], 0) + 1
@@ -627,7 +629,7 @@ def _finish_run(storage, pid, rid, state, result, *, worktree=None):
         _update(storage, pid, rid, state=state, result=result, review=review, finished_at=godot_runs._now())
 
 
-def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth, account=None, native_session=None):
+def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, account=None, native_session=None):
     result: dict = {}
     state = "failed"
     try:
@@ -644,7 +646,7 @@ def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth, account=None, 
                 summary = {"session_id": native_session if identity_confirmed else None,
                            "session_origin": "assigned_by_studio", "identity_confirmed": identity_confirmed}
             else:
-                summary = summarize_stream(cur["agent"], out["stdout"], process.tail_text())
+                summary = summarize_stream(agent, out["stdout"], process.tail_text())
             if summary.get("reported_error"):
                 state = "failed" if state == "completed" else state
             result = {"code": "cancelled" if cancelled else "exit_zero" if code == 0 else "exit_nonzero",
@@ -667,8 +669,17 @@ def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth, account=None, 
                 process.wait(10)
             except Exception:
                 pass
-            result = {"code": "timeout", "verified_result": False, "billing": billing_record(auth)}
-        _finish_run(storage, pid, rid, state, result, worktree=cwd if mode == "edit" else None)
+            bill = billing_record(auth)
+            result = {"code": "timeout", "verified_result": False, "billing": bill}
+            if not native_session:
+                partial = process.snapshot()
+                tail = process.tail_text()
+                summary = summarize_stream(agent, partial["stdout"], tail)
+                bill["equivalent_cost_estimate_usd"] = summary["reported_cost_usd"]
+                result.update(summary, stream_truncated=partial["truncated"],
+                              stream_sha256=hashlib.sha256(
+                                  (partial["stdout"] + tail).encode("utf-8", "replace")).hexdigest())
+        _finish_run(storage, pid, rid, state, result, worktree=worktree)
     except Exception as exc:  # supervisão nunca deve deixar a execução 'running'
         try:
             _finish_run(storage, pid, rid, "failed", {"code": "supervision_error", "error_type": type(exc).__name__})
@@ -867,8 +878,8 @@ def _run(storage, pid, data, account):
         if account:
             agent_accounts.release(storage, data["account_id"])
         return get_run(storage, pid, rid)
-    threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, mode, cwd, auth,
-                                        record.get("account"), native_session),
+    threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, agent,
+                                        cwd if mode == "edit" else None, auth, record.get("account"), native_session),
                      daemon=True).start()
     return {**_public(record), **({"handoff": prompt} if native_session else {})}
 

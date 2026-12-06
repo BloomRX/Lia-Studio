@@ -550,6 +550,34 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertEqual(proc.code, engine_process.CANCEL_EXIT_CODE)  # cancel() foi chamado
         self.assertFalse(ar.has_active(self.store, self.pid))
 
+    def test_codex_timeout_preserves_session_for_the_same_account_after_reopening(self):
+        account = self.managed_account("codex", "Conta da fixture")
+        cfg = self.contract(agents={"codex": {"executable": str(self.exes["codex"]),
+            "max_budget_usd": 0.5, "timeout_s": 60, "billing": "subscription", "model": ""}})
+        payload = self.payload(cfg, agent="codex", account_id=account)
+        status = {"state": "connected", "_identity": "a" * 64, "limits": [{"used_percent": 5}]}
+        stream = "\n".join(json.dumps(event) for event in (
+            {"type": "thread.started", "thread_id": "interrupted-session"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "TEXTO PRIVADO PARCIAL"}},
+        ))
+        timed_out = FakeProcess(stdout=stream, hold=True, timeout=True)
+        resumed = FakeProcess(stdout=stream + '\n{"type":"turn.completed"}')
+        with (patch.object(agent_accounts, "probe", return_value=status),
+              patch.object(engine_process, "start", side_effect=[timed_out, resumed]) as start):
+            rid = ar.run(self.store, self.pid, payload)["id"]
+            self.finish(rid)
+            restarted = Storage(self.store.projects_dir)
+            prior = ar.get_run(restarted, self.pid, rid)
+            self.assertEqual((prior["status"], prior["result"]["code"]), ("failed", "timeout"))
+            self.assertEqual(prior["result"]["session_id"], "interrupted-session")
+            self.assertFalse(prior["result"]["verified_result"])
+            self.assertNotIn("TEXTO PRIVADO PARCIAL", json.dumps(restarted.read_structured(self.pid, ar.NAME)))
+            next_run = ar.run(restarted, self.pid, {**payload, "resume_of": rid})
+            self.assertIn("interrupted-session", start.call_args.args[0])
+            self.assertEqual(start.call_args_list[0].args[2]["CODEX_HOME"], start.call_args.args[2]["CODEX_HOME"])
+            self.assertEqual(self.finish(next_run["id"])["resume_of"], rid)
+            self.assertEqual(ar.get_run(restarted, self.pid, rid), prior)
+
     def test_nonzero_exit_and_cli_reported_error_are_failures(self):
         cfg = self.contract()
         err = CLAUDE_STREAM.replace('"is_error": false', '"is_error": true')
@@ -713,12 +741,14 @@ class AgentRuntimeTest(unittest.TestCase):
         cfg = self.contract(agents={"claude": {"executable": str(self.exes["claude"]), "max_budget_usd": 0.5,
                                                "timeout_s": 10, "billing": "local_model", "model": ""}})
         powershell = os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-        sleeper = [powershell, "-NoProfile", "-Command", "Start-Sleep -Seconds 120"]
+        event = json.dumps({"type": "system", "session_id": "windows-timeout-fixture"})
+        sleeper = [powershell, "-NoProfile", "-Command", f"Write-Output '{event}'; Start-Sleep -Seconds 120"]
         with patch.object(ar, "build_argv", return_value=sleeper):
             started = ar.run(self.store, self.pid, self.payload(cfg))
             self.assertTrue(ar.has_active(self.store, self.pid))
             done = self.finish(started["id"])
         self.assertEqual((done["state"], done["result"]["code"]), ("failed", "timeout"))
+        self.assertEqual(done["result"]["session_id"], "windows-timeout-fixture")
         self.assertFalse(ar.has_active(self.store, self.pid))
 
     def test_boundaries_refuse_dangerous_roots_and_tracked_secrets(self):
