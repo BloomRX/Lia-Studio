@@ -434,6 +434,29 @@ class AgentRuntimeTest(unittest.TestCase):
                 ar.run(self.store, self.pid, self.payload(cfg))
         self.assertIn("credenciais", str(caught.exception))
 
+    def test_run_with_official_mcp_requires_matching_editor(self):
+        from app.lia import unreal_mcp_client as unreal_mcp
+        cfg = self.contract()
+        good = {"reachable": True, "official_epic_server": True, "matches_workspace": True}
+        for seen in ({"reachable": False}, {**good, "matches_workspace": False}):
+            with patch.object(unreal_mcp, "probe", return_value=seen), \
+                    patch.object(engine_process, "start", side_effect=AssertionError("não deve iniciar")):
+                with self.assertRaises(StorageError):
+                    ar.run(self.store, self.pid, {**self.payload(cfg), "unreal_mcp_port": 8000})
+        (self.ws / ".lia-disposable").write_text("")
+        git(self.ws, "add", "-A")
+        git(self.ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m")
+        seen_argv = []
+        def fake_start(argv, cwd, env=None):
+            seen_argv.append(argv)
+            return FakeProcess()
+        with patch.object(unreal_mcp, "probe", return_value=good), patch.object(engine_process, "start", side_effect=fake_start):
+            started = ar.run(self.store, self.pid, {**self.payload(cfg), "unreal_mcp_port": 8000})
+            self.finish(started["id"])
+        flat = " ".join(seen_argv[0])
+        self.assertIn("mcp__unreal-mcp__describe_tools", flat)
+        self.assertNotIn("mcp__unreal-mcp__call_tool", flat)
+
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])
         with self.assertRaises(StorageError):

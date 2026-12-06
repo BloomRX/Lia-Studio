@@ -24,7 +24,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from . import agent_brief, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
+from . import agent_brief, engine_process, godot, godot_runs, hub_skills, planning, unreal_mcp_client, validation_sessions
 from .storage import StorageError
 
 NAME = "agent_runs.json"
@@ -250,7 +250,8 @@ def _edit_allowed(workspace: Path, cfg: dict) -> bool:
 
 # --------------------------------------------------------------- comandos
 def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budget: float,
-               resume: str | None = None, model: str = "", effort: str = "low") -> list[str]:
+               resume: str | None = None, model: str = "", effort: str = "low",
+               mcp_url: str = "", mcp_write: bool = False) -> list[str]:
     if (type(prompt) is not str or not prompt.strip() or len(prompt) > MAX_PROMPT
             or "\x00" in prompt or prompt.lstrip().startswith("-") or mode not in MODES
             or not MODEL.fullmatch(model) or effort not in ("low", "medium", "high")):
@@ -268,6 +269,11 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
                 "--max-budget-usd", f"{budget:.2f}", "--tools", tools, "--allowedTools", scoped,
                 "--disallowedTools", CLAUDE_DENY, "--strict-mcp-config", "--disable-slash-commands",
                 "--setting-sources", "project"]
+        if mcp_url:
+            # Só o servidor OFICIAL da Epic, só descoberta; call_tool (que pode escrever) apenas com mcp_write.
+            names = unreal_mcp_client.DISCOVERY_TOOLS + (("call_tool",) if mcp_write else ())
+            argv[argv.index("--allowedTools") + 1] += "," + ",".join(f"mcp__unreal-mcp__{n}" for n in names)
+            argv += ["--mcp-config", json.dumps({"mcpServers": {"unreal-mcp": {"type": "http", "url": mcp_url}}})]
         if model:
             argv += ["--model", model]
         if mode == "edit":
@@ -282,6 +288,10 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
                   "-c", 'approval_policy="never"', "-c", 'windows.sandbox="unelevated"',
                   "-c", f'model_reasoning_effort="{effort}"',
                   "-c", f'sandbox_mode="{sandbox}"']
+        if mcp_url:
+            enabled = unreal_mcp_client.DISCOVERY_TOOLS + (("call_tool",) if mcp_write else ())
+            common += ["-c", f'mcp_servers.unreal-mcp.url="{mcp_url}"',
+                       "-c", "mcp_servers.unreal-mcp.enabled_tools=" + json.dumps(list(enabled))]
         if model:
             common += ["-m", model]
         if resume:
@@ -559,7 +569,7 @@ def run(storage, pid, data: dict) -> dict:
     if os.name != "nt":
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
-               "resume_of", "skills", "tier", "tier_reason", "confirm"}
+               "resume_of", "skills", "tier", "tier_reason", "unreal_mcp_port", "mcp_toolsets", "confirm"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace", "revision"))
@@ -607,6 +617,16 @@ def run(storage, pid, data: dict) -> dict:
     if found:
         raise StorageError("o repositório rastreia arquivos que parecem credenciais ("
                            + ", ".join(found) + "): remova-os do Git antes de delegar a um agente")
+    mcp_url, mcp_text = "", ""
+    if data.get("unreal_mcp_port") is not None:
+        mcp_url = unreal_mcp_client.endpoint_for(data["unreal_mcp_port"])
+        seen = unreal_mcp_client.probe(data["unreal_mcp_port"], str(workspace))
+        if not (seen["reachable"] and seen.get("official_epic_server") and seen.get("matches_workspace")):
+            raise StorageError("Unreal MCP indisponível ou de outro projeto: abra o editor deste workspace")
+        if mode == "edit" and not (workspace / ".lia-disposable").is_file():
+            raise StorageError("Unreal MCP com escrita só em fixture descartável (.lia-disposable); Relatos permanece R0")
+        if data.get("mcp_toolsets"):
+            mcp_text = unreal_mcp_client.agent_context(data["unreal_mcp_port"], str(workspace), data["mcp_toolsets"]) + "\n\n"
     rid = uuid.uuid4().hex[:12]
     cwd, branch, resume = workspace, "", None
     if data.get("resume_of"):
@@ -629,7 +649,7 @@ def run(storage, pid, data: dict) -> dict:
         cwd = storage.project_path(pid) / "agent_worktrees" / rid
         cwd.parent.mkdir(exist_ok=True)
         _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
-    argv = build_argv(agent, str(exe), skills_text + data["prompt"], mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
+    argv = build_argv(agent, str(exe), skills_text + mcp_text + data["prompt"], mode, cwd, mcp_url=mcp_url, mcp_write=(mode == "edit"), budget=float(agent_cfg["max_budget_usd"]),
                       resume=resume, effort=agent_brief.TIER_EFFORT[tier],
                       model=agent_cfg["model"] or (agent_brief.TIER_MODEL[tier] if agent == "claude" else ""))
     record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
