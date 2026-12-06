@@ -38,6 +38,10 @@ MAX_DIFF = 1024 * 1024
 STATES = godot_runs.STATES
 REVIEWS = (None, "pending", "accepted", "rejected")
 CLAUDE_DENY = "Bash,PowerShell,WebFetch,WebSearch,Task,Agent"
+# Taxonomia de cobrança. api_paid NUNCA é permitido (orçamento financeiro adicional = zero).
+BILLING_ALLOWED = ("subscription", "local_model", "api_free")
+BILLING_ALL = BILLING_ALLOWED + ("api_paid", "unknown")
+MODEL = re.compile(r"[A-Za-z0-9._:\-]{0,64}")
 _active: dict[tuple, object] = {}
 _live: dict[tuple, dict] = {}
 _lock = threading.Lock()
@@ -57,7 +61,10 @@ def _config_valid(cfg) -> None:
             or any(type(r) is not str or not 0 < len(r) <= 4096 for r in cfg["edit_roots"])):
         raise StorageError("configuração do Agent Runtime inválida")
     for item in cfg["agents"].values():
-        if (type(item) is not dict or set(item) != {"executable", "max_budget_usd", "timeout_s"}
+        if (type(item) is not dict
+                or set(item) != {"executable", "max_budget_usd", "timeout_s", "billing", "model"}
+                or item["billing"] not in BILLING_ALLOWED
+                or type(item["model"]) is not str or not MODEL.fullmatch(item["model"])
                 or type(item["executable"]) is not str or not 0 < len(item["executable"]) <= 4096
                 or type(item["max_budget_usd"]) not in (int, float)
                 or not 0 < item["max_budget_usd"] <= BUDGET_CAP_USD
@@ -114,6 +121,53 @@ def save_config(storage, pid, data) -> dict:
     return {**cfg, "revision": _revision(cfg)}
 
 
+# ------------------------------------------------- autenticação e cobrança
+def _status_text(exe: str, *args: str) -> str:
+    try:
+        done = subprocess.run([exe, *args], capture_output=True, timeout=30, check=False,
+                              stdin=subprocess.DEVNULL, env=engine_process.build_env())
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return (done.stdout + b"\n" + done.stderr).decode("utf-8", errors="replace")
+
+
+def classify_auth(agent: str, exe: str) -> dict:
+    """Classifica a forma de cobrança SEM ler/persistir credenciais, e-mail ou organização.
+
+    Só o rótulo do modo de login do próprio CLI é usado. O ambiente repassado ao CLI não
+    contém chaves de API nem URL base (``build_env``), logo o CLI não pode cair em API paga
+    por variável de ambiente do Studio.
+    """
+    mode, plan, basis = "unknown", None, f"{agent} login status"
+    if agent == "claude":
+        text = _status_text(exe, "auth", "status")
+        try:
+            info = json.loads(text[text.index("{"):text.rindex("}") + 1])
+        except ValueError:
+            info = {}
+        if info.get("loggedIn") and info.get("authMethod") == "claude.ai" and info.get("apiProvider") == "firstParty":
+            mode, plan = "subscription", str(info.get("subscriptionType") or "") or None
+        elif info.get("loggedIn"):
+            mode = "api_paid"  # console/API key/Bedrock/Vertex: cobrança por token
+    elif agent == "codex":
+        text = _status_text(exe, "login", "status").lower()
+        if "logged in using chatgpt" in text:
+            mode = "subscription"
+        elif "api key" in text:
+            mode = "api_paid"
+    return {"mode": mode, "plan": plan, "basis": basis,
+            "env_api_credentials_forwarded": False}
+
+
+def billing_record(auth: dict) -> dict:
+    """Três grandezas distintas; nenhuma é confundida com cobrança."""
+    return {"auth_mode": auth["mode"], "plan": auth["plan"],
+            "equivalent_cost_estimate_usd": None,   # preenchido do stream: estimativa do CLI, NÃO cobrança
+            "quota_consumption": "not_reported",    # franquia consumida: o CLI não informa percentual
+            "effective_charge_usd": None,           # não verificável pelo Studio; esperado 0 sob assinatura
+            "effective_charge_note": "Confira no painel do provedor; o Studio não consegue medir cobrança."}
+
+
 # --------------------------------------------------------------------- Git
 def _git(cwd: Path, *args: str, timeout=60) -> subprocess.CompletedProcess:
     try:
@@ -141,28 +195,38 @@ def _edit_allowed(workspace: Path, cfg: dict) -> bool:
 
 # --------------------------------------------------------------- comandos
 def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budget: float,
-               resume: str | None = None) -> list[str]:
+               resume: str | None = None, model: str = "") -> list[str]:
     if (type(prompt) is not str or not prompt.strip() or len(prompt) > MAX_PROMPT
-            or "\x00" in prompt or prompt.lstrip().startswith("-") or mode not in MODES):
-        raise StorageError("prompt inválido (vazio, longo demais ou iniciado por '-')")
+            or "\x00" in prompt or prompt.lstrip().startswith("-") or mode not in MODES
+            or not MODEL.fullmatch(model)):
+        raise StorageError("prompt/modelo inválido (vazio, longo demais ou iniciado por '-')")
     if resume is not None and not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", resume):
         raise StorageError("sessão para retomada inválida")
     if agent == "claude":
         tools = "Read,Grep,Glob" + (",Edit,Write" if mode == "edit" else "")
+        # --tools limita o conjunto disponível; MCP/skills/configs de usuário ficam de fora
+        # (contexto mínimo e nada herdado). Teto de custo EQUIVALENTE, não cobrança.
         argv = [exe, "-p", prompt, "--output-format", "stream-json", "--verbose",
-                "--max-budget-usd", f"{budget:.2f}", "--allowedTools", tools,
-                "--disallowedTools", CLAUDE_DENY]
+                "--max-budget-usd", f"{budget:.2f}", "--tools", tools, "--allowedTools", tools,
+                "--disallowedTools", CLAUDE_DENY, "--strict-mcp-config", "--disable-slash-commands",
+                "--setting-sources", "project"]
+        if model:
+            argv += ["--model", model]
         if mode == "edit":
             argv += ["--permission-mode", "acceptEdits"]
         if resume:
             argv += ["--resume", resume]
         return argv
     if agent == "codex":
+        sandbox = "workspace-write" if mode == "edit" else "read-only"
+        base = [exe, "exec"]
+        common = ["--json", "--ignore-user-config", "--ignore-rules",
+                  "-c", 'approval_policy="never"', "-c", f'sandbox_mode="{sandbox}"']
+        if model:
+            common += ["-m", model]
         if resume:
-            raise StorageError("retomada do Codex ainda não suportada pelo Studio")
-        return [exe, "exec", "--json", "-C", str(cwd), "-s",
-                "workspace-write" if mode == "edit" else "read-only",
-                "-c", 'approval_policy="never"', prompt]
+            return base + ["resume"] + common + [resume, prompt]
+        return base + common + ["-C", str(cwd), "-s", sandbox, prompt]
     raise StorageError("agente desconhecido")
 
 
@@ -321,7 +385,7 @@ def _capture_diff(storage, pid, rid, cwd: Path) -> dict | None:
             "diff_truncated": len(patch) >= MAX_DIFF}
 
 
-def _wait(storage, pid, rid, process, cfg_agent, mode, cwd):
+def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth):
     result: dict = {}
     state = "failed"
     try:
@@ -340,13 +404,16 @@ def _wait(storage, pid, rid, process, cfg_agent, mode, cwd):
                       "stream_sha256": hashlib.sha256(
                           (out["stdout"] + process.tail_text()).encode("utf-8", "replace")).hexdigest(),
                       "verified_result": False}
+            bill = billing_record(auth)
+            bill["equivalent_cost_estimate_usd"] = summary["reported_cost_usd"]
+            result["billing"] = bill
         except TimeoutError:
             process.cancel()
             try:
                 process.wait(10)
             except Exception:
                 pass
-            result = {"code": "timeout", "verified_result": False}
+            result = {"code": "timeout", "verified_result": False, "billing": billing_record(auth)}
         review = None
         if mode == "edit" and state in ("completed", "failed", "cancelled"):
             diff = _capture_diff(storage, pid, rid, cwd)
@@ -396,6 +463,11 @@ def run(storage, pid, data: dict) -> dict:
             raise StorageError("encerre a execução ativa do projeto antes de delegar")
     agent_cfg = cfg["agents"][agent]
     exe = godot._executable(agent_cfg["executable"])
+    auth = classify_auth(agent, str(exe))
+    if auth["mode"] not in BILLING_ALLOWED or auth["mode"] != agent_cfg["billing"]:
+        raise StorageError(
+            f"cobrança não permitida: login detectado = {auth['mode']}, contrato = {agent_cfg['billing']}. "
+            "API paga e modo desconhecido são recusados (orçamento adicional zero)")
     workspace = godot._local_path(Path(data["workspace"]))
     if not workspace.is_dir() or _norm(_git_out(workspace, "rev-parse", "--show-toplevel")) != _norm(workspace):
         raise StorageError("o workspace deve ser a raiz de um repositório Git")
@@ -422,7 +494,7 @@ def run(storage, pid, data: dict) -> dict:
         cwd.parent.mkdir(exist_ok=True)
         _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
     argv = build_argv(agent, str(exe), data["prompt"], mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
-                      resume=resume)
+                      resume=resume, model=agent_cfg["model"])
     record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
               "workspace": str(workspace), "cwd": str(cwd), "branch": branch,
               "resume_of": data.get("resume_of", ""),
@@ -442,7 +514,7 @@ def run(storage, pid, data: dict) -> dict:
             return get_run(storage, pid, rid)
         with _lock:
             _active[_key(storage, pid, rid)] = process
-    threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, mode, cwd),
+    threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, mode, cwd, auth),
                      daemon=True).start()
     return _public(storage, pid, record)
 

@@ -62,6 +62,10 @@ class AgentRuntimeTest(unittest.TestCase):
         (self.ws / "a.txt").write_text("um\n", encoding="utf-8")
         git(self.ws, "add", "-A")
         git(self.ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init")
+        sub = {"mode": "subscription", "plan": "pro", "basis": "t", "env_api_credentials_forwarded": False}
+        patcher = patch.object(ar, "classify_auth", return_value=sub)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.exes = {}
         for a, n in ar.AGENTS.items():
             exe = root / n
@@ -71,7 +75,7 @@ class AgentRuntimeTest(unittest.TestCase):
 
     def contract(self, enabled=True, **extra):
         cfg = {"enabled": enabled, "agents": {"claude": {"executable": str(self.exes["claude"]),
-               "max_budget_usd": 0.5, "timeout_s": 60}}, "edit_roots": [], "confirm": True}
+               "max_budget_usd": 0.5, "timeout_s": 60, "billing": "subscription", "model": ""}}, "edit_roots": [], "confirm": True}
         cfg.update(extra)
         return ar.save_config(self.store, self.pid, cfg)
 
@@ -98,10 +102,10 @@ class AgentRuntimeTest(unittest.TestCase):
             ar.save_config(self.store, self.pid, {"enabled": True, "agents": {}, "edit_roots": [], "confirm": False})
 
     def test_contract_limits_and_executable_name(self):
-        bad = {"claude": {"executable": str(self.exes["claude"]), "max_budget_usd": 50, "timeout_s": 60}}
+        bad = {"claude": {"executable": str(self.exes["claude"]), "max_budget_usd": 50, "timeout_s": 60, "billing": "subscription", "model": ""}}
         with self.assertRaises(StorageError):
             self.contract(agents=bad)
-        wrong = {"claude": {"executable": str(self.exes["codex"]), "max_budget_usd": 1, "timeout_s": 60}}
+        wrong = {"claude": {"executable": str(self.exes["codex"]), "max_budget_usd": 1, "timeout_s": 60, "billing": "subscription", "model": ""}}
         with self.assertRaises(StorageError):
             self.contract(agents=wrong)
 
@@ -192,6 +196,34 @@ class AgentRuntimeTest(unittest.TestCase):
         reopened = Storage(self.root / "studio")
         self.assertEqual(len(ar.list_runs(reopened, self.pid)), 3)
 
+    def test_paid_or_unknown_billing_is_refused_and_billing_is_split(self):
+        cfg = self.contract()
+        for mode in ("api_paid", "unknown"):
+            with patch.object(ar, "classify_auth", return_value={"mode": mode, "plan": None, "basis": "t",
+                              "env_api_credentials_forwarded": False}),                     patch.object(engine_process, "start") as start, self.assertRaises(StorageError):
+                ar.run(self.store, self.pid, self.payload(cfg))
+            start.assert_not_called()
+        bad = {"claude": {"executable": str(self.exes["claude"]), "max_budget_usd": 1, "timeout_s": 60,
+                          "billing": "api_paid", "model": ""}}
+        with self.assertRaises(StorageError):
+            self.contract(agents=bad)
+        with patch.object(engine_process, "start", return_value=FakeProcess()):
+            started = ar.run(self.store, self.pid, self.payload(cfg))
+        bill = self.finish(started["id"])["result"]["billing"]
+        self.assertEqual(bill["auth_mode"], "subscription")
+        self.assertEqual(bill["equivalent_cost_estimate_usd"], 0.05)
+        self.assertIsNone(bill["effective_charge_usd"])
+        self.assertEqual(bill["quota_consumption"], "not_reported")
+
+    def test_minimal_context_flags_and_codex_resume(self):
+        argv = ar.build_argv("claude", "C:/x/claude.exe", "oi", "read_only", self.ws, budget=0.2, model="haiku")
+        for flag in ("--strict-mcp-config", "--disable-slash-commands", "--tools"):
+            self.assertIn(flag, argv)
+        self.assertEqual(argv[argv.index("--setting-sources") + 1], "project")
+        resumed = ar.build_argv("codex", "C:/x/codex.exe", "mais", "read_only", self.ws, budget=1, resume="abc-1")
+        self.assertEqual(resumed[1:3], ["exec", "resume"])
+        self.assertIn("--ignore-user-config", resumed)
+
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])
         with self.assertRaises(StorageError):
@@ -199,8 +231,6 @@ class AgentRuntimeTest(unittest.TestCase):
         argv = ar.build_argv("codex", exe, "analise", "read_only", self.ws, budget=1)
         self.assertIn("read-only", argv)
         self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", argv)
-        with self.assertRaises(StorageError):
-            ar.build_argv("codex", exe, "x", "read_only", self.ws, budget=1, resume="abc")
 
     def test_compose_prompt_marks_task_text_as_data(self):
         text = ar.compose_prompt(self.store, self.pid, self.mid, self.tid, "faça")
