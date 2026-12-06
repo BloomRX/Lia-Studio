@@ -25,7 +25,17 @@ Os testes locais usam perfis vazios, adaptadores controlados e um console Window
 
 ## Prévia Windows da candidata
 
-Abra `dist/previews/86a2343/LiaStudio/LiaStudio.exe` no checkout da candidata e mantenha a pasta do executável inteira. A distribuição local foi gerada do commit `86a2343e45c588a8ad2ce9b4f06a7edb0ed3b353`, com 132 arquivos, 27.050.657 bytes e 16 Skills verificadas do Hub. O SHA-256 de `LiaStudio.exe` é `02906ddd75aa8651c72eca3aca5ea5169f8a12f86b58803253365ed15dbf55d8`.
+Abra `dist/previews/d11f08d/LiaStudio/LiaStudio.exe` no checkout da candidata e mantenha a pasta do executável inteira. A distribuição local foi gerada do commit `d11f08db3e82e7f0fceef10a68adc2471a9b6e81`, com 132 arquivos, 27.051.404 bytes e 16 Skills verificadas do Hub. O SHA-256 de `LiaStudio.exe` é `6a1f234d099c13a9e6806eafd8ad7d1bb0fd2d1396c2a08aee9f0a583c617f8f`.
+
+Com a prévia aberta no WebView2, exercitei pela API local uma Task, uma conta de teste e a Skill verificada `lia-task-handoff`. Um executável controlado em C# emitiu eventos e editou um arquivo em worktree descartável. A lista exibiu o progresso em execução. O diff `90b56141bd310ac7dea1697377d900f9dad94c01ff013877de42edc7cf955615` da execução `44ffc3dd5098` foi aprovado no commit `7771017` do worktree. O supervisor registrou cancelamento com código `1223` para `0b5b988511e0`, e o Studio retomou a sessão vinculada em `a7aee4c5090c`. O histórico e o diff retornaram após fechar e reabrir a prévia. A resposta em memória deixou de estar disponível após reiniciar. Os processos e seus listeners foram encerrados, e as fixtures temporárias foram removidas.
+
+No mesmo executável, salvei e recuperei o vínculo de inspeção do Relatos em um armazenamento temporário, com a instalação Unreal 5.9.0 CL 60738873 de `F:\UE_5.9`. A revisão do vínculo foi `d8dd5a340ca1bec94ab98a7869a423009e3c0b5dab79e3866871ec94c6642623`. O SHA-256 de `Relatos.uproject` ficou em `3543c8e827580291f29be02b1a25ff25e962e5d7774ddd3ac188bd4c31d85d12` e o Git permaneceu limpo em `c7f614b3d5b495ea9d04846b32cfc98becf98578`. O Studio realizou a inspeção estática em R0.
+
+As partes 7 e 8 de `verify_alpha.py` passaram em chamadas separadas nesta revisão. A parte 8 executou 32 testes do Agent Runtime, incluindo `AgentRuntimeTest.test_windows_http_delegation_lists_progress_reviews_diff_and_cancels` com processo Windows descartável. A validação de autenticação e conversas com as assinaturas reais continua pendente.
+
+## Homologação inicial de contas
+
+A prévia anterior `86a2343e45c588a8ad2ce9b4f06a7edb0ed3b353` permanece em `dist/previews/86a2343/LiaStudio/` como referência da homologação inicial. O SHA-256 do executável é `02906ddd75aa8651c72eca3aca5ea5169f8a12f86b58803253365ed15dbf55d8`.
 
 Abri a janela WebView2 duas vezes no Windows, em armazenamento exclusivo de teste. Pela API em loopback do executável, cadastrei quatro perfis Codex e dois Claude, renomeei e defini uma conta padrão, pausei outra, verifiquei a desconexão e removi um cadastro individual. As preferências foram recuperadas após o reinício, e a API recusou uma alteração com origem externa. Os dois processos e seus listeners foram encerrados, e a fixture de dados foi removida.
 
