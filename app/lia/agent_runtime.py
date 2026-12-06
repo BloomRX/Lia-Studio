@@ -576,6 +576,8 @@ def run(storage, pid, data: dict) -> dict:
             or type(data.get("resume_of", "")) is not str):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
     agent, mode = data["agent"], data["mode"]
+    if data.get("unreal_mcp_port") is not None or data.get("mcp_toolsets"):
+        raise StorageError("MCP direto para agentes aguarda autorização por ferramenta; consulte o painel Unreal")
     if len(data["prompt"]) > MAX_INSTRUCTION + 2500:
         raise StorageError("instrução longa demais")
     tier = agent_brief.validate_tier(data.get("tier", "T1"), data.get("tier_reason", ""))
@@ -617,16 +619,6 @@ def run(storage, pid, data: dict) -> dict:
     if found:
         raise StorageError("o repositório rastreia arquivos que parecem credenciais ("
                            + ", ".join(found) + "): remova-os do Git antes de delegar a um agente")
-    mcp_url, mcp_text = "", ""
-    if data.get("unreal_mcp_port") is not None:
-        mcp_url = unreal_mcp_client.endpoint_for(data["unreal_mcp_port"])
-        seen = unreal_mcp_client.probe(data["unreal_mcp_port"], str(workspace))
-        if not (seen["reachable"] and seen.get("official_epic_server") and seen.get("matches_workspace")):
-            raise StorageError("Unreal MCP indisponível ou de outro projeto: abra o editor deste workspace")
-        if mode == "edit" and not (workspace / ".lia-disposable").is_file():
-            raise StorageError("Unreal MCP com escrita só em fixture descartável (.lia-disposable); Relatos permanece R0")
-        if data.get("mcp_toolsets"):
-            mcp_text = unreal_mcp_client.agent_context(data["unreal_mcp_port"], str(workspace), data["mcp_toolsets"]) + "\n\n"
     rid = uuid.uuid4().hex[:12]
     cwd, branch, resume = workspace, "", None
     if data.get("resume_of"):
@@ -649,7 +641,7 @@ def run(storage, pid, data: dict) -> dict:
         cwd = storage.project_path(pid) / "agent_worktrees" / rid
         cwd.parent.mkdir(exist_ok=True)
         _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
-    argv = build_argv(agent, str(exe), skills_text + mcp_text + data["prompt"], mode, cwd, mcp_url=mcp_url, mcp_write=(mode == "edit"), budget=float(agent_cfg["max_budget_usd"]),
+    argv = build_argv(agent, str(exe), skills_text + data["prompt"], mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
                       resume=resume, effort=agent_brief.TIER_EFFORT[tier],
                       model=agent_cfg["model"] or (agent_brief.TIER_MODEL[tier] if agent == "claude" else ""))
     record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
@@ -776,10 +768,29 @@ def _coordinate_check(data: dict) -> list:
     return steps
 
 
+def _metadata_handoff(storage, pid, chain, start_at: int) -> str:
+    """Handoff mínimo ao retomar: só METADADOS do passo anterior concluído (agente, ferramentas,
+    arquivos do diff). Nenhum texto do modelo é persistido, então nada dele é reaproveitado."""
+    if start_at < 1:
+        return ""
+    prev = chain["steps"][start_at - 1]
+    if prev.get("state") != "completed" or not prev.get("run_id"):
+        return ""
+    try:
+        r = get_run(storage, pid, prev["run_id"])
+    except StorageError:
+        return ""
+    info = r.get("result") or {}
+    files = ", ".join((info.get("diff") or {}).get("files", [])[:8]) or "nenhum"
+    return (f"[metadados do passo {start_at}: agente {r['agent']}, modo {r['mode']}, concluído; "
+            f"ferramentas {json.dumps(info.get('tools') or {})}; arquivos alterados: {files}; "
+            "o texto do passo não foi guardado]")
+
+
 def _drive(storage, pid, chain, data, start_at=0) -> None:
     """Executa os passos pendentes. Cada transição é persistida (checkpoint recuperável)."""
     steps = chain["spec"]["steps"]
-    carry = ""
+    carry = _metadata_handoff(storage, pid, chain, start_at)
     try:
         for i in range(start_at, len(steps)):
             spec = steps[i]

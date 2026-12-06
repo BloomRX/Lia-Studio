@@ -1,0 +1,140 @@
+{
+  "inventoryVersion": 1,
+  "inventoryId": "lia-studio-unreal-capabilities-observed",
+  "revision": "9ea2c118d06027a7b5164cc32b74218bbf637c1f",
+  "generatedAt": "2026-12-06T00:00:00Z",
+  "complete": false,
+  "issuer": {
+    "project": "lia-studio",
+    "repository": "https://github.com/BloomRX/Lia-Studio",
+    "maintainer": "Lia Studio"
+  },
+  "evidence": [
+    {
+      "kind": "runtime-observation",
+      "note": "docs/UNREAL-MCP-INTEGRACAO-2026-12-06.md",
+      "observedAt": "2026-12-06"
+    }
+  ],
+  "records": [
+    {
+      "id": "urn:lia:cap:76ff8bc4-5157-5c40-844f-e5e6ba271d1a",
+      "revisionId": "9ea2c118d06027a7b5164cc32b74218bbf637c1f",
+      "kind": "mcp-server",
+      "name": "unreal-mcp (Epic Games, UE 5.9, experimental)",
+      "version": "5.9.0-60738873",
+      "description": "Servidor MCP nativo embutido no Unreal Editor (plugin ModelContextProtocol + Toolset Registry). Loopback http://127.0.0.1:8000/mcp, sem autenticação, modo tool search (4 meta-ferramentas), toolsets com annotations accessMode read/write. Descoberto no ambiente do Dev, não de um catálogo.",
+      "origins": [
+        {
+          "project": "unreal-engine",
+          "repository": "engine-install:F:/UE_5.9",
+          "path": "Engine/Plugins/Experimental/ModelContextProtocol/ModelContextProtocol.uplugin",
+          "commit": "CL60738873"
+        }
+      ],
+      "aliases": [],
+      "license": {
+        "declared": null,
+        "redistribution": {
+          "status": "pending",
+          "authorizationIds": []
+        }
+      },
+      "integrity": [
+        {
+          "algorithm": "sha256",
+          "scope": "descriptor",
+          "digest": "42b9ca813b400136f91606a62575a7125129f470ef572e3ef811e9d8e8e12c94"
+        }
+      ],
+      "details": {
+        "provider": "Epic Games",
+        "declaredTransport": "http",
+        "sourceClass": "runtime-observed",
+        "experimental": true,
+        "requiresPlugins": [
+          "ModelContextProtocol",
+          "ToolsetRegistry",
+          "AllToolsets (opcional)"
+        ],
+        "authentication": "none",
+        "bindAddress": "127.0.0.1",
+        "toolsetsObserved": 111,
+        "discoveryMode": "tool-search",
+        "metaTools": [
+          "list_toolsets",
+          "describe_toolsets",
+          "describe_tools",
+          "call_tool"
+        ],
+        "writeAnnotation": "annotations.accessMode=write",
+        "studioPolicy": "escrita só em fixture .lia-disposable com identidade de projeto conferida; revisão de diff não cobre escrita via MCP"
+      }
+    },
+    {
+      "id": "urn:lia:cap:e374f028-af11-5bb4-a908-63c63b9649d7",
+      "revisionId": "9ea2c118d06027a7b5164cc32b74218bbf637c1f",
+      "kind": "skill-pack",
+      "name": "unreal-engine-skills-for-claude-code (plugin do host; unreal-skill, unreal-mcp, create-toolset)",
+      "version": null,
+      "description": "Pacote de Skills de Unreal visto instalado no Claude Code do Dev. Não está no lote verificado do Hub; origem, licença e conteúdo NÃO auditados.",
+      "origins": [
+        {
+          "project": "host-plugin",
+          "repository": null,
+          "path": "unreal-engine-skills-for-claude-code",
+          "commit": null
+        }
+      ],
+      "aliases": [],
+      "license": {
+        "declared": null,
+        "redistribution": {
+          "status": "pending",
+          "authorizationIds": []
+        }
+      },
+      "integrity": [],
+      "details": {
+        "sourceClass": "runtime-observed",
+        "review": "NAO-REVISADO",
+        "studioPolicy": "não consumir até bundle verificado pelo Hub"
+      }
+    },
+    {
+      "id": "urn:lia:cap:3fca75ca-7d87-566a-bbb9-6a96a7686310",
+      "revisionId": "9ea2c118d06027a7b5164cc32b74218bbf637c1f",
+      "kind": "skill-pack",
+      "name": "gamedev-skills/awesome-gamedev-agent-skills — skills/unreal (6, UE 5.8)",
+      "version": "c6ca6c41c839b68319ffc08430b99ab768debc32",
+      "description": "Estudado pelo Lia Research (LR-STUDIO-006): Blueprint, C++, Enhanced Input, BT/EQS/StateTree, Niagara, packaging, escritos para UE 5.8 (UE 5.9 em uso: deriva de versão). Apache-2.0; reuso exige LICENSE+NOTICE.",
+      "origins": [
+        {
+          "project": "lia-research",
+          "repository": "https://github.com/gamedev-skills/awesome-gamedev-agent-skills",
+          "path": "skills/unreal",
+          "commit": "c6ca6c41c839b68319ffc08430b99ab768debc32"
+        }
+      ],
+      "aliases": [],
+      "license": {
+        "declared": "Apache-2.0",
+        "redistribution": {
+          "status": "pending",
+          "authorizationIds": []
+        }
+      },
+      "integrity": [],
+      "details": {
+        "sourceClass": "research-reference",
+        "research": "LR-STUDIO-006",
+        "decision": "ADAPT (candidata)",
+        "blockers": [
+          "versão UE 5.8 vs 5.9",
+          "Unreal Editor nunca executado pelo autor nos evals",
+          "exige empacotamento e revisão pelo Hub"
+        ]
+      }
+    }
+  ]
+}
