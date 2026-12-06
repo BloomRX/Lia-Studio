@@ -122,7 +122,13 @@ O supervisor executa o jogo com as permissões locais da conta. O log do jogo fi
 - SHA-256 do manifesto `95f4c81f4b880fe2bb6fa5591edb73677d16000a13c485596487b13a12c80760`.
 - SHA-256 do log `0ac35f34e23abf55c16ad845c4b0b5c33ad7020b2f5090bb83a542c675961ecd`.
 
-A fixture transitória foi removida ao final. O painel foi conferido separadamente no Chrome, em desktop e 480 px, com respostas Unreal controladas. A homologação da abertura pelo botão com o binário real e o gameplay do Relatos seguem pendentes.
+A fixture transitória foi removida ao final. O painel foi conferido separadamente no Chrome, em desktop e 480 px, com respostas Unreal controladas.
+
+### Reabertura pelo botão com a Unreal real
+
+O UAT `b951ff250456` gerou o pacote da fixture para a Task `b9d7001c` no Windows com UE 5.9.0 CL 60738873. Ao abrir o binário, a Unreal criou o marcador vazio `NotAllowedUnattendedBugReports` ao lado do executável. O Studio agora ignora somente esse arquivo regular de zero bytes nesse local ao calcular o manifesto. Alterações nos demais arquivos, no conteúdo do marcador e redirecionamentos continuam sendo recusados.
+
+No Chrome, confirmei **Abrir pacote para playtest** no painel real com o mesmo pacote já utilizado. O POST real respondeu HTTP 201 e criou `be2a698b4d55`. O jogo registrou `LIA_PACKAGED_BEGINPLAY` e saiu com código zero. A Task e o pacote foram vinculados e o manifesto permaneceu íntegro depois da segunda abertura. O SHA-256 do log é `f70cb9843f74fd78bbecfc804eb44e00b41990e19e90393672e2ab8d23613ab6`. A revisão de teste `6fd5ff28e37c` foi recuperada do armazenamento junto com o log íntegro. A validação automática permaneceu em `not_run` e a Task continuou pendente. O Relatos permaneceu em R0, com gameplay pendente.
 
 ## Handoff supervisionado e prévia Windows
 

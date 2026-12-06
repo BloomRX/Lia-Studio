@@ -402,8 +402,10 @@ def _binary_digest(path, *, limit=1024 ** 3):
     return digest.hexdigest(), size
 
 
-def _package_manifest(root):
+def _package_manifest(record):
     """Fingerprint the staged distribution, including DLLs and other loose files."""
+    root = _package_root(record)
+    runtime_marker = _package_executable(record).with_name("NotAllowedUnattendedBugReports")
     fingerprint = hashlib.sha256()
     files = entries = size = 0
     budget = 32 * 1024 ** 3
@@ -416,12 +418,16 @@ def _package_manifest(root):
                 if entries > 8192:
                     return None
                 path = godot._local_path(path)
-                mode = path.lstat().st_mode
+                info = path.lstat()
+                mode = info.st_mode
                 name = path.relative_to(root).as_posix()
                 if stat.S_ISDIR(mode):
                     pending.append(path)
                     item = [name, "dir"]
                 elif stat.S_ISREG(mode):
+                    # Unreal writes this empty crash-report preference beside the binary on launch.
+                    if path == runtime_marker and path.name == runtime_marker.name and info.st_size == 0:
+                        continue
                     digest, count = _binary_digest(path, limit=budget - size)
                     size += count
                     files += 1
@@ -450,7 +456,7 @@ def run_evidence(record):
             fields = ("sha256", "bytes", "container_hashes")
             integrity = "intact" if all(artifact[key] == expected.get(key) for key in fields) else "changed"
             if integrity == "intact" and (manifest := expected.get("manifest")):
-                current = _package_manifest(_package_root(record))
+                current = _package_manifest(record)
                 integrity = "unavailable" if current is None else "intact" if current == manifest else "changed"
         return {"id": f"source-{record['id']}",
                 "path": expected.get("path") or str(package_dir(Path(record["uproject"]), record["id"])),
@@ -504,7 +510,7 @@ def _playtest_source(records, source_id, info):
     expected = artifact.get("manifest")
     if result.get("exit_code") != 0 or not expected:
         raise StorageError("gere um pacote Win64 com manifesto para iniciar o playtest")
-    current = _package_manifest(_package_root(source))
+    current = _package_manifest(source)
     if current != expected:
         raise StorageError("a distribuição do pacote está ausente ou foi alterada; gere um novo pacote")
     executable = godot._local_path(_package_executable(source))
@@ -548,7 +554,7 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequ
                     state = "failed"
                     result["code"] = "package_missing"
                 else:
-                    artifact["manifest"] = _package_manifest(_package_root(current))
+                    artifact["manifest"] = _package_manifest(current)
                     result["package"] = artifact
         if current["action"] == "playtest":
             result["package_prerequisite"] = current["result"]["package_prerequisite"]

@@ -321,6 +321,12 @@ class UnrealAdapterTest(unittest.TestCase):
                 ua.run(self.store, self.pid, payload, installs=self.installs)
             self.assertEqual(run_history.run_detail(self.store, self.pid, origin)["evidence"][0]["integrity"], "changed")
             extra.unlink()
+            runtime_marker = executable.with_name("NotAllowedUnattendedBugReports")
+            runtime_marker.write_bytes(b"unexpected data")
+            with self.assertRaisesRegex(StorageError, "distribuição do pacote"):
+                ua.run(self.store, self.pid, payload, installs=self.installs)
+            runtime_marker.write_bytes(b"")
+            self.assertEqual(run_history.run_detail(self.store, self.pid, origin)["evidence"][0]["integrity"], "intact")
             marker.unlink()
             with self.assertRaisesRegex(StorageError, "R0"):
                 ua.run(self.store, self.pid, payload, installs=self.installs)
