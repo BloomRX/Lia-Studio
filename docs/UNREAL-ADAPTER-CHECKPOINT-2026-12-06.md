@@ -106,4 +106,20 @@ O teste opt-in do UAT executa diretamente o binário Win64 registrado no histór
 
 Em Windows, com Unreal 5.9.0 CL 60738873, o UAT `020b73b9d7c9` produziu um executável de 344.238.080 bytes e cinco contêineres cozidos, com evidência íntegra no histórico. SHA-256 do executável `29fc4119de243d95534a172402f237bf131166843cebdb96eb49977d6cc61485`. O binário gravou `LIA_PACKAGED_BEGINPLAY` e encerrou com código zero. SHA-256 do log `060150cbae2e88061983677d68da474defd403e217fd4537a898188b62f2a98d`. Empacotamento e smoke passaram em 272 s. A fixture, o pacote e o log transitório foram removidos ao fim do teste. As partes 8 e 10 de `verify_alpha.py` passaram em execuções separadas.
 
-A execução usou NullRHI e áudio desativado. Renderização, controles, gameplay do Relatos, abertura do pacote pela interface e prévia executável do Studio continuam pendentes.
+A execução dessa rodada usou NullRHI e áudio desativado. Ela confirmou inicialização do mundo na fixture.
+
+## Playtest supervisionado do pacote
+
+Em **Configuração → Unreal**, vincule a fixture, selecione a Task e gere um pacote Win64 Development. Abra os detalhes do pacote concluído e selecione **Abrir pacote para playtest**. Confira o executável e a Task no diálogo. Ao terminar, encerre pela janela do jogo ou solicite encerramento nos detalhes da execução. Use **Abrir histórico compartilhado** para consultar o log registrado e incluir a avaliação humana.
+
+O playtest herda a Task, o target e a configuração do pacote. O Studio confere a revisão do vínculo Unreal, o marcador `.lia-disposable`, o executável e o manifesto da distribuição antes de iniciar. O manifesto inclui os caminhos e hashes de todos os arquivos da distribuição Win64, inclusive DLLs, com limite de 8.192 entradas e 32 GiB. Pacotes anteriores sem manifesto podem ser consultados no histórico. Para abrir o jogo pelo Studio, gere um novo pacote. O Studio recusa pacotes alterados ou indisponíveis.
+
+O supervisor executa o jogo com as permissões locais da conta. O log do jogo fica em `Saved/LiaPlaytests/<id>/game.log` da fixture, fora da distribuição conferida. O histórico registra o hash e o tamanho do log até 8 MiB, além do estado do processo e da origem do pacote. Encerrar com código zero não gera aprovação automática nem muda o estado da Task. O Relatos permanece em R0.
+
+`python tests/test_unreal_package.py -v` com UE 5.9.0 CL 60738873 no Windows passou em 272 s. O UAT `2ca31fa2bc92` gerou o pacote Win64. O playtest `e4017b3866ec` iniciado pelo Studio registrou `LIA_PACKAGED_BEGINPLAY` e saiu com código zero. O histórico reaberto recuperou a Task, a evidência íntegra e o registro de teste **Necessita revisão**, atribuído a Codex. A Task continuou pendente e a validação automática do playtest ficou em `not_run`.
+
+- SHA-256 do executável `00f7d30de913ac2a2cde0286a80baf97df6954b42fade0c15badf54c968704cb`.
+- SHA-256 do manifesto `95f4c81f4b880fe2bb6fa5591edb73677d16000a13c485596487b13a12c80760`.
+- SHA-256 do log `0ac35f34e23abf55c16ad845c4b0b5c33ad7020b2f5090bb83a542c675961ecd`.
+
+A fixture transitória foi removida ao final. O painel foi conferido separadamente no Chrome, em desktop e 480 px, com respostas Unreal controladas. A homologação da abertura pelo botão com o binário real, o gameplay do Relatos e a prévia executável do Studio seguem pendentes.

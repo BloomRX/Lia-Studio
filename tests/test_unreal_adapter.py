@@ -57,6 +57,16 @@ class UnrealAdapterTest(unittest.TestCase):
         return {"action": "build", "uproject": str(self.uproject), "module_id": self.mid,
                 "task_id": self.tid, "target": "GameEditor", "confirm": True, **extra}
 
+    def write_package(self, run_id):
+        archive = ua.package_dir(self.uproject, run_id) / "Windows/Game"
+        executable = archive / "Binaries/Win64/Game.exe"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"MZfixture")
+        paks = archive / "Content/Paks"
+        paks.mkdir(parents=True)
+        (paks / "Game-Windows.pak").write_bytes(b"cooked fixture")
+        return executable, paks
+
     def test_discovery_reads_real_version_file_and_rejects_incomplete(self):
         self.assertTrue(self.installs[0]["verified"])
         self.assertEqual(self.installs[0]["version"], "5.9.0")
@@ -267,13 +277,7 @@ class UnrealAdapterTest(unittest.TestCase):
             self.assertIn("BuildCookRun", argv)
             self.assertIn(f"-archivedirectory={output}", argv)
             self.assertNotIn("-deploy", argv)
-            archive = output / "Windows/Game"
-            exe = archive / "Binaries/Win64/Game.exe"
-            exe.parent.mkdir(parents=True)
-            exe.write_bytes(b"MZfixture")
-            paks = archive / "Content/Paks"
-            paks.mkdir(parents=True)
-            (paks / "Game-Windows.pak").write_bytes(b"cooked fixture")
+            _, paks = self.write_package(rid)
             proc.done.set()
             result = ua.wait_for(self.store, self.pid, rid, 10)
             self.assertEqual(result["status"], "completed")
@@ -289,6 +293,63 @@ class UnrealAdapterTest(unittest.TestCase):
         (paks / "Game-Windows.utoc").write_bytes(b"missing matching ucas")
         detail = run_history.run_detail(self.store, self.pid, rid)
         self.assertEqual(detail["evidence"][0]["integrity"], "unavailable")
+
+    def test_playtest_inherits_task_and_rejects_modified_package_or_r0(self):
+        marker = self.game / ua.DISPOSABLE_MARKER
+        marker.touch()
+        (self.game / "Source/Game.Target.cs").write_text("    Type = TargetType.Game;\n")
+        config = editor_runs.save_config(self.store, self.pid, "unreal", {
+            "project_path": str(self.uproject), "confirm": True,
+            "executable": str(Path(self.installs[0]["root"]) / ua.EDITOR_REL),
+        })
+        package, playtest = FakeProcess(), FakeProcess()
+        self.addCleanup(package.done.set)
+        self.addCleanup(playtest.done.set)
+        with patch.object(engine_process, "start", side_effect=[package, playtest]) as start:
+            origin = ua.run(self.store, self.pid, self.payload(action="package", target="Game"),
+                            installs=self.installs)["id"]
+            executable, _ = self.write_package(origin)
+            package.done.set()
+            packed = ua.wait_for(self.store, self.pid, origin, 10)
+            manifest = packed["result"]["package"]["manifest"]
+            payload = {"action": "playtest", "revision": config["revision"], "package_run_id": origin, "confirm": True}
+            with self.assertRaisesRegex(StorageError, "pacote Win64 registrado"):
+                ua.run(self.store, self.pid, {**payload, "uproject": str(self.uproject)}, installs=self.installs)
+            extra = executable.with_name("added.dll")
+            extra.write_bytes(b"unexpected loose file")
+            with self.assertRaisesRegex(StorageError, "distribuição do pacote"):
+                ua.run(self.store, self.pid, payload, installs=self.installs)
+            self.assertEqual(run_history.run_detail(self.store, self.pid, origin)["evidence"][0]["integrity"], "changed")
+            extra.unlink()
+            marker.unlink()
+            with self.assertRaisesRegex(StorageError, "R0"):
+                ua.run(self.store, self.pid, payload, installs=self.installs)
+            marker.touch()
+            self.assertEqual(start.call_count, 1)
+            self.assertEqual(len(ua.list_runs(self.store, self.pid)), 1)
+
+            started = ua.run(self.store, self.pid, payload, installs=self.installs)
+            rid = started["id"]
+            log = ua.playtest_dir(self.uproject, rid) / "game.log"
+            self.assertEqual(start.call_args.args[0][0], str(executable))
+            self.assertIn(f"-abslog={log}", start.call_args.args[0])
+            self.assertEqual(start.call_args.args[1], executable.parent)
+            self.assertEqual((started["module_id"], started["task_id"]), (self.mid, self.tid))
+            self.assertEqual(ua.get_run(self.store, self.pid, rid)["result"]["package_prerequisite"]["id"], origin)
+            log.write_text("gameplay log\n", encoding="utf-8")
+            marker.unlink()  # Cancellation remains available without a valid launch marker.
+            ua.cancel(self.store, self.pid, rid, {"confirm": True})
+            ua.wait_for(self.store, self.pid, rid, 10)
+
+        restarted = Storage(self.store.projects_dir)
+        detail = run_history.run_detail(restarted, self.pid, rid)
+        self.assertEqual(detail["run"]["status"], "cancelled")
+        self.assertEqual(detail["run"]["result"]["validation_status"], "not_run")
+        self.assertEqual(detail["run"]["result"]["package_prerequisite"]["manifest_sha256"], manifest["sha256"])
+        self.assertEqual(detail["evidence"][0]["kind"], "log")
+        self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+        log.write_text("updated\n", encoding="utf-8")
+        self.assertEqual(run_history.run_detail(restarted, self.pid, rid)["evidence"][0]["integrity"], "changed")
 
     def test_argument_injection_is_rejected(self):
         engine = self.installs[0]

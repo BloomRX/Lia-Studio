@@ -15,7 +15,8 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   };
   const field = (title, control) => node("label", {}, title, control);
   const option = (label, value) => node("option", {textContent: label, value});
-  const actionName = action => ({build: "Build UBT", test: "Automation", package: "Pacote Win64 Development"})[action] || action;
+  const actionName = action => ({build: "Build UBT", test: "Automation", package: "Pacote Win64 Development",
+    playtest: "Playtest do pacote Win64"})[action] || action;
   const statusNames = new Map([
     ["running", "Em andamento"], ["completed", "Concluída"], ["failed", "Falhou"],
     ["cancelled", "Cancelada"], ["cancellation_pending", "Cancelamento solicitado"],
@@ -35,6 +36,14 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   let binding = null, project = null, runs = [], busy = false, request = 0, selectedRun = "";
   let launchControls, task, target, testFilter, prerequisite, build, test, packageTarget, packageButton;
   const writable = () => !archived && binding && project?.disposable && project.engine_found;
+
+  function canPlaytest(run) {
+    const manifest = run.result?.package?.manifest;
+    return writable() && !busy && !runs.some(item => ["running", "cancellation_pending"].includes(item.status))
+      && run.action === "package" && run.status === "completed" && run.result?.exit_code === 0
+      && manifest && typeof manifest === "object" && !Array.isArray(manifest)
+      && run.uproject === binding.project_path && run.engine_version === project.engine?.version;
+  }
 
   function eligibleBuilds() {
     const [mid, tid] = task.value ? task.value.split("/") : ["", ""];
@@ -69,7 +78,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     );
     if (archived) workspace.append(node("p", {className: "banner info"}, "Projeto arquivado. Consulta em modo somente leitura."));
     else if (!project.disposable) workspace.append(node("p", {className: "banner info"},
-      "R0 · Somente leitura. Build, Automation e pacote exigem um projeto descartável autorizado."));
+      "R0 · Somente leitura. Build, Automation, pacote e playtest exigem um projeto descartável autorizado."));
     else if (!project.engine_found) workspace.append(node("p", {className: "banner warn"},
       "Confira a instalação associada ao .uproject antes de executar."));
     workspace.append(node("p", {className: "muted"},
@@ -125,15 +134,16 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     try {
       const run = await api("GET", base + "/runs/" + encodeURIComponent(id));
       if (!current() || selectedRun !== id) return;
-      const output = run.result || run.live;
+      const output = run.finished_at ? run.result : run.live;
       const panel = node("section", {className: "card"},
         node("h3", {}, actionName(run.action) + " · " + run.id),
         node("p", {}, statusNames.get(run.status) || run.status),
         node("p", {}, "Início " + run.started_at + " · Término " + (run.finished_at || "pendente")));
+      panel.style.overflowWrap = "anywhere";
       if (run.target) panel.append(node("p", {}, "Target " + run.target + " · " + run.configuration));
       if (run.test_filter) panel.append(node("p", {}, "Filtro " + run.test_filter));
       if (run.result) {
-        panel.append(node("p", {}, "Resultado " + run.result.code + " · Saída " + (run.result.exit_code ?? "indisponível")));
+        if (run.finished_at) panel.append(node("p", {}, "Resultado " + run.result.code + " · Saída " + (run.result.exit_code ?? "indisponível")));
         if (run.result.automation) {
           const report = run.result.automation;
           panel.append(node("p", {}, "Relatório Automation · " + report.total + " teste(s), "
@@ -141,6 +151,14 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
             + report.not_run + " não executado(s)"));
         }
         if (run.result.build_prerequisite) panel.append(node("p", {}, "Build vinculado " + run.result.build_prerequisite.id));
+        if (run.result.package_prerequisite) {
+          const source = run.result.package_prerequisite;
+          panel.append(node("p", {}, "Pacote de origem ", node("code", {}, source.id)),
+            node("p", {}, "SHA-256 do executável ", node("code", {}, source.sha256)),
+            node("p", {}, "SHA-256 do manifesto ", node("code", {}, source.manifest_sha256)));
+        }
+        if (run.result.log) panel.append(node("p", {}, "Log registrado · SHA-256 ",
+          node("code", {}, run.result.log.sha256), " · " + run.result.log.bytes + " bytes"));
         if (run.result.package) {
           const artifact = run.result.package;
           panel.append(node("h4", {}, "Artefato do pacote"),
@@ -149,10 +167,14 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
             node("p", {}, "SHA-256 ", node("code", {}, artifact.sha256)),
             node("p", {}, "Contêineres de conteúdo cozido ", node("code", {},
               JSON.stringify(artifact.cooked_containers))));
+          if (run.action === "package" && run.status === "completed" && run.result.exit_code === 0 && !artifact.manifest) {
+            panel.append(node("p", {className: "muted"}, "Gere outro pacote para registrar o manifesto e habilitar o playtest."));
+          }
         }
       }
       panel.append(node("p", {className: "muted"},
-        "O resultado descreve esta execução e os testes relatados. Aceite humano e gameplay seguem registrados separadamente."));
+        run.action === "playtest" ? "Registre sua avaliação no histórico compartilhado. Esta sessão de playtest aguarda revisão humana."
+          : "O resultado descreve esta execução e os testes relatados. Aceite humano e gameplay seguem registrados separadamente."));
       if (output) {
         if (output.truncated) panel.append(node("p", {className: "banner warn"}, "Saída truncada pelo limite de captura."));
         [["Saída padrão", output.stdout], ["Saída de erros", output.stderr]].forEach(([label, text]) => {
@@ -161,13 +183,18 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
           pre.style.overflowWrap = "anywhere";
           pre.style.maxHeight = "20rem";
           pre.style.overflow = "auto";
-          panel.append(node("details", {}, node("summary", {}, label + (run.result ? "" : " · parcial")), pre));
+          panel.append(node("details", {}, node("summary", {}, label + (run.finished_at ? "" : " · parcial")), pre));
         });
       }
       const update = node("button", {type: "button", className: "ghost"}, "Atualizar detalhes");
       update.onclick = () => loadDetails(id);
       panel.append(update);
-      if (run.status === "running" && writable()) {
+      if (canPlaytest(run)) {
+        const playtest = node("button", {type: "button"}, "Abrir pacote para playtest");
+        playtest.onclick = () => launchPlaytest(run, playtest);
+        panel.append(playtest);
+      }
+      if (run.status === "running") {
         const stop = node("button", {type: "button", className: "danger", disabled: busy}, "Solicitar encerramento");
         stop.onclick = () => cancel(id, stop);
         panel.append(stop);
@@ -178,6 +205,33 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
       if (current() && selectedRun === id) details.replaceChildren(node("p", {role: "alert", className: "banner danger"},
         "Não foi possível consultar a execução. " + error.message));
     }
+  }
+
+  async function launchPlaytest(run, button) {
+    if (!current() || !canPlaytest(run)) return;
+    const taskKey = run.module_id && run.task_id ? run.module_id + "/" + run.task_id : "";
+    const taskName = taskKey ? (tasks || []).find(([key]) => key === taskKey)?.[1] || taskKey : "Sem Task";
+    if (!confirm("Abrir pacote para playtest?\nPacote: " + run.result.package.path
+      + "\nExecução de origem: " + run.id + "\nTask herdada: " + taskName
+      + "\nO pacote será executado com as permissões locais desta conta. A avaliação será registrada por revisão humana.")) return;
+    busy = button.disabled = true;
+    controls();
+    status.textContent = "Solicitando início do playtest…";
+    let recorded = false;
+    try {
+      const created = await api("POST", base + "/run", {
+        action: "playtest", revision: binding.revision, package_run_id: run.id, confirm: true,
+      });
+      if (!current()) return;
+      selectedRun = created.id;
+      recorded = true;
+    } catch (error) {
+      if (current()) status.textContent = "Não foi possível iniciar o playtest. " + error.message;
+    } finally {
+      busy = button.disabled = false;
+      controls();
+    }
+    if (current() && recorded) await reload();
   }
 
   async function reload(initial = false) {
@@ -250,8 +304,8 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   }
 
   async function cancel(id, button) {
-    if (busy || !current() || !writable()) return;
-    if (!confirm("Solicitar encerramento desta execução Unreal? A compilação, os testes ou o empacotamento serão interrompidos.")) return;
+    if (busy || !current()) return;
+    if (!confirm("Solicitar encerramento desta execução Unreal? A compilação, os testes, o empacotamento ou o playtest serão interrompidos.")) return;
     busy = button.disabled = true;
     controls();
     let requested = false;

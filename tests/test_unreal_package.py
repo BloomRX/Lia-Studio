@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 from test_unreal_pie import PROJECT, create_fixture
-from app.lia import engine_process, planning, run_history, unreal_adapter
+from app.lia import editor_runs, planning, run_history, unreal_adapter
 from app.lia.storage import Storage
 
 GAME_TARGET = r"""
@@ -75,6 +75,10 @@ class UnrealPackageTest(unittest.TestCase):
         pid = store.create_project("UAT Win64")["id"]
         mid = planning.create_module(store, pid, {"name": "Release da fixture"})["id"]
         tid = planning.create_task(store, pid, mid, {"name": "Empacotar e verificar"})["id"]
+        selection = editor_runs.save_config(store, pid, "unreal", {
+            "executable": str(Path(engine["root"]) / unreal_adapter.EDITOR_REL),
+            "project_path": str(descriptor), "confirm": True,
+        })
 
         started = unreal_adapter.run(store, pid, {
             "action": "package", "uproject": str(descriptor), "target": PROJECT,
@@ -98,25 +102,42 @@ class UnrealPackageTest(unittest.TestCase):
         self.assertEqual(artifact["platform"], "Win64")
         self.assertGreater(artifact["bytes"], 1024)
         self.assertTrue(artifact["cooked_containers"])
+        self.assertGreater(artifact["manifest"]["files"], 5)
         self.assertEqual(detail["evidence"][0]["integrity"], "intact")
         self.assertEqual(detail["evidence"][0]["sha256"], artifact["sha256"])
         print(f"Win64: {artifact['bytes']} bytes, {len(artifact['cooked_containers'])} containers; "
               f"SHA-256 {artifact['sha256']}", flush=True)
 
-        executable = Path(artifact["path"])
-        log = folder / "packaged-game.log"
-        process = engine_process.start([
-            str(executable), "-unattended", "-nullrhi", "-nosound", "-stdout", "-FullStdOutLogOutput",
-            f"-abslog={log}", f"-UserDir={folder / 'runtime'}",
-        ], cwd=executable.parent)
-        outcome = process.wait(timeout=90)
-        diagnostics = process.tail_text()[-6000:] + "\n" + outcome["stderr"][-2000:]
+        playtest = unreal_adapter.run(store, pid, {
+            "action": "playtest", "revision": selection["revision"], "package_run_id": rid, "confirm": True,
+        }, installs=[engine])["id"]
+        try:
+            run = unreal_adapter.wait_for(store, pid, playtest, 90)
+        finally:
+            if unreal_adapter.get_run(store, pid, playtest)["status"] in ("running", "cancellation_pending"):
+                unreal_adapter.cancel(store, pid, playtest, {"confirm": True})
+                unreal_adapter.wait_for(store, pid, playtest, 30)
+        outcome = run["result"]
+        diagnostics = outcome["code"] + "\n" + outcome["stdout"][-6000:] + "\n" + outcome["stderr"][-2000:]
+        self.assertEqual(run["status"], "completed", diagnostics)
         self.assertEqual(outcome["exit_code"], 0, diagnostics)
-        self.assertTrue(log.is_file(), diagnostics)
-        log_bytes = log.read_bytes()
+        self.assertEqual(outcome["validation_status"], "not_run")
+        self.assertEqual(outcome["package_prerequisite"]["manifest_sha256"], artifact["manifest"]["sha256"])
+        self.assertEqual((run["module_id"], run["task_id"]), (mid, tid))
+        reopened = Storage(store.projects_dir)
+        evidence = run_history.run_detail(reopened, pid, playtest)["evidence"][0]
+        self.assertEqual(evidence["integrity"], "intact", diagnostics)
+        log_bytes = Path(evidence["path"]).read_bytes()
         self.assertIn(BEGIN_PLAY.encode("ascii"), log_bytes, diagnostics)
-        print(f"Win64 executado: {BEGIN_PLAY}, código {outcome['exit_code']}; "
-              f"SHA-256 do log {hashlib.sha256(log_bytes).hexdigest()}", flush=True)
+        self.assertEqual(evidence["sha256"], hashlib.sha256(log_bytes).hexdigest())
+        review = run_history.add_review(reopened, pid, playtest, {
+            "reviewer": "Codex — verificação em fixture", "decision": "needs_review",
+            "comment": "BeginPlay chegou ao log; avaliação de gameplay pendente.",
+        })
+        self.assertEqual(run_history.run_detail(Storage(store.projects_dir), pid, playtest)["reviews"], [review])
+        self.assertEqual(planning.get_modules(reopened, pid)[0]["tasks"][0]["status"], "pendente")
+        print(f"Playtest {playtest}: {BEGIN_PLAY}, código {outcome['exit_code']}; "
+              f"SHA-256 do log {evidence['sha256']}; manifesto {artifact['manifest']['sha256']}", flush=True)
 
 
 if __name__ == "__main__":

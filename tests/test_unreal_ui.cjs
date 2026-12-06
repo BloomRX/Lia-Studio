@@ -26,7 +26,8 @@ function text(element) {
   return (element.textContent || "") + element.children.map(child => child instanceof Element ? text(child) : child).join("");
 }
 
-async function fixture({disposable = true, archived = false, packageAvailable = true, packageTargets = ["Test"]} = {}) {
+async function fixture({disposable = true, archived = false, packageAvailable = true, packageTargets = ["Test"],
+  initialRuns = [], detailById = {}, projectOverrides = {}} = {}) {
   const host = new Element("section");
   let runStarted = false;
   let action = "build";
@@ -40,9 +41,11 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
       calls.push({method, url, body});
       if (url.endsWith("/workspace")) return {binding:{revision:"rev-1", executable:"UnrealEditor.exe", project_path:"J:/Fixture/Test.uproject"},
         project:{disposable, engine_found:true, targets:["TestEditor"], package_targets:packageTargets,
-          engine:{root:"J:/UE", version:"5.9.0",package_available:packageAvailable}}};
-      if (url.endsWith("/runs")) return {runs: runStarted ? [{id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06"}] : []};
+          engine:{root:"J:/UE", version:"5.9.0",package_available:packageAvailable}, ...projectOverrides}};
+      if (url.endsWith("/runs")) return {runs: [...initialRuns, ...(runStarted ? [{id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06"}] : [])]};
       if (url.endsWith("/run")) { runStarted = true; action = body.action; return {id:"run-1"}; }
+      const id = url.split("/").at(-1);
+      if (method === "GET" && url.includes("/runs/") && detailById[id]) return detailById[id];
       if (url.endsWith("/runs/run-1")) return {id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06",
         live:{stdout:"<script>bad()</script>",stderr:"",truncated:false},
         result:action === "package" ? {code:"exit_zero",exit_code:0,package:{path:"Saved/<Game>.exe",platform:"Win64",
@@ -61,6 +64,7 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
   const r0Controls = descendants(readonly.host).find(node => node.tagName === "fieldset");
   assert.equal(r0Controls.disabled, true);
   assert.match(text(readonly.host), /R0.*Somente leitura/);
+  assert.match(text(readonly.host), /pacote e playtest exigem/);
   await descendants(readonly.host).find(node => text(node) === "Compilar target (UBT)").onclick();
   assert.ok(readonly.calls.every(call => call.method === "GET"));
   const archived = await fixture({archived:true});
@@ -112,5 +116,69 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
   assert.match(text(packaged.host), /Game\.pak/);
   assert.ok(descendants(packaged.host).every(node => node.tagName !== "Game"));
   assert.equal(packaged.calls.filter(call => call.method === "POST").length,1);
+  assert.match(text(packaged.host), /Gere outro pacote para registrar o manifesto/);
+
+  const packageRun = {id:"package-1",action:"package",status:"completed",module_id:"module",task_id:"task",
+    uproject:"J:/Fixture/Test.uproject",engine_version:"5.9.0",started_at:"2026-12-06",finished_at:"2026-12-06T12:00:00Z",
+    result:{exit_code:0,code:"exit_zero",package:{path:"Saved/Test.exe",manifest:{sha256:"b".repeat(64),files:4,bytes:512}}}};
+  async function packageDetails(settings = {}, run = packageRun) {
+    const f = await fixture({...settings,initialRuns:settings.initialRuns || [run],detailById:{"package-1":run,...settings.detailById}});
+    await descendants(f.host).find(node => text(node) === "Abrir detalhes").onclick();
+    return f;
+  }
+  const playButton = f => descendants(f.host).find(node => text(node) === "Abrir pacote para playtest");
+  for (const [settings, run] of [
+    [{disposable:false},packageRun], [{archived:true},packageRun],
+    [{projectOverrides:{engine_found:false}},packageRun],
+    [{}, {...packageRun,uproject:"J:/Other/Other.uproject"}],
+    [{}, {...packageRun,engine_version:"5.8.0"}],
+    [{}, {...packageRun,status:"failed"}],
+    [{}, {...packageRun,result:{...packageRun.result,exit_code:1}}],
+    [{}, {...packageRun,result:{...packageRun.result,package:{path:"Saved/Old.exe"}}}],
+    [{initialRuns:[packageRun,{id:"active",action:"build",status:"running",started_at:"2026-12-05"}]},packageRun],
+  ]) {
+    assert.equal(playButton(await packageDetails(settings,run)),undefined);
+  }
+  const projectState = {};
+  const activePlaytest = {id:"run-1",action:"playtest",status:"running",started_at:"2026-12-06",finished_at:null,
+    result:{package_prerequisite:{id:"package-1",sha256:"a".repeat(64),manifest_sha256:"b".repeat(64)}},
+    live:{stdout:"Live <playtest>",stderr:"",truncated:false}};
+  const play = await packageDetails({projectOverrides:projectState,detailById:{"run-1":activePlaytest}});
+  const packagePanel = descendants(play.host).find(node => node.tagName === "section" && node.className === "card" && text(node).includes("Artefato do pacote"));
+  assert.equal(packagePanel.style.overflowWrap,"anywhere");
+  assert.equal(play.calls.filter(call => call.method === "POST").length,0);
+  play.context.confirm = () => false;
+  await playButton(play).onclick();
+  assert.equal(play.calls.filter(call => call.method === "POST").length,0);
+  let playConsent;
+  play.context.confirm = message => {playConsent = message;return true;};
+  await playButton(play).onclick();
+  assert.match(playConsent,/Saved\/Test\.exe/);
+  assert.match(playConsent,/Task herdada: Minha Task/);
+  assert.match(playConsent,/permissões locais/);
+  assert.deepEqual(JSON.parse(JSON.stringify(play.calls.find(call => call.method === "POST").body)), {
+    action:"playtest",revision:"rev-1",package_run_id:"package-1",confirm:true,
+  });
+  assert.match(text(play.host),/Playtest do pacote Win64/);
+  assert.match(text(play.host),/Pacote de origem/);
+  assert.match(text(play.host),/Saída padrão · parcial/);
+  assert.match(text(play.host),/Live <playtest>/);
+  assert.doesNotMatch(text(play.host),/Resultado undefined/);
+  projectState.disposable = false;
+  await descendants(play.host).find(node => text(node) === "Atualizar workspace e execuções").onclick();
+  const stopPlay = descendants(play.host).find(node => text(node) === "Solicitar encerramento");
+  assert.ok(stopPlay);
+  await stopPlay.onclick();
+  assert.ok(play.calls.some(call => call.method === "POST" && call.url.endsWith("/cancel/run-1")));
+
+  const terminalPlay = {...activePlaytest,status:"completed",finished_at:"2026-12-06T13:00:00Z",
+    result:{...activePlaytest.result,code:"exit_zero",exit_code:0,validation_status:"not_run",
+      log:{sha256:"c".repeat(64),bytes:99,path:"PRIVATE_LOG_PATH",content:"PRIVATE_LOG_CONTENT"}}};
+  const terminal = await fixture({initialRuns:[terminalPlay],detailById:{"run-1":terminalPlay}});
+  await descendants(terminal.host).find(node => text(node) === "Abrir detalhes").onclick();
+  assert.match(text(terminal.host),/Log registrado.*99 bytes/);
+  assert.match(text(terminal.host),/revisão humana/);
+  assert.doesNotMatch(text(terminal.host),/PRIVATE_LOG|Live <playtest>/);
+  assert.equal(descendants(terminal.host).find(node => text(node) === "Solicitar encerramento"),undefined);
   console.log("Unreal UI regression: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

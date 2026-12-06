@@ -1,8 +1,8 @@
-"""Adapter Unreal supervisionado: inspeção, UBT, Automation e empacotamento local.
+"""Adapter Unreal supervisionado: inspeção, UBT, Automation, pacote e playtest.
 
 * Descoberta e inspeção são somente leitura (registro do Windows, Build.version,
   .uproject, Source/*.Target.cs, estado Git). Nada é executado.
-* ``build`` e ``test`` executam binários da engine instalada, via Job Object
+* As operações executam binários locais via Job Object
   (supervisão de tempo de vida, NÃO sandbox: o processo roda com as permissões do
   usuário). Como modificam Intermediate/Binaries/Saved, só rodam em projeto com o
   marcador ``.lia-disposable`` na raiz (fixture descartável). Um projeto real,
@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import threading
 import uuid
@@ -26,9 +27,10 @@ from .editor_runs import UNREAL_FIXTURE_MARKER as DISPOSABLE_MARKER
 from .storage import StorageError
 
 NAME = "unreal_runs.json"
-ACTIONS = ("build", "test", "package")
+ACTIONS = ("build", "test", "package", "playtest")
 AUTOMATION_TIMEOUT_S = 20 * 60
 PACKAGE_TIMEOUT_S = 25 * 60
+PLAYTEST_LOG_LIMIT = 8 * 1024 ** 2
 CONFIGS = ("Development", "DebugGame", "Shipping", "Test", "Debug")
 SAFE = re.compile(r"[A-Za-z0-9_.\-+]{1,128}")
 FILTER = re.compile(r"[A-Za-z0-9_.\-+ ]{1,128}")
@@ -193,6 +195,19 @@ def package_dir(uproject: Path, rid: str) -> Path:
     return uproject.parent / "Saved" / "LiaPackages" / rid
 
 
+def playtest_dir(uproject: Path, rid: str) -> Path:
+    return uproject.parent / "Saved" / "LiaPlaytests" / rid
+
+
+def _package_root(record):
+    return package_dir(Path(record["uproject"]), record["id"]) / "Windows"
+
+
+def _package_executable(record):
+    return (_package_root(record) / Path(record["uproject"]).stem / "Binaries" / "Win64"
+            / (record["target"] + ".exe"))
+
+
 def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
                configuration: str = "Development", test_filter: str = "", rid: str = "x") -> list[str]:
     if action == "build":
@@ -331,9 +346,9 @@ def read_automation_report(directory: Path) -> dict | None:
 
 def _packaged_artifact(record):
     """Checks the expected Win64 archive without opening it or trusting UAT stdout."""
-    directory = package_dir(Path(record["uproject"]), record["id"]) / "Windows"
+    directory = _package_root(record)
     project = Path(record["uproject"]).stem
-    executable = directory / project / "Binaries" / "Win64" / (record["target"] + ".exe")
+    executable = _package_executable(record)
     paks = directory / project / "Content" / "Paks"
     try:
         executable = godot._local_path(executable)
@@ -387,8 +402,40 @@ def _binary_digest(path, *, limit=1024 ** 3):
     return digest.hexdigest(), size
 
 
+def _package_manifest(root):
+    """Fingerprint the staged distribution, including DLLs and other loose files."""
+    fingerprint = hashlib.sha256()
+    files = entries = size = 0
+    budget = 32 * 1024 ** 3
+    try:
+        root = godot._local_path(root)
+        pending = [root]
+        while pending:
+            for path in sorted(pending.pop().iterdir()):
+                entries += 1
+                if entries > 8192:
+                    return None
+                path = godot._local_path(path)
+                mode = path.lstat().st_mode
+                name = path.relative_to(root).as_posix()
+                if stat.S_ISDIR(mode):
+                    pending.append(path)
+                    item = [name, "dir"]
+                elif stat.S_ISREG(mode):
+                    digest, count = _binary_digest(path, limit=budget - size)
+                    size += count
+                    files += 1
+                    item = [name, count, digest]
+                else:
+                    return None
+                fingerprint.update(json.dumps(item, ensure_ascii=True).encode("ascii") + b"\n")
+    except (OSError, StorageError):
+        return None
+    return {"sha256": fingerprint.hexdigest(), "files": files, "bytes": size} if files else None
+
+
 def run_evidence(record):
-    """Projeta a evidência de Automation sem reclassificar o resultado salvo."""
+    """Projeta a evidência disponível sem reclassificar o resultado salvo."""
     result = record["result"] or {}
     if record["action"] == "test":
         expected = result.get("automation") or {}
@@ -402,11 +449,18 @@ def run_evidence(record):
         else:
             fields = ("sha256", "bytes", "container_hashes")
             integrity = "intact" if all(artifact[key] == expected.get(key) for key in fields) else "changed"
+            if integrity == "intact" and (manifest := expected.get("manifest")):
+                current = _package_manifest(_package_root(record))
+                integrity = "unavailable" if current is None else "intact" if current == manifest else "changed"
         return {"id": f"source-{record['id']}",
                 "path": expected.get("path") or str(package_dir(Path(record["uproject"]), record["id"])),
                 "kind": "file", "origin": "unreal-packaged-executable", "integrity": integrity,
                 "sha256": expected.get("sha256"), "bytes": expected.get("bytes"),
                 "recorded_at": record["finished_at"] or record["started_at"]}
+    elif record["action"] == "playtest":
+        expected = result.get("log") or {}
+        path = playtest_dir(Path(record["uproject"]), record["id"]) / "game.log"
+        origin, limit = "unreal-playtest-log", PLAYTEST_LOG_LIMIT
     else:
         expected = result.get("descriptor") or {}
         path = Path(record["uproject"])
@@ -417,7 +471,8 @@ def run_evidence(record):
         raw = _evidence_bytes(path, limit)
         if raw is not None:
             integrity = "intact" if (hashlib.sha256(raw).hexdigest(), len(raw)) == (digest, size) else "changed"
-    return {"id": f"source-{record['id']}", "path": str(path), "kind": "file",
+    return {"id": f"source-{record['id']}", "path": str(path),
+            "kind": "log" if record["action"] == "playtest" else "file",
             "origin": origin, "integrity": integrity, "sha256": digest, "bytes": size,
             "recorded_at": record["finished_at"] or record["started_at"]}
 
@@ -435,6 +490,28 @@ def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor):
         raise StorageError("build incompatível com o projeto, o descritor, a engine ou a Task")
     return {"id": build["id"], "target": build["target"], "configuration": build["configuration"],
             "finished_at": build["finished_at"], "descriptor_sha256": descriptor["sha256"]}
+
+
+def _playtest_source(records, source_id, info):
+    source = next((item for item in records if item["id"] == source_id), None)
+    if (not source or source["action"] != "package" or source["state"] != "completed"
+        or not source["finished_at"] or not isinstance(source["target"], str) or not SAFE.fullmatch(source["target"])
+        or os.path.normcase(source["uproject"]) != os.path.normcase(info["uproject"])
+        or source["engine_version"] != info["engine"]["version"]):
+        raise StorageError("selecione um pacote Win64 concluído deste projeto e engine")
+    result = source["result"] or {}
+    artifact = result.get("package") or {}
+    expected = artifact.get("manifest")
+    if result.get("exit_code") != 0 or not expected:
+        raise StorageError("gere um pacote Win64 com manifesto para iniciar o playtest")
+    current = _package_manifest(_package_root(source))
+    if current != expected:
+        raise StorageError("a distribuição do pacote está ausente ou foi alterada; gere um novo pacote")
+    executable = godot._local_path(_package_executable(source))
+    if _binary_digest(executable) != (artifact.get("sha256"), artifact.get("bytes")):
+        raise StorageError("o executável não corresponde à evidência registrada do pacote")
+    return source, executable, {"id": source_id, "sha256": artifact["sha256"],
+                                "manifest_sha256": expected["sha256"]}
 
 
 def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequisite=None):
@@ -471,7 +548,13 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequ
                     state = "failed"
                     result["code"] = "package_missing"
                 else:
+                    artifact["manifest"] = _package_manifest(_package_root(current))
                     result["package"] = artifact
+        if current["action"] == "playtest":
+            result["package_prerequisite"] = current["result"]["package_prerequisite"]
+            log = _evidence_bytes(playtest_dir(Path(current["uproject"]), rid) / "game.log", PLAYTEST_LOG_LIMIT)
+            if log:
+                result["log"] = {"sha256": hashlib.sha256(log).hexdigest(), "bytes": len(log)}
         if descriptor is not None:
             result["descriptor"] = descriptor
         if prerequisite is not None:
@@ -515,22 +598,28 @@ def _is_game_target(info, target):
 
 
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict:
-    """Inicia build/test supervisionado. ``data``: action, uproject, module_id, task_id,
-    target|test_filter, configuration, confirm."""
+    """Start a supervised Unreal operation or a playtest from a recorded package."""
     if os.name != "nt":
         raise StorageError("build, testes e pacotes Unreal exigem Studio em Windows")
     allowed = {"action", "uproject", "module_id", "task_id", "target", "configuration",
-               "test_filter", "confirm", "revision", "build_run_id"}
+               "test_filter", "confirm", "revision", "build_run_id", "package_run_id"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("action") not in ACTIONS
             or any(type(data.get(k, "")) is not str for k in allowed - {"confirm"})):
         raise StorageError("confirme a ação Unreal e informe campos válidos")
+    action = data["action"]
+    playtest = action == "playtest"
+    if playtest:
+        if (set(data) != {"action", "revision", "package_run_id", "confirm"}
+            or not validation_sessions.ID.fullmatch(data["package_run_id"])):
+            raise StorageError("confirme o vínculo e um pacote Win64 registrado para o playtest")
+    elif "package_run_id" in data:
+        raise StorageError("package_run_id é exclusivo do playtest Win64")
     mid, tid = data.get("module_id", ""), data.get("task_id", "")
     godot_runs._validate_target(storage, pid, mid, tid)
     project_path = _selected_project(storage, pid, data)
     info = inspect_project(project_path, installs)
     _require_disposable(info)
-    action = data["action"]
     build_run_id = data.get("build_run_id")
     if build_run_id is not None and (action != "test" or not validation_sessions.ID.fullmatch(build_run_id)):
         raise StorageError("build_run_id deve identificar um build anterior para a Automation")
@@ -540,9 +629,12 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         raise StorageError("o target de empacotamento deve ser declarado como TargetType.Game")
     uproject = Path(info["uproject"])
     rid = uuid.uuid4().hex[:12]
-    argv = build_argv(info["engine"], uproject, action, target=data.get("target", ""),
-                      configuration=data.get("configuration") or "Development",
-                      test_filter=data.get("test_filter", ""), rid=rid)
+    target, configuration = data.get("target", ""), data.get("configuration") or "Development"
+    cwd, env = uproject.parent, engine_process.build_env()
+    initial_result = None
+    if not playtest:
+        argv = build_argv(info["engine"], uproject, action, target=target, configuration=configuration,
+                          test_filter=data.get("test_filter", ""), rid=rid)
     with storage.stage_lock:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
@@ -559,6 +651,24 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
             if os.path.lexists(output):
                 raise StorageError("diretório de saída já existe para este pacote")
         records = _load(storage, pid)
+        if playtest:
+            source, executable, provenance = _playtest_source(records, data["package_run_id"], info)
+            _require_disposable(info)
+            mid, tid = source["module_id"], source["task_id"]
+            godot_runs._validate_target(storage, pid, mid, tid)
+            target, configuration = source["target"], source["configuration"]
+            output = playtest_dir(uproject, rid)
+            for parent in (output.parent.parent, output.parent):
+                if os.path.lexists(parent) and not godot._local_path(parent).is_dir():
+                    raise StorageError("diretório de saída do playtest inválido")
+            try:
+                output.mkdir(parents=True, exist_ok=False)
+            except OSError as exc:
+                raise StorageError("não foi possível preparar a saída do playtest") from exc
+            cwd, env = executable.parent, engine_process.minimal_env()
+            argv = [str(executable), "-stdout", "-FullStdOutLogOutput", f"-abslog={output / 'game.log'}",
+                    f"-UserDir={output}"]
+            initial_result = {"package_prerequisite": provenance}
         descriptor = None
         prerequisite = None
         if action in ("build", "package") or build_run_id:
@@ -569,16 +679,16 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         if build_run_id:
             prerequisite = _build_prerequisite(records, build_run_id, info, mid, tid, descriptor)
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
-                  "uproject": str(uproject), "target": data.get("target", ""),
-                  "configuration": data.get("configuration") or "Development",
+                  "uproject": str(uproject), "target": target,
+                  "configuration": configuration,
                   "test_filter": data.get("test_filter", ""),
                   "engine_version": info["engine"]["version"], "state": "running",
-                  "started_at": godot_runs._now(), "finished_at": None, "result": None}
+                  "started_at": godot_runs._now(), "finished_at": None, "result": initial_result}
         records.append(record)
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
-            process = engine_process.start(argv, uproject.parent, engine_process.build_env())
+            process = engine_process.start(argv, cwd, env)
         except OSError:
             _finish(storage, pid, rid, None, "start_error", descriptor=descriptor, prerequisite=prerequisite)
             return list_runs(storage, pid)[-1]

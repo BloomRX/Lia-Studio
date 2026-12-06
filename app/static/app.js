@@ -1166,7 +1166,7 @@ const RUN_RESULT = new Map([
   ["syntax_ok", "Sintaxe válida"], ["syntax_error", "Erro de sintaxe"],
   ["timeout", "Tempo limite excedido"], ["process_error", "Falha do processo"],
   ["exit_zero", "Processo encerrado com código 0"], ["exit_nonzero", "Processo encerrado com erro"],
-  ["start_error", "Falha ao iniciar o Godot"], ["supervision_error", "Falha no acompanhamento do processo"],
+  ["start_error", "Falha ao iniciar o processo"], ["supervision_error", "Falha no acompanhamento do processo"],
   ["cancelled", "Cancelamento confirmado"],
 ]);
 const RUN_INTEGRITY = new Map([
@@ -1184,6 +1184,7 @@ function historyLink(pid, stage, ...selection) {
 function runType(kind, action) {
   if (kind === "godot") return action === "editor" ? "Editor Godot" : "Execução no Godot";
   if (kind === "unity" || kind === "unreal") return `Editor ${kind === "unity" ? "Unity" : "Unreal"}`;
+  if (kind === "unreal-playtest") return "Playtest do pacote Win64";
   return kind === "python-ast" ? "Análise sintática Python" : kind;
 }
 
@@ -1236,6 +1237,7 @@ function runEvidenceList(evidence) {
       <dt>Origem</dt><dd>${esc(item.origin === "python-ast-input" ? "Entrada lida pelo parser Python" :
         item.origin === "godot-descriptor" ? "Descritor usado para iniciar o Godot" :
         ["unity-descriptor", "unreal-descriptor"].includes(item.origin) ? "Descritor do editor selecionado" :
+        item.origin === "unreal-playtest-log" ? "Log do playtest Unreal" :
         item.origin === "manual_local_file" ? "Arquivo local registrado manualmente" : item.origin)}</dd>
       <dt>SHA-256 registrado</dt><dd><code>${esc(item.sha256)}</code></dd>
       <dt>Tamanho registrado</dt><dd>${esc(item.bytes)} bytes</dd>
@@ -1259,6 +1261,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
   const allowWrite = Boolean(run.finished_at) && !data.entry.archived;
   const godot = run.kind === "godot";
   const editor = run.kind === "unity" || run.kind === "unreal";
+  const packageRun = run.result?.package_prerequisite?.id;
   const backLink = run.task_id ? historyLink(pid, stage, "task", run.module_id, run.task_id) :
     godot ? godotLink(pid, stage) : editor ? `#/project/${encodeURIComponent(pid)}/config/${stage}` : historyLink(pid, stage);
   const backText = run.task_id ? "Execuções desta Task" : godot ? "Godot" : editor ? "Configuração de editores" : "Histórico de execuções";
@@ -1268,6 +1271,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
       <dl class="history-fields">
         <dt>Execução</dt><dd><code>${esc(run.id)}</code></dd>
         <dt>Task</dt><dd>${esc(taskLabel)}${run.task_id ? ` · <code>${esc(run.task_id)}</code>` : ""}</dd>
+        ${packageRun ? `<dt>Pacote de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", packageRun))}">${esc(packageRun)}</a></dd>` : ""}
         ${(godot || editor) && run.project_path ? `<dt>Descritor</dt><dd><code>${esc(run.project_path)}</code></dd>` : ""}
         ${editor ? `<dt>Formato/versão declarada no descritor</dt><dd>${esc(run.declared_version)}</dd>` : ""}
         <dt>Estado da execução</dt><dd>${pill(RUN_STATUS.get(run.status) || run.status)}</dd>
