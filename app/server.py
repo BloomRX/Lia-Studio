@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
+from .lia import resource_catalog
 from .lia.storage import Storage, StorageError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -385,6 +386,19 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "POST" and sub == ["gameplay-loop", "observations"]:
         return gameplay_loop.add_observation(storage, pid, body), 201
 
+    if sub[:2] == ["assets", "resource-catalog"]:
+        if not _local_engine_access(handler):
+            return {"error": "Resource Catalog disponível somente no Studio local"}, 403
+        if method == "GET" and len(sub) == 2:
+            return {"configured": resource_catalog.configured(), "links": assets.list_resource_links(storage, pid)}
+        if method == "POST" and sub[2:] == ["search"]:
+            storage.project_path(pid)
+            return resource_catalog.search(body)
+        if method == "POST" and sub[2:] == ["links"]:
+            return assets.link_resource(storage, pid, body), 201
+        if method == "DELETE" and len(sub) == 4 and sub[2] == "links":
+            return assets.unlink_resource(storage, pid, sub[3], body)
+        raise StorageError("rota do Resource Catalog desconhecida")
     if method == "GET" and sub == ["assets"]:
         return {"assets": assets.list_assets(storage, pid)}
     if method == "POST" and sub == ["assets"]:

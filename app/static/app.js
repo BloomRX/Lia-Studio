@@ -1887,7 +1887,8 @@ async function projectAssets(pid, data) {
     <td>${esc(r.integrity)} · licença/engine NÃO verificadas</td>
     <td><button type="button" class="ghost small" data-asset-edit="${i}">Editar metadados</button></td></tr>`).join("")}</tbody></table></div>` : `<div class="empty">Nenhum asset catalogado. Informe o caminho de um arquivo de mídia já presente na pasta do projeto.</div>`;
   return `<h1>Assets do projeto</h1>
-    <div class="banner warn">Catálogo local, não upload: informe apenas arquivos existentes no projeto (até 50 MB). Origem e licença são declarações suas, não validação jurídica. Um hash íntegro não prova integração na engine, QA, qualidade ou permissão de uso. Nenhum arquivo é enviado ou publicado.</div>
+    <section class="card" id="resource-catalog" aria-label="Resource Catalog"></section>
+    <div class="banner warn">Para registrar um arquivo local, informe seu caminho dentro do projeto (até 50 MB). Origem e licença são declaradas por você. O hash confere a integridade dos bytes.</div>
     ${rows}
     <div class="card"><h3 id="asset-form-title">Registrar arquivo local</h3>
       <label for="asset-path">Caminho relativo ao projeto</label><input id="asset-path" placeholder="arte/personagem.png" maxlength="512" />
@@ -1915,6 +1916,8 @@ async function projectAssets(pid, data) {
 
 function wireAssets(pid, data) {
   const get = id => document.getElementById(id);
+  const resourceHost = get("resource-catalog");
+  if (resourceHost) void mountResourceCatalog(pid, data, resourceHost);
   if (!get("asset-save")) return; // erro de leitura do catálogo: só mostrar banner, sem formulário
   const records = data._assets || [];
   // A renderização carrega os registros no próprio workspace, sem confiar no DOM.
@@ -1993,6 +1996,108 @@ function wireAssets(pid, data) {
       finally { button.disabled = false; }
     });
   }
+}
+
+async function mountResourceCatalog(pid, data, host) {
+  const base = `/api/projects/${encodeURIComponent(pid)}/assets/resource-catalog`;
+  const targets = new Map((data.modules || []).flatMap(module => [
+    [`module:${module.id}`, `Módulo ${module.name}`],
+    ...(module.tasks || []).map(task => [`task:${task.id}`, `Task ${task.name}`]),
+  ]));
+  const archived = Boolean(data.entry?.archived);
+  host.innerHTML = `<h2>Resource Catalog</h2><p role="status">Carregando referências…</p>`;
+  let catalog;
+  try { catalog = await api("GET", base); }
+  catch (error) { host.querySelector("p").textContent = `Consulta indisponível. ${error.message}`; return; }
+  if (!host.isConnected) return;
+  host.innerHTML = `<h2>Resource Catalog</h2>
+    <p class="muted">Vincule referências à Task ou ao módulo. Os arquivos e os direitos de uso devem ser conferidos antes da adoção.</p>
+    <div id="resource-links"></div>
+    ${catalog.configured ? `<form id="resource-search">
+      <label for="resource-term">Pesquisar recursos locais</label><input id="resource-term" maxlength="120" required />
+      <button type="submit">Pesquisar</button>
+    </form>
+    ${archived ? "" : `<label for="resource-target">Associar a</label><select id="resource-target"><option value="">Selecione Task ou módulo</option>${[...targets].map(([ref, label]) => `<option value="${esc(ref)}">${esc(label)}</option>`).join("")}</select>`}
+    <div id="resource-results"></div><button type="button" class="ghost" id="resource-more" hidden>Mais resultados</button>` :
+      `<p class="muted">Para pesquisar, configure <code>LIA_RESOURCE_CATALOG_DB</code> e reinicie o Studio.</p>`}
+    <p role="status" class="muted" id="resource-status"></p>`;
+  const control = name => host.querySelector(`#resource-${name}`);
+  const status = control("status");
+  const group = "<ul class=\"clean history-list\">";
+  let items = [], next = null, text = "", busy = false;
+
+  function renderLinks() {
+    control("links").innerHTML = catalog.links.length ? group + catalog.links.map(link =>
+      `<li><strong>${esc(link.resource.name)}</strong> · ${esc(targets.get(link.target_ref) || link.target_ref)}
+       <div class="muted">${esc(link.resource.resource_id)} · ${esc(link.resource.license || "Licença pendente")}</div>
+       ${archived ? "" : `<button type="button" class="ghost small" data-resource-unlink="${esc(link.id)}">Desvincular</button>`}</li>`).join("") + "</ul>" :
+      `<p class="empty">Nenhuma referência vinculada.</p>`;
+  }
+
+  function renderItems() {
+    const target = control("target")?.value;
+    control("results").innerHTML = items.length ? group + items.map((item, index) =>
+      `<li class="card"><strong>${esc(item.name)}</strong> · ${esc(item.category)}
+       ${item.compatibility ? `<div>${esc(item.compatibility)}</div>` : ""}
+       <div class="muted">Disponibilidade: ${esc(item.availability || "desconhecida")} · Aquisição: ${esc(item.acquisition || "desconhecida")}</div>
+       <div class="muted">${esc(item.license || "Licença pendente")} · ${esc(item.rights_class || "Direitos a conferir")}</div>
+       ${archived ? "" : `<button type="button" class="ghost small" data-resource-link="${index}"${target ? "" : " disabled"}>Vincular referência</button>`}</li>`).join("") + "</ul>" : "";
+    control("more").hidden = next === null;
+  }
+
+  async function search(offset) {
+    if (busy) return;
+    busy = true;
+    status.textContent = "Consultando…";
+    try {
+      const page = await api("POST", `${base}/search`, {text, offset});
+      items = offset ? [...items, ...page.items] : page.items;
+      next = page.next_offset;
+      renderItems();
+      status.textContent = items.length ? `${items.length} resultado(s) exibido(s).` : "Nenhum recurso encontrado.";
+    } catch (error) { status.textContent = `Busca indisponível. ${error.message}`; }
+    finally { busy = false; }
+  }
+
+  renderLinks();
+  control("search")?.addEventListener("submit", event => {
+    event.preventDefault();
+    if (busy) return;
+    text = control("term").value.trim();
+    if (!text) return;
+    items = [];
+    next = null;
+    renderItems();
+    void search(0);
+  });
+  control("more")?.addEventListener("click", () => { if (next !== null) void search(next); });
+  control("target")?.addEventListener("change", renderItems);
+  host.addEventListener("click", async event => {
+    if (archived || busy) return;
+    const unlink = event.target.closest("[data-resource-unlink]");
+    const link = event.target.closest("[data-resource-link]");
+    if (!link && !unlink) return;
+    try {
+      busy = true;
+      if (unlink) {
+        if (!confirm("Desvincular esta referência do projeto?")) return;
+        const id = unlink.dataset.resourceUnlink;
+        await api("DELETE", `${base}/links/${encodeURIComponent(id)}`, {confirm: true});
+        catalog.links = catalog.links.filter(item => item.id !== id);
+        status.textContent = "Referência desvinculada.";
+      } else {
+        const item = items[Number(link.dataset.resourceLink)];
+        const target = control("target").value;
+        if (!item || !targets.has(target) || !confirm(`Vincular ${item.name} a ${targets.get(target)}?`)) return;
+        const saved = await api("POST", `${base}/links`, {resource_id: item.resource_id,
+          revision: item.revision, target_ref: target, confirm: true});
+        catalog.links.push(saved);
+        status.textContent = "Referência vinculada.";
+      }
+      renderLinks();
+    } catch (error) { status.textContent = `Não foi possível salvar a referência. ${error.message}`; }
+    finally { busy = false; }
+  });
 }
 
 /* ----- evidence: arquivos locais, sem executar testes ----- */
