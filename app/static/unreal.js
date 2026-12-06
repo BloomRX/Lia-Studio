@@ -1,6 +1,6 @@
 "use strict";
 
-/* Unreal UBT / Automation: renderer local, com histórico compartilhado. */
+/* Unreal UBT / Automation / pacote: renderer local, com histórico compartilhado. */
 window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, stage = "preparation") {
   const host = document.getElementById("unreal-workspace");
   if (!host) return;
@@ -15,6 +15,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   };
   const field = (title, control) => node("label", {}, title, control);
   const option = (label, value) => node("option", {textContent: label, value});
+  const actionName = action => ({build: "Build UBT", test: "Automation", package: "Pacote Win64 Development"})[action] || action;
   const statusNames = new Map([
     ["running", "Em andamento"], ["completed", "Concluída"], ["failed", "Falhou"],
     ["cancelled", "Cancelada"], ["cancellation_pending", "Cancelamento solicitado"],
@@ -26,13 +27,13 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   const details = node("div");
   const refresh = node("button", {type: "button", className: "ghost"}, "Atualizar workspace e execuções");
   host.replaceChildren(
-    node("h2", {}, "Unreal · Build e Automation"),
-    node("p", {}, "Build e testes Automation usam a engine vinculada. Os resultados e logs ficam no histórico."),
+    node("h2", {}, "Unreal · Build, Automation e pacote"),
+    node("p", {}, "Build, testes Automation e empacotamento usam a engine vinculada. Os resultados e logs ficam no histórico."),
     status, refresh, workspace, node("h3", {}, "Execuções recentes"), list, details,
   );
 
   let binding = null, project = null, runs = [], busy = false, request = 0, selectedRun = "";
-  let launchControls, task, target, testFilter, prerequisite, build, test;
+  let launchControls, task, target, testFilter, prerequisite, build, test, packageTarget, packageButton;
   const writable = () => !archived && binding && project?.disposable && project.engine_found;
 
   function eligibleBuilds() {
@@ -52,6 +53,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     const active = runs.some(run => ["running", "cancellation_pending"].includes(run.status));
     launchControls.disabled = busy || !writable() || active;
     build.disabled = !(project?.targets || []).length;
+    packageButton.disabled = !project?.engine?.package_available || !(project?.package_targets || []).length;
   }
 
   function renderWorkspace() {
@@ -67,11 +69,11 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     );
     if (archived) workspace.append(node("p", {className: "banner info"}, "Projeto arquivado. Consulta em modo somente leitura."));
     else if (!project.disposable) workspace.append(node("p", {className: "banner info"},
-      "R0 · Somente leitura. Build e Automation exigem um projeto descartável autorizado."));
+      "R0 · Somente leitura. Build, Automation e pacote exigem um projeto descartável autorizado."));
     else if (!project.engine_found) workspace.append(node("p", {className: "banner warn"},
       "Confira a instalação associada ao .uproject antes de executar."));
     workspace.append(node("p", {className: "muted"},
-      "Build e testes alteram Binaries, Intermediate e Saved. A engine executa com as permissões da sua conta."));
+      "Build, testes e empacotamento alteram Binaries, Intermediate e Saved. A engine executa com as permissões da sua conta."));
 
     task = node("select", {}, option("Sem Task", ""));
     (tasks || []).forEach(([key, title]) => task.append(option(title, key)));
@@ -82,14 +84,22 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     prerequisite = node("select");
     build = node("button", {type: "button"}, "Compilar target (UBT)");
     test = node("button", {type: "button"}, "Executar Automation");
+    packageTarget = node("select");
+    (project.package_targets || []).forEach(name => packageTarget.append(option(name, name)));
+    if (!packageTarget.options.length) packageTarget.append(option("Nenhum target Game declarado", ""));
+    packageButton = node("button", {type: "button"}, "Gerar pacote Win64 Development");
     launchControls = node("fieldset", {},
       field("Task vinculada (opcional)", task), field("Target de build · Win64 Development", target),
-      build, field("Filtro de testes Automation", testFilter), field("Build Editor anterior (opcional)", prerequisite), test);
+      build, field("Filtro de testes Automation", testFilter), field("Build Editor anterior (opcional)", prerequisite), test,
+      field("Target Game do pacote · Win64 Development", packageTarget), packageButton);
+    if (!project.engine?.package_available) workspace.append(node("p", {className: "muted"},
+      "Empacotamento indisponível nesta instalação. Confira as ferramentas de packaging da engine."));
     launchControls.style.border = "0";
     launchControls.style.padding = "0";
     task.onchange = eligibleBuilds;
     build.onclick = () => launch("build");
     test.onclick = () => launch("test");
+    packageButton.onclick = () => launch("package");
     workspace.append(launchControls);
     eligibleBuilds();
     controls();
@@ -102,7 +112,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
       const open = node("button", {type: "button", className: "ghost small"}, "Abrir detalhes");
       open.onclick = () => loadDetails(run.id);
       list.append(node("article", {className: "card"},
-        node("strong", {}, run.action === "build" ? "Build UBT" : "Automation"),
+        node("strong", {}, actionName(run.action)),
         node("p", {}, (statusNames.get(run.status) || run.status) + " · " + run.started_at),
         node("code", {}, run.id), node("div", {className: "actions"}, open,
           node("a", {href: historyLink(pid, stage, "run", run.id)}, "Histórico, evidências e revisões"))));
@@ -117,7 +127,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
       if (!current() || selectedRun !== id) return;
       const output = run.result || run.live;
       const panel = node("section", {className: "card"},
-        node("h3", {}, (run.action === "build" ? "Build UBT" : "Automation") + " · " + run.id),
+        node("h3", {}, actionName(run.action) + " · " + run.id),
         node("p", {}, statusNames.get(run.status) || run.status),
         node("p", {}, "Início " + run.started_at + " · Término " + (run.finished_at || "pendente")));
       if (run.target) panel.append(node("p", {}, "Target " + run.target + " · " + run.configuration));
@@ -131,6 +141,15 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
             + report.not_run + " não executado(s)"));
         }
         if (run.result.build_prerequisite) panel.append(node("p", {}, "Build vinculado " + run.result.build_prerequisite.id));
+        if (run.result.package) {
+          const artifact = run.result.package;
+          panel.append(node("h4", {}, "Artefato do pacote"),
+            node("p", {}, "Arquivo ", node("code", {}, artifact.path)),
+            node("p", {}, "Plataforma " + artifact.platform + " · " + artifact.bytes + " bytes"),
+            node("p", {}, "SHA-256 ", node("code", {}, artifact.sha256)),
+            node("p", {}, "Contêineres de conteúdo cozido ", node("code", {},
+              JSON.stringify(artifact.cooked_containers))));
+        }
       }
       panel.append(node("p", {className: "muted"},
         "O resultado descreve esta execução e os testes relatados. Aceite humano e gameplay seguem registrados separadamente."));
@@ -172,7 +191,9 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
       if (!current() || request !== version) return;
       const changed = binding?.revision !== snapshot.binding?.revision
         || project?.disposable !== snapshot.project?.disposable
-        || project?.engine_found !== snapshot.project?.engine_found;
+        || project?.engine_found !== snapshot.project?.engine_found
+        || project?.engine?.package_available !== snapshot.project?.engine?.package_available
+        || JSON.stringify(project?.package_targets) !== JSON.stringify(snapshot.project?.package_targets);
       binding = snapshot.binding;
       project = snapshot.project;
       runs = history.runs;
@@ -191,18 +212,20 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   async function launch(action) {
     if (busy || !current() || !writable() || launchControls.disabled) return;
     if (action === "build" && !target.value) return;
+    if (action === "package" && (packageButton.disabled || !packageTarget.value)) return;
     const filter = testFilter.value.trim();
     if (action === "test" && !filter) {
       status.textContent = "Informe o filtro de testes Automation.";
       testFilter.focus();
       return;
     }
-    if (!confirm((action === "build" ? "Compilar com UBT" : "Executar Automation") + "?\nProjeto: "
+    if (!confirm(actionName(action) + "?\nProjeto: "
       + binding.project_path + "\nEngine: " + (project.engine?.root || binding.executable)
+      + (action === "package" ? "\nTarget: " + packageTarget.value + " · Win64 Development" : "")
       + "\nEsta ação escreve no projeto descartável e executa código com as permissões da sua conta.")) return;
     const [module_id, task_id] = task.value ? task.value.split("/") : ["", ""];
     const body = {revision: binding.revision, confirm: true, action, module_id, task_id};
-    if (action === "build") body.target = target.value;
+    if (action === "build" || action === "package") body.target = action === "package" ? packageTarget.value : target.value;
     else {
       body.test_filter = filter;
       if (prerequisite.value) body.build_run_id = prerequisite.value;
@@ -228,7 +251,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
 
   async function cancel(id, button) {
     if (busy || !current() || !writable()) return;
-    if (!confirm("Solicitar encerramento desta execução Unreal? A compilação ou os testes serão interrompidos.")) return;
+    if (!confirm("Solicitar encerramento desta execução Unreal? A compilação, os testes ou o empacotamento serão interrompidos.")) return;
     busy = button.disabled = true;
     controls();
     let requested = false;

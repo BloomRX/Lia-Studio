@@ -37,7 +37,7 @@ class UnrealAdapterTest(unittest.TestCase):
         (engine / "Engine/Build").mkdir(parents=True)
         (engine / "Engine/Build/Build.version").write_text(json.dumps(
             {"MajorVersion": 5, "MinorVersion": 9, "PatchVersion": 0, "Changelist": 1}))
-        for rel in (ua.UBT_REL, ua.CMD_REL, ua.EDITOR_REL):
+        for rel in (ua.UBT_REL, ua.CMD_REL, ua.EDITOR_REL, ua.UAT_REL):
             (engine / rel).parent.mkdir(parents=True, exist_ok=True)
             (engine / rel).write_text("fake")
         self.installs = ua.discover_installs([str(engine)])
@@ -249,6 +249,46 @@ class UnrealAdapterTest(unittest.TestCase):
         self.assertEqual(result["status"], "failed")
         self.assertEqual(result["result"]["code"], "timeout")
         self.assertEqual(result["result"]["validation_status"], "not_run")
+
+    def test_package_requires_game_target_and_verified_artifacts(self):
+        (self.game / ua.DISPOSABLE_MARKER).write_text("")
+        (self.game / "Source/Game.Target.cs").write_text("    Type = TargetType.Game;\n")
+        proc = FakeProcess()
+        absent = FakeProcess()
+        absent.done.set()
+        with patch.object(engine_process, "start", side_effect=[proc, absent]) as start:
+            with self.assertRaisesRegex(StorageError, "TargetType.Game"):
+                ua.run(self.store, self.pid, self.payload(action="package"), installs=self.installs)
+            start.assert_not_called()
+            options = self.payload(action="package", target="Game")
+            rid = ua.run(self.store, self.pid, options, installs=self.installs)["id"]
+            output = ua.package_dir(self.uproject, rid)
+            argv = start.call_args.args[0]
+            self.assertIn("BuildCookRun", argv)
+            self.assertIn(f"-archivedirectory={output}", argv)
+            self.assertNotIn("-deploy", argv)
+            archive = output / "Windows/Game"
+            exe = archive / "Binaries/Win64/Game.exe"
+            exe.parent.mkdir(parents=True)
+            exe.write_bytes(b"MZfixture")
+            paks = archive / "Content/Paks"
+            paks.mkdir(parents=True)
+            (paks / "Game-Windows.pak").write_bytes(b"cooked fixture")
+            proc.done.set()
+            result = ua.wait_for(self.store, self.pid, rid, 10)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["result"]["package"]["cooked_containers"], ["Game-Windows.pak"])
+            missing = ua.run(self.store, self.pid, options, installs=self.installs)["id"]
+            self.assertEqual(ua.wait_for(self.store, self.pid, missing, 10)["result"]["code"], "package_missing")
+
+        detail = run_history.run_detail(Storage(self.store.projects_dir), self.pid, rid)
+        self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+        (paks / "Game-Windows.pak").write_bytes(b"changed container")
+        detail = run_history.run_detail(self.store, self.pid, rid)
+        self.assertEqual(detail["evidence"][0]["integrity"], "changed")
+        (paks / "Game-Windows.utoc").write_bytes(b"missing matching ucas")
+        detail = run_history.run_detail(self.store, self.pid, rid)
+        self.assertEqual(detail["evidence"][0]["integrity"], "unavailable")
 
     def test_argument_injection_is_rejected(self):
         engine = self.installs[0]

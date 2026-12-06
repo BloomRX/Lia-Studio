@@ -1,4 +1,4 @@
-"""Adapter Unreal supervisionado: descoberta, inspeção, build (UBT) e testes.
+"""Adapter Unreal supervisionado: inspeção, UBT, Automation e empacotamento local.
 
 * Descoberta e inspeção são somente leitura (registro do Windows, Build.version,
   .uproject, Source/*.Target.cs, estado Git). Nada é executado.
@@ -26,8 +26,9 @@ from .storage import StorageError
 
 NAME = "unreal_runs.json"
 DISPOSABLE_MARKER = ".lia-disposable"
-ACTIONS = ("build", "test")
+ACTIONS = ("build", "test", "package")
 AUTOMATION_TIMEOUT_S = 20 * 60
+PACKAGE_TIMEOUT_S = 25 * 60
 CONFIGS = ("Development", "DebugGame", "Shipping", "Test", "Debug")
 SAFE = re.compile(r"[A-Za-z0-9_.\-+]{1,128}")
 FILTER = re.compile(r"[A-Za-z0-9_.\-+ ]{1,128}")
@@ -35,6 +36,7 @@ STATES = godot_runs.STATES
 _active: dict[tuple, object] = {}
 _lock = threading.Lock()
 
+UAT_REL = Path("Engine/Binaries/DotNET/AutomationTool/AutomationTool.exe")
 UBT_REL = Path("Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.exe")
 CMD_REL = Path("Engine/Binaries/Win64/UnrealEditor-Cmd.exe")
 EDITOR_REL = Path("Engine/Binaries/Win64/UnrealEditor.exe")
@@ -89,6 +91,7 @@ def read_install(root: str | Path, label: str = "") -> dict:
     result["tools"] = {k: (base / rel).is_file() for k, rel in
                        (("ubt", UBT_REL), ("editor_cmd", CMD_REL), ("editor", EDITOR_REL))}
     result["verified"] = all(result["tools"].values())
+    result["package_available"] = (base / UAT_REL).is_file()
     return result
 
 
@@ -163,7 +166,9 @@ def workspace(storage, pid, *, installs=None):
     config = editor_runs.get_config(storage, pid).get("unreal")
     if config is None:
         return {"binding": None, "project": None}
-    return {"binding": config, "project": inspect_project(config["project_path"], installs)}
+    project = inspect_project(config["project_path"], installs)
+    project["package_targets"] = [target for target in project["targets"] if _is_game_target(project, target)]
+    return {"binding": config, "project": project}
 
 
 def _selected_project(storage, pid, data):
@@ -184,6 +189,10 @@ def report_dir(uproject: Path, rid: str) -> Path:
     return uproject.parent / "Saved" / "LiaAutomation" / rid
 
 
+def package_dir(uproject: Path, rid: str) -> Path:
+    return uproject.parent / "Saved" / "LiaPackages" / rid
+
+
 def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
                configuration: str = "Development", test_filter: str = "", rid: str = "x") -> list[str]:
     if action == "build":
@@ -198,14 +207,28 @@ def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
                 f"-ExecCmds=Automation RunTests {test_filter}; Quit",
                 "-unattended", "-nullrhi", "-nosplash", "-NoSound", "-stdout", "-FullStdOutLogOutput",
                 f"-ReportExportPath={report_dir(uproject, rid)}"]
+    if action == "package":
+        if configuration != "Development" or not SAFE.fullmatch(target or ""):
+            raise StorageError("empacotamento exige target Game e configuração Development")
+        if not engine.get("package_available"):
+            raise StorageError("AutomationTool.exe indisponível nesta instalação Unreal")
+        output = package_dir(uproject, rid)
+        return [str(Path(engine["root"]) / UAT_REL), "BuildCookRun", f"-project={uproject}",
+                f"-target={target}", "-platform=Win64", "-clientconfig=Development",
+                "-build", "-cook", "-stage", "-pak", "-package", "-archive",
+                f"-archivedirectory={output}", "-unattended", "-nop4", "-nosubmit",
+                "-NoCompile", "-utf8output"]
     raise StorageError("ação Unreal desconhecida")
 
 
 def _require_disposable(info: dict) -> None:
     if not info["disposable"]:
         raise StorageError(
-            "build/testes modificam Intermediate/Binaries/Saved; só em fixture descartável "
+            "operações Unreal modificam Intermediate/Binaries/Saved; só em fixture descartável "
             f"(arquivo {DISPOSABLE_MARKER} na raiz). Projeto real permanece em R0 sem autorização de R1")
+    marker = Path(info["root"]) / DISPOSABLE_MARKER
+    if not godot._local_path(marker).is_file():
+        raise StorageError("o marcador de fixture precisa ser um arquivo local")
     if not info["engine_found"]:
         raise StorageError("engine associada ao .uproject não encontrada/verificada neste Windows")
 
@@ -309,6 +332,64 @@ def read_automation_report(directory: Path) -> dict | None:
             "failed_names": [str(test.get("fullTestPath") or test.get("testDisplayName") or "")[:256]
                              for test in failures[:20]]}
 
+def _packaged_artifact(record):
+    """Checks the expected Win64 archive without opening it or trusting UAT stdout."""
+    directory = package_dir(Path(record["uproject"]), record["id"]) / "Windows"
+    project = Path(record["uproject"]).stem
+    executable = directory / project / "Binaries" / "Win64" / (record["target"] + ".exe")
+    paks = directory / project / "Content" / "Paks"
+    try:
+        executable = godot._local_path(executable)
+        blocks = godot._local_path(paks)
+        cooked = []
+        total_bytes = 0
+        for item in blocks.iterdir():
+            if item.suffix.casefold() in (".pak", ".utoc", ".ucas"):
+                file = godot._local_path(item)
+                if file.is_file() and file.stat().st_size:
+                    if len(cooked) >= 64:
+                        return None
+                    remaining = 16 * 1024 ** 3 - total_bytes
+                    digest, size = _binary_digest(file, limit=min(4 * 1024 ** 3, remaining))
+                    total_bytes += size
+                    cooked.append({"name": file.name, "sha256": digest, "bytes": size})
+        names = {item["name"].casefold() for item in cooked}
+        indexes = {name[:-5] for name in names if name.endswith(".utoc")}
+        pairs_complete = all(base + ".ucas" in names for base in indexes)
+        if (not pairs_complete or not (indexes or any(name.endswith(".pak") for name in names))
+            or not executable.is_file() or not executable.stat().st_size):
+            return None
+        with executable.open("rb") as stream:
+            if stream.read(2) != b"MZ":
+                return None
+        digest, size = _binary_digest(executable)
+    except (StorageError, OSError):
+        return None
+    cooked.sort(key=lambda item: item["name"])
+    return {"path": str(executable), "sha256": digest, "bytes": size,
+            "cooked_containers": [item["name"] for item in cooked],
+            "container_hashes": cooked, "platform": "Win64"}
+
+
+def _binary_digest(path, *, limit=1024 ** 3):
+    path = godot._local_path(path)
+    before = path.stat()
+    if before.st_size > limit:
+        raise StorageError("artefato empacotado acima do limite de evidência")
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            size += len(block)
+            if size > limit:
+                raise StorageError("artefato empacotado acima do limite de evidência")
+            digest.update(block)
+    after = path.stat()
+    if size != before.st_size or godot._signature(before) != godot._signature(after):
+        raise StorageError("artefato empacotado mudou durante a leitura")
+    return digest.hexdigest(), size
+
+
 def run_evidence(record):
     """Projeta a evidência de Automation sem reclassificar o resultado salvo."""
     result = record["result"] or {}
@@ -316,6 +397,19 @@ def run_evidence(record):
         expected = result.get("automation") or {}
         path = report_dir(Path(record["uproject"]), record["id"]) / "index.json"
         origin, limit = "unreal-automation-report", 8 * 1024 * 1024
+    elif record["action"] == "package":
+        expected = result.get("package") or {}
+        artifact = _packaged_artifact(record) if expected else None
+        if artifact is None:
+            integrity = "unavailable"
+        else:
+            fields = ("sha256", "bytes", "container_hashes")
+            integrity = "intact" if all(artifact[key] == expected.get(key) for key in fields) else "changed"
+        return {"id": f"source-{record['id']}",
+                "path": expected.get("path") or str(package_dir(Path(record["uproject"]), record["id"])),
+                "kind": "file", "origin": "unreal-packaged-executable", "integrity": integrity,
+                "sha256": expected.get("sha256"), "bytes": expected.get("bytes"),
+                "recorded_at": record["finished_at"] or record["started_at"]}
     else:
         expected = result.get("descriptor") or {}
         path = Path(record["uproject"])
@@ -374,6 +468,13 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequ
                                           "no_tests_ran" if not report["total"] else "tests_incomplete")
                     else:
                         result["validation_status"] = "passed"
+            if current["action"] == "package" and state == "completed":
+                artifact = _packaged_artifact(current)
+                if artifact is None:
+                    state = "failed"
+                    result["code"] = "package_missing"
+                else:
+                    result["package"] = artifact
         if descriptor is not None:
             result["descriptor"] = descriptor
         if prerequisite is not None:
@@ -403,11 +504,24 @@ def _wait(storage, pid, rid, process, descriptor, prerequisite, timeout):
             _active.pop(_key(storage, pid, rid), None)
 
 
+def _is_game_target(info, target):
+    if not SAFE.fullmatch(target):
+        return False
+    try:
+        path = godot._local_path(Path(info["root"]) / "Source" / (target + ".Target.cs"))
+        with path.open("rb") as stream:
+            source = stream.read(128 * 1024 + 1)
+    except (OSError, StorageError):
+        return False
+    return len(source) <= 128 * 1024 and re.search(
+        rb"(?m)^\s*Type\s*=\s*TargetType\.Game\s*;", source) is not None
+
+
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict:
     """Inicia build/test supervisionado. ``data``: action, uproject, module_id, task_id,
     target|test_filter, configuration, confirm."""
     if os.name != "nt":
-        raise StorageError("build/testes Unreal exigem Studio em Windows")
+        raise StorageError("build, testes e pacotes Unreal exigem Studio em Windows")
     allowed = {"action", "uproject", "module_id", "task_id", "target", "configuration",
                "test_filter", "confirm", "revision", "build_run_id"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
@@ -423,8 +537,10 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
     build_run_id = data.get("build_run_id")
     if build_run_id is not None and (action != "test" or not validation_sessions.ID.fullmatch(build_run_id)):
         raise StorageError("build_run_id deve identificar um build anterior para a Automation")
-    if action == "build" and data.get("target") not in info["targets"]:
+    if action in ("build", "package") and data.get("target") not in info["targets"]:
         raise StorageError("selecione um target declarado pelo projeto Unreal")
+    if action == "package" and not _is_game_target(info, data["target"]):
+        raise StorageError("o target de empacotamento deve ser declarado como TargetType.Game")
     uproject = Path(info["uproject"])
     rid = uuid.uuid4().hex[:12]
     argv = build_argv(info["engine"], uproject, action, target=data.get("target", ""),
@@ -437,10 +553,18 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         _selected_project(storage, pid, data)  # revalida a revisão sob o lock de gravação
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
+        if action == "package":
+            _require_disposable(info)
+            output = package_dir(uproject, rid)
+            for parent in (output.parent.parent, output.parent):
+                if os.path.lexists(parent) and not godot._local_path(parent).is_dir():
+                    raise StorageError("diretório de saída de pacote inválido")
+            if os.path.lexists(output):
+                raise StorageError("diretório de saída já existe para este pacote")
         records = _load(storage, pid)
         descriptor = None
         prerequisite = None
-        if action == "build" or build_run_id:
+        if action in ("build", "package") or build_run_id:
             raw = _evidence_bytes(uproject, 256 * 1024)
             if raw is None:
                 raise StorageError("não foi possível registrar o descritor Unreal")
@@ -463,7 +587,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
             return list_runs(storage, pid)[-1]
         with _lock:
             _active[_key(storage, pid, rid)] = process
-        timeout = AUTOMATION_TIMEOUT_S if action == "test" else None
+        timeout = {"test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
         worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, descriptor, prerequisite, timeout),
                                   daemon=True)
         try:

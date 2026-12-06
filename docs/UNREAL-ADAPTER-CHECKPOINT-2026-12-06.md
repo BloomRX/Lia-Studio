@@ -83,3 +83,13 @@ Resultado real em Windows com UE 5.9.0 CL 60738873. O UBT `a38b41581884` termino
 A primeira tentativa encerrou durante o carregamento do mapa padrão. Com um mapa inicial leve, o teste iniciou, mas a asserção imediata antecedeu `BeginPlay`. A rodada aprovada usou espera limitada para o mundo PIE e desabilitou os plugins MCP e de assistente na fixture. O adapter também passou a preservar um relatório válido se a Unreal sair com código diferente de zero por causa de testes reprovados.
 
 O smoke usa NullRHI. Cobre inicialização do mundo e encerramento de PIE na fixture. Renderização, controles, gameplay do Relatos e revisão humana permanecem pendentes.
+
+## Empacotamento Unreal para Win64
+
+O adapter aceita a ação `package` para targets Game declarados em um projeto descartável. O Studio usa o `AutomationTool.exe` da engine verificada para compilar, cozinhar, preparar e arquivar um pacote Development para Win64. O UAT escreve em `Saved/LiaPackages/<id>` da fixture, com supervisão e prazo máximo de 25 minutos. A validação local exige código de saída zero, executável Windows e pelo menos um contêiner de conteúdo cozido. O histórico registra o tamanho e o SHA-256 do executável e de cada contêiner de conteúdo cozido. Arquivos adicionais da distribuição ficam fora dessa conferência. O painel está em **Configuração → Unreal · Build e Automation**.
+
+Para homologar em uma fixture gerada pelo teste, defina `LIA_TEST_UNREAL_ROOT` para a instalação local e execute `python tests/test_unreal_package.py -v`. Opcionalmente, aponte `LIA_TEST_UNREAL_TEMP` para o volume onde serão escritos os temporários.
+
+Validação real no Windows com Unreal 5.9.0 CL 60738873. O UAT `8d6ab8b987b6` compilou os targets Game e Editor, fez o cook, preparou e arquivou a fixture com saída zero em cerca de 249 s. O executável Win64 tinha 344.233.472 bytes, SHA-256 `7296e4a8069a2e1e9708ad5937e2c9f3605c9d7cc96e237b85b774976c6b6e54` e 5 contêineres de conteúdo cozido. O histórico recuperou a evidência íntegra após reabrir o armazenamento. O smoke apagou a fixture e o pacote transitório após a conferência. A primeira tentativa mostrou que o recibo do target Editor é necessário em uma fixture nova. A tentativa aprovada deixou o UAT construir os dois targets.
+
+Os testes das partes 8 e 10 passaram no Windows. A parte 10 inicialmente encontrou uma instabilidade no teste de colisão de evidências se as gravações atravessassem um segundo. O teste passou após fixar o relógio no caso de colisão. O smoke cobre a produção do pacote Unreal. A execução do jogo empacotado, a homologação pelo botão em WebView2 e a prévia executável do Studio seguem pendentes.

@@ -26,9 +26,10 @@ function text(element) {
   return (element.textContent || "") + element.children.map(child => child instanceof Element ? text(child) : child).join("");
 }
 
-async function fixture({disposable = true, archived = false} = {}) {
+async function fixture({disposable = true, archived = false, packageAvailable = true, packageTargets = ["Test"]} = {}) {
   const host = new Element("section");
   let runStarted = false;
+  let action = "build";
   const calls = [];
   const context = {
     window: {},
@@ -38,11 +39,14 @@ async function fixture({disposable = true, archived = false} = {}) {
     api: async (method, url, body) => {
       calls.push({method, url, body});
       if (url.endsWith("/workspace")) return {binding:{revision:"rev-1", executable:"UnrealEditor.exe", project_path:"J:/Fixture/Test.uproject"},
-        project:{disposable, engine_found:true, targets:["TestEditor"], engine:{root:"J:/UE", version:"5.9.0"}}};
-      if (url.endsWith("/runs")) return {runs: runStarted ? [{id:"run-1", action:"build", status:"running", started_at:"2026-12-06"}] : []};
-      if (url.endsWith("/run")) { runStarted = true; return {id:"run-1"}; }
-      if (url.endsWith("/runs/run-1")) return {id:"run-1", action:"build", status:"running", started_at:"2026-12-06",
-        live:{stdout:"<script>bad()</script>",stderr:"",truncated:false}};
+        project:{disposable, engine_found:true, targets:["TestEditor"], package_targets:packageTargets,
+          engine:{root:"J:/UE", version:"5.9.0",package_available:packageAvailable}}};
+      if (url.endsWith("/runs")) return {runs: runStarted ? [{id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06"}] : []};
+      if (url.endsWith("/run")) { runStarted = true; action = body.action; return {id:"run-1"}; }
+      if (url.endsWith("/runs/run-1")) return {id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06",
+        live:{stdout:"<script>bad()</script>",stderr:"",truncated:false},
+        result:action === "package" ? {code:"exit_zero",exit_code:0,package:{path:"Saved/<Game>.exe",platform:"Win64",
+          sha256:"a".repeat(64),bytes:128,cooked_containers:["Game.pak"]}} : null};
       if (url.endsWith("/cancel/run-1")) return {id:"run-1"};
       throw new Error("Unexpected endpoint " + url);
     },
@@ -82,5 +86,31 @@ async function fixture({disposable = true, archived = false} = {}) {
   await stop.onclick();
   assert.ok(active.calls.some(call => call.method === "POST" && call.url.endsWith("/cancel/run-1")));
   assert.ok(descendants(active.host).some(node => node.tagName === "a" && node.href.endsWith("/run/run-1")));
+
+  const findPackage = host => descendants(host).find(node => text(node) === "Gerar pacote Win64 Development");
+  for (const settings of [{disposable:false}, {archived:true}, {packageAvailable:false}, {packageTargets:[]}]) {
+    const blocked = await fixture(settings);
+    await findPackage(blocked.host).onclick();
+    assert.ok(blocked.calls.every(call => call.method === "GET"));
+  }
+  const packaged = await fixture();
+  assert.ok(packaged.calls.every(call => call.method === "GET"));
+  packaged.context.confirm = () => false;
+  await findPackage(packaged.host).onclick();
+  assert.ok(packaged.calls.every(call => call.method === "GET"));
+  let packageConsent;
+  packaged.context.confirm = message => {packageConsent = message; return true;};
+  await findPackage(packaged.host).onclick();
+  assert.match(packageConsent, /Pacote Win64 Development/);
+  const packagePost = packaged.calls.find(call => call.method === "POST");
+  assert.deepEqual(JSON.parse(JSON.stringify(packagePost.body)), {
+    revision:"rev-1",confirm:true,action:"package",module_id:"",task_id:"",target:"Test",
+  });
+  assert.match(text(packaged.host), /Pacote Win64 Development.*Artefato do pacote/);
+  assert.match(text(packaged.host), /Saved\/<Game>\.exe/);
+  assert.match(text(packaged.host), /SHA-256/);
+  assert.match(text(packaged.host), /Game\.pak/);
+  assert.ok(descendants(packaged.host).every(node => node.tagName !== "Game"));
+  assert.equal(packaged.calls.filter(call => call.method === "POST").length,1);
   console.log("Unreal UI regression: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });
