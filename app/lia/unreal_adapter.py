@@ -669,7 +669,7 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None):
             if log:
                 result["log"] = {"sha256": hashlib.sha256(log).hexdigest(), "bytes": len(log)}
         initial = current["result"] or {}
-        for key in ("descriptor", "build_prerequisite"):
+        for key in ("descriptor", "build_prerequisite", "agent_run_id"):
             if key in initial:
                 result[key] = initial[key]
         if (source := initial.get("source_provenance")) is not None:
@@ -714,7 +714,7 @@ def _is_game_target(info, target):
         rb"(?m)^\s*Type\s*=\s*TargetType\.Game\s*;", source) is not None
 
 
-def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict:
+def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None) -> dict:
     """Start a supervised Unreal operation or a playtest from a recorded package."""
     if os.name != "nt":
         raise StorageError("build, testes e pacotes Unreal exigem Studio em Windows")
@@ -725,6 +725,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
             or any(type(data.get(k, "")) is not str for k in allowed - {"confirm"})):
         raise StorageError("confirme a ação Unreal e informe campos válidos")
     action = data["action"]
+    if agent_run_id is not None and (action not in ("build", "test") or not validation_sessions.ID.fullmatch(agent_run_id)):
+        raise StorageError("origem da execução de agente inválida")
     playtest = action == "playtest"
     if playtest:
         if (set(data) != {"action", "revision", "package_run_id", "confirm"}
@@ -798,6 +800,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
             if build_run_id:
                 initial_result["build_prerequisite"] = _build_prerequisite(records, build_run_id, info, mid, tid,
                                                                             descriptor, checkpoint)
+            if agent_run_id:
+                initial_result["agent_run_id"] = agent_run_id
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": str(uproject), "target": target,
                   "configuration": configuration,

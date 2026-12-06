@@ -437,7 +437,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "handoff") wireHandoff(pid, data.modules, data.resume?.handoff);
   if (section === "execute") wireExecute(pid, data.modules);
   if (section === "agents" && window.mountAgentPanel) {
-    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(entry.archived));
+    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(entry.archived), selectedStage);
   }
   if (section === "godot") wireGodot(pid, selectedStage, current);
   if (section === "runs") wireRunHistory(pid, selectedStage, historySelection, current);
@@ -1285,7 +1285,10 @@ function runDetails(pid, data, stage, {run, evidence, reviews, review_context: r
   const allowWrite = Boolean(run.finished_at) && !data.entry.archived;
   const godot = run.kind === "godot";
   const editor = run.kind === "unity" || run.kind === "unreal";
+  const unrealOperation = ["unreal-build", "unreal-test", "unreal-package", "unreal-playtest"].includes(run.kind);
   const packageRun = run.result?.package_prerequisite?.id;
+  const buildRun = run.result?.build_prerequisite?.id;
+  const agentRun = run.result?.agent_run_id;
   const source = run.result?.source_provenance || run.result?.package_prerequisite?.source_provenance;
   const tags = run.result?.tag_read;
   const plugins = run.result?.plugin_observation;
@@ -1298,6 +1301,8 @@ function runDetails(pid, data, stage, {run, evidence, reviews, review_context: r
       <dl class="history-fields">
         <dt>Execução</dt><dd><code>${esc(run.id)}</code></dd>
         <dt>Task</dt><dd>${esc(taskLabel)}${run.task_id ? ` · <code>${esc(run.task_id)}</code>` : ""}</dd>
+        ${agentRun ? `<dt>Execução de agente</dt><dd><a href="#/project/${encodeURIComponent(pid)}/agents/${esc(stage)}">${esc(agentRun)}</a></dd>` : ""}
+        ${buildRun ? `<dt>Build utilizado</dt><dd><a href="${esc(historyLink(pid, stage, "run", buildRun))}">${esc(buildRun)}</a></dd>` : ""}
         ${packageRun ? `<dt>Pacote de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", packageRun))}">${esc(packageRun)}</a></dd>` : ""}
         ${tags ? `<dt>Editor de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", tags.editor_run_id))}">${esc(tags.editor_run_id)}</a></dd>
           <dt>Gameplay Tags</dt><dd>${esc(tags.count)} · ${esc(tags.parent_tag || "Todos os grupos")}${tags.truncated ? " · lista limitada" : ""}</dd>` : ""}
@@ -1316,7 +1321,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews, review_context: r
       </dl>
       ${source?.schema_version === 1 ? unrealSourceDetails(source, Boolean(packageRun)) : ""}
       ${tags?.tags?.length ? `<details><summary>Nomes das Gameplay Tags consultadas</summary><ul class="clean">${tags.tags.map(tag => `<li><code>${esc(tag)}</code></li>`).join("")}</ul></details>` : ""}
-      ${godot || editor ? godotRunControls(run) : ""}
+      ${godot || editor || unrealOperation ? godotRunControls(run) : ""}
       ${run.kind === "python-ast" ? '<p class="muted">O parser analisa a sintaxe do arquivo Python. O jogo não foi executado.</p>' : ""}
     </section>
     <h2>Evidências vinculadas</h2>
@@ -1411,7 +1416,9 @@ function wireGodotRunControls(pid, stage, selection, current) {
     stop.disabled = refresh.disabled = true;
     status.textContent = "Solicitando encerramento…";
     try {
-      const endpoint = stop.dataset.engine === "godot" ? `godot/runs/${encodeURIComponent(id)}/cancel` : `editor-runs/cancel/${encodeURIComponent(id)}`;
+      const runId = encodeURIComponent(id);
+      const endpoint = stop.dataset.engine === "godot" ? `godot/runs/${runId}/cancel` :
+        stop.dataset.engine.startsWith("unreal-") ? `unreal/cancel/${runId}` : `editor-runs/cancel/${runId}`;
       await api("POST", `/api/projects/${encodeURIComponent(pid)}/${endpoint}`, {confirm:true});
       if (current()) await renderProject(pid, "runs", stage, selection);
     } catch (e) {
