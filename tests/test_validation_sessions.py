@@ -139,8 +139,19 @@ class TestLocalSyntaxValidation(unittest.TestCase):
 
     def test_http_cancellation_from_second_tab_during_validation(self):
         from app import server
+        spawning = threading.Event()
+        allow_spawn = threading.Event()
+        original_popen = validation_sessions.subprocess.Popen
+
+        def delayed_spawn(*args, **kwargs):
+            spawning.set()
+            if not allow_spawn.wait(5):
+                raise OSError("o teste não liberou o início do parser")
+            return original_popen(*args, **kwargs)
+
         with patch.object(server, "storage", self.store), \
-             patch.object(validation_sessions, "PARSER", "import time;time.sleep(10)"):
+             patch.object(validation_sessions, "PARSER", "import time;time.sleep(10)"), \
+             patch.object(validation_sessions.subprocess, "Popen", side_effect=delayed_spawn):
             http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
             service = threading.Thread(target=http.serve_forever, daemon=True)
             service.start()
@@ -150,30 +161,28 @@ class TestLocalSyntaxValidation(unittest.TestCase):
             results = []
             def validate():
                 with urlopen(Request(endpoint, data=json.dumps(payload).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"}), timeout=4) as response:
+                                     headers={"Content-Type": "application/json"}), timeout=10) as response:
                     results.append(json.load(response))
             job = threading.Thread(target=validate, daemon=True)
             try:
                 job.start()
-                sid = None
-                for _ in range(200):
-                    with urlopen(endpoint, timeout=2) as response:
-                        listed = json.load(response)["sessions"]
-                    if listed and listed[0]["display_state"] == "running":
-                        sid = listed[0]["id"]
-                        break
-                    threading.Event().wait(0.01)
-                self.assertIsNotNone(sid)
+                self.assertTrue(spawning.wait(5))
+                with urlopen(endpoint, timeout=2) as response:
+                    session = json.load(response)["sessions"][0]
+                self.assertEqual(session["display_state"], "running")
+                sid = session["id"]
                 with urlopen(Request(endpoint + f"/{sid}/cancel", data=b'{"confirm":true}',
                                      method="POST", headers={"Content-Type": "application/json"}),
                              timeout=2) as response:
                     self.assertEqual(json.load(response)["state"], "cancellation_pending")
+                allow_spawn.set()
                 job.join(timeout=3)
                 self.assertFalse(job.is_alive())
                 self.assertEqual(results[0]["state"], "cancelled")
                 with urlopen(endpoint, timeout=2) as response:
                     self.assertEqual(json.load(response)["sessions"][0]["display_state"], "cancelled")
             finally:
+                allow_spawn.set()
                 http.shutdown()
                 http.server_close()
                 service.join(timeout=2)

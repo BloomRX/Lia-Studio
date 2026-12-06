@@ -196,8 +196,10 @@ def run_syntax_check(storage: Storage, project_id: str, module_id: str,
             proc = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", PARSER],
                                     stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.DEVNULL)
-            with _process_lock:
+            with storage.stage_lock, _process_lock:
                 _processes[(project_id, sid)] = proc
+                if (project_id, sid) in _cancel_requests:
+                    proc.terminate()
             try:
                 proc.communicate(data, timeout=TIMEOUT)
                 with _process_lock:
@@ -250,19 +252,21 @@ def request_cancel(storage: Storage, project_id: str, session_id: str, confirmed
         if not record or record["state"] != "running":
             raise StorageError("Session não está executando; confira estado antes de cancelar")
         with _process_lock:
-            proc = _processes.get((project_id, session_id))
-            if proc is None:
+            key = (project_id, session_id)
+            if key not in _active_runs:
                 raise StorageError("processo não está ativo neste Studio; inspecione o histórico")
-            _cancel_requests.add((project_id, session_id))
+            proc = _processes.get(key)
+            _cancel_requests.add(key)
         record.update(state="cancellation_pending", result_code="cancel_requested")
         try:
             storage.write_history(project_id, NAME, records)
         except Exception:
             with _process_lock:
-                _cancel_requests.discard((project_id, session_id))
+                _cancel_requests.discard(key)
             raise
     try:
-        proc.terminate()
+        if proc is not None:
+            proc.terminate()
     except OSError as exc:
         raise StorageError("cancelamento solicitado, mas parada do processo incerta; inspecione estado") from exc
     return {"id": session_id, "state": "cancellation_pending",
