@@ -307,6 +307,28 @@ class AgentRuntimeTest(unittest.TestCase):
         with self.assertRaises(StorageError):
             ar.coordinate(self.store, self.pid, {**base, "steps": steps[:1]})
 
+    def test_unreal_verification_links_adapter_run_to_agent_edit(self):
+        cfg = self.contract()
+        (self.ws / ".lia-disposable").write_text("")
+        (self.ws / "G.uproject").write_text("{}")
+        git(self.ws, "add", "-A")
+        git(self.ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m")
+        def fake_start(argv, cwd, env=None):
+            return FakeProcess(on_run=lambda: (cwd / "n.txt").write_text("x", encoding="utf-8"))
+        with patch.object(engine_process, "start", side_effect=fake_start):
+            started = ar.run(self.store, self.pid, self.payload(cfg, mode="edit"))
+        done = self.finish(started["id"])
+        from app.lia import unreal_adapter
+        with self.assertRaises(StorageError):  # leitura nao pode ser verificada como edição
+            ar.verify_with_unreal(self.store, self.pid, "naoexiste", {"action": "build", "confirm": True})
+        with patch.object(unreal_adapter, "run", return_value={"id": "u1"}) as adapter:
+            out = ar.verify_with_unreal(self.store, self.pid, started["id"],
+                                        {"action": "build", "target": "GEditor", "confirm": True})
+        self.assertEqual(adapter.call_args.args[2]["uproject"], str(Path(done["cwd"]) / "G.uproject"))
+        self.assertEqual(out["unreal_run_id"], "u1")
+        linked = ar.get_run(self.store, self.pid, started["id"])["result"]["unreal_runs"]
+        self.assertEqual(linked, [{"unreal_run_id": "u1", "action": "build"}])
+
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])
         with self.assertRaises(StorageError):

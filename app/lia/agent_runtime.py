@@ -693,3 +693,33 @@ def get_chain(storage, pid, cid) -> dict:
     if chain is None:
         raise StorageError("coordenação não encontrada (o estado de cadeias não sobrevive a reinício)")
     return dict(chain)
+
+
+# --------------------------------------- integração com o adapter Unreal (Codex)
+def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
+    """Constrói/testa o resultado de uma edição de agente NO worktree dela, via API pública do
+    ``unreal_adapter`` (mantido pelo Codex). As travas do adapter (fixture .lia-disposable,
+    engine verificada) continuam valendo; aqui só se vincula o resultado à execução do agente."""
+    from . import unreal_adapter  # import tardio: o adapter evolui em paralelo
+    allowed = {"action", "target", "configuration", "test_filter", "confirm"}
+    if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
+            or data.get("action") not in ("build", "test")):
+        raise StorageError("confirme a ação (build/test) a executar no worktree do agente")
+    with storage.stage_lock:
+        r = next((x for x in _load(storage, pid) if x["id"] == rid), None)
+    if r is None or r["mode"] != "edit" or r["finished_at"] is None or r["review"] not in ("pending", "accepted"):
+        raise StorageError("só execuções de edição finalizadas e não rejeitadas podem ser verificadas")
+    projects = sorted(Path(r["cwd"]).glob("*.uproject"))
+    if len(projects) != 1:
+        raise StorageError("o worktree do agente não contém exatamente um .uproject")
+    body = {k: data[k] for k in ("target", "configuration", "test_filter") if k in data}
+    body.update(action=data["action"], uproject=str(projects[0]), module_id=r["module_id"],
+                task_id=r["task_id"], confirm=True)
+    started = unreal_adapter.run(storage, pid, body)
+    link = {"unreal_run_id": started["id"], "action": data["action"]}
+    with storage.stage_lock:
+        current = next(x for x in _load(storage, pid) if x["id"] == rid)
+        result = dict(current["result"] or {})
+        result["unreal_runs"] = (result.get("unreal_runs") or []) + [link]
+    _update(storage, pid, rid, result=result)
+    return {**link, "agent_run_id": rid, "note": "O veredito vem do adapter Unreal, não do agente."}
