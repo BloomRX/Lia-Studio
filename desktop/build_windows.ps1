@@ -1,6 +1,6 @@
 # Empacotamento local explícito. Não instala pacotes, distribui Skills ou executa Agent.
 [CmdletBinding()]
-param([string]$SkillsDirectory, [switch]$IncludeMaterializedSkills)
+param([string]$SkillsDirectory, [switch]$IncludeMaterializedSkills, [string]$SkillsSource)
 
 $ErrorActionPreference = 'Stop'
 if ($SkillsDirectory) { throw 'Skills são distribuídas pelo Agent Hub; não embutir payload do Hub no pacote Studio.' }
@@ -23,7 +23,7 @@ try {
         # Só copia o que o Hub já materializou e atestou (recibo + hashes) para o lock fixado;
         # nada é baixado ou gerado aqui. O Studio revalida a árvore completa ao ler.
         $locked = Get-Content -Raw (Join-Path $root 'desktop\hub-skills.lock.json') | ConvertFrom-Json
-        $source = Join-Path $root '.agents\skills'
+        $source = if ($SkillsSource) { (Resolve-Path -LiteralPath $SkillsSource).Path } else { Join-Path $root '.agents\skills' }
         $receiptFile = Join-Path $source '.hub-install.json'
         if (-not (Test-Path -LiteralPath $receiptFile -PathType Leaf)) { throw 'Skills não materializadas pelo Hub (sem recibo); rode desktop/prepare_hub_skills.ps1.' }
         $receipt = Get-Content -Raw -LiteralPath $receiptFile -Encoding utf8 | ConvertFrom-Json
