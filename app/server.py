@@ -305,6 +305,10 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return editor_runs.cancel(storage, pid, sub[2], body)
         raise StorageError("rota do editor desconhecida")
+    if sub and sub[0] == "unreal-mcp":
+        if not _local_engine_access(handler):
+            return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
+        raise StorageError("use a descoberta Unreal MCP no editor vinculado; chamadas diretas aguardam autorização por ferramenta")
     if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
         if not _local_engine_access(handler):
             return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
