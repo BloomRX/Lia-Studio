@@ -109,7 +109,7 @@ PARTS = (
     ("HTTP: jornada, documentos, evidências e provedores", ("core-5",)),
     ("HTTP: Sessions, recuperação e descoberta local", ("core-6",)),
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "godot", "engine_process")),
-    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_pie", "unreal_package", "agent_runtime", "agent_brief")),
+    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
     ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "unreal_ui", "js")),
 )
