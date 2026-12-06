@@ -975,6 +975,44 @@ class TestDependencyGraph(Base):
 
 
 class TestHandoff(Base):
+    def test_unreal_handoff_exports_task_metadata_without_local_paths_or_logs(self):
+        from app.lia import editor_runs, handoff, unreal_adapter
+        pid = self.store.create_project("Handoff Unreal")['id']
+        module = planning.create_module(self.store, pid, {"name": "Gameplay"})
+        task = planning.create_task(self.store, pid, module["id"], {"name": "Validar fixture"})
+        other = planning.create_task(self.store, pid, module["id"], {"name": "Outra tarefa"})
+        root = Path(self.tmp).resolve() / "caminho-privado"
+        root.mkdir()
+        descriptor = root / "Fixture.uproject"
+        descriptor.write_text('{"FileVersion":3}')
+        editor = root / "UnrealEditor.exe"
+        editor.touch(mode=0o700)
+        editor_runs.save_config(self.store, pid, "unreal", {
+            "executable": str(editor), "project_path": str(descriptor), "confirm": True,
+        })
+        record = {"id": "73ab1ba1831a", "action": "playtest", "module_id": module["id"],
+                  "task_id": task["id"], "uproject": str(descriptor), "target": "Fixture",
+                  "configuration": "Development", "test_filter": "", "engine_version": "5.9.0",
+                  "state": "completed", "started_at": "2026-12-06T14:00:00+00:00",
+                  "finished_at": "2026-12-06T14:00:10+00:00",
+                  "result": {"stdout": "LOG_PRIVADO", "validation_status": "not_run"}}
+        records = [record, {**record, "id": "73ab1ba1831b", "task_id": other["id"]}]
+        self.store.write_history(pid, unreal_adapter.NAME, records)
+        preview = handoff.preview(self.store, pid, module["id"], task["id"])
+        self.assertIn("`Fixture.uproject`", preview["content"])
+        self.assertIn("R0; apenas inspeção", preview["content"])
+        self.assertIn("Execução `73ab1ba1831a` (playtest)", preview["content"])
+        for omitted in ("caminho-privado", "UnrealEditor.exe", "LOG_PRIVADO", "73ab1ba1831b"):
+            self.assertNotIn(omitted, preview["content"])
+        handoff.save(self.store, pid, module["id"], task["id"], preview["digest"], confirm=True)
+        (root / editor_runs.UNREAL_FIXTURE_MARKER).touch()
+        self.assertTrue(handoff.get_saved(self.store, pid)["stale"])
+        preview = handoff.preview(self.store, pid, module["id"], task["id"])
+        self.assertIn("fixture descartável", preview["content"])
+        handoff.save(self.store, pid, module["id"], task["id"], preview["digest"], confirm=True, replace=True)
+        self.store.write_history(pid, unreal_adapter.NAME, records + [{**record, "id": "73ab1ba1831c"}])
+        self.assertTrue(handoff.get_saved(self.store, pid)["stale"])
+
     def test_preview_confirm_reload_and_staleness_without_fake_evidence(self):
         from app.lia import handoff
         pid = self.store.create_project("Ilhas")["id"]

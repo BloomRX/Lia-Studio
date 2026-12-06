@@ -7,10 +7,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from . import (code_drafts, conflicts, draft_jobs, evidence, gameplay_loop, planning, qa,
-               sessions, validation_sessions)
+from . import (code_drafts, conflicts, draft_jobs, editor_runs, evidence, gameplay_loop, planning, qa,
+               sessions, unreal_adapter, validation_sessions)
 from .storage import Storage, StorageError
 
 NAME = "HANDOFF.md"
@@ -35,6 +36,21 @@ def _source_hashes(storage: Storage, project_id: str) -> Dict[str, str]:
         else:
             hashes[name] = "ausente"
     return hashes
+
+
+def _unreal_context(storage: Storage, project_id: str, module_id: str, task_id: str) -> Dict[str, Any]:
+    config = editor_runs.get_config(storage, project_id).get("unreal")
+    runs = []
+    for run in unreal_adapter.list_runs(storage, project_id):
+        if (run["module_id"], run["task_id"]) != (module_id, task_id):
+            continue
+        result = run["result"] or {}
+        runs.append({"id": run["id"], "action": run["action"], "status": run["status"],
+                     "engine_version": run["engine_version"], "finished_at": run["finished_at"],
+                     "validation": result.get("validation_status", "not_run")})
+    return {"descriptor": Path(config["project_path"]).name if config else None,
+            "revision": config["revision"] if config else None,
+            "disposable": bool(config and config["disposable"]), "runs": runs[-5:], "total": len(runs)}
 
 
 def _context(storage: Storage, project_id: str, module_id: str, task_id: str) -> Dict[str, Any]:
@@ -105,6 +121,9 @@ def _context(storage: Storage, project_id: str, module_id: str, task_id: str) ->
     }
     if loop_marker is not None:
         context["gameplay_loop"] = loop_marker
+    unreal = _unreal_context(storage, project_id, module_id, task_id)
+    if unreal["descriptor"] or unreal["total"]:
+        context["unreal"] = unreal
     return context
 
 
@@ -190,7 +209,24 @@ def _render(c: Dict[str, Any], digest: str) -> str:
               f"resultado {_text(v['validation_status'])}; integridade {_text(v['source_integrity'])}."
               for v in c["syntax_sessions"]] or ["- Nenhuma verificação sintática vinculada por ID."]
     lines += [f"- Total de análises sintáticas desta Task: {c['syntax_total']}.",
-              "- Tentativas e falhas: consultar JOURNAL.md, attempt_events.json, draft_jobs.json, code_changes.json e validation_sessions.json. Os comandos descritos em texto não foram executados pelo Studio sem um registro efetivo.",
+              "- Tentativas e falhas: consultar JOURNAL.md, attempt_events.json, draft_jobs.json, code_changes.json e validation_sessions.json. Os comandos descritos em texto não foram executados pelo Studio sem um registro efetivo."]
+    if "unreal" in c:
+        unreal = c["unreal"]
+        lines += ["", "## Unreal e delegação supervisionada", ""]
+        if unreal["descriptor"]:
+            lines += [f"- Descritor selecionado em Configuração: `{_text(unreal['descriptor'])}`.",
+                      "- Vínculo atual: " + ("fixture descartável; confirme o escopo de escrita com o Dev."
+                                              if unreal["disposable"] else "R0; apenas inspeção, com o projeto preservado.")]
+        else:
+            lines += ["- Vínculo Unreal atual ausente. Confirme o workspace com o Dev."]
+        lines += [f"- Execuções Unreal desta Task: {unreal['total']}. Consulte o Histórico para evidências e revisão."]
+        lines += [f"- Execução `{_text(run['id'])}` ({_text(run['action'])}); UE {_text(run['engine_version'])}; "
+                  f"estado {_text(run['status'])}; validação automática {_text(run['validation'])}."
+                  for run in unreal["runs"]]
+        lines += ["- Para uma delegação manual, confirme a raiz e os arquivos autorizados com o Dev. "
+                  "Devolva o diff, os comandos executados com seus resultados e os IDs de evidência disponíveis. "
+                  "A revisão é registrada na execução da Task."]
+    lines += [
               "", "## Próximo passo", "", f"- {_text(p['next_step'])}",
               "- Revisar decisões, caminhos e permissões com o Dev antes de retomar.",
               "", "## Arquivos-fonte", "", "- MODULE_INDEX.md, modules.json, decisions.json, qa.json, evidence.json, sessions.json;",
