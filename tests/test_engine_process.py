@@ -32,6 +32,7 @@ class TestEngineProcess(unittest.TestCase):
         self.assertEqual(result["stderr"].strip(), "absent")
         self.assertFalse(result["truncated"])
         self.assertEqual(process.wait(), result)
+        self.assertFalse(process.cancel())
 
     def test_native_console_is_supervised_without_capturing_the_terminal(self):
         argv = [sys.executable, "-I", "-S", "-B", "-c", "import sys; print('terminal fixture'); sys.exit(7)"]

@@ -47,7 +47,6 @@ BILLING_ALLOWED = ("subscription", "local_model", "api_free")
 BILLING_ALL = BILLING_ALLOWED + ("api_paid", "unknown")
 MODEL = re.compile(r"[A-Za-z0-9._:\-]{0,64}")
 _active: dict[tuple, object] = {}
-_live: dict[tuple, dict] = {}
 _handoff: dict[tuple, str] = {}   # só memória: texto final curto p/ encadear passos; some ao reiniciar
 _chains: dict[tuple, dict] = {}   # coordenação multiagente em andamento (só memória)
 MAX_HANDOFF = 1500
@@ -384,7 +383,9 @@ def summarize_stream(agent: str, head: str, tail: str) -> dict:
             if agent == "claude":
                 if kind == "system" and isinstance(ev.get("session_id"), str):
                     session = session or ev["session_id"]
-                for part in (ev.get("message") or {}).get("content", []) if isinstance(ev.get("message"), dict) else []:
+                message = ev.get("message")
+                content = message.get("content") if isinstance(message, dict) else None
+                for part in content if isinstance(content, list) else []:
                     if isinstance(part, dict) and part.get("type") == "tool_use" and isinstance(part.get("name"), str):
                         tools[part["name"][:40]] = tools.get(part["name"][:40], 0) + 1
                 if kind == "result":
@@ -482,26 +483,30 @@ def has_active(storage, pid) -> bool:
         return any(k[:2] == (storage.projects_dir, pid) for k in _active)
 
 
-def _public(storage, pid, r, *, detail=False) -> dict:
+def _process_for(storage, pid, record):
+    if record["finished_at"] is not None:
+        return None
     with _lock:
-        alive = _key(storage, pid, r["id"]) in _active
-        live = dict(_live.get(_key(storage, pid, r["id"]), {}))
+        return _active.get(_key(storage, pid, record["id"]))
+
+
+def _public(r, process=None) -> dict:
     item = {k: r[k] for k in _FIELDS if k not in ("result",)}
     if "account" in r:
         item.update(model=r["model"], effort=r["effort"], transport=r["transport"],
                     account={k: r["account"][k] for k in ("id", "name")})
-    item["status"] = r["state"] if (alive or r["finished_at"]) else "interrupted"  # reinício do Studio
+    item["status"] = r["state"]
     item["result"] = r["result"]
-    if alive:
-        item["progress"] = live
+    if process is not None and r.get("transport") != "native":
+        item["progress"] = summarize_stream(r["agent"], process.snapshot()["stdout"], process.tail_text())
     return item
 
 
 def list_runs(storage, pid) -> list[dict]:
-    reconcile(storage, pid)
     with storage.stage_lock:
-        records = _load(storage, pid)
-    return [_public(storage, pid, r) for r in records]
+        reconcile(storage, pid)
+        observed = [(record, _process_for(storage, pid, record)) for record in _load(storage, pid)]
+    return [_public(record, process) for record, process in observed]
 
 
 def account_sessions(storage):
@@ -527,17 +532,13 @@ def read_reply(storage, pid, rid):
 
 
 def get_run(storage, pid, rid) -> dict:
-    reconcile(storage, pid)
     with storage.stage_lock:
+        reconcile(storage, pid)
         r = next((x for x in _load(storage, pid) if x["id"] == rid), None)
-    if r is None:
-        raise StorageError("execução de agente não encontrada")
-    out = _public(storage, pid, r, detail=True)
-    with _lock:
-        proc = _active.get(_key(storage, pid, rid))
-    if proc is not None:  # progresso ao vivo, em memória
-        out["progress"] = summarize_stream(r["agent"], proc.snapshot()["stdout"], proc.tail_text())
-    return out
+        if r is None:
+            raise StorageError("execução de agente não encontrada")
+        process = _process_for(storage, pid, r)
+    return _public(r, process)
 
 
 def _update(storage, pid, rid, **changes) -> dict:
@@ -566,6 +567,25 @@ def _capture_diff(storage, pid, rid, cwd: Path) -> dict | None:
     (folder / f"{rid}.diff").write_bytes(patch)
     return {"files": files[:200], "stat": stat[-2000:], "diff_sha256": hashlib.sha256(patch).hexdigest(),
             "diff_truncated": len(patch) >= MAX_DIFF}
+
+
+def _finish_run(storage, pid, rid, state, result, *, worktree=None):
+    diff = None
+    if worktree is not None:
+        with storage.stage_lock:
+            current = next((r for r in _load(storage, pid) if r["id"] == rid), None)
+            if current is None or current["finished_at"] is not None:
+                return
+        diff = _capture_diff(storage, pid, rid, worktree)
+    with storage.stage_lock:
+        current = next((r for r in _load(storage, pid) if r["id"] == rid), None)
+        if current is None or current["finished_at"] is not None:
+            return
+        review = None
+        if diff:
+            result["diff"] = diff
+            review = "pending"
+        _update(storage, pid, rid, state=state, result=result, review=review, finished_at=godot_runs._now())
 
 
 def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth, account=None, native_session=None):
@@ -609,18 +629,10 @@ def _wait(storage, pid, rid, process, cfg_agent, mode, cwd, auth, account=None, 
             except Exception:
                 pass
             result = {"code": "timeout", "verified_result": False, "billing": billing_record(auth)}
-        review = None
-        if mode == "edit" and state in ("completed", "failed", "cancelled"):
-            diff = _capture_diff(storage, pid, rid, cwd)
-            if diff:
-                result["diff"] = diff
-                review = "pending"
-        _update(storage, pid, rid, state=state, result=result, review=review,
-                finished_at=godot_runs._now())
+        _finish_run(storage, pid, rid, state, result, worktree=cwd if mode == "edit" else None)
     except Exception as exc:  # supervisão nunca deve deixar a execução 'running'
         try:
-            _update(storage, pid, rid, state="failed", result={"code": "supervision_error",
-                    "error_type": type(exc).__name__}, finished_at=godot_runs._now())
+            _finish_run(storage, pid, rid, "failed", {"code": "supervision_error", "error_type": type(exc).__name__})
         except Exception:
             pass
     finally:
@@ -806,29 +818,39 @@ def _run(storage, pid, data, account):
         except OSError:
             _update(storage, pid, rid, state="failed", result={"code": "start_error"},
                     finished_at=godot_runs._now())
-            if account:
-                agent_accounts.release(storage, data["account_id"])
-            return get_run(storage, pid, rid)
-        with _lock:
-            _active[_key(storage, pid, rid)] = process
+            process = None
+        else:
+            with _lock:
+                _active[_key(storage, pid, rid)] = process
+    if process is None:
+        if account:
+            agent_accounts.release(storage, data["account_id"])
+        return get_run(storage, pid, rid)
     threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, mode, cwd, auth,
                                         record.get("account"), native_session),
                      daemon=True).start()
-    return {**_public(storage, pid, record), **({"handoff": prompt} if native_session else {})}
+    return {**_public(record), **({"handoff": prompt} if native_session else {})}
 
 
 def cancel(storage, pid, rid, data) -> dict:
-    if data != {"confirm": True}:
+    if type(data) is not dict or set(data) != {"confirm"} or data["confirm"] is not True:
         raise StorageError("confirme o cancelamento")
-    with _lock:
-        process = _active.get(_key(storage, pid, rid))
-    if process is None:
-        raise StorageError("execução não está ativa no Studio")
-    _update(storage, pid, rid, state="cancellation_pending")
-    try:
-        process.cancel()
-    except OSError as exc:
-        raise StorageError("cancelamento não confirmado; consulte o estado") from exc
+    with storage.stage_lock:
+        record = next((r for r in _load(storage, pid) if r["id"] == rid), None)
+        process = _process_for(storage, pid, record) if record is not None else None
+        if process is None:
+            raise StorageError("execução não está ativa no Studio")
+        if record["state"] == "cancellation_pending":
+            return {"id": rid, "status": "cancellation_pending"}
+        _update(storage, pid, rid, state="cancellation_pending")
+        try:
+            signalled = process.cancel()
+        except OSError as exc:
+            _update(storage, pid, rid, state=record["state"])
+            raise StorageError("cancelamento não confirmado; consulte o estado") from exc
+        if not signalled:
+            _update(storage, pid, rid, state=record["state"])
+            raise StorageError("o processo já encerrou e o Studio está registrando o resultado")
     return {"id": rid, "status": "cancellation_pending"}
 
 
@@ -1083,24 +1105,19 @@ def reconcile(storage, pid) -> list:
     em edição, o diff parcial do worktree é capturado como checkpoint (revisão pendente)."""
     fixed = []
     with storage.stage_lock:
-        records = _load(storage, pid)
-    for r in records:
-        with _lock:
-            alive = _key(storage, pid, r["id"]) in _active
-        if r["finished_at"] is not None or alive:
-            continue
-        result = {"code": "interrupted", "verified_result": False}
-        review = None
-        if r["mode"] == "edit" and Path(r["cwd"]).is_dir():
-            try:
-                diff = _capture_diff(storage, pid, r["id"], Path(r["cwd"]))
-            except StorageError:
-                diff = None
-            if diff:
-                result["diff"], review = diff, "pending"
-        _update(storage, pid, r["id"], state="failed", result=result, review=review,
-                finished_at=godot_runs._now())
-        fixed.append(r["id"])
+        for r in _load(storage, pid):
+            if r["finished_at"] is not None or _process_for(storage, pid, r) is not None:
+                continue
+            result = {"code": "interrupted", "verified_result": False}
+            worktree = Path(r["cwd"]) if r["mode"] == "edit" else None
+            if worktree is not None and worktree.is_dir():
+                try:
+                    _finish_run(storage, pid, r["id"], "failed", result, worktree=worktree)
+                except (OSError, StorageError):
+                    _finish_run(storage, pid, r["id"], "failed", result)
+            else:
+                _finish_run(storage, pid, r["id"], "failed", result)
+            fixed.append(r["id"])
     return fixed
 
 

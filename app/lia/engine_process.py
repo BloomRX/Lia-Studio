@@ -172,11 +172,13 @@ class EngineProcess:
         with self._job_lock:
             return self._job is not None and _winapi.WaitForSingleObject(self._process, 0) == _winapi.WAIT_TIMEOUT
 
-    def cancel(self) -> None:
-        """Request immediate termination for the whole job."""
+    def cancel(self) -> bool:
+        """Terminate a running job and report whether the supervisor sent the signal."""
         with self._job_lock:
-            if self._job is not None:
-                _check_win32(_kernel.TerminateJobObject(self._job, CANCEL_EXIT_CODE))
+            if self._job is None or _winapi.WaitForSingleObject(self._process, 0) != _winapi.WAIT_TIMEOUT:
+                return False
+            _check_win32(_kernel.TerminateJobObject(self._job, CANCEL_EXIT_CODE))
+            return True
 
     def _close_job(self):
         with self._job_lock:

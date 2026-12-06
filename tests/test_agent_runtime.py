@@ -5,7 +5,10 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
@@ -43,8 +46,11 @@ class FakeProcess:
         return {"exit_code": self.code, **self.snapshot()}
 
     def cancel(self):
+        if self.done.is_set():
+            return False
         self.code = engine_process.CANCEL_EXIT_CODE
         self.done.set()
+        return True
 
 
 def git(cwd, *a):
@@ -221,6 +227,137 @@ class AgentRuntimeTest(unittest.TestCase):
         agent_accounts.update(self.store, entry["id"], {"name": name, "enabled": True, "default": False,
                                                          "subscription_only": True})
         return entry["id"]
+
+    def test_cancel_refuses_an_exited_process_while_result_is_being_collected(self):
+        collecting = threading.Event()
+        release = threading.Event()
+
+        def pending_result():
+            collecting.set()
+            release.wait(8)
+
+        cfg = self.contract()
+        with patch.object(engine_process, "start", return_value=FakeProcess(on_run=pending_result)):
+            started = ar.run(self.store, self.pid, self.payload(cfg))
+            try:
+                self.assertTrue(collecting.wait(3))
+                with self.assertRaisesRegex(StorageError, "já encerrou"):
+                    ar.cancel(self.store, self.pid, started["id"], {"confirm": True})
+                self.assertEqual(ar.get_run(self.store, self.pid, started["id"])["status"], "running")
+            finally:
+                release.set()
+            self.assertEqual(self.finish(started["id"])["status"], "completed")
+
+    @unittest.skipUnless(sys.platform == "win32", "supervisor Windows real")
+    def test_windows_http_delegation_lists_progress_reviews_diff_and_cancels(self):
+        from app import server
+
+        account_id = self.managed_account("codex", "Conta da fixture")
+        cfg = self.contract(edit_roots=[str(self.ws)], agents={"codex": {
+            "executable": str(self.exes["codex"]), "max_budget_usd": 0.5, "timeout_s": 60,
+            "billing": "subscription", "model": ""}})
+        ready = self.root / "release-fixture"
+        child = (
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            "def emit(event): print(json.dumps(event), flush=True)\n"
+            "emit({'type': 'thread.started', 'thread_id': 'fixture-thread'})\n"
+            "if sys.argv[2] == 'edit': Path('a.txt').write_text('editado pela fixture\\n', encoding='utf-8')\n"
+            "emit({'type': 'item.completed', 'item': {'type': 'file_change' if sys.argv[2] == 'edit' else 'reasoning', "
+            "'aggregated_output': 'Sentinela privada durante a execução'}})\n"
+            "while not Path(sys.argv[1]).is_file(): time.sleep(0.02)\n"
+            "emit({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'Resposta efêmera da fixture'}})\n"
+            "emit({'type': 'turn.completed'})\n"
+        )
+
+        resumed_sessions = []
+
+        def fixture_command(_agent, _exe, prompt, mode, *_args, **kwargs):
+            self.assertIn("Ajustar loop", prompt)
+            if kwargs.get("resume"):
+                resumed_sessions.append(kwargs["resume"])
+            return [sys.executable, "-I", "-S", "-B", "-c", child, str(ready), mode]
+
+        httpd = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), server.Handler))
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(httpd.shutdown)
+        endpoint = f"/api/projects/{self.pid}/agent-runs"
+        status = {"state": "connected", "limits": [1], "_identity": "a" * 64}
+
+        def request(method, suffix="", body=None, *, expected=200):
+            connection = HTTPConnection(*httpd.server_address, timeout=8)
+            try:
+                connection.request(method, endpoint + suffix, body=json.dumps(body) if body is not None else None,
+                                   headers={"Content-Type": "application/json"})
+                response = connection.getresponse()
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, expected, payload)
+                return payload
+            finally:
+                connection.close()
+
+        def wait_for_progress(rid):
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                active = next(r for r in request("GET")["runs"] if r["id"] == rid)
+                if active.get("progress", {}).get("events", 0) >= 2:
+                    return active
+                self.assertIsNone(active["finished_at"], active)
+                threading.Event().wait(0.05)
+            self.fail("a listagem HTTP não recebeu os eventos do processo ativo")
+
+        self.enterContext(patch.object(server, "storage", self.store))
+        with (patch.object(agent_accounts, "probe", return_value=status),
+              patch.object(ar, "build_argv", side_effect=fixture_command)):
+            body = self.payload(cfg, agent="codex", account_id=account_id, mode="edit")
+            body["instruction"] = body.pop("prompt")
+            rid = request("POST", body=body, expected=201)["id"]
+            try:
+                active = wait_for_progress(rid)
+                self.assertEqual(active["progress"]["tools"], {"file_change": 1})
+                self.assertEqual(active["account"], {"id": account_id, "name": "Conta da fixture"})
+                detail = request("GET", f"/{rid}")
+                self.assertEqual(active["progress"], detail["progress"])
+                self.assertNotIn("Sentinela privada", json.dumps([active, detail], ensure_ascii=False))
+            finally:
+                ready.touch()
+            done = self.finish(rid)
+            self.assertEqual((done["status"], done["review"], done["task_id"]), ("completed", "pending", self.tid))
+            self.assertEqual(request("GET", f"/{rid}/reply")["reply"], "Resposta efêmera da fixture")
+            diff = request("GET", f"/{rid}/diff")
+            self.assertIn("+editado pela fixture", diff["diff"])
+            verdict = request("POST", f"/{rid}/review", {"decision": "accept", "confirm": True})
+            self.assertEqual(verdict["commit"], ar._git_out(Path(done["cwd"]), "rev-parse", "--short", "HEAD"))
+            self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "um\n")
+
+            ready.unlink()
+            cancel_body = {**body, "mode": "read_only"}
+            stopped_id = request("POST", body=cancel_body, expected=201)["id"]
+            try:
+                wait_for_progress(stopped_id)
+                self.assertEqual(request("POST", f"/{stopped_id}/cancel", {"confirm": True})["status"], "cancellation_pending")
+                stopped = self.finish(stopped_id)
+            finally:
+                ready.touch()
+            self.assertEqual((stopped["status"], stopped["result"]["exit_code"]), ("cancelled", engine_process.CANCEL_EXIT_CODE))
+            request("POST", f"/{stopped_id}/cancel", {"confirm": True}, expected=400)
+            resumed_id = request("POST", body={**cancel_body, "resume_of": stopped_id}, expected=201)["id"]
+            resumed = self.finish(resumed_id)
+            self.assertEqual((resumed["status"], resumed["resume_of"]), ("completed", stopped_id))
+            self.assertEqual(resumed_sessions, ["fixture-thread"])
+
+        with (patch.object(server, "storage", Storage(self.store.projects_dir)), patch.dict(ar._handoff, {}, clear=True)):
+            self.assertIsNone(request("GET", f"/{rid}/reply")["reply"])
+            reopened = request("GET", f"/{rid}")
+            self.assertEqual((reopened["status"], reopened["review"], reopened["account"]),
+                             ("completed", "accepted", active["account"]))
+            self.assertEqual(request("GET", f"/{rid}/diff"), {**diff, "review": "accepted"})
+            self.assertEqual(request("GET", f"/{stopped_id}")["status"], "cancelled")
+            self.assertEqual(request("GET", f"/{resumed_id}")["resume_of"], stopped_id)
+        journal = json.dumps(self.store.read_structured(self.pid, ar.NAME), ensure_ascii=False)
+        self.assertNotIn("Resposta efêmera", journal)
+        self.assertNotIn("Sentinela privada", journal)
 
     def test_codex_resume_pins_account_profile_and_task(self):
         account_id = self.managed_account("codex", "Primeira")
@@ -555,6 +692,7 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertEqual(ar.reconcile(self.store, self.pid), [])  # idempotente
         proc.cancel()
         threading.Event().wait(0.5)
+        self.assertEqual(ar.get_run(self.store, self.pid, started["id"])["result"]["code"], "interrupted")
 
     @unittest.skipUnless(sys.platform == "win32", "Job Object real só no Windows")
     def test_real_process_timeout_kills_the_job_tree(self):
