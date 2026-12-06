@@ -19,7 +19,7 @@ class FakeProcess:
     def snapshot(self):
         return {"stdout": "Build ok\n", "stderr": "", "truncated": False}
 
-    def wait(self):
+    def wait(self, timeout=None):
         if not self.done.wait(5):
             raise TimeoutError()
         return {"exit_code": self.code, **self.snapshot()}
@@ -147,7 +147,7 @@ class UnrealAdapterTest(unittest.TestCase):
                                  ({"succeeded": 0, "failed": 0, "tests": []}, "failed"),
                                  ({"succeeded": 1, "notRun": 1, "tests": [{"state": "Success"}, {"state": "NotRun"}]}, "failed")):
             with self.subTest(expected=expected, report=report):
-                proc = FakeProcess()
+                proc = FakeProcess(code=255 if report and report.get("failed") else 0)
                 with patch.object(engine_process, "start", return_value=proc) as start:
                     payload = self.payload(action="test", test_filter="Project")
                     payload.pop("target")
@@ -159,7 +159,10 @@ class UnrealAdapterTest(unittest.TestCase):
                     proc.done.set()
                     done = ua.wait_for(self.store, self.pid, started["id"], 10)
                 self.assertEqual(done["state"], expected)
-                self.assertEqual(done["result"]["validation_status"], "passed" if expected == "completed" else "not_run")
+                validation = "passed" if expected == "completed" else "failed" if report and report.get("failed") else "not_run"
+                self.assertEqual(done["result"]["validation_status"], validation)
+                if validation == "failed":
+                    self.assertEqual(done["result"]["automation"]["failed"], 1)
                 self.assertIn(f"-ReportExportPath={folder}", start.call_args.args[0])
 
     def test_shared_history_links_automation_evidence_to_human_review(self):
@@ -233,6 +236,19 @@ class UnrealAdapterTest(unittest.TestCase):
         self.assertEqual(run["status"], "failed")
         self.assertEqual(run["result"]["code"], "supervision_error")
         self.assertFalse(ua.has_active(self.store, self.pid))
+
+    def test_automation_timeout_never_records_a_pass(self):
+        (self.game / ua.DISPOSABLE_MARKER).write_text("")
+        with patch.object(engine_process, "start") as launch:
+            launch.return_value.wait.side_effect = TimeoutError
+            payload = self.payload(action="test", test_filter="Project")
+            payload.pop("target")
+            started = ua.run(self.store, self.pid, payload, installs=self.installs)
+            result = ua.wait_for(self.store, self.pid, started["id"], 10)
+        launch.return_value.wait.assert_called_once_with(timeout=ua.AUTOMATION_TIMEOUT_S)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["result"]["code"], "timeout")
+        self.assertEqual(result["result"]["validation_status"], "not_run")
 
     def test_argument_injection_is_rejected(self):
         engine = self.installs[0]

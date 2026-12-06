@@ -27,6 +27,7 @@ from .storage import StorageError
 NAME = "unreal_runs.json"
 DISPOSABLE_MARKER = ".lia-disposable"
 ACTIONS = ("build", "test")
+AUTOMATION_TIMEOUT_S = 20 * 60
 CONFIGS = ("Development", "DebugGame", "Shipping", "Test", "Debug")
 SAFE = re.compile(r"[A-Za-z0-9_.\-+]{1,128}")
 FILTER = re.compile(r"[A-Za-z0-9_.\-+ ]{1,128}")
@@ -360,16 +361,19 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequ
             state = "cancelled" if cancelled else "completed" if code_ == 0 else "failed"
             result = godot_runs._result("cancelled" if cancelled else
                                         "exit_zero" if code_ == 0 else "exit_nonzero", **output)
-            if current["action"] == "test" and state == "completed":
+            if current["action"] == "test" and not cancelled:
                 report = read_automation_report(report_dir(Path(current["uproject"]), rid))
                 result["automation"] = report
-                if report is None or not report["total"] or report["failed"] or report["succeeded"] != report["total"]:
+                if report is not None and report["failed"]:
                     state = "failed"
-                    result["code"] = ("no_report" if report is None else
-                                      "no_tests_ran" if not report["total"] else
-                                      "tests_failed" if report["failed"] else "tests_incomplete")
-                else:
-                    result["validation_status"] = "passed"
+                    result.update(code="tests_failed", validation_status="failed")
+                elif state == "completed":
+                    if report is None or not report["total"] or report["succeeded"] != report["total"]:
+                        state = "failed"
+                        result["code"] = ("no_report" if report is None else
+                                          "no_tests_ran" if not report["total"] else "tests_incomplete")
+                    else:
+                        result["validation_status"] = "passed"
         if descriptor is not None:
             result["descriptor"] = descriptor
         if prerequisite is not None:
@@ -381,14 +385,17 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequ
         return current
 
 
-def _wait(storage, pid, rid, process, descriptor, prerequisite):
+def _wait(storage, pid, rid, process, descriptor, prerequisite, timeout):
+    output, failure = None, None
     try:
-        output = process.wait()
+        output = process.wait(timeout=timeout)
+    except TimeoutError:
+        # O supervisor fecha o Job Object e libera a árvore antes de reportar timeout.
+        failure = "timeout"
     except Exception:
-        output = None
+        failure = "supervision_error"
     try:
-        _finish(storage, pid, rid, output, None if output is not None else "supervision_error",
-                descriptor=descriptor, prerequisite=prerequisite)
+        _finish(storage, pid, rid, output, failure, descriptor=descriptor, prerequisite=prerequisite)
     except (OSError, StorageError):
         pass
     finally:
@@ -456,7 +463,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
             return list_runs(storage, pid)[-1]
         with _lock:
             _active[_key(storage, pid, rid)] = process
-        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, descriptor, prerequisite),
+        timeout = AUTOMATION_TIMEOUT_S if action == "test" else None
+        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, descriptor, prerequisite, timeout),
                                   daemon=True)
         try:
             worker.start()

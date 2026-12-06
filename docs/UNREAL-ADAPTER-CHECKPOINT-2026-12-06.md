@@ -71,3 +71,15 @@ Em **Configuração**, salve o executável e o descritor em **Editor Unity / Unr
 Verificação no Windows pela interface web do Studio e Unreal 5.9.0. Os controles de build e Automation ficaram desabilitados para o Relatos R0. Na fixture, o UBT concluiu o build `8b56ab9ae4e3` de `LiaFixtureEditor`. A Automation `b7955ddd3154`, vinculada ao build, mostrou 40 sucessos em `System.Core.Math`, zero falhas e zero não executados. O histórico mostrou **Hash confere**. Um registro de teste identificado como Codex com decisão **Necessita revisão** reapareceu após recarregar. Esse registro temporário exercita a interface. A avaliação humana permanece pendente.
 
 SHA-256 do relatório Automation: fa399271e9c60d8b362c85138f6b85e221864e8e1fa4f57a2bb4c92694350445.
+
+## Play In Editor via Automation
+
+O teste opt-in em `tests/test_unreal_pie.py` gera um projeto C++ temporário, compila o target Editor pelo UBT e solicita o teste `LiaStudio.Fixture.PlayInEditor` pelo adapter. A asserção exige um mundo PIE que tenha iniciado `BeginPlay`. O teste encerra a sessão, confere o relatório no histórico após reabrir o armazenamento e mantém a avaliação do gameplay separada. A Automation supervisionada tem prazo máximo de 20 minutos e registra timeout como falha de execução.
+
+Para repetir, aponte `LIA_TEST_UNREAL_ROOT` para a instalação local da Unreal 5.9 e execute `python tests/test_unreal_pie.py -v`. A variável opcional `LIA_TEST_UNREAL_TEMP` indica o volume para criar a fixture temporária. Em uma rodada normal de `verify_alpha.py --part 8`, o smoke com engine real fica desativado pela ausência de `LIA_TEST_UNREAL_ROOT`.
+
+Resultado real em Windows com UE 5.9.0 CL 60738873. O UBT `a38b41581884` terminou com código zero. A execução `7ce0a1665901` passou no teste `LiaStudio.Fixture.PlayInEditor`. A asserção confirmou um mundo PIE com `BeginPlay`, e o histórico recuperou o build vinculado e marcou o relatório como íntegro. SHA-256 do relatório `bda4f7204434087fffd2fdaf80a4f43ca79225a6200af1bd9315e9d6f06d0440`. Tempo de build e smoke na rodada final: 89 s. A fixture foi removida pelo teste após validar a evidência.
+
+A primeira tentativa encerrou durante o carregamento do mapa padrão. Com um mapa inicial leve, o teste iniciou, mas a asserção imediata antecedeu `BeginPlay`. A rodada aprovada usou espera limitada para o mundo PIE e desabilitou os plugins MCP e de assistente na fixture. O adapter também passou a preservar um relatório válido se a Unreal sair com código diferente de zero por causa de testes reprovados.
+
+O smoke usa NullRHI. Cobre inicialização do mundo e encerramento de PIE na fixture. Renderização, controles, gameplay do Relatos e revisão humana permanecem pendentes.
