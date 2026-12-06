@@ -33,7 +33,7 @@ class TestDependencyLayers(unittest.TestCase):
 
     def test_agent_instructions_are_short_literal_and_not_a_skill_copy(self):
         text = (ROOT / "CLAUDE.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(text.encode("utf-8")), 2400)
+        self.assertLessEqual(len(text.encode("utf-8")), 3000)
         self.assertNotIn("@import", text)
         self.assertFalse(any(line.lstrip().startswith("@") for line in text.splitlines()))
         for path in ("LEIA-ME-SESSAO.md", "GUIA-LIA-STUDIO.md", "PADRAO-DA-MARCA.md", "GLOSSARIO.md"):

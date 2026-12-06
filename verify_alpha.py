@@ -73,6 +73,7 @@ CHECKS = {
     "engine_process": ("Supervisão Windows da engine", [sys.executable, "tests/test_engine_process.py"]),
     "godot_runs": ("API e histórico Godot com processo controlado", [sys.executable, "tests/test_godot_runs.py"]),
     "agent_brief": ("Brief de 8 campos, faixas por evidência e sugestão de Skills", [sys.executable, "tests/test_agent_brief.py"]),
+    "unreal_mcp_client": ("Cliente do Unreal MCP oficial: descoberta seletiva e política de escrita", [sys.executable, "tests/test_unreal_mcp_client.py"]),
     "agent_runtime": ("Agent Runtime supervisionado: contrato, worktree, revisão, retomada (CLI falso)", [sys.executable, "tests/test_agent_runtime.py"]),
     "unreal_package": ("Empacotamento Unreal Win64 (opt-in)", [sys.executable, "tests/test_unreal_package.py"]),
     "unreal_pie": ("Smoke real PIE Unreal (opt-in)", [sys.executable, "tests/test_unreal_pie.py"]),
@@ -107,7 +108,7 @@ PARTS = (
     ("HTTP: jornada, documentos, evidências e provedores", ("core-5",)),
     ("HTTP: Sessions, recuperação e descoberta local", ("core-6",)),
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "godot", "engine_process")),
-    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_pie", "unreal_package", "agent_runtime", "agent_brief")),
+    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_pie", "unreal_package", "agent_runtime", "agent_brief", "unreal_mcp_client")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
     ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "unreal_ui", "js")),
 )
