@@ -49,3 +49,11 @@ Validação HTTP local em Windows, UE 5.9.0 CL 60738873. Usei armazenamento temp
 A integração deste incremento foi exercitada pela API. O fluxo visual completo do Studio, o encaminhamento real de agentes com orçamento zero e o aceite de gameplay continuam pendentes. A evidência da Automation cobre o conjunto System.Core.Math da engine.
 
 SHA-256 do relatório Automation: 0463397142bc83729ffd06a53fdb7a95a947501b63ec9b3d8180ff9a88718a58.
+
+## Evidência ligada ao histórico da Task
+
+Na tela de Configuração do Studio, salvei o vínculo externo do Relatos e confirmei que o campo do descritor continuou preenchido após recarregar a página. O teste usou servidor local e dados temporários, com o Relatos em R0.
+
+Resultados de build e Automation passam a aparecer no histórico geral da Task. Um veredito automático, uma evidência íntegra e uma revisão humana continuam registros distintos. O build registra o hash do descritor usado como referência. A Automation registra o hash e o tamanho dos bytes analisados de `index.json`. Alterar ou remover o arquivo muda a indicação de integridade, sem substituir o veredito histórico. Registros anteriores sem hash aparecem com evidência indisponível. A tela de Configuração ainda concentra a seleção do editor. Os comandos de build e Automation continuam na API local.
+
+Na fixture descartável e UE 5.9.0, a execução real `532566d22656` registrou 40 sucessos e zero falhas, testes pendentes ou em andamento. Reabri o armazenamento e consultei a evidência no histórico da Task com veredito `passed` e integridade `intact`. O relatório tinha 18.278 bytes e SHA-256 `27a1e88480b42b2b5b259df6a603d7ae29a09283fe9ba918c74a6d0983861c82`. A Task permaneceu pendente.

@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -241,10 +242,11 @@ def has_active(storage, pid) -> bool:
         return any(k[:2] == (storage.projects_dir, pid) for k in _active)
 
 
-def _public_run(storage, pid, record, *, logs=False):
+def public_run(storage, pid, record, *, logs=False):
     with _lock:
         live = _active.get(_key(storage, pid, record["id"]))
-    item = {**record, "status": record["state"] if live is not None or record["finished_at"] else "interrupted"}
+    item = {**record, "status": record["state"] if live is not None or record["finished_at"] else "interrupted",
+            "kind": "unreal-" + record["action"]}
     if record["result"] and not logs:
         item["result"] = {k: v for k, v in record["result"].items() if k not in ("stdout", "stderr")}
     if logs and live is not None and record["finished_at"] is None:
@@ -255,7 +257,7 @@ def _public_run(storage, pid, record, *, logs=False):
 
 def list_runs(storage, pid, *, logs=False) -> list[dict]:
     with storage.stage_lock:
-        return [_public_run(storage, pid, record, logs=logs) for record in _load(storage, pid)]
+        return [public_run(storage, pid, record, logs=logs) for record in _load(storage, pid)]
 
 
 def get_run(storage, pid, rid) -> dict:
@@ -263,20 +265,28 @@ def get_run(storage, pid, rid) -> dict:
         record = next((item for item in _load(storage, pid) if item["id"] == rid), None)
         if record is None:
             raise StorageError("execução Unreal não encontrada neste projeto")
-        return _public_run(storage, pid, record, logs=True)
+        return public_run(storage, pid, record, logs=True)
 
-def read_automation_report(directory: Path) -> dict | None:
-    """Valida totais e estados do relatório da Unreal Automation."""
+def _evidence_bytes(path: Path, max_bytes: int) -> bytes | None:
     try:
-        path = godot._local_path(directory / "index.json")
+        path = godot._local_path(path)
         if not path.is_file():
             return None
         with path.open("rb") as stream:
-            raw = stream.read(8 * 1024 * 1024 + 1)
-        if len(raw) > 8 * 1024 * 1024:
-            return None
+            raw = stream.read(max_bytes + 1)
+    except (OSError, StorageError):
+        return None
+    return raw if len(raw) <= max_bytes else None
+
+
+def read_automation_report(directory: Path) -> dict | None:
+    """Valida totais e estados do relatório da Unreal Automation."""
+    raw = _evidence_bytes(directory / "index.json", 8 * 1024 * 1024)
+    if raw is None:
+        return None
+    try:
         data = json.loads(raw.decode("utf-8-sig"))
-    except (OSError, ValueError, StorageError):
+    except (ValueError, RecursionError):
         return None
     if type(data) is not dict or type(data.get("tests")) is not list:
         return None
@@ -294,10 +304,33 @@ def read_automation_report(directory: Path) -> dict | None:
         return None
     return {"succeeded": passed, "failed": counts["failed"], "not_run": counts["notRun"],
             "in_process": counts["inProcess"], "total": len(tests),
+            "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
             "failed_names": [str(test.get("fullTestPath") or test.get("testDisplayName") or "")[:256]
                              for test in failures[:20]]}
 
-def _finish(storage, pid, rid, output, failure=None):
+def run_evidence(record):
+    """Projeta a evidência de Automation sem reclassificar o resultado salvo."""
+    result = record["result"] or {}
+    if record["action"] == "test":
+        expected = result.get("automation") or {}
+        path = report_dir(Path(record["uproject"]), record["id"]) / "index.json"
+        origin, limit = "unreal-automation-report", 8 * 1024 * 1024
+    else:
+        expected = result.get("descriptor") or {}
+        path = Path(record["uproject"])
+        origin, limit = "unreal-build-project-reference", 256 * 1024
+    digest, size = expected.get("sha256"), expected.get("bytes")
+    integrity = "unavailable"
+    if digest and size is not None:
+        raw = _evidence_bytes(path, limit)
+        if raw is not None:
+            integrity = "intact" if (hashlib.sha256(raw).hexdigest(), len(raw)) == (digest, size) else "changed"
+    return {"id": f"source-{record['id']}", "path": str(path), "kind": "file",
+            "origin": origin, "integrity": integrity, "sha256": digest, "bytes": size,
+            "recorded_at": record["finished_at"] or record["started_at"]}
+
+
+def _finish(storage, pid, rid, output, failure=None, *, descriptor=None):
     with storage.stage_lock:
         records = _load(storage, pid)
         current = next((r for r in records if r["id"] == rid), None)
@@ -322,6 +355,8 @@ def _finish(storage, pid, rid, output, failure=None):
                                       "tests_failed" if report["failed"] else "tests_incomplete")
                 else:
                     result["validation_status"] = "passed"
+        if descriptor is not None:
+            result["descriptor"] = descriptor
         current.update(state=state, result=result,
                        finished_at=max(godot_runs._now(), current["started_at"]))
         validate_entries(records)
@@ -329,13 +364,14 @@ def _finish(storage, pid, rid, output, failure=None):
         return current
 
 
-def _wait(storage, pid, rid, process):
+def _wait(storage, pid, rid, process, descriptor):
     try:
         output = process.wait()
     except Exception:
         output = None
     try:
-        _finish(storage, pid, rid, output, None if output is not None else "supervision_error")
+        _finish(storage, pid, rid, output, None if output is not None else "supervision_error",
+                descriptor=descriptor)
     except (OSError, StorageError):
         pass
     finally:
@@ -372,6 +408,12 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         _selected_project(storage, pid, data)  # revalida a revisão sob o lock de gravação
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
+        descriptor = None
+        if action == "build":
+            raw = _evidence_bytes(uproject, 256 * 1024)
+            if raw is None:
+                raise StorageError("não foi possível registrar o descritor do build Unreal")
+            descriptor = {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": str(uproject), "target": data.get("target", ""),
                   "configuration": data.get("configuration") or "Development",
@@ -385,11 +427,11 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         try:
             process = engine_process.start(argv, uproject.parent, engine_process.build_env())
         except OSError:
-            _finish(storage, pid, rid, None, "start_error")
+            _finish(storage, pid, rid, None, "start_error", descriptor=descriptor)
             return list_runs(storage, pid)[-1]
         with _lock:
             _active[_key(storage, pid, rid)] = process
-    threading.Thread(target=_wait, args=(storage, pid, rid, process), daemon=True).start()
+    threading.Thread(target=_wait, args=(storage, pid, rid, process, descriptor), daemon=True).start()
     return {k: record[k] for k in _FIELDS if k != "result"} | {"status": "running"}
 
 

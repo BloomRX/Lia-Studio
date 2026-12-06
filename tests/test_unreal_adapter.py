@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, engine_process, planning, unreal_adapter as ua
+from app.lia import editor_runs, engine_process, planning, run_history, unreal_adapter as ua
 from app.lia.storage import Storage, StorageError
 
 
@@ -95,6 +95,8 @@ class UnrealAdapterTest(unittest.TestCase):
         self.assertEqual(summary["status"], "completed")
         self.assertNotIn("stdout", summary["result"])
         self.assertEqual(ua.get_run(again, self.pid, started["id"])["result"]["stdout"], "Build ok\n")
+        evidence = run_history.run_detail(again, self.pid, started["id"])["evidence"][0]
+        self.assertEqual((evidence["origin"], evidence["integrity"]), ("unreal-build-project-reference", "intact"))
         with self.assertRaises(StorageError):
             ua.get_run(again, self.pid, "000000000000")
 
@@ -159,6 +161,40 @@ class UnrealAdapterTest(unittest.TestCase):
                 self.assertEqual(done["state"], expected)
                 self.assertEqual(done["result"]["validation_status"], "passed" if expected == "completed" else "not_run")
                 self.assertIn(f"-ReportExportPath={folder}", start.call_args.args[0])
+
+    def test_shared_history_links_automation_evidence_to_human_review(self):
+        (self.game / ua.DISPOSABLE_MARKER).write_text("")
+        process = FakeProcess()
+        with patch.object(engine_process, "start", return_value=process):
+            payload = self.payload(action="test", test_filter="Project")
+            payload.pop("target")
+            rid = ua.run(self.store, self.pid, payload, installs=self.installs)["id"]
+            directory = ua.report_dir(self.uproject, rid)
+            directory.mkdir(parents=True)
+            report = directory / "index.json"
+            report.write_text('{"succeeded":1,"tests":[{"state":"Success"}]}', encoding="utf-8")
+            process.done.set()
+            ua.wait_for(self.store, self.pid, rid, 10)
+
+        restarted = Storage(self.store.projects_dir)
+        detail = run_history.run_detail(restarted, self.pid, rid)
+        self.assertEqual(detail["run"]["kind"], "unreal-test")
+        self.assertEqual(detail["run"]["result"]["validation_status"], "passed")
+        self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+        self.assertEqual(detail["evidence"][0]["sha256"], detail["run"]["result"]["automation"]["sha256"])
+        review = run_history.add_review(restarted, self.pid, rid, {
+            "decision": "approved", "reviewer": "Dev", "comment": "Conferi o relatório de Automation."})
+        self.assertEqual(review["evidence_ids"], [f"source-{rid}"])
+        self.assertEqual(planning.get_modules(restarted, self.pid)[0]["tasks"][0]["status"], "pendente")
+        self.assertEqual(run_history.list_runs(restarted, self.pid)[0]["id"], rid)
+        self.assertEqual(run_history.list_runs(restarted, self.pid, include_engine=False), [])
+        with self.assertRaises(StorageError):
+            run_history.run_detail(restarted, self.pid, rid, include_engine=False)
+
+        report.write_text("substituído", encoding="utf-8")
+        self.assertEqual(run_history.run_detail(restarted, self.pid, rid)["evidence"][0]["integrity"], "changed")
+        report.unlink()
+        self.assertEqual(run_history.run_detail(restarted, self.pid, rid)["evidence"][0]["integrity"], "unavailable")
 
     def test_argument_injection_is_rejected(self):
         engine = self.installs[0]
