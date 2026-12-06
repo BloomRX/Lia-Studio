@@ -20,8 +20,8 @@ CLAUDE_STREAM = "\n".join(json.dumps(e) for e in (
 
 
 class FakeProcess:
-    def __init__(self, stdout=CLAUDE_STREAM, code=0, on_run=None, hold=False):
-        self.out, self.code, self.on_run = stdout, code, on_run
+    def __init__(self, stdout=CLAUDE_STREAM, code=0, on_run=None, hold=False, timeout=False):
+        self.out, self.code, self.on_run, self.timeout = stdout, code, on_run, timeout
         self.done = threading.Event()
         if not hold:
             self.done.set()
@@ -33,6 +33,8 @@ class FakeProcess:
         return self.out
 
     def wait(self, timeout=None):
+        if self.timeout and not self.done.is_set():
+            raise TimeoutError()
         if not self.done.wait(timeout or 5):
             raise TimeoutError()
         if self.on_run:
@@ -236,6 +238,25 @@ class AgentRuntimeTest(unittest.TestCase):
         resumed = ar.build_argv("codex", "C:/x/codex.exe", "mais", "read_only", self.ws, budget=1, resume="abc-1")
         self.assertEqual(resumed[1:3], ["exec", "resume"])
         self.assertIn("--ignore-user-config", resumed)
+
+    def test_timeout_cancels_process_and_records_failure(self):
+        cfg = self.contract()
+        proc = FakeProcess(stdout="", hold=True, timeout=True)
+        with patch.object(engine_process, "start", return_value=proc):
+            started = ar.run(self.store, self.pid, self.payload(cfg))
+            done = self.finish(started["id"])
+        self.assertEqual(done["state"], "failed")
+        self.assertEqual(done["result"]["code"], "timeout")
+        self.assertEqual(proc.code, engine_process.CANCEL_EXIT_CODE)  # cancel() foi chamado
+        self.assertFalse(ar.has_active(self.store, self.pid))
+
+    def test_nonzero_exit_and_cli_reported_error_are_failures(self):
+        cfg = self.contract()
+        err = CLAUDE_STREAM.replace('"is_error": false', '"is_error": true')
+        for stdout, code in ((CLAUDE_STREAM, 3), (err, 0)):
+            with patch.object(engine_process, "start", return_value=FakeProcess(stdout=stdout, code=code)):
+                started = ar.run(self.store, self.pid, self.payload(cfg))
+            self.assertEqual(self.finish(started["id"])["state"], "failed")
 
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])
