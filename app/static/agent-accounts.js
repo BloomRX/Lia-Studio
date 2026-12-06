@@ -30,11 +30,13 @@ function agentAccountDetails(account) {
     <dt>Plano</dt><dd>${esc(account.plan || "Indisponível")}</dd>
     <dt>Expiração do login</dt><dd>${esc(agentAccountDate(account.login_expires_at))}</dd>
     <dt>Modelos</dt><dd>${models.length ? `<details><summary>${models.length} ${models.length === 1 ? "modelo informado" : "modelos informados"}</summary>
-      <ul class="clean">${models.map(model => `<li>${esc(typeof model === "string" ? model : model.label || model.id)}</li>`).join("")}</ul></details>` : "Indisponível"}</dd>
+      <ul class="clean">${models.map(model => `<li>${esc(typeof model === "string" ? model : model.label || model.id)}</li>`).join("")}</ul></details>` :
+        account.agent === "claude" ? "Consulte /model no Claude Code" : "Indisponível"}</dd>
     <dt>Franquia informada</dt><dd>${limits.length ? `<ul class="clean">${limits.map(limit => `<li>${esc(limit.label || "Limite do plano")}
       ${Number.isFinite(limit.used_percent) ? ` · ${esc(limit.used_percent)}% usado` : ""}
       ${limit.window_minutes ? ` · janela de ${esc(limit.window_minutes)} min` : ""}
-      ${limit.resets_at ? ` · renova em ${esc(agentAccountDate(limit.resets_at))}` : ""}</li>`).join("")}</ul>` : "Indisponível"}</dd>
+      ${limit.resets_at ? ` · renova em ${esc(agentAccountDate(limit.resets_at))}` : ""}</li>`).join("")}</ul>` :
+        account.agent === "claude" ? "Consulte /usage no Claude Code" : "Indisponível"}</dd>
     <dt>Sessões associadas</dt><dd>${Number.isInteger(sessions) ? esc(sessions) : "Indisponível"}</dd>
   </dl>`;
 }
@@ -54,6 +56,9 @@ function agentAccountCard(account, agent, draft = {}) {
     ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}
     ${account.catalog_stale ? '<p class="banner warn">O executável do CLI mudou. Atualize o catálogo desta conta.</p>' : ""}
     ${agentAccountDetails(account)}
+    ${account.agent === "claude" ? `<p class="muted" id="account-native-help-${id}">
+      A consulta de autenticação do Claude Code informa o plano e a expiração, quando disponíveis. No terminal oficial, use <code>/model</code>
+      para ver os modelos e as opções de esforço. Use <code>/usage</code> para ver as janelas de cinco horas e semanal, limites por modelo e horários de renovação que o plano disponibiliza.</p>` : ""}
     <fieldset>
       <label for="account-name-${id}">Nome da conta</label>
       <input id="account-name-${id}" name="name" type="text" value="${esc(values.name)}" maxlength="80" required />
@@ -64,6 +69,8 @@ function agentAccountCard(account, agent, draft = {}) {
         <button type="submit" id="account-save-${id}">Salvar alterações</button>
         <button type="button" id="account-login-${id}" class="ghost" data-account-action="login"${account.state === "connecting" ? " disabled" : cli}>${login}</button>
         <button type="button" id="account-status-${id}" class="ghost" data-account-action="status"${cli}>${agent.id === "codex" ? "Verificar e atualizar catálogo" : "Verificar autenticação"}</button>
+        ${account.agent === "claude" ? `<button type="button" id="account-inspect-${id}" class="ghost" data-account-action="inspect"
+          aria-describedby="account-native-help-${id}"${account.client_open || account.state === "connecting" ? " disabled" : cli}>Consultar modelos e uso no Claude Code</button>` : ""}
         <button type="button" id="account-logout-${id}" class="ghost" data-account-action="logout"${cli}>Desconectar</button>
         <button type="button" id="account-remove-${id}" class="ghost" data-account-action="remove">Remover perfil</button>
       </div>
@@ -217,6 +224,7 @@ async function renderAgentAccounts() {
     status: "Consulta de autenticação concluída.",
     logout: "Solicitação de desconexão concluída.",
     remove: "Perfil removido do cadastro.",
+    inspect: "Terminal oficial aberto para esta conta. Digite /model ou /usage para consultar.",
   };
   list.onclick = event => {
     const button = event.target.closest("[data-account-action]");
@@ -227,7 +235,7 @@ async function renderAgentAccounts() {
     const id = editor.dataset.accountId;
     if (action === "logout" && !confirm("Desconectar esta conta do CLI oficial?")) return;
     if (action === "remove" && !confirm("Remover este perfil do cadastro do Studio?")) return;
-    const nextFocusId = action === "remove" ? "account-add-name" : action === "login" ? `account-status-${id}` : button.id;
+    const nextFocusId = action === "remove" ? "account-add-name" : ["login", "inspect"].includes(action) ? `account-status-${id}` : button.id;
     return change(editor, "POST", `${agentAccountsPath}/${encodeURIComponent(id)}/${action}`, {confirm: true}, actions[action],
       {focusId: button.id, nextFocusId});
   };

@@ -27,6 +27,15 @@ Em uma execução de edição ligada a uma fixture Unreal, abra **Verificação 
 
 Em **Conversas e agentes**, o contrato do projeto mantém o caminho aprovado para executar. Se o Studio detectar outro Codex, selecione **Usar o Codex detectado** e confirme o contrato para alinhar os dois. O caminho do executável é independente do perfil autenticado.
 
+## Consultar modelos e franquia do Claude Code
+
+Em **Configurações → Contas e agentes**, confira a versão e o caminho do Claude Code. Use **Verificar autenticação** para confirmar a conta e **Consultar modelos e uso no Claude Code** para abrir o terminal oficial no perfil escolhido. O Studio abre a sessão sem enviar uma mensagem. [Referência do CLI](https://code.claude.com/docs/en/cli-reference).
+
+- Digite `/model` para abrir o seletor de modelos disponíveis à conta. Use as setas esquerda e direita para ver os níveis de esforço que o modelo oferece. Saia do seletor se quiser apenas consultar. [Comandos oficiais](https://code.claude.com/docs/en/commands).
+- Digite `/usage` para consultar a janela de cinco horas, a franquia semanal, os limites por modelo e os horários de renovação que o Claude mostrar para o plano. A página **Configurações → Uso** do Claude também apresenta esses dados para a conta aberta no navegador. [Franquias e janelas de utilização](https://support.claude.com/en/articles/11647753-how-do-usage-and-length-limits-work).
+
+`claude auth status` fornece autenticação e, quando disponíveis, plano e expiração do login. O catálogo da assinatura e seus contadores ficam no cliente oficial. O SDK tem descoberta de modelos para integrações programáticas, sujeitas às regras de autenticação da Anthropic. Em **Conversas e agentes**, deixe modelo e esforço em branco para usar o padrão do CLI ou informe uma opção conferida no terminal. [Política oficial de integração](https://code.claude.com/docs/en/legal-and-compliance).
+
 ## Validação e escopo
 
 Os testes locais usam perfis vazios, adaptadores controlados e um console Windows de teste. A homologação de login, inferência sob assinaturas reais e cobrança requer o proprietário e uma conta com uso adicional desativado. A ampliação de funcionalidades Unreal fica em pausa durante esta entrega. Relatos permanece em R0.

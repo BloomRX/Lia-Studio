@@ -9,7 +9,8 @@ const source = fs.readFileSync(path.join(__dirname, "../app/static/agent-account
 const providers = [
   {id: "codex", provider: "openai", label: "Codex", available: true,
     cli: {version: "0.164.0", path: "C:/CLI <antigo>/codex.exe", minimum_version: "0.166.0", outdated: true}},
-  {id: "claude", provider: "anthropic", label: "Claude Code", available: true},
+  {id: "claude", provider: "anthropic", label: "Claude Code", available: true,
+    cli: {version: "2.1.325", path: "C:/CLI/claude.exe"}},
   {id: "future", provider: "Futuro", label: "Agente futuro", available: false},
 ];
 const profiles = [
@@ -81,6 +82,7 @@ function fixture(serve, accounts = profiles, agents = providers) {
     if (url.endsWith("/logout")) throw Error("CLI indisponível.");
     if (url.endsWith("/remove")) return {removed: true};
     if (url.endsWith("/login")) return {id: "two", state: "connecting"};
+    if (url.endsWith("/inspect")) return {opened: true};
     if (url.endsWith("/status")) return {id: "two", state: "connected"};
     return {id: "new"};
   };
@@ -101,7 +103,14 @@ function fixture(serve, accounts = profiles, agents = providers) {
   assert.match(f.list.html, /Autenticação expirada/);
   assert.match(f.list.html, /Sessões associadas<\/dt><dd>3/);
   assert.match(f.list.html, /<dt>Franquia informada<\/dt><dd>Indisponível/);
+  assert.match(f.list.html, /Versão do CLI<\/dt><dd>2\.1\.325/);
+  assert.match(f.list.html, /Consulte \/model no Claude Code/);
+  assert.match(f.list.html, /Consulte \/usage no Claude Code/);
+  assert.match(f.list.html, /janelas de cinco horas e semanal/);
   assert.doesNotMatch(f.list.html, /<dev>|<controlado>/);
+  await f.list.onclick(f.event(f.button("inspect", f.list.editors[2])));
+  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.at(-2))), ["POST", "/api/agent-accounts/three/inspect", {confirm: true}]);
+  assert.match(f.status.textContent, /Digite \/model ou \/usage/);
 
   const first = f.list.editors[0];
   f.list.onchange({target: {name: "enabled", checked: false, form: first}});

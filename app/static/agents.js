@@ -109,10 +109,12 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   const model = h("select");
   const alias = h("input", { type: "text", maxLength: 64, placeholder: "Vazio usa o padrão do CLI" });
   const effort = h("select");
+  const claudeEffort = h("input", {type: "text", maxLength: 32, placeholder: "Vazio usa o padrão do CLI"});
   const accountField = field("Conta", account);
   const modelField = field("Modelo Codex", model);
   const aliasField = field("Modelo ou alias do Claude Code", alias);
   const effortField = field("Esforço de raciocínio", effort);
+  const claudeEffortField = field("Esforço conferido no Claude Code", claudeEffort);
   const accountStatus = h("p", { className: "muted", role: "status" });
   const reloadAccounts = h("button", { type: "button", className: "ghost" }, "Atualizar contas");
   const clearResume = h("button", { type: "button", className: "ghost", hidden: true }, "Cancelar retomada");
@@ -146,7 +148,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   const fillEffort = (selected = "") => {
     const accountModels = accountById(account.value)?.models || [];
     const modelInfo = accountModels.find(item => item.id === model.value);
-    const choices = agent.value === "claude" ? ["low", "medium", "high", "xhigh", "max", "ultracode"] : modelInfo?.efforts || [];
+    const choices = modelInfo?.efforts || [];
     const defaultEffort = modelInfo?.default_effort;
     effort.replaceChildren(new Option(defaultEffort ? `Padrão do modelo (${effortLabels[defaultEffort] || defaultEffort})` : "Padrão do CLI", ""),
       ...choices.map(id => new Option(effortLabels[id] || id, id)));
@@ -159,15 +161,17 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     const show = Boolean(selectedAccount || resumeRun?.account);
     aliasField.hidden = !show || agent.value !== "claude";
     modelField.hidden = !show || agent.value !== "codex";
-    effortField.hidden = !show;
+    effortField.hidden = !show || agent.value !== "codex";
+    claudeEffortField.hidden = !show || agent.value !== "claude";
     alias.value = agent.value === "claude" ? modelId : "";
+    claudeEffort.value = agent.value === "claude" ? effortId : "";
     const choices = selectedAccount?.models || [];
     model.replaceChildren(new Option("Padrão da conta", ""), ...choices.map(item => new Option(item.label || item.id, item.id)));
     if (agent.value === "codex" && modelId && !choices.some(item => item.id === modelId)) {
       model.append(Object.assign(new Option(`${modelId} · indisponível`, modelId), {disabled: true}));
     }
     model.value = agent.value === "codex" ? modelId : "";
-    fillEffort(effortId);
+    fillEffort(agent.value === "codex" ? effortId : "");
   };
   const updateAccountHint = () => {
     const selected = accountById(account.value);
@@ -181,7 +185,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     } else if (!byAgent(agent.value).length) {
       accountStatus.textContent = "Sem contas cadastradas para este agente. A delegação usa o login legado do CLI definido no contrato.";
     } else if (selected && agent.value === "claude") {
-      accountStatus.textContent = "O Claude Code abrirá no terminal oficial. Revise e cole o contexto da Task no terminal.";
+      accountStatus.textContent = "O Claude Code abrirá no terminal oficial. Consulte o modelo e esforço com /model ou deixe os campos em branco para usar o padrão da conta.";
     } else if (selected) {
       accountStatus.textContent = selected.models?.length ? "As opções de modelo e esforço foram informadas pelo Codex." : "Catálogo de modelos indisponível. Use o padrão da conta ou verifique a autenticação em Contas e agentes.";
     } else accountStatus.textContent = "Escolha uma conta habilitada com a franquia incluída confirmada.";
@@ -192,7 +196,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     const picked = resumeRun?.account?.id || (!resumeRun && old?.agent === agent.value ? old.id : "");
     const chosen = picked || (preferDefault && !resumeRun ? listed.find(a => a.default && useAccount(a))?.id : "");
     const oldModel = agent.value === "claude" ? alias.value : model.value;
-    const oldEffort = effort.value;
+    const oldEffort = agent.value === "claude" ? claudeEffort.value : effort.value;
     fillAccounts(account, listed, chosen || "", resumeRun?.account?.name || "Conta indisponível");
     accountField.hidden = !listed.length && !resumeRun?.account;
     account.disabled = Boolean(resumeRun) || inventory === null;
@@ -244,7 +248,8 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       if (ids.length) body.skills = ids;
       body.tier = tier.value; body.tier_reason = tierReason.value.trim();
       if (resumeRun) body.resume_of = resumeRun.id;
-      if (selected) Object.assign(body, { account_id: selected.id, model: agent.value === "claude" ? alias.value.trim() : model.value, effort: effort.value });
+      if (selected) Object.assign(body, { account_id: selected.id, model: agent.value === "claude" ? alias.value.trim() : model.value,
+        effort: agent.value === "claude" ? claudeEffort.value.trim() : effort.value });
       const run = await call("POST", "/agent-runs", body);
       handoff.value = run.handoff || "";
       handoffField.hidden = !handoff.value;
@@ -531,7 +536,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       field("Tempo limite (s)", timeout), field("Raízes liberadas para edição", editRoots),
       field("Raízes liberadas para leitura", readRoots), save),
     h("fieldset", {}, h("legend", {}, "Conversa com agente"),
-      field("Agente", agent), accountField, modelField, aliasField, effortField,
+      field("Agente", agent), accountField, modelField, aliasField, effortField, claudeEffortField,
       reloadAccounts, " ", h("a", { href: "#/config/accounts" }, "Contas e agentes"), accountStatus,
       field("Modo de permissão", mode), field("Task", task), field("Workspace", workspace),
       suggestBtn, suggestBox, field("Skills do Hub (opcional)", skills),

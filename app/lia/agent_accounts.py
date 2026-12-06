@@ -195,10 +195,12 @@ def _busy(key):
 def _public(storage, account_id, row):
     key = _key(storage, account_id)
     status = {name: value for name, value in _AUTH.get(key, {}).items() if not name.startswith("_")}
+    activity = _LIVE.get(key)
     return {"id": account_id, "agent": row["agent"], **{k: row[k] for k in _OPTIONS},
             "state": "unchecked", "plan": None, "models": None, "limits": None,
             "login_expires_at": None, **status,
-            **({"state": "connecting"} if key in _LIVE else {})}
+            **({"state": "connecting"} if activity == "login" else {}),
+            **({"client_open": True} if activity == "inspect" else {})}
 
 
 def list_accounts(storage, candidates, sessions=None):
@@ -276,15 +278,31 @@ def _native(argv, cwd, env):
     return engine_process.start(argv, cwd, env, console=True)
 
 
-def _wait_login(key, agent, process):
+def _wait_console(key, agent, action, process):
     try:
         process.wait(900)
     except (OSError, TimeoutError):
-        pass  # the profile must always be checked by the user after a native sign-in
+        pass  # A terminal exit does not establish an authentication or quota result.
     finally:
         with _LOCK:
             _LIVE.pop(key, None)
-            _SIGN_INS.discard(agent)
+            if action == "login":
+                _SIGN_INS.discard(agent)
+
+
+def _launch_console(key, agent, action, argv, cwd, env):
+    with _LOCK:
+        process = _native(argv, cwd, env)
+        _LIVE[key] = action
+        try:
+            threading.Thread(target=_wait_console, args=(key, agent, action, process), daemon=True).start()
+        except RuntimeError:
+            _LIVE.pop(key, None)
+            try:
+                process.cancel()
+            finally:
+                process.wait(5)
+            raise
 
 
 class _Rpc:
@@ -475,7 +493,7 @@ def probe(storage, row, exe):
 
 
 def operate(storage, account_id, action, body, candidates):
-    if (action not in ("status", "login", "logout", "remove") or not isinstance(body, dict)
+    if (action not in ("status", "login", "logout", "remove", "inspect") or not isinstance(body, dict)
         or set(body) != {"confirm"} or body["confirm"] is not True):
         raise StorageError("confirme a operação da conta de agente")
     launched = False
@@ -486,6 +504,8 @@ def operate(storage, account_id, action, body, candidates):
         if _busy(key):
             raise StorageError("aguarde o fechamento do terminal ou a execução ativa desta conta")
         agent = row["agent"]
+        if action == "inspect" and agent != "claude":
+            raise StorageError("consulte o catálogo e a franquia do Codex pelo botão Verificar")
         if action == "login":
             if agent in _SIGN_INS:
                 raise StorageError("conclua a autenticação já aberta para este agente")
@@ -517,11 +537,20 @@ def operate(storage, account_id, action, body, candidates):
             path = profile_path(storage, row["profile"], create=True)
             if row["agent"] == "claude" and probe(storage, row, exe)["state"] != "disconnected":
                 raise StorageError("o Claude Code não confirmou um perfil de autenticação independente")
-            with _LOCK:
-                process = _native(_command(row["agent"], exe, "login"), path, profile_env(storage, row))
-                _LIVE[key] = process
-                threading.Thread(target=_wait_login, args=(key, agent, process), daemon=True).start()
-                launched = True
+            _launch_console(key, agent, "login", _command(agent, exe, "login"), path, profile_env(storage, row))
+            launched = True
+        elif action == "inspect":
+            if not exe:
+                raise StorageError("CLI oficial indisponível nesta máquina")
+            observed = probe(storage, row, exe)
+            if observed["state"] != "connected" or not row["identity"] or observed.get("_identity") != row["identity"]:
+                raise StorageError("verifique a autenticação da conta Claude antes de abrir o cliente oficial")
+            path = profile_path(storage, row["profile"])
+            settings = {"disableAllHooks": True, "promptSuggestionEnabled": False, "autoContinueAtUsageLimit": False}
+            argv = [exe, "--restricted", "--strict-mcp-config", "--tools", "", "--disallowedTools", "mcp__*",
+                    "--settings", json.dumps(settings), "--permission-mode", "plan"]
+            _launch_console(key, agent, "inspect", argv, path, profile_env(storage, row))
+            return {"opened": True}
         elif action == "logout":
             path = profile_path(storage, row["profile"])
             if path.is_dir() and row["agent"] == "claude" and exe and probe(storage, row, exe)["state"] == "unavailable":
