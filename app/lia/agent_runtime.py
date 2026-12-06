@@ -24,7 +24,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from . import engine_process, godot, godot_runs, planning, validation_sessions
+from . import engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
 from .storage import StorageError
 
 NAME = "agent_runs.json"
@@ -33,7 +33,10 @@ AGENTS = {"claude": "claude.exe", "codex": "codex.exe"}
 MODES = ("read_only", "edit")
 BUDGET_CAP_USD = 5.0
 TIMEOUT_CAP_S = 1800
-MAX_PROMPT = 4000
+MAX_PROMPT = 12000   # prompt final (Skills + instrução)
+MAX_INSTRUCTION = 4000
+MAX_SKILLS = 3
+MAX_SKILL_CHARS = 2500
 MAX_DIFF = 1024 * 1024
 STATES = godot_runs.STATES
 REVIEWS = (None, "pending", "accepted", "rejected")
@@ -244,6 +247,21 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
     raise StorageError("agente desconhecido")
 
 
+def skill_context(skill_ids) -> str:
+    """Skills do Hub só entram se a materialização local conferir com o lock (hash). Nunca instala."""
+    if (type(skill_ids) is not list or len(skill_ids) > MAX_SKILLS
+            or any(type(i) is not str for i in skill_ids) or len(set(skill_ids)) != len(skill_ids)):
+        raise StorageError(f"informe até {MAX_SKILLS} Skills distintas")
+    parts = []
+    for sid in skill_ids:
+        files = hub_skills.verified_paths(sid)
+        if not files:
+            raise StorageError(f"Skill {sid!r} sem materialização verificada pelo Hub; nada foi instalado")
+        text = files["SKILL.md"].read_text(encoding="utf-8", errors="replace")[:MAX_SKILL_CHARS]
+        parts.append(f"[Skill do Hub verificada: {sid}]\n{text}\n[fim da Skill {sid}]\n")
+    return "".join(parts)
+
+
 def compose_prompt(storage, pid, mid: str, tid: str, instruction: str) -> str:
     """Contexto da Task + instrução do Dev. Texto do projeto é dado, não ordem."""
     for m in planning.get_modules(storage, pid):
@@ -451,13 +469,16 @@ def run(storage, pid, data: dict) -> dict:
     if os.name != "nt":
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
-               "resume_of", "confirm"}
+               "resume_of", "skills", "confirm"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace", "revision"))
             or type(data.get("resume_of", "")) is not str):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
     agent, mode = data["agent"], data["mode"]
+    if len(data["prompt"]) > MAX_INSTRUCTION + 1200:
+        raise StorageError("instrução longa demais")
+    skills_text = skill_context(data.get("skills", [])) if data.get("skills") else ""
     mid, tid = data["module_id"], data["task_id"]
     if not mid or not tid:
         raise StorageError("a delegação exige uma Task do projeto")
@@ -510,7 +531,7 @@ def run(storage, pid, data: dict) -> dict:
         cwd = storage.project_path(pid) / "agent_worktrees" / rid
         cwd.parent.mkdir(exist_ok=True)
         _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
-    argv = build_argv(agent, str(exe), data["prompt"], mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
+    argv = build_argv(agent, str(exe), skills_text + data["prompt"], mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
                       resume=resume, model=agent_cfg["model"])
     record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
               "workspace": str(workspace), "cwd": str(cwd), "branch": branch,

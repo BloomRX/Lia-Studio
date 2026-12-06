@@ -258,6 +258,23 @@ class AgentRuntimeTest(unittest.TestCase):
                 started = ar.run(self.store, self.pid, self.payload(cfg))
             self.assertEqual(self.finish(started["id"])["state"], "failed")
 
+    def test_hub_skills_only_when_verified_and_never_installed(self):
+        cfg = self.contract()
+        with patch.object(engine_process, "start") as start, self.assertRaises(StorageError):
+            ar.run(self.store, self.pid, self.payload(cfg, skills=["lia-nao-verificada"]))
+        start.assert_not_called()
+        skill = self.root / "SKILL.md"
+        skill.write_text("# Skill sintetica\nUse frases curtas.", encoding="utf-8")
+        with patch.object(ar.hub_skills, "verified_paths", return_value={"SKILL.md": skill}), \
+                patch.object(engine_process, "start", return_value=FakeProcess()) as start:
+            started = ar.run(self.store, self.pid, self.payload(cfg, skills=["lia-teste"]))
+            prompt = start.call_args.args[0][2]
+        self.assertIn("Skill do Hub verificada: lia-teste", prompt)
+        self.assertTrue(prompt.rstrip().endswith("faça X"))
+        self.finish(started["id"])
+        with self.assertRaises(StorageError):
+            ar.skill_context(["lia-a", "lia-b", "lia-c", "lia-d"])
+
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])
         with self.assertRaises(StorageError):
