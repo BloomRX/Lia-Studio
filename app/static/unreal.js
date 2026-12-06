@@ -34,6 +34,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   );
 
   let binding = null, project = null, runs = [], busy = false, request = 0, selectedRun = "";
+  let mcpView = 0;
   let launchControls, task, target, testFilter, prerequisite, build, test, packageTarget, packageButton;
   const writable = () => !archived && binding && project?.disposable && project.engine_found;
 
@@ -66,6 +67,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   }
 
   function renderWorkspace() {
+    ++mcpView;
     workspace.replaceChildren();
     if (!binding || !project) {
       workspace.append(node("p", {className: "empty"}, "Vincule um projeto Unreal nas configurações de editores para consultar o workspace."));
@@ -112,6 +114,58 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     workspace.append(launchControls);
     eligibleBuilds();
     controls();
+    renderMcpDiscovery();
+  }
+
+  function renderMcpDiscovery() {
+    if (archived || !binding || !project?.disposable) return;
+    const revision = binding.revision;
+    const version = mcpView;
+    const fresh = () => current() && mcpView === version && binding?.revision === revision;
+    const port = node("input", {type: "number", min: "1024", max: "65535", step: "1", value: "8000"});
+    const query = node("button", {type: "button", className: "ghost"}, "Confirmar e consultar MCP");
+    const message = node("p", {role: "status", className: "muted"}, "Aguardando consulta explícita.");
+    const results = node("div");
+    const section = node("section", {}, node("h3", {}, "Descoberta MCP da fixture"),
+      node("p", {className: "muted"}, "Primeiro abra o editor desta fixture pelo Studio. No console do editor, inicie o MCP local opcional com ",
+        node("code", {}, "ModelContextProtocol.StartServer 8000"), ". Use a mesma porta abaixo."),
+      field("Porta MCP local (1024 a 65535)", port), query, message, results);
+    section.style.overflowWrap = "anywhere";
+    workspace.append(section);
+    query.onclick = async () => {
+      if (query.disabled || !fresh()) return;
+      const number = Number(port.value);
+      if (!Number.isInteger(number) || number < 1024 || number > 65535) {
+        message.textContent = "Informe uma porta inteira de 1024 a 65535.";
+        port.focus();
+        return;
+      }
+      if (!confirm("Consultar os nomes disponíveis no MCP local da fixture?\nProjeto: " + binding.project_path
+        + "\nPorta: " + number + "\nO editor deve ter sido aberto pelo Studio e o servidor iniciado no console.")) return;
+      query.disabled = port.disabled = true;
+      results.replaceChildren();
+      message.textContent = "Consultando descoberta MCP…";
+      try {
+        const response = await api("POST", base + "/mcp/discover", {revision, port: number, confirm: true});
+        if (!fresh()) return;
+        results.append(node("p", {}, "Editor vinculado ", node("code", {}, response.editor_run_id),
+          " · Protocolo ", node("code", {}, response.protocol)));
+        const names = (title, values, empty) => {
+          results.append(node("h4", {}, title));
+          if (!values?.length) results.append(node("p", {className: "muted"}, empty));
+          else results.append(node("ul", {}, ...values.map(name => node("li", {}, name))));
+        };
+        names("Ferramentas anunciadas", response.tools, "Nenhuma ferramenta anunciada.");
+        names("Toolsets anunciados", response.toolsets,
+          response.toolsets === null ? "Toolsets não informados por este servidor." : "Nenhum toolset anunciado.");
+        if (response.tools_truncated) results.append(node("p", {className: "banner warn"}, "A lista de ferramentas atingiu o limite de consulta."));
+        message.textContent = "Descoberta concluída.";
+      } catch (error) {
+        if (fresh()) message.textContent = "Não foi possível consultar o MCP. " + error.message;
+      } finally {
+        query.disabled = port.disabled = false;
+      }
+    };
   }
 
   function renderList() {

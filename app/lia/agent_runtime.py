@@ -24,7 +24,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from . import agent_brief, engine_process, godot, godot_runs, hub_skills, planning, unreal_mcp_client, validation_sessions
+from . import agent_brief, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
 from .storage import StorageError
 
 NAME = "agent_runs.json"
@@ -40,6 +40,7 @@ MAX_SKILL_CHARS = 2500
 MAX_DIFF = 1024 * 1024
 STATES = godot_runs.STATES
 REVIEWS = (None, "pending", "accepted", "rejected")
+MCP_DISCOVERY_TOOLS = ("list_toolsets", "describe_toolsets", "describe_tools")  # call_tool só com mcp_write
 CLAUDE_DENY = "Bash,PowerShell,WebFetch,WebSearch,Task,Agent"
 # Taxonomia de cobrança. api_paid NUNCA é permitido (orçamento financeiro adicional = zero).
 BILLING_ALLOWED = ("subscription", "local_model", "api_free")
@@ -271,7 +272,7 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
                 "--setting-sources", "project"]
         if mcp_url:
             # Só o servidor OFICIAL da Epic, só descoberta; call_tool (que pode escrever) apenas com mcp_write.
-            names = unreal_mcp_client.DISCOVERY_TOOLS + (("call_tool",) if mcp_write else ())
+            names = MCP_DISCOVERY_TOOLS + (("call_tool",) if mcp_write else ())
             argv[argv.index("--allowedTools") + 1] += "," + ",".join(f"mcp__unreal-mcp__{n}" for n in names)
             argv += ["--mcp-config", json.dumps({"mcpServers": {"unreal-mcp": {"type": "http", "url": mcp_url}}})]
         if model:
@@ -289,7 +290,7 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
                   "-c", f'model_reasoning_effort="{effort}"',
                   "-c", f'sandbox_mode="{sandbox}"']
         if mcp_url:
-            enabled = unreal_mcp_client.DISCOVERY_TOOLS + (("call_tool",) if mcp_write else ())
+            enabled = MCP_DISCOVERY_TOOLS + (("call_tool",) if mcp_write else ())
             common += ["-c", f'mcp_servers.unreal-mcp.url="{mcp_url}"',
                        "-c", "mcp_servers.unreal-mcp.enabled_tools=" + json.dumps(list(enabled))]
         if model:

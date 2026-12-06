@@ -50,7 +50,6 @@ STRUCTURED_FILES = [
     "unreal_runs.json",
     "agent_runs.json",
     "agent_chains.json",
-    "unreal_mcp_calls.json",
     "agent_runtime_config.json",
     "run_history.json",  # evidências e revisões de execuções
     "validation_sessions.json",  # processos de análise sintática, separados da simulação
@@ -103,7 +102,7 @@ def _decode_json(text: str, name: str) -> Any:
         if type(raw.get("schema_version")) is not int or raw["schema_version"] != SCHEMA_VERSION or "data" not in raw:
             raise StorageError(f"versão ou formato incompatível em {name}")
         raw = raw["data"]
-    expected = list if name in {"decisions.json", "modules.json", "qa.json", "evidence.json", "sessions.json", "attempt_events.json", "validation_sessions.json", "code_changes.json", "draft_jobs.json", "assets.json", "run_history.json", "godot_runs.json", "editor_runs.json", "unreal_runs.json", "agent_runs.json", "agent_chains.json", "unreal_mcp_calls.json"} else dict
+    expected = list if name in {"decisions.json", "modules.json", "qa.json", "evidence.json", "sessions.json", "attempt_events.json", "validation_sessions.json", "code_changes.json", "draft_jobs.json", "assets.json", "run_history.json", "godot_runs.json", "editor_runs.json", "unreal_runs.json", "agent_runs.json", "agent_chains.json"} else dict
     if not isinstance(raw, expected):
         raise StorageError(f"estrutura inválida em {name} (esperado {expected.__name__})")
     return raw
@@ -319,7 +318,7 @@ class Storage:
         return sorted(p.name for p in proj_dir.glob("*.md") if p.is_file() and not p.is_symlink())
 
     # ---- dados estruturados ----
-    _LIST_FILES = {"decisions.json", "modules.json", "qa.json", "evidence.json", "sessions.json", "attempt_events.json", "validation_sessions.json", "code_changes.json", "draft_jobs.json", "assets.json", "run_history.json", "godot_runs.json", "editor_runs.json", "unreal_runs.json", "agent_runs.json", "agent_chains.json", "unreal_mcp_calls.json"}
+    _LIST_FILES = {"decisions.json", "modules.json", "qa.json", "evidence.json", "sessions.json", "attempt_events.json", "validation_sessions.json", "code_changes.json", "draft_jobs.json", "assets.json", "run_history.json", "godot_runs.json", "editor_runs.json", "unreal_runs.json", "agent_runs.json", "agent_chains.json"}
 
     def read_structured(self, project_id: str, name: str) -> Any:
         if name not in STRUCTURED_FILES:
@@ -444,9 +443,6 @@ class Storage:
             from . import editor_runs
             validator = editor_runs._config_valid if path.name.startswith("editor_config.") else editor_runs.validate_entries
             validator(data)
-        if path.name in ("unreal_mcp_calls.json", "unreal_mcp_calls.json.bak"):
-            from . import unreal_mcp_client
-            unreal_mcp_client.validate_calls(data)
         if path.name in ("agent_chains.json", "agent_chains.json.bak"):
             from . import agent_runtime
             agent_runtime.validate_chains(data)

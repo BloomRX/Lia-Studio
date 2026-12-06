@@ -16,8 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .lia import animation_authoring, forge_animation, app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter,  engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import resource_catalog, unreal_mcp_client
+from .lia import animation_authoring, forge_animation, app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp,  engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
+from .lia import resource_catalog
 from .lia.storage import Storage, StorageError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -305,21 +305,6 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return editor_runs.cancel(storage, pid, sub[2], body)
         raise StorageError("rota do editor desconhecida")
-    if sub and sub[0] == "unreal-mcp":
-        if not _local_engine_access(handler):
-            return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
-        port = int(query.get("port", [unreal_mcp_client.DEFAULT_PORT])[0]) if method == "GET" else body.get("port", unreal_mcp_client.DEFAULT_PORT)
-        if method == "GET" and sub == ["unreal-mcp"]:
-            return unreal_mcp_client.probe(port, query.get("workspace", [None])[0])
-        if method == "GET" and sub == ["unreal-mcp", "calls"]:
-            return {"calls": unreal_mcp_client.list_calls(storage, pid)}
-        if method == "POST" and sub == ["unreal-mcp", "toolsets"]:
-            return {"toolsets": unreal_mcp_client.list_toolsets(port, body.get("workspace", ""))}
-        if method == "POST" and sub == ["unreal-mcp", "describe"]:
-            return {"tools": unreal_mcp_client.describe(port, body.get("workspace", ""), body.get("toolsets"))}
-        if method == "POST" and sub == ["unreal-mcp", "call"]:
-            return unreal_mcp_client.call(storage, pid, {**body, "port": port})
-        raise StorageError("rota do Unreal MCP desconhecida")
     if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
         if not _local_engine_access(handler):
             return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
@@ -367,6 +352,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if sub and sub[0] == "unreal":
         if not _local_engine_access(handler):
             return {"error": "o adapter Unreal requer o Studio local em loopback"}, 403
+        if method == "POST" and sub == ["unreal", "mcp", "discover"]:
+            return unreal_mcp.discover(storage, pid, body)
         if method == "GET" and sub == ["unreal", "installs"]:
             return {"installs": unreal_adapter.discover_installs()}
         if method == "POST" and sub == ["unreal", "inspect"]:

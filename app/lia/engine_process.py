@@ -157,8 +157,9 @@ class _Capture:
 
 
 class EngineProcess:
-    def __init__(self, process, job, stdout, stderr):
+    def __init__(self, process, pid, job, stdout, stderr):
         self._process = process
+        self.pid = pid
         self._job = job
         self._stdout = _Capture(stdout)
         self._stderr = _Capture(stderr)
@@ -166,6 +167,10 @@ class EngineProcess:
         self._wait_lock = threading.Lock()
         self._capture_lock = threading.Lock()
         self._result = None
+
+    def is_running(self) -> bool:
+        with self._job_lock:
+            return self._job is not None and _winapi.WaitForSingleObject(self._process, 0) == _winapi.WAIT_TIMEOUT
 
     def cancel(self) -> None:
         """Request immediate termination for the whole job."""
@@ -272,7 +277,7 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> Engi
                     hStdOutput=child_stdout, hStdError=child_stderr,
                     lpAttributeList={"handle_list": [stdin, child_stdout, child_stderr]},
                 )
-                process, thread, _, _ = _winapi.CreateProcess(
+                process, thread, pid, _ = _winapi.CreateProcess(
                     argv[0], subprocess.list2cmdline(argv), None, None, True,
                     _CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW, minimal_env() if env is None else env, str(cwd), startup,
                 )
@@ -280,7 +285,7 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> Engi
                 failure.callback(_winapi.CloseHandle, process)
                 failure.callback(_terminate_startup, process)
         _check_win32(_kernel.AssignProcessToJobObject(job, process))
-        result = EngineProcess(process, job, stdout, stderr)
+        result = EngineProcess(process, pid, job, stdout, stderr)
         resume_count = _kernel.ResumeThread(thread)
         _check_win32(resume_count != 0xFFFFFFFF)
         if resume_count != 1:

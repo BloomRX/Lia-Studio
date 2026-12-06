@@ -442,14 +442,26 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertIn("credenciais", str(caught.exception))
 
     def test_mcp_attachment_requires_tool_authorization_before_probing_or_spawning(self):
-        from app.lia import unreal_mcp_client as unreal_mcp
         cfg = self.contract()
-        with patch.object(unreal_mcp, "probe") as probe, patch.object(engine_process, "start") as start:
+        with patch.object(ar.godot_runs, "_validate_target") as probe, patch.object(engine_process, "start") as start:
             for mode in ("read_only", "edit"):
                 with self.assertRaisesRegex(StorageError, "autorização por ferramenta"):
                     ar.run(self.store, self.pid, self.payload(cfg, mode=mode, unreal_mcp_port=8000))
             probe.assert_not_called()
             start.assert_not_called()
+
+    def test_dormant_mcp_argv_is_discovery_only_unless_write(self):
+        url = "http://127.0.0.1:8000/mcp"
+        read = ar.build_argv("claude", "claude.exe", "p", "read_only", self.ws, budget=0.1, mcp_url=url)
+        allowed = read[read.index("--allowedTools") + 1]
+        self.assertIn("mcp__unreal-mcp__describe_tools", allowed)
+        self.assertNotIn("call_tool", allowed)
+        self.assertIn("--strict-mcp-config", read)
+        edit = ar.build_argv("claude", "claude.exe", "p", "edit", self.ws, budget=0.1, mcp_url=url, mcp_write=True)
+        self.assertIn("mcp__unreal-mcp__call_tool", edit[edit.index("--allowedTools") + 1])
+        codex = ar.build_argv("codex", "codex.exe", "p", "read_only", self.ws, budget=0.1, mcp_url=url)
+        self.assertTrue(any(a.startswith("mcp_servers.unreal-mcp.enabled_tools=") and "call_tool" not in a for a in codex))
+        self.assertNotIn("--mcp-config", ar.build_argv("claude", "claude.exe", "p", "read_only", self.ws, budget=0.1))
 
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])

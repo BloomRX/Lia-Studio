@@ -27,7 +27,9 @@ function text(element) {
 }
 
 async function fixture({disposable = true, archived = false, packageAvailable = true, packageTargets = ["Test"],
-  initialRuns = [], detailById = {}, projectOverrides = {}} = {}) {
+  initialRuns = [], detailById = {}, projectOverrides = {}, bindingOverrides = {}, mcpReply = () => ({
+    editor_run_id:"editor-fixture",protocol:"2025-03-26",tools:[],toolsets:null,tools_truncated:false,
+  })} = {}) {
   const host = new Element("section");
   let runStarted = false;
   let action = "build";
@@ -39,11 +41,12 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
     historyLink: (pid, stage, mode, id) => "#/project/" + pid + "/runs/" + stage + "/" + mode + "/" + id,
     api: async (method, url, body) => {
       calls.push({method, url, body});
-      if (url.endsWith("/workspace")) return {binding:{revision:"rev-1", executable:"UnrealEditor.exe", project_path:"J:/Fixture/Test.uproject"},
+      if (url.endsWith("/workspace")) return {binding:{revision:"rev-1", executable:"UnrealEditor.exe", project_path:"J:/Fixture/Test.uproject",...bindingOverrides},
         project:{disposable, engine_found:true, targets:["TestEditor"], package_targets:packageTargets,
           engine:{root:"J:/UE", version:"5.9.0",package_available:packageAvailable}, ...projectOverrides}};
       if (url.endsWith("/runs")) return {runs: [...initialRuns, ...(runStarted ? [{id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06"}] : [])]};
       if (url.endsWith("/run")) { runStarted = true; action = body.action; return {id:"run-1"}; }
+      if (url.endsWith("/mcp/discover")) return mcpReply(body);
       const id = url.split("/").at(-1);
       if (method === "GET" && url.includes("/runs/") && detailById[id]) return detailById[id];
       if (url.endsWith("/runs/run-1")) return {id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06",
@@ -180,5 +183,51 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
   assert.match(text(terminal.host),/revisão humana/);
   assert.doesNotMatch(text(terminal.host),/PRIVATE_LOG|Live <playtest>/);
   assert.equal(descendants(terminal.host).find(node => text(node) === "Solicitar encerramento"),undefined);
+
+  const mcpButton = f => descendants(f.host).find(node => text(node) === "Confirmar e consultar MCP");
+  assert.equal(mcpButton(readonly),undefined);
+  assert.equal(mcpButton(archived),undefined);
+  let reply = {editor_run_id:"editor-1",protocol:"fixture-protocol",tools:["<img src=x>","FixtureTool"],
+    toolsets:["FixtureToolset"],tools_truncated:true};
+  const mcp = await fixture({mcpReply:() => reply});
+  assert.ok(mcp.calls.every(call => call.method === "GET"));
+  const port = descendants(mcp.host).find(node => node.type === "number");
+  assert.equal(port.value,"8000");
+  for (const invalid of ["1023","65536","8000.5",""]) {
+    port.value=invalid;
+    await mcpButton(mcp).onclick();
+  }
+  assert.ok(mcp.calls.every(call => call.method === "GET"));
+  port.value="8000";
+  mcp.context.confirm=() => false;
+  await mcpButton(mcp).onclick();
+  assert.ok(mcp.calls.every(call => call.method === "GET"));
+  mcp.context.confirm=() => true;
+  await mcpButton(mcp).onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(mcp.calls.at(-1))),{
+    method:"POST",url:"/api/projects/project-1/unreal/mcp/discover",body:{revision:"rev-1",port:8000,confirm:true},
+  });
+  assert.match(text(mcp.host),/FixtureToolset/);
+  assert.match(text(mcp.host),/<img src=x>/);
+  assert.ok(descendants(mcp.host).every(node => node.tagName !== "img"));
+  assert.match(text(mcp.host),/atingiu o limite/);
+  reply={...reply,tools:[],toolsets:null,tools_truncated:false};
+  await mcpButton(mcp).onclick();
+  assert.match(text(mcp.host),/Nenhuma ferramenta anunciada/);
+  assert.match(text(mcp.host),/Toolsets não informados/);
+  assert.doesNotMatch(text(mcp.host),/FixtureToolset/);
+  const failedMcp=await fixture({mcpReply:()=>{throw Error("Editor indisponível");}});
+  await mcpButton(failedMcp).onclick();
+  assert.match(text(failedMcp.host),/Não foi possível consultar o MCP.*Editor indisponível/);
+  assert.equal(mcpButton(failedMcp).disabled,false);
+  let resolveMcp;
+  const changedBinding={};
+  const pendingMcp=await fixture({bindingOverrides:changedBinding,mcpReply:()=>new Promise(resolve=>{resolveMcp=resolve;})});
+  const discovery=mcpButton(pendingMcp).onclick();
+  changedBinding.revision="rev-2";
+  await descendants(pendingMcp.host).find(node=>text(node)==="Atualizar workspace e execuções").onclick();
+  resolveMcp({...reply,tools:["STALE_TOOL"]});
+  await discovery;
+  assert.doesNotMatch(text(pendingMcp.host),/STALE_TOOL/);
   console.log("Unreal UI regression: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });
