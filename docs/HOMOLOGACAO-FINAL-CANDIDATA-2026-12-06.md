@@ -34,3 +34,10 @@ Revisão: `candidate/integrada-20261206` @ `3e04d97` (contém a `main` e a arena
 2. Usar Relatos exige autorização do Dev para habilitar `ModelContextProtocol`/`AllToolsets` no `.uproject` (não feito).
 3. Compilar exige fechar o editor supervisionado antes; a UI ainda não avisa.
 4. Re-merge das alterações pendentes do Codex.
+
+## Atualização d3ce6fe (2026-12-06)
+- Integrados 1b539d7, 2c3425b, 7f333e0 (Codex). WIP posterior do Codex (adapter, UI, testes) segue sem commit e **fora** desta revisão; a conclusão da frente dele não pôde ser confirmada (não há sessão dele acessível).
+- Build oficial: `desktop/build_windows.ps1 -IncludeMaterializedSkills [-SkillsSource <dir>]` copia as 16 Skills só se o recibo do Hub e os hashes batem com o lock; o lock vai via `--add-data`. Sem cópia manual. Exe: `dist/previews/d3ce6fe/LiaStudio/LiaStudio.exe`.
+- `unreal_preflight`: build/teste/pacote são recusados com orientação se houver UnrealEditor aberto (no exe: recusado com o editor do Studio aberto; fechado, build e test exit_zero).
+- Partes 1–10 de `verify_alpha.py` PASS em b76df0a; o exe é de d3ce6fe (só mudou script de build). Fluxo no exe repetido: Skills, descoberta MCP, ListTags, agente, diff, build/test, reinício, reject; inventário/plano de plugins. Captura da janela: `window-d3ce6fe.png`.
+- Limitações abertas: ver roadmap (modos, aprovação em execução, ativação de plugins, escrita MCP). Aplicar plugins pela UI não foi exercitado neste exe.

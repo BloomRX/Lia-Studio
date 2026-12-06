@@ -5,6 +5,12 @@ Estado: **prévia executável**, não release. Relatos permanece em **R0**: o St
 ## Abrir
 Abra `dist/previews/d3ce6fe/LiaStudio/LiaStudio.exe` no checkout local e mantenha os arquivos da pasta juntos. A prévia usa WebView2 e tem um lote local de 16 Skills verificadas ao lado do executável. Para outras builds, o Hub materializa as Skills em `.agents/skills` com `desktop/prepare_hub_skills.ps1`. O Studio salva dados em `%USERPROFILE%\LiaStudioProjects` ou na pasta definida por `LIA_PROJECTS_DIR`. [Homologação e prévias locais](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md)
 
+## Antes de compilar
+Feche o Unreal Editor antes de **Compilar/Testar/Empacotar**. Com o Live Coding ativo o UnrealBuildTool recusa (exit 6). O Studio agora avisa e não inicia a execução se detectar um editor aberto; ele não enxerga o estado do Live Coding.
+
+## Limites desta prévia (no roadmap, não concluídos)
+Só existem os modos `read_only` e `edit`; não há pedido de aprovação durante a execução do agente (a aprovação é antes e no diff); aplicação de plugins só em fixture descartável; escrita via Unreal MCP é recusada. Detalhes: `docs/plans/LIA-STUDIO-IMPLEMENTATION-ROADMAP.md`.
+
 ## Caminho recomendado
 1. **Criar projeto** "Relatos" (Home → Criar projeto). Documentação existente do jogo (`PROJECT_INDEX.md`, `docs\`, `decisions\`, `handoff\`) fica **no repositório do Relatos**; importe para o Studio apenas o que o Dev escolher, por cópia manual — não há importação automática. NÃO EXECUTADO: recuperação automática de documentação.
 2. **Organizar Tasks** (Plano → módulos e Tasks com objetivo, arquivos, verificação).
