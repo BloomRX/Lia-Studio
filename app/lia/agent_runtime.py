@@ -125,6 +125,11 @@ def save_config(storage, pid, data) -> dict:
         item["executable"] = str(exe)
     for key in ("edit_roots", "read_roots"):
         cfg[key] = [str(godot._local_path(Path(r))) for r in cfg[key]]
+    for key in ("edit_roots", "read_roots"):
+        for r in cfg[key]:
+            why = boundary_problem(r)
+            if why:
+                raise StorageError(f"raiz recusada ({Path(r).name or r}): {why}")
     with storage.stage_lock:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
@@ -198,6 +203,37 @@ def _git_out(cwd, *args) -> str:
 
 def _norm(p) -> str:
     return os.path.normcase(os.path.normpath(str(p)))
+
+
+SECRET_NAMES = re.compile(
+    r"(^\.env($|\.)|^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|pfx|p12|key|kdbx)$|^credentials(\.json)?$|"
+    r"^\.netrc$|^\.npmrc$|^auth\.json$|^secrets?\.(json|ya?ml|toml)$)", re.IGNORECASE)
+SENSITIVE_DIRS = (".ssh", ".aws", ".azure", ".gnupg", ".claude", ".codex", ".kube")
+
+
+def boundary_problem(path) -> str:
+    """Raiz de agente não pode ser a raiz de um disco, o perfil do usuário, nem estar dentro de
+    pastas de credenciais/configuração de CLIs. Retorna o motivo ou ''. NÃO é sandbox: o agente
+    roda com as permissões do usuário; isto só impede liberar por engano uma raiz perigosa."""
+    p = Path(os.path.abspath(str(path)))
+    if p.parent == p:
+        return "raiz de disco não pode ser liberada"
+    home = Path(os.path.expanduser("~"))
+    if _norm(p) == _norm(home) or _norm(p) in {_norm(a) for a in home.parents}:
+        return "o perfil do usuário (ou um ancestral) não pode ser liberado"
+    parts = {x.casefold() for x in p.parts}
+    if any(d in parts for d in SENSITIVE_DIRS):
+        return "pasta de credenciais/configuração de ferramentas não pode ser liberada"
+    return ""
+
+
+def secret_files(workspace: Path, limit: int = 5) -> list:
+    """Nomes de arquivos rastreados pelo Git que parecem credenciais (só nomes; nunca lê conteúdo)."""
+    try:
+        listed = _git_out(workspace, "ls-files").splitlines()
+    except StorageError:
+        return []
+    return [f for f in listed if SECRET_NAMES.search(f.rsplit("/", 1)[-1])][:limit]
 
 
 def _read_allowed(workspace: Path, cfg: dict) -> bool:
@@ -564,6 +600,13 @@ def run(storage, pid, data: dict) -> dict:
     if not _read_allowed(workspace, cfg):
         raise StorageError("workspace não liberado para agentes: use fixture .lia-disposable ou "
                            "libere a raiz em 'read_roots' (o conteúdo vai ao provedor; Relatos: R0)")
+    why = boundary_problem(workspace)
+    if why:
+        raise StorageError("workspace recusado: " + why)
+    found = secret_files(workspace)
+    if found:
+        raise StorageError("o repositório rastreia arquivos que parecem credenciais ("
+                           + ", ".join(found) + "): remova-os do Git antes de delegar a um agente")
     rid = uuid.uuid4().hex[:12]
     cwd, branch, resume = workspace, "", None
     if data.get("resume_of"):

@@ -416,6 +416,24 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertEqual((done["state"], done["result"]["code"]), ("failed", "timeout"))
         self.assertFalse(ar.has_active(self.store, self.pid))
 
+    def test_boundaries_refuse_dangerous_roots_and_tracked_secrets(self):
+        for bad in (Path(self.ws.anchor), Path.home(), Path.home() / ".ssh" / "x", Path.home() / ".claude"):
+            self.assertTrue(ar.boundary_problem(bad), str(bad))
+        self.assertEqual(ar.boundary_problem(self.ws), "")
+        cfg = self.contract()
+        with self.assertRaises(StorageError):
+            ar.save_config(self.store, self.pid, {**{k: cfg[k] for k in ("enabled", "agents", "edit_roots")},
+                                                  "read_roots": [str(Path.home())], "confirm": True})
+        (self.ws / ".lia-disposable").write_text("")
+        (self.ws / ".env").write_text("X=1", encoding="utf-8")
+        git(self.ws, "add", "-A")
+        git(self.ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m")
+        self.assertEqual(ar.secret_files(self.ws), [".env"])
+        with patch.object(engine_process, "start", side_effect=AssertionError("não deve iniciar")):
+            with self.assertRaises(StorageError) as caught:
+                ar.run(self.store, self.pid, self.payload(cfg))
+        self.assertIn("credenciais", str(caught.exception))
+
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])
         with self.assertRaises(StorageError):
