@@ -15,7 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, planning, run_history, unreal_adapter, unreal_mcp
+from app.lia import editor_runs, planning, run_history, unreal_adapter, unreal_mcp, unreal_plugins
 from app.lia.storage import Storage
 
 
@@ -61,8 +61,8 @@ class LiveUnrealMCP(unittest.TestCase):
         (game / "Content").mkdir()
         (game / editor_runs.UNREAL_FIXTURE_MARKER).touch()
         descriptor = game / "LiaMcpSmoke.uproject"
-        enabled = ("ModelContextProtocol", "GameplayTagsToolset", "PluginToolset")
-        disabled = ("Fab", "AllToolsets", "AIAssistant", "AndroidFileServer", "TcpMessaging", "UdpMessaging")
+        enabled = ("ModelContextProtocol", "GameplayTagsToolset")
+        disabled = ("Fab", "AllToolsets", "AIAssistant", "AndroidFileServer", "TcpMessaging", "UdpMessaging", "PluginToolset")
         descriptor.write_text(json.dumps({"FileVersion": 3, "EngineAssociation": "5.9", "Plugins": [
             {"Name": name, "Enabled": name in enabled} for name in (*enabled, *disabled)
         ]}), encoding="utf-8")
@@ -93,6 +93,20 @@ class LiveUnrealMCP(unittest.TestCase):
             "project_path": str(descriptor), "confirm": True,
         })
         rev = config["revision"]
+        original_descriptor = descriptor.read_bytes()
+        inventory = unreal_plugins.inventory(store, pid)
+        request = {"binding_revision": rev, "inventory_revision": inventory["inventory_revision"],
+                   "plugin_ids": ["PluginToolset"]}
+        preview = unreal_plugins.plan(store, pid, request)
+        self.assertTrue(preview["can_apply"], preview)
+        applied = unreal_plugins.apply_plan(store, pid, {**request, "plan_revision": preview["plan_revision"], "confirm": True})
+        self.assertEqual((store.project_path(pid) / applied["backup"]).read_bytes(), original_descriptor)
+        self.assertEqual(hashlib.sha256(descriptor.read_bytes()).hexdigest(), applied["after_sha256"])
+        post_inventory = {item["id"]: item for item in unreal_plugins.inventory(store, pid)["plugins"]}
+        self.assertEqual(post_inventory["PluginToolset"]["editor"]["state"], "enabled")
+        self.assertEqual(post_inventory["PluginToolset"]["shipping"]["state"], "excluded")
+        print(f"PluginToolset aplicado pela prévia {applied['plan_revision']}; "
+              f"SHA-256 antes {applied['before_sha256']}; depois {applied['after_sha256']}", flush=True)
         run = editor_runs.launch(store, pid, "unreal", {
             "revision": rev, "module_id": "", "task_id": "", "action": "editor", "confirm": True,
         })

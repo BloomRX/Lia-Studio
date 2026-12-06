@@ -1,4 +1,4 @@
-"""Local plugin inventory and project-scoped, read-only activation plans."""
+"""Local plugin inventory and confirmed activation in disposable Unreal projects."""
 from __future__ import annotations
 
 from collections import defaultdict, deque
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 
 from . import editor_runs, godot, unreal_adapter
 from .engine_inspection import MAX_DESCRIPTOR_BYTES
@@ -32,7 +33,7 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
 
 
-def _read_descriptor(path, suffix):
+def _descriptor_bytes(path, suffix):
     path = godot._local_path(path)
     try:
         info = path.lstat()
@@ -42,6 +43,14 @@ def _read_descriptor(path, suffix):
             raw = stream.read(MAX_DESCRIPTOR_BYTES + 1)
         if len(raw) != info.st_size or godot._signature(info) != godot._signature(path.lstat()):
             raise ValueError("descritor mudou durante a leitura")
+        return raw
+    except (OSError, ValueError) as exc:
+        raise StorageError("descritor de engine ou plugin ilegível, inválido ou alterado") from exc
+
+
+def _read_descriptor(path, suffix):
+    raw = _descriptor_bytes(path, suffix)
+    try:
         text = raw.decode("utf-8-sig")
         try:
             value = json.loads(text)
@@ -52,7 +61,7 @@ def _read_descriptor(path, suffix):
         if type(value) is not dict or type(value.get("FileVersion")) is not int or value["FileVersion"] < 1:
             raise ValueError("descritor inválido")
         return value, hashlib.sha256(raw).hexdigest()
-    except (OSError, ValueError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise StorageError("descritor de engine ou plugin ilegível, inválido ou alterado") from exc
 
 
@@ -356,7 +365,7 @@ def _snapshot(storage, pid):
              "installation": installation,
              "project": {"name": path.stem, "descriptor": path.name, "mode": "fixture" if config["disposable"] else "r0"},
              "plugins": [records[key] for key in sorted(records)], "profile": PROFILE},
-            (records, specs, project_refs, dependencies, suppress_defaults))
+            (records, specs, project_refs, dependencies, suppress_defaults, path, project_digest))
 
 
 def inventory(storage, pid):
@@ -399,6 +408,10 @@ def _selected_dependencies(catalog, selected, editor):
 
 
 def plan(storage, pid, data):
+    return _plan(storage, pid, data)[0]
+
+
+def _plan(storage, pid, data):
     if type(data) is not dict or set(data) not in (
         {"binding_revision", "inventory_revision", "profile"}, {"binding_revision", "inventory_revision", "plugin_ids"},
     ):
@@ -415,7 +428,7 @@ def plan(storage, pid, data):
     if (snapshot["status"] != "available" or data["binding_revision"] != snapshot["binding_revision"]
             or data["inventory_revision"] != snapshot["inventory_revision"]):
         raise StorageError("inventário ou vínculo mudou; atualize antes de preparar a prévia")
-    catalog, specs, refs, dependencies, suppress_defaults = model
+    catalog, specs, refs, dependencies, suppress_defaults, path, project_digest = model
     planned_refs = refs.copy()
     selected, changes, blockers, existing_shipping = [], [], [], []
     for plugin_id in sorted(values, key=str.casefold):
@@ -446,6 +459,12 @@ def plan(storage, pid, data):
     if any(issue["code"] in ("scan_limit", "scan_depth", "invalid_references", "duplicate_reference")
            for issue in snapshot["issues"]):
         blockers.append({"id": "inventário", "message": "Há referências inválidas, duplicadas ou uma busca incompleta."})
+    apply_blockers = []
+    if snapshot["project"]["mode"] != "fixture":
+        apply_blockers.append("Projeto em R0. A aplicação exige uma fixture descartável.")
+    if any(issue["code"] in ("scan_redirected", "scan_unreadable", "additional_uninspected", "platform_extension")
+           for issue in snapshot["issues"]):
+        apply_blockers.append("Há diretórios ou extensões não inspecionados no inventário.")
     report = {
         "status": "blocked" if blockers else "ready" if changes else "no_changes",
         "profile": profile, "profile_version": PROFILE["version"] if profile else None,
@@ -453,6 +472,8 @@ def plan(storage, pid, data):
         "dependencies": _selected_dependencies(catalog, selected, editor),
         "affected_files": [snapshot["project"]["descriptor"]] if changes else [],
         "restart_required": bool(changes),
+        "can_apply": bool(changes and not blockers and not apply_blockers),
+        "apply_blockers": apply_blockers,
         "risks": [
             "A prévia preserva as configurações existentes. Novas referências ficam limitadas ao alvo Editor.",
             "O inventário é estático. Overrides de target, caminhos externos e o editor podem mudar o resultado.",
@@ -462,4 +483,111 @@ def plan(storage, pid, data):
             *(["Projeto em R0. Esta prévia não autoriza mudanças no descritor."] if snapshot["project"]["mode"] == "r0" else []),
         ],
     }
-    return {**report, "plan_revision": _digest([snapshot["inventory_revision"], sorted(item.casefold() for item in values), report])}
+    return ({**report, "plan_revision": _digest([snapshot["inventory_revision"], sorted(item.casefold() for item in values), report])},
+            path, project_digest, planned_refs)
+
+
+def _unique_object(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("chaves duplicadas")
+    return data
+
+
+def _activation_bytes(original, changes, planned_refs):
+    try:
+        text = original.decode("utf-8-sig")
+        descriptor = json.loads(text, object_pairs_hook=_unique_object)
+        changes_by_id = {item["id"].casefold(): planned_refs[item["id"].casefold()] for item in changes}
+        references = [changes_by_id.pop(ref["Name"].casefold(), ref) for ref in descriptor.get("Plugins", [])]
+        descriptor["Plugins"] = [*references, *changes_by_id.values()]
+        indentation = re.search(r"(?m)^([ \t]+)\"", text)
+        newline = "\r\n" if "\r\n" in text else "\n"
+        new = json.dumps(descriptor, ensure_ascii=False, allow_nan=False, indent=indentation[1] if indentation else 2)
+        payload = (new.replace("\n", newline) + newline).encode("utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf-8")
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
+        raise StorageError("o descritor precisa ter JSON inequívoco para receber alterações") from exc
+    if len(payload) > MAX_DESCRIPTOR_BYTES:
+        raise StorageError("o descritor atualizado excederia o limite de tamanho")
+    return payload
+
+
+def _write_backup(path, original):
+    # An exclusive file never overwrites the backup of an earlier attempt.
+    created = False
+    try:
+        with path.open("xb") as stream:
+            created = True
+            stream.write(original)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        checked = godot._local_path(path)
+        info = checked.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != len(original):
+            raise StorageError("a cópia de recuperação já existe com conteúdo incompatível")
+        with checked.open("rb") as stream:
+            if stream.read(MAX_DESCRIPTOR_BYTES + 1) != original:
+                raise StorageError("a cópia de recuperação já existe com conteúdo incompatível")
+    except OSError:
+        if created:
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _replace_descriptor(path, original, payload):
+    fd, staged = tempfile.mkstemp(prefix=".lia-plugins-", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if (_descriptor_bytes(path, ".uproject") != original
+                or not editor_runs.is_unreal_fixture(path.parent)):
+            raise StorageError("o descritor ou a marca da fixture mudou antes da gravação")
+        os.replace(staged, path)
+    finally:
+        Path(staged).unlink(missing_ok=True)
+
+
+def apply_plan(storage, pid, data):
+    if os.name != "nt":
+        raise StorageError("a aplicação supervisionada de plugins requer Windows")
+    if type(data) is not dict or data.get("confirm") is not True or type(data.get("plan_revision")) is not str:
+        raise StorageError("confirme a aplicação da prévia com o editor encerrado")
+    request = {key: value for key, value in data.items() if key not in ("confirm", "plan_revision")}
+    with storage.stage_lock:
+        entry = storage.get_entry(pid)
+        if not entry or entry.get("archived"):
+            raise StorageError("reabra o projeto do Studio antes de aplicar a prévia")
+        binding = editor_runs.get_config(storage, pid).get("unreal")
+        if not binding or not binding["disposable"]:
+            raise StorageError("projeto em R0; a aplicação exige uma fixture descartável")
+        for project in storage.list_projects():
+            other_pid = project["id"]
+            if not (editor_runs.has_active(storage, other_pid) or unreal_adapter.has_active(storage, other_pid)):
+                continue
+            other = editor_runs.get_config(storage, other_pid).get("unreal")
+            if other_pid == pid or (other and Path(other["project_path"]) == Path(binding["project_path"])):
+                raise StorageError("encerre o editor e as operações Unreal supervisionadas desta fixture")
+        report, path, digest, refs = _plan(storage, pid, request)
+        if report["plan_revision"] != data["plan_revision"]:
+            raise StorageError("a prévia mudou; confira a nova revisão antes de aplicar")
+        if not report["can_apply"]:
+            raise StorageError("a prévia não está disponível para aplicação; confira os bloqueios")
+        original = _descriptor_bytes(path, ".uproject")
+        if hashlib.sha256(original).hexdigest() != digest:
+            raise StorageError("o descritor mudou; confira a nova prévia antes de aplicar")
+        payload = _activation_bytes(original, report["changes"], refs)
+        root = godot._local_path(storage.project_path(pid))
+        backup = root / "qa" / ("unreal-plugin-plan-" + report["plan_revision"] + ".uproject.bak")
+        try:
+            backup.parent.mkdir(exist_ok=True)
+            godot._local_path(backup.parent)
+            _write_backup(backup, original)
+            _replace_descriptor(path, original, payload)
+        except OSError as exc:
+            raise StorageError("não foi possível gravar o descritor; confira a fixture e a cópia de recuperação") from exc
+        return {"status": "applied", "plan_revision": report["plan_revision"], "descriptor": path.name,
+                "before_sha256": digest, "after_sha256": hashlib.sha256(payload).hexdigest(),
+                "backup": backup.relative_to(root).as_posix(), "restart_required": True}

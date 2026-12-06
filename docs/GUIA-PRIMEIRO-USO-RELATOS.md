@@ -15,7 +15,9 @@ Abra `dist/previews/dab4243/LiaStudio/LiaStudio.exe` no checkout local e mantenh
 
 ## Conferir plugins de um projeto
 
-Abra **Configurações → Engines**, selecione o projeto vinculado e procure o plugin por nome ou ID. Compare as estimativas de Editor e Shipping e expanda as dependências. **Prévia do perfil** consulta o conjunto de plugins de IA. **Prévia da seleção** calcula o impacto dos plugins que você marcar. As duas prévias preservam o descritor e podem ser consultadas com o Relatos em R0. [Contrato e limites do inventário](ENGINE-ADAPTER-ARCHITECTURE.md#inventário-local-de-unreal)
+Abra **Configurações → Engines**, selecione o projeto vinculado e procure o plugin por nome ou ID. Compare as estimativas de Editor e Shipping e expanda as dependências. **Prévia do perfil** consulta o conjunto de plugins de IA. **Prévia da seleção** calcula o impacto dos plugins que você marcar. As duas prévias preservam o descritor e podem ser consultadas com o Relatos em R0.
+
+Na versão de desenvolvimento, uma prévia elegível em fixture exibe **Aplicar na fixture**. Feche o editor antes de confirmar. O Studio informa o arquivo atualizado e o caminho da cópia de recuperação. Reabra a fixture e use **Observar plugins habilitados** no painel Unreal para conferir a sessão. [Aplicação e recuperação em fixtures](ENGINE-ADAPTER-ARCHITECTURE.md#aplicação-e-recuperação-em-fixtures)
 
 ## Para habilitar o Unreal MCP no próprio Relatos (ação do Dev, fora do Studio)
 No `Relatos.uproject`, os plugins `ModelContextProtocol`, `AllToolsets` (e `AIAssistant`) estão `Enabled: false`; `.mcp.json`/`.codex/config.toml` já apontam para `http://127.0.0.1:8000/mcp`. O Studio **não** altera isso. Lembre: o servidor é experimental e **sem autenticação**.
