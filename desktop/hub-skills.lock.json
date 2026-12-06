@@ -1,6 +1,15 @@
 {
   "schemaVersion": 1,
   "sourceCommit": "4e103271633cdd12c03019fa2d6d517cbc35de59",
+  "sourceRepository": "https://github.com/BloomRX/Lia-Studio",
+  "hubRepository": "https://github.com/BloomRX/Lia-AgentHub",
+  "hubCommit": "00613b87452211ee80aa752c7cb002a9f5d567f2",
+  "hubFiles": {
+    "scripts/bootstrap_studio_library.ps1": "aeee2c49129cd9b2f723ab826d8f6af05eeeb972a927f80e0353c6ccf9f6118c",
+    "src/lia_agenthub/cli.py": "902d2c512a9b664122e8c3a34e1db056aae68c999e700851b255edad9d381d12",
+    "src/lia_agenthub/adapters/skill_consumer.py": "532f83f0b8eb4f570ff940a8ed5db2cc15deb400ddae281572a0855c6f8caf27"
+  },
+  "provenanceNote": "sourceCommit e o commit do Studio de onde os 16 pacotes foram inventariados (confirmado nos *-origin.json); nao existe no Hub. hubCommit e a revisao verificada do Agent Hub cujo bootstrap/CLI materializa o lote.",
   "manifestSha256": "ee6a7df10dd82c3e7f363ab4837aa8ed312135f4b723f31991b41cb26726efc8",
   "locks": [
     {
