@@ -93,8 +93,9 @@ async function fixture(accounts = rows, runs = [prior], archived = false) {
   assert.equal(account.value, "three");
   assert.equal(f.field("Modelo Codex").hidden, true);
   assert.equal(f.field("Modelo ou alias do Claude Code").hidden, false);
+  assert.equal(f.field("Esforço de raciocínio").hidden, true);
   alias.value = "sonnet";
-  effort.value = "medium";
+  f.control("Esforço conferido no Claude Code").value = "medium";
   draft.value = "Solicitação original";
   f.control("Workspace").value = "J:/Fixture/Studio";
   await start.onclick();

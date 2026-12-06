@@ -124,6 +124,68 @@ class TestAgentAccounts(unittest.TestCase):
             self.assertEqual(accounts._claude_status("claude.exe", cwd, {})["state"], "expired")
             self.assertEqual(accounts._claude_status("claude.exe", self.profiles, {})["state"], "unavailable")
 
+    def test_claude_native_inspection_uses_the_verified_profile_without_sending_a_prompt(self):
+        account_id = self.add("claude", "Conta de consulta")
+        other = self.add("claude", "Outra conta")
+        codex = self.add("codex", "Codex")
+        identity = "b" * 64
+        accounts._remember_identity(self.store, account_id, {"state": "connected", "_identity": identity})
+        record = self.row(account_id)
+        expected = accounts.profile_path(self.store, record["profile"], create=True)
+        other_path = accounts.profile_path(self.store, self.row(other)["profile"], create=True)
+        before = (self.store.projects_dir / accounts.NAME).read_bytes()
+        close = threading.Event()
+
+        class Console:
+            def wait(self, timeout):
+                self.time = timeout
+                close.wait(5)
+
+        with (patch.object(accounts, "find_executable", return_value="claude.exe"),
+              patch.object(accounts, "probe", return_value={"state": "connected", "_identity": identity}),
+              patch.object(accounts, "_native", return_value=Console()) as launch):
+            try:
+                self.assertEqual(self.action(account_id, "inspect"), {"opened": True})
+                argv, cwd, env = launch.call_args.args
+                self.assertEqual(cwd, expected)
+                self.assertNotEqual(cwd, other_path)
+                self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(expected))
+                self.assertNotIn("ANTHROPIC_API_KEY", env)
+                self.assertNotIn("-p", argv)
+                self.assertNotIn("/usage", argv)
+                self.assertNotIn("/model", argv)
+                self.assertNotIn("--disable-slash-commands", argv)
+                self.assertEqual(argv[argv.index("--tools") + 1], "")
+                self.assertFalse(json.loads(argv[argv.index("--settings") + 1])["autoContinueAtUsageLimit"])
+                active = next(item for item in accounts.list_accounts(self.store, {})["accounts"] if item["id"] == account_id)
+                self.assertTrue(active["client_open"])
+                self.assertEqual(active["state"], "connected")
+                with self.assertRaises(StorageError):
+                    self.action(account_id, "logout")
+                with self.assertRaises(StorageError):
+                    self.action(codex, "inspect")
+                self.assertEqual(launch.call_count, 1)
+            finally:
+                close.set()
+            for _ in range(100):
+                if not accounts._busy(accounts._key(self.store, account_id)):
+                    break
+                threading.Event().wait(0.01)
+            self.assertFalse(accounts._busy(accounts._key(self.store, account_id)))
+        self.assertEqual((self.store.projects_dir / accounts.NAME).read_bytes(), before)
+
+    def test_claude_inspection_refuses_a_changed_or_unverified_identity(self):
+        account_id = self.add("claude", "Sem confirmação")
+        with (patch.object(accounts, "find_executable", return_value="claude.exe"),
+              patch.object(accounts, "probe", return_value={"state": "connected", "_identity": "d" * 64}),
+              patch.object(accounts, "_native") as launch):
+            with self.assertRaisesRegex(StorageError, "verifique a autenticação"):
+                self.action(account_id, "inspect")
+            accounts._remember_identity(self.store, account_id, {"state": "connected", "_identity": "c" * 64})
+            with self.assertRaisesRegex(StorageError, "verifique a autenticação"):
+                self.action(account_id, "inspect")
+            launch.assert_not_called()
+
     def test_codex_metadata_projection_and_limit_flags(self):
         result = {"rateLimitsByLimitId": {
             "codex": {"primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1000},
