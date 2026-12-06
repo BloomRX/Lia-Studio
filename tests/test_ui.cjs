@@ -778,7 +778,7 @@ assert.equal(reloads, 1);
   const planResultFixture = {status:'ready', changes:[{id:'ControlRig', reason:'Motivo <local>'}], blockers:[],
     affected_files:['Game<local>.uproject'], restart_required:true, risks:['Risco <local>'],
     dependencies:[{id:'Core <editor>', state:'enabled', optional:false}]};
-  let finishEnginePlan, deferEnginePlan = false;
+  let finishEnginePlan, deferEnginePlan = false, fixtureMayApply = false;
   const okEngine = data => ({ok:true, json:async () => data});
   context.fetch = async (url, opts) => {
     engineCalls.push({url, method:opts.method, body:opts.body && JSON.parse(opts.body)});
@@ -790,8 +790,9 @@ assert.equal(reloads, 1);
     if (url.endsWith('/other/unreal/plugins')) return okEngine({status:'unlinked',plugins:[]});
     if (url.endsWith('/unreal/plugins/plan')) {
       if (deferEnginePlan) return new Promise(resolve => { finishEnginePlan = resolve; });
-      return okEngine(planResultFixture);
+      return okEngine({...planResultFixture, can_apply:fixtureMayApply, plan_revision:'confirmed-plan'});
     }
+    if (url.endsWith('/unreal/plugins/apply')) return okEngine({status:'applied',descriptor:'Game<local>.uproject',backup:'qa/<backup>.bak'});
     if (url === '/api/apps/discover') return okEngine({candidates:[
       {app:'godot',path:'C:/<Godot>.exe',source:'PATH'}, {app:'unity',path:'C:/Unity.exe'}, {app:'blender',path:'C:/Blender.exe'},
     ]});
@@ -845,6 +846,27 @@ assert.equal(reloads, 1);
   assert.match(engineControl('inventory-status').textContent,/ainda não tem vínculo Unreal/);
   assert.equal(engineControl('inventory').hidden,true);
   assert.equal(engineControl('plan-result').innerHTML,'');
+
+  fixtureMayApply = true;
+  deferEnginePlan = false;
+  engineInventory.project.mode = 'fixture';
+  engineControl('project').value = 'project-1';
+  await engineControl('project').onchange();
+  await engineControl('plan-profile').onclick();
+  assert.match(engineControl('plan-result').innerHTML,/Aplicar na fixture/);
+  context.confirm = () => false;
+  await engineControl('apply-plan').onclick();
+  assert.ok(!engineCalls.some(call=>call.url.endsWith('/apply')));
+  let activationConsent;
+  context.confirm = message => { activationConsent = message; return true; };
+  await engineControl('apply-plan').onclick();
+  assert.match(activationConsent,/Game<local>\.uproject[\s\S]*ControlRig[\s\S]*editor está fechado/);
+  assert.deepEqual(engineCalls.find(call=>call.url.endsWith('/apply')).body,
+    {binding_revision:'link-a',inventory_revision:'snapshot-a',profile:'unreal-ai-editor',plan_revision:'confirmed-plan',confirm:true});
+  assert.match(engineControl('plan-result').innerHTML,/Prévia aplicada na fixture/);
+  assert.match(engineControl('plan-result').innerHTML,/qa\/&lt;backup&gt;\.bak/);
+  assert.doesNotMatch(engineControl('plan-result').innerHTML,/<button/);
+  context.confirm = () => true;
 
   context.document.getElementById = globalSettingsGet;
   context.location.hash = hashBeforeEngines;

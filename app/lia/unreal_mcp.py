@@ -1,4 +1,4 @@
-"""Discover capabilities from a supervised Unreal fixture over local MCP."""
+"""Discover capabilities and perform specific reads in a supervised Unreal fixture."""
 from contextlib import closing, contextmanager
 import ctypes
 from ctypes import wintypes
@@ -11,7 +11,7 @@ import socket
 import struct
 import time
 
-from . import editor_runs, godot, godot_runs, unreal_adapter, validation_sessions
+from . import editor_runs, godot, godot_runs, unreal_adapter, unreal_plugins, validation_sessions
 from .storage import StorageError
 
 LOOPBACK = "127.0.0.1"
@@ -24,6 +24,9 @@ TAG = re.compile(r"(?=.{1,128}\Z)[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\Z")
 TAG_TOOLSET = "GameplayTagsToolset.GameplayTagsToolset"
 TAG_TOOL = "ListTags"
 TAG_LIMIT = 100
+PLUGIN_TOOLSET = "PluginToolset.PluginToolset"
+PLUGIN_TOOL = "ListEnabledPlugins"
+PLUGIN_LIMIT = 2048
 
 
 def _listeners(family):
@@ -218,23 +221,22 @@ def discover(storage, pid, data):
                 "toolsets": toolsets, "tools_truncated": len(tools) > 100 or bool(result.get("nextCursor"))}
 
 
-def _require_tag_contract(result):
+def _require_read_contract(result, tool_id, properties):
     _require_tool_result(result)
     content = result.get("content")
     if (not isinstance(content, list) or len(content) != 1 or not isinstance(content[0], dict)
         or content[0].get("type") != "text" or not isinstance(content[0].get("text"), str)):
-        raise StorageError("schema de Gameplay Tags incompatível")
+        raise StorageError("schema de leitura do Unreal MCP incompatível")
     metadata = json.loads(content[0]["text"])
-    tool_id = f"{TAG_TOOLSET}.{TAG_TOOL}"
     try:
         tool = metadata["tools"][tool_id]
         input_schema, output_schema = tool["inputSchema"], tool["outputSchema"]
         authorized = (tool["name"] == tool_id and tool["annotations"]["accessMode"] == "read"
                       and tool["annotations"]["readOnlyHint"] is True
-                      and input_schema["type"] == "object" and input_schema["required"] == ["parentTag"]
+                      and input_schema["type"] == "object" and input_schema.get("required", []) == list(properties)
                       and input_schema["additionalProperties"] is False
-                      and set(input_schema["properties"]) == {"parentTag"}
-                      and input_schema["properties"]["parentTag"]["type"] == "string"
+                      and set(input_schema.get("properties", {})) == properties.keys()
+                      and all(input_schema["properties"][name]["type"] == kind for name, kind in properties.items())
                       and output_schema["type"] == "object" and output_schema["required"] == ["returnValue"]
                       and set(output_schema["properties"]) == {"returnValue"}
                       and output_schema["properties"]["returnValue"]["type"] == "array"
@@ -242,19 +244,19 @@ def _require_tag_contract(result):
     except (KeyError, TypeError):
         authorized = False
     if not authorized:
-        raise StorageError("ListTags não anunciou o contrato de leitura esperado; nenhuma ferramenta foi executada")
+        raise StorageError("Unreal MCP não anunciou o contrato de leitura esperado")
 
 
-def read_tags(storage, pid, data):
-    _validate_request(data, {"module_id", "task_id", "parent_tag", "editor_run_id"})
-    mid, tid, parent = data["module_id"], data["task_id"], data["parent_tag"]
+def _read_context(storage, pid, data, extra=frozenset()):
+    _validate_request(data, {"module_id", "task_id", "editor_run_id"} | extra)
+    mid, tid = data["module_id"], data["task_id"]
     if not isinstance(data["editor_run_id"], str) or not validation_sessions.ID.fullmatch(data["editor_run_id"]):
         raise StorageError("informe a sessão de editor confirmada na descoberta MCP")
     if not all(isinstance(value, str) and value for value in (mid, tid)):
         raise StorageError("selecione uma Task para registrar a consulta")
-    if not isinstance(parent, str) or (parent and not TAG.fullmatch(parent)):
-        raise StorageError("informe uma Gameplay Tag válida para filtrar")
     godot_runs._validate_target(storage, pid, mid, tid)
+    if (storage.get_entry(pid) or {}).get("archived"):
+        raise StorageError("reabra o projeto antes de consultar o Unreal MCP")
     config = editor_runs.get_config(storage, pid).get("unreal")
     if not config or config["revision"] != data["revision"]:
         raise StorageError("vínculo Unreal mudou; confirme novamente")
@@ -263,26 +265,64 @@ def read_tags(storage, pid, data):
         raise StorageError("configure um Unreal Editor 5.9 verificado")
     engine = unreal_adapter.read_install(installed.parents[3])
     if not engine["verified"] or not engine["version"].startswith("5.9."):
-        raise StorageError("ListTags requer uma instalação verificada da Unreal 5.9")
+        raise StorageError("a consulta requer uma instalação verificada da Unreal 5.9")
+    return config, engine, mid, tid
+
+
+def _read_array(storage, pid, data, session, run_id, toolset, tool, arguments, properties):
+    tool_id = f"{toolset}.{tool}"
+    contract = session.request("tools/call", {"name": "describe_tools", "arguments": {"tool_names": [tool_id]}})
+    _require_read_contract(contract, tool_id, properties)
+    _confirm_editor(storage, pid, data["revision"], run_id, session.process)
+    result = session.request("tools/call", {"name": "call_tool", "arguments": {
+        "toolset_name": toolset, "tool_name": tool, "arguments": arguments,
+    }})
+    _require_tool_result(result)
+    content = result.get("structuredContent")
+    return content.get("returnValue") if isinstance(content, dict) else None
+
+
+def read_tags(storage, pid, data):
+    config, engine, mid, tid = _read_context(storage, pid, data, {"parent_tag"})
+    parent = data["parent_tag"]
+    if not isinstance(parent, str) or (parent and not TAG.fullmatch(parent)):
+        raise StorageError("informe uma Gameplay Tag válida para filtrar")
     started = godot_runs._now()
     with _verified_session(storage, pid, data) as (run_id, protocol, session):
-        contract = session.request("tools/call", {"name": "describe_tools", "arguments": {
-            "tool_names": [f"{TAG_TOOLSET}.{TAG_TOOL}"],
-        }})
-        _require_tag_contract(contract)
-        _confirm_editor(storage, pid, data["revision"], run_id, session.process)
-        result = session.request("tools/call", {"name": "call_tool", "arguments": {
-            "toolset_name": TAG_TOOLSET, "tool_name": TAG_TOOL, "arguments": {"parentTag": parent},
-        }})
-        _require_tool_result(result)
-        content = result.get("structuredContent")
-        tags = content.get("returnValue") if isinstance(content, dict) else None
+        tags = _read_array(storage, pid, data, session, run_id, TAG_TOOLSET, TAG_TOOL,
+                           {"parentTag": parent}, {"parentTag": "string"})
         if (not isinstance(tags, list) or any(not isinstance(value, str) or not TAG.fullmatch(value)
             or (parent and not value.casefold().startswith(parent.casefold() + ".")) for value in tags)):
             raise StorageError("ListTags retornou dados incompatíveis com o filtro confirmado")
         with storage.stage_lock:
             _confirm_editor(storage, pid, data["revision"], run_id, session.process)
-            return unreal_adapter.record_mcp_tags(storage, pid, mid, tid, config["project_path"], engine["version"], started, {
+            return unreal_adapter.record_mcp_observation(
+                storage, pid, mid, tid, config["project_path"], engine["version"], started, unreal_adapter.MCP_TAGS_ACTION, {
                 "editor_run_id": run_id, "protocol": protocol, "tool": f"{TAG_TOOLSET}.{TAG_TOOL}",
                 "parent_tag": parent, "tags": tags[:TAG_LIMIT], "count": len(tags), "truncated": len(tags) > TAG_LIMIT,
             })
+
+
+def read_plugins(storage, pid, data):
+    config, engine, mid, tid = _read_context(storage, pid, data)
+    started = godot_runs._now()
+    with _verified_session(storage, pid, data) as (run_id, protocol, session):
+        enabled = _read_array(storage, pid, data, session, run_id, PLUGIN_TOOLSET, PLUGIN_TOOL, {}, {})
+        if (not isinstance(enabled, list) or not 1 <= len(enabled) <= PLUGIN_LIMIT
+            or any(not isinstance(name, str) or not unreal_plugins.ID.fullmatch(name) for name in enabled)
+            or len({name.casefold() for name in enabled}) != len(enabled)
+            or PLUGIN_TOOLSET.split(".")[0].casefold() not in {name.casefold() for name in enabled}):
+            raise StorageError("ListEnabledPlugins retornou uma lista inválida ou incompleta")
+        enabled.sort(key=str.casefold)
+    snapshot = unreal_plugins.inventory(storage, pid)
+    if (snapshot["status"] != "available" or snapshot["binding_revision"] != data["revision"]
+            or snapshot["project"]["mode"] != "fixture"
+            or any(snapshot["installation"][field] != engine[field] for field in ("version", "changelist"))):
+        raise StorageError("vínculo ou instalação mudou durante a consulta")
+    observation = {"editor_run_id": run_id, "protocol": protocol, "tool": f"{PLUGIN_TOOLSET}.{PLUGIN_TOOL}",
+                   "enabled": enabled, "count": len(enabled), "inventory_revision": snapshot["inventory_revision"],
+                   "comparison": unreal_plugins.compare_editor(snapshot, enabled)}
+    with storage.stage_lock:
+        _confirm_editor(storage, pid, data["revision"], run_id, session.process)
+        return unreal_adapter.record_mcp_observation(
+            storage, pid, mid, tid, config["project_path"], engine["version"], started, unreal_adapter.MCP_PLUGINS_ACTION, observation)

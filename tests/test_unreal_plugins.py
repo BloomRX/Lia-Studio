@@ -1,15 +1,18 @@
 """Inventory and dry-run profile contract against disposable descriptors."""
 from pathlib import Path
 from types import SimpleNamespace
+import hashlib
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
-from app.lia import editor_runs, unreal_adapter, unreal_plugins
+from app.lia import editor_runs, engine_process, unreal_adapter, unreal_plugins
 from app.lia.storage import Storage, StorageError
 
 
@@ -170,6 +173,90 @@ class UnrealPluginsTest(unittest.TestCase):
         self.assertEqual(plan["status"], "blocked")
         self.assertTrue(any(item["id"] == "inventário" for item in plan["blockers"]))
 
+    def test_editor_comparison_separates_differences_from_uncertain_estimates(self):
+        snapshot = {"plugins": [{"id": name, "editor": {"state": state}} for name, state in (
+            ("Match", "enabled"), ("AbsentInEditor", "enabled"), ("ObservedDisabled", "disabled"), ("Unknown", "ambiguous"),
+        )]}
+        self.assertEqual(unreal_plugins.compare_editor(snapshot, ["match", "ObservedDisabled", "Outside", "Unknown"]), {
+            "observed_only": ["ObservedDisabled"], "estimated_only": ["AbsentInEditor"], "indeterminate": ["Outside", "Unknown"],
+        })
+
+    @unittest.skipUnless(os.name == "nt", "escrita supervisionada Windows")
+    def test_applies_confirmed_editor_profile_and_preserves_existing_fields(self):
+        base = self.engine / "Engine" / "Plugins"
+        for name in unreal_plugins.PROFILE["plugins"]:
+            self.plugin(base, name)
+        self.plugin(self.game / "Plugins", "Existing")
+        self.save_project(Description="É uma fixture", Plugins=[
+            {"Name": "Existing", "Enabled": True, "Custom": {"key": "valor"}},
+            {"Name": "pythonScriptPlugin", "Enabled": False, "PlatformAllowList": ["Win64"]},
+        ])
+        request = {**self.revisions(), "profile": unreal_plugins.PROFILE["id"]}
+        preview = unreal_plugins.plan(self.store, self.pid, request)
+        self.assertFalse(preview["can_apply"])
+        with self.assertRaisesRegex(StorageError, "R0"):
+            unreal_plugins.apply_plan(self.store, self.pid, {**request, "plan_revision": preview["plan_revision"], "confirm": True})
+        (self.game / ".lia-disposable").touch()
+        preview = unreal_plugins.plan(self.store, self.pid, request)
+        original = self.project.read_bytes()
+        payload = {**request, "plan_revision": preview["plan_revision"], "confirm": True}
+        with self.assertRaisesRegex(StorageError, "prévia mudou"):
+            unreal_plugins.apply_plan(self.store, self.pid, {**payload, "plan_revision": "stale"})
+        with patch.object(editor_runs, "has_active", return_value=True):
+            with self.assertRaisesRegex(StorageError, "operações Unreal"):
+                unreal_plugins.apply_plan(self.store, self.pid, payload)
+        self.assertEqual(self.project.read_bytes(), original)
+        local = SimpleNamespace(server=SimpleNamespace(server_address=("127.0.0.1", 0)),
+                                client_address=("127.0.0.1", 4321))
+        restored = Storage(self.store.projects_dir)
+        with patch.object(server, "storage", restored):
+            result = server.api_projects(local, self.pid, ["unreal", "plugins", "apply"], "POST", payload, {})
+        self.assertEqual(result["status"], "applied")
+        backup = restored.project_path(self.pid) / result["backup"]
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(result["before_sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(result["after_sha256"], hashlib.sha256(self.project.read_bytes()).hexdigest())
+        descriptor = json.loads(self.project.read_bytes())
+        self.assertEqual(descriptor["Description"], "É uma fixture")
+        refs = {item["Name"]: item for item in descriptor["Plugins"]}
+        self.assertEqual(refs["Existing"]["Custom"], {"key": "valor"})
+        self.assertEqual(refs["PythonScriptPlugin"]["PlatformAllowList"], ["Win64"])
+        for name in unreal_plugins.PROFILE["plugins"]:
+            self.assertTrue(refs[name]["Enabled"])
+            self.assertEqual(refs[name]["TargetAllowList"], ["Editor"])
+        self.assertEqual(unreal_plugins.plan(restored, self.pid, {**self.revisions(), "profile": request["profile"]})["status"], "no_changes")
+        with self.assertRaisesRegex(StorageError, "inventário ou vínculo mudou"):
+            unreal_plugins.apply_plan(restored, self.pid, payload)
+        self.assertEqual(backup.read_bytes(), original)
+
+    @unittest.skipUnless(os.name == "nt", "escrita supervisionada Windows")
+    def test_fails_without_losing_backup_and_rejects_descriptor_changed_while_staging(self):
+        self.plugin(self.engine / "Engine" / "Plugins", "Extra")
+        (self.game / ".lia-disposable").touch()
+        original = self.project.read_bytes()
+        request = {**self.revisions(), "plugin_ids": ["Extra"]}
+        plan = unreal_plugins.plan(self.store, self.pid, request)
+        payload = {**request, "plan_revision": plan["plan_revision"], "confirm": True}
+        with patch.object(unreal_plugins.os, "replace", side_effect=PermissionError):
+            with self.assertRaisesRegex(StorageError, "não foi possível gravar"):
+                unreal_plugins.apply_plan(self.store, self.pid, payload)
+        self.assertEqual(self.project.read_bytes(), original)
+        self.assertEqual(list(self.game.glob(".lia-plugins-*.tmp")), [])
+        backup, = list((self.store.project_path(self.pid) / "qa").glob("*.uproject.bak"))
+        self.assertEqual(backup.read_bytes(), original)
+        original_backup = unreal_plugins._write_backup
+
+        def external_edit(path, content):
+            original_backup(path, content)
+            self.save_project(EditedOutsideStudio=True)
+
+        with patch.object(unreal_plugins, "_write_backup", side_effect=external_edit):
+            with self.assertRaisesRegex(StorageError, "mudou antes da gravação"):
+                unreal_plugins.apply_plan(self.store, self.pid, payload)
+        self.assertTrue(json.loads(self.project.read_bytes())["EditedOutsideStudio"])
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(list(self.game.glob(".lia-plugins-*.tmp")), [])
+
     def test_windows_local_routes_and_unlinked_inventory(self):
         unlinked = self.store.create_project("Unlinked")["id"]
         local = SimpleNamespace(server=SimpleNamespace(server_address=("127.0.0.1", 0)),
@@ -183,9 +270,70 @@ class UnrealPluginsTest(unittest.TestCase):
             self.assertEqual(server.Handler._dispatch_api(local), ({"installs": [{"root": "fake"}]}, 200))
             self.assertEqual(server.api_projects(remote, self.pid, ["unreal", "plugins"], "GET", {}, {})[1], 403)
             self.assertEqual(server.api_projects(remote, self.pid, ["unreal", "plugins", "plan"], "POST", {}, {})[1], 403)
+            self.assertEqual(server.api_projects(remote, self.pid, ["unreal", "plugins", "apply"], "POST", {}, {})[1], 403)
             self.assertEqual(server.api_projects(local, unlinked, ["unreal", "plugins"], "GET", {}, {})["status"], "unlinked")
             with self.assertRaises(StorageError):
                 server.api_projects(local, self.pid, ["unreal", "plugins", "apply"], "POST", {}, {})
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_PLUGIN_ROOT"),
+                     "UBT real opt-in via LIA_TEST_UNREAL_PLUGIN_ROOT")
+class UnrealPluginTargetsTest(unittest.TestCase):
+    def test_editor_profile_changes_targets_resolved_by_ubt(self):
+        from test_unreal_package import GAME_TARGET
+        from test_unreal_pie import PROJECT, create_fixture
+
+        base = Path(os.environ["LIA_TEST_UNREAL_PLUGIN_ROOT"])
+        engine = unreal_adapter.read_install(base)
+        self.assertTrue(engine["verified"] and engine["version"].startswith("5.9."), engine)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="lia-plugin-ubt-", dir=os.environ.get("LIA_TEST_UNREAL_TEMP")))).resolve()
+        project = create_fixture(root / "game", "5.9")
+        (project.parent / "Source" / f"{PROJECT}.Target.cs").write_text(GAME_TARGET, encoding="utf-8")
+        descriptor = json.loads(project.read_bytes())
+        descriptor["DisableEnginePluginsByDefault"] = True
+        project.write_text(json.dumps(descriptor), encoding="utf-8")
+        store = Storage(root / "studio")
+        pid = store.create_project("Verificação dos alvos do perfil IA")["id"]
+        binding = editor_runs.save_config(store, pid, "unreal", {"executable": str(base / unreal_adapter.EDITOR_REL),
+                                                                  "project_path": str(project), "confirm": True})
+        snapshot = unreal_plugins.inventory(store, pid)
+        request = {"binding_revision": binding["revision"], "inventory_revision": snapshot["inventory_revision"],
+                   "profile": unreal_plugins.PROFILE["id"]}
+        plan = unreal_plugins.plan(store, pid, request)
+        self.assertTrue(plan["can_apply"], plan)
+        self.assertEqual(len(plan["changes"]), 4)
+        applied = unreal_plugins.apply_plan(store, pid, {**request, "plan_revision": plan["plan_revision"], "confirm": True})
+        print(f"Perfil IA aplicado; SHA-256 do .uproject {applied['after_sha256']}", flush=True)
+        selected = {"ModelContextProtocol", "ToolsetRegistry", "PythonScriptPlugin", "PluginToolset"}
+        cases = ((PROJECT + "Editor", "Development", selected), (PROJECT, "Shipping", set()))
+        (root / "targets").mkdir()
+        for target, config, expected in cases:
+            export = root / "targets" / (config + ".target.json")
+            argv = [str(base / unreal_adapter.UBT_REL), "-Mode=JsonExport", target, "Win64", config,
+                    f"-Project={project}", f"-OutputFile={export}", f"-Log={root / ('ubt-' + config + '.log')}", "-NoHotReloadFromIDE"]
+            process = engine_process.start(argv, project.parent)
+            deadline = time.monotonic() + 90
+            try:
+                while process.is_running() and time.monotonic() < deadline:
+                    time.sleep(.25)
+                if process.is_running():
+                    process.cancel()
+                result = process.wait()
+            finally:
+                if process.is_running():
+                    process.cancel()
+                    process.wait()
+            self.assertEqual(result["exit_code"], 0, (result["stdout"] + result["stderr"])[-4000:])
+            raw = export.read_bytes()
+            target_data = json.loads(raw)
+            self.assertEqual((target_data["Name"], target_data["Platform"], target_data["Configuration"]),
+                             (target, "Win64", config))
+            modules = set(target_data["Modules"])
+            self.assertIn(PROJECT, modules)
+            self.assertEqual(modules & selected, expected)
+            print(f"UBT JsonExport {config}: {len(modules)} módulos, alvos de IA {sorted(modules & selected)}, "
+                  f"SHA-256 {hashlib.sha256(raw).hexdigest()}", flush=True)
 
 
 if __name__ == "__main__":

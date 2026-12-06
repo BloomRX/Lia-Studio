@@ -40,15 +40,18 @@ class UnrealMCPTest(unittest.TestCase):
                                 client_address=("127.0.0.1", 9000))
         remote = SimpleNamespace(server=local.server, client_address=("192.0.2.1", 9000))
         with (patch.object(unreal_mcp, "discover") as discover,
-              patch.object(unreal_mcp, "read_tags") as read_tags):
+              patch.object(unreal_mcp, "read_tags") as read_tags,
+              patch.object(unreal_mcp, "read_plugins") as read_plugins):
             self.assertEqual(server.api_projects(remote, "p", ["unreal", "mcp", "discover"], "POST", {}, {})[1], 403)
             self.assertEqual(server.api_projects(remote, "p", ["unreal", "mcp", "tags"], "POST", {}, {})[1], 403)
+            self.assertEqual(server.api_projects(remote, "p", ["unreal", "mcp", "plugins"], "POST", {}, {})[1], 403)
             for path in (["unreal-mcp", "call"], ["unreal-mcp", "toolsets"], ["unreal-mcp", "describe"]):
                 self.assertEqual(server.api_projects(remote, "p", path, "POST", {}, {})[1], 403)
                 with self.assertRaisesRegex(StorageError, "autorização por ferramenta"):
                     server.api_projects(local, "p", path, "POST", {}, {})
             discover.assert_not_called()
             read_tags.assert_not_called()
+            read_plugins.assert_not_called()
 
     def test_confirmed_editor_id_must_match_before_connecting(self):
         with (patch.object(unreal_mcp.editor_runs, "active_unreal_editor",
@@ -60,6 +63,54 @@ class UnrealMCPTest(unittest.TestCase):
                 }):
                     self.fail("a sessão antiga não pode iniciar uma conexão")
             connection.assert_not_called()
+
+    def test_plugin_tool_refuses_other_schema_and_other_tools(self):
+        tool_id = f"{unreal_mcp.PLUGIN_TOOLSET}.{unreal_mcp.PLUGIN_TOOL}"
+        input_schema = {"type": "object", "additionalProperties": False, "properties": {}}
+        contract = {"name": tool_id, "inputSchema": input_schema,
+                    "outputSchema": {"type": "object", "required": ["returnValue"],
+                                     "properties": {"returnValue": {"type": "array", "items": {"type": "string"}}}},
+                    "annotations": {"accessMode": "read", "readOnlyHint": True}}
+        def advertised():
+            return {"content": [{"type": "text", "text": json.dumps({"tools": {tool_id: contract}})}]}
+
+        unreal_mcp._require_read_contract(advertised(), tool_id, {})
+        for mismatch in ({"accessMode": "write", "readOnlyHint": True}, {"accessMode": "read", "readOnlyHint": False}):
+            with patch.dict(contract, {"annotations": mismatch}):
+                with self.assertRaisesRegex(StorageError, "contrato de leitura"):
+                    unreal_mcp._require_read_contract(advertised(), tool_id, {})
+        with patch.dict(input_schema, {"properties": {"command": {"type": "string"}}}):
+            with self.assertRaisesRegex(StorageError, "contrato de leitura"):
+                unreal_mcp._require_read_contract(advertised(), tool_id, {})
+
+    @unittest.skipUnless(os.name == "nt", "vínculo Unreal de Windows")
+    def test_plugin_observation_rejects_invalid_results_and_stale_snapshot(self):
+        session = SimpleNamespace(process=self.process)
+        rid = "aabbcc112233"
+        config = {"project_path": "Fixture.uproject"}
+        engine = {"version": "5.9.0"}
+        snapshot = {"status": "available", "binding_revision": "stale", "project": {"mode": "fixture"},
+                    "installation": engine, "inventory_revision": "digest", "plugins": []}
+        payload = {"revision": "current"}
+
+        @contextmanager
+        def fake_session(*args):
+            yield rid, "2025-11-25", session
+
+        with (patch.object(unreal_mcp, "_read_context", return_value=(config, engine, "module", "task")),
+              patch.object(unreal_mcp, "_verified_session", fake_session),
+              patch.object(unreal_mcp, "_read_array") as read,
+              patch.object(unreal_mcp.unreal_plugins, "inventory", return_value=snapshot) as inventory,
+              patch.object(unreal_adapter, "record_mcp_observation") as record):
+            for names in ([], ["OnlyOther"], ["PluginToolset", "plugintoolset"], ["PluginToolset", "../../../other"]):
+                read.return_value = names
+                with self.assertRaisesRegex(StorageError, "lista inválida"):
+                    unreal_mcp.read_plugins(None, "p", payload)
+            inventory.assert_not_called()
+            read.return_value = ["PluginToolset"]
+            with self.assertRaisesRegex(StorageError, "vínculo ou instalação mudou"):
+                unreal_mcp.read_plugins(None, "p", payload)
+            record.assert_not_called()
 
     @unittest.skipUnless(os.name == "nt", "vínculo Unreal de Windows")
     def test_list_tags_requires_read_schema_and_holds_task_evidence(self):

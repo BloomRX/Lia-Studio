@@ -1191,6 +1191,7 @@ function runType(kind, action) {
   if (kind === "unity" || kind === "unreal") return `Editor ${kind === "unity" ? "Unity" : "Unreal"}`;
   if (kind === "unreal-playtest") return "Playtest do pacote Win64";
   if (kind === "unreal-mcp-tags") return "Gameplay Tags · Unreal MCP";
+  if (kind === "unreal-mcp-plugins") return "Plugins habilitados no editor · Unreal MCP";
   return kind === "python-ast" ? "Análise sintática Python" : kind;
 }
 
@@ -1245,6 +1246,7 @@ function runEvidenceList(evidence) {
         ["unity-descriptor", "unreal-descriptor"].includes(item.origin) ? "Descritor do editor selecionado" :
         item.origin === "unreal-playtest-log" ? "Log do playtest Unreal" :
         item.origin === "unreal-mcp-tags-report" ? "Relatório de leitura do Unreal MCP" :
+        item.origin === "unreal-mcp-plugins-report" ? "Relatório de plugins habilitados no editor" :
         item.origin === "manual_local_file" ? "Arquivo local registrado manualmente" : item.origin)}</dd>
       <dt>SHA-256 registrado</dt><dd><code>${esc(item.sha256)}</code></dd>
       <dt>Tamanho registrado</dt><dd>${esc(item.bytes)} bytes</dd>
@@ -1270,6 +1272,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
   const editor = run.kind === "unity" || run.kind === "unreal";
   const packageRun = run.result?.package_prerequisite?.id;
   const tags = run.result?.tag_read;
+  const plugins = run.result?.plugin_observation;
   const backLink = run.task_id ? historyLink(pid, stage, "task", run.module_id, run.task_id) :
     godot ? godotLink(pid, stage) : editor ? `#/project/${encodeURIComponent(pid)}/config/${stage}` : historyLink(pid, stage);
   const backText = run.task_id ? "Execuções desta Task" : godot ? "Godot" : editor ? "Configuração de editores" : "Histórico de execuções";
@@ -1282,6 +1285,11 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
         ${packageRun ? `<dt>Pacote de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", packageRun))}">${esc(packageRun)}</a></dd>` : ""}
         ${tags ? `<dt>Editor de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", tags.editor_run_id))}">${esc(tags.editor_run_id)}</a></dd>
           <dt>Gameplay Tags</dt><dd>${esc(tags.count)} · ${esc(tags.parent_tag || "Todos os grupos")}${tags.truncated ? " · lista limitada" : ""}</dd>` : ""}
+        ${plugins ? `<dt>Editor de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", plugins.editor_run_id))}">${esc(plugins.editor_run_id)}</a></dd>
+          <dt>Plugins habilitados nesta sessão</dt><dd>${esc(plugins.count)}</dd>
+          <dt>Revisão do inventário</dt><dd><code>${esc(plugins.inventory_revision)}</code></dd>
+          <dt>Comparação com a estimativa</dt><dd>${esc(plugins.comparison.observed_only.length)} só no editor ·
+          ${esc(plugins.comparison.estimated_only.length)} só na estimativa · ${esc(plugins.comparison.indeterminate.length)} indeterminados</dd>` : ""}
         ${(godot || editor) && run.project_path ? `<dt>Descritor</dt><dd><code>${esc(run.project_path)}</code></dd>` : ""}
         ${editor ? `<dt>Formato/versão declarada no descritor</dt><dd>${esc(run.declared_version)}</dd>` : ""}
         <dt>Estado da execução</dt><dd>${pill(RUN_STATUS.get(run.status) || run.status)}</dd>
@@ -2543,7 +2551,9 @@ function enginePluginPlan(plan) {
       <ul>${dependencies.map(item => `<li><code>${esc(item.id)}</code> · ${item.optional ? "opcional" : "obrigatória"} · ${enginePluginState(item.state)}</li>`).join("")}</ul></details>` : ""}
     ${risks.length ? `<h4>Riscos</h4><ul>${risks.map(risk => `<li>${esc(risk)}</li>`).join("")}</ul>` : ""}
     ${plan.restart_required ? "<p>A aplicação exigiria reiniciar o editor.</p>" : ""}
+    ${plan.apply_blockers?.length ? `<ul>${plan.apply_blockers.map(blocker => `<li>${esc(blocker)}</li>`).join("")}</ul>` : ""}
     <p>Prévia somente. Nenhum arquivo foi alterado.</p>
+    ${plan.can_apply && plan.plan_revision ? '<button type="button" id="engines-apply-plan">Aplicar na fixture</button>' : ""}
   </div>`;
 }
 
@@ -2607,6 +2617,7 @@ async function renderEngineSettings(initialProject) {
   const pageSize = 12;
   const maxSelection = 20;
   let inventory, page = 0, inventoryVersion = 0, planVersion = 0, projectVersion = 0;
+  let applyingPlan = false;
   const inventoryEndpoint = pid => `/api/projects/${encodeURIComponent(pid)}/unreal/plugins`;
 
   async function loadInstalls() {
@@ -2649,8 +2660,11 @@ async function renderEngineSettings(initialProject) {
   }
 
   function updatePlanControls(busy = false) {
-    profilePlan.disabled = busy || !hasPlanRevision() || !inventory?.profile?.id;
-    selectionPlan.disabled = busy || !hasPlanRevision() || !selection.size;
+    profilePlan.disabled = busy || applyingPlan || !hasPlanRevision() || !inventory?.profile?.id;
+    selectionPlan.disabled = busy || applyingPlan || !hasPlanRevision() || !selection.size;
+    if (applyingPlan) {
+      for (const input of list.querySelectorAll("input[data-engine-plugin]")) input.disabled = true;
+    }
     get("selection-count").textContent = `${selection.size} de até ${maxSelection} plugins selecionados`;
   }
 
@@ -2675,6 +2689,7 @@ async function renderEngineSettings(initialProject) {
   }
 
   async function loadInventory() {
+    if (applyingPlan) return;
     const version = ++inventoryVersion, pid = project.value;
     const stillCurrent = () => current() && version === inventoryVersion && pid === project.value;
     inventory = null;
@@ -2747,18 +2762,53 @@ async function renderEngineSettings(initialProject) {
   }
 
   async function previewPlugins(input) {
-    if (!current() || !hasPlanRevision()) return;
+    if (!current() || !hasPlanRevision() || applyingPlan) return;
     const version = ++planVersion, pid = project.value;
     const { binding_revision, inventory_revision } = inventory;
     const stillCurrent = () => current() && version === planVersion && pid === project.value;
     updatePlanControls(true);
     planResult.textContent = "Preparando prévia…";
     try {
-      const result = await api("POST", `${inventoryEndpoint(pid)}/plan`, { binding_revision, inventory_revision, ...input });
-      if (stillCurrent()) planResult.innerHTML = enginePluginPlan(result);
+      const request = { binding_revision, inventory_revision, ...input };
+      const result = await api("POST", `${inventoryEndpoint(pid)}/plan`, request);
+      if (!stillCurrent()) return;
+      planResult.innerHTML = enginePluginPlan(result);
+      if (result.can_apply && result.plan_revision) get("apply-plan").onclick = () => applyPluginPlan(result, request, pid, stillCurrent);
     } catch (e) {
       if (stillCurrent()) planResult.textContent = `Não foi possível preparar a prévia. ${e.message}`;
     } finally { if (stillCurrent()) updatePlanControls(); }
+  }
+
+  async function applyPluginPlan(plan, request, pid, stillCurrent) {
+    if (!stillCurrent() || applyingPlan || !plan.can_apply) return;
+    const file = plan.affected_files.join(", ");
+    const changes = plan.changes.map(item => item.id).join(", ");
+    if (!confirm(["Aplicar a prévia à fixture?", "Projeto " + inventory.project.name, "Arquivo " + file,
+      "Plugins para Editor " + changes, "Confirme que o editor está fechado. O Studio salvará uma cópia de recuperação."].join("\n"))) return;
+    applyingPlan = true;
+    get("apply-plan").disabled = true;
+    project.disabled = get("reload-inventory").disabled = filter.disabled = previous.disabled = next.disabled = true;
+    updatePlanControls(true);
+    try {
+      const result = await api("POST", `${inventoryEndpoint(pid)}/apply`, {...request, plan_revision: plan.plan_revision, confirm: true});
+      if (!stillCurrent()) return;
+      applyingPlan = false;
+      await loadInventory();
+      if (!current() || project.value !== pid) return;
+      planResult.innerHTML = `<div class="banner info"><h3>Prévia aplicada na fixture</h3>
+        <p><code>${esc(result.descriptor)}</code> foi atualizado. Abra o editor novamente para conferir os plugins.</p>
+        <p>Cópia de recuperação no projeto do Studio <code>${esc(result.backup)}</code></p></div>`;
+    } catch (e) {
+      if (stillCurrent()) planResult.textContent = `Não foi possível aplicar a prévia. ${e.message} Atualize o inventário para revisar.`;
+    } finally {
+      applyingPlan = false;
+      if (current()) {
+        project.disabled = filter.disabled = false;
+        get("reload-inventory").disabled = false;
+        if (inventory) renderPage();
+        updatePlanControls();
+      }
+    }
   }
 
   get("reload-installs").onclick = loadInstalls;
@@ -2768,6 +2818,7 @@ async function renderEngineSettings(initialProject) {
   previous.onclick = () => { if (!previous.disabled) { page--; renderPage(); if (previous.disabled) next.focus(); } };
   next.onclick = () => { if (!next.disabled) { page++; renderPage(); if (next.disabled) previous.focus(); } };
   list.onchange = event => {
+    if (applyingPlan) return;
     const id = event.target.dataset.enginePlugin;
     if (!id) return;
     if (event.target.checked && selection.size < maxSelection) selection.add(id);
