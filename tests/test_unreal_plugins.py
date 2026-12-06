@@ -170,6 +170,14 @@ class UnrealPluginsTest(unittest.TestCase):
         self.assertEqual(plan["status"], "blocked")
         self.assertTrue(any(item["id"] == "inventário" for item in plan["blockers"]))
 
+    def test_editor_comparison_separates_differences_from_uncertain_estimates(self):
+        snapshot = {"plugins": [{"id": name, "editor": {"state": state}} for name, state in (
+            ("Match", "enabled"), ("AbsentInEditor", "enabled"), ("ObservedDisabled", "disabled"), ("Unknown", "ambiguous"),
+        )]}
+        self.assertEqual(unreal_plugins.compare_editor(snapshot, ["match", "ObservedDisabled", "Outside", "Unknown"]), {
+            "observed_only": ["ObservedDisabled"], "estimated_only": ["AbsentInEditor"], "indeterminate": ["Outside", "Unknown"],
+        })
+
     def test_windows_local_routes_and_unlinked_inventory(self):
         unlinked = self.store.create_project("Unlinked")["id"]
         local = SimpleNamespace(server=SimpleNamespace(server_address=("127.0.0.1", 0)),

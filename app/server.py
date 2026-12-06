@@ -325,6 +325,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             return unreal_mcp.discover(storage, pid, body)
         if method == "POST" and sub == ["unreal", "mcp", "tags"]:
             return unreal_mcp.read_tags(storage, pid, body), 201
+        if method == "POST" and sub == ["unreal", "mcp", "plugins"]:
+            return unreal_mcp.read_plugins(storage, pid, body), 201
         if method == "GET" and sub == ["unreal", "installs"]:
             return {"installs": unreal_adapter.discover_installs()}
         if method == "GET" and sub == ["unreal", "plugins"]:

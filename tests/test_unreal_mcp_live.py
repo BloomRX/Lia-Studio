@@ -38,7 +38,8 @@ class LiveUnrealMCP(unittest.TestCase):
                     except HTTPError as exc:
                         with exc:
                             error = json.load(exc).get("error", "")
-                        if "editor Unreal ainda está ocupado" not in error:
+                        if error not in ("o editor Unreal ainda está ocupado; aguarde e consulte novamente",
+                                         "não foi possível consultar o Unreal MCP da sessão vinculada"):
                             self.fail(f"HTTP {exc.code}: {error}")
                         time.sleep(2)
                 self.fail("o editor Unreal não ficou disponível para listar toolsets antes do prazo")
@@ -60,7 +61,7 @@ class LiveUnrealMCP(unittest.TestCase):
         (game / "Content").mkdir()
         (game / editor_runs.UNREAL_FIXTURE_MARKER).touch()
         descriptor = game / "LiaMcpSmoke.uproject"
-        enabled = ("ModelContextProtocol", "GameplayTagsToolset")
+        enabled = ("ModelContextProtocol", "GameplayTagsToolset", "PluginToolset")
         disabled = ("Fab", "AllToolsets", "AIAssistant", "AndroidFileServer", "TcpMessaging", "UdpMessaging")
         descriptor.write_text(json.dumps({"FileVersion": 3, "EngineAssociation": "5.9", "Plugins": [
             {"Name": name, "Enabled": name in enabled} for name in (*enabled, *disabled)
@@ -98,13 +99,20 @@ class LiveUnrealMCP(unittest.TestCase):
         self.assertEqual(run["status"], "running", run)
         rid, _, process = editor_runs.active_unreal_editor(store, pid, rev)
         try:
-            deadline = time.monotonic() + 125
+            deadline = time.monotonic() + 180
             while time.monotonic() < deadline and process.is_running():
                 if (unreal_mcp.LOOPBACK, port, process.pid) in unreal_mcp._listeners(socket.AF_INET):
                     break
                 time.sleep(.4)
             else:
-                self.fail("porta MCP da fixture não apareceu\n" + process.tail_text()[-3000:])
+                log = game / "Saved" / "Logs" / "LiaMcpSmoke.log"
+                if log.is_file():
+                    with log.open("rb") as stream:
+                        stream.seek(max(0, log.stat().st_size - 6000))
+                        tail = stream.read(6000).decode(errors="replace")
+                else:
+                    tail = process.tail_text()[-3000:]
+                self.fail("porta MCP da fixture não apareceu\n" + tail)
             payload = {"revision": rev, "port": port, "confirm": True}
             report = self._request_through_studio(store, pid, "discover", payload, process, deadline)
             self.assertEqual(report["editor_run_id"], rid)
@@ -131,6 +139,26 @@ class LiveUnrealMCP(unittest.TestCase):
             self.assertEqual(run_history.run_detail(Storage(store.projects_dir), pid, called["id"])["reviews"], [review])
             self.assertEqual(planning.get_modules(restarted, pid)[0]["tasks"][0]["status"], "pendente")
             print(f"ListTags {called['id']}; 2 tags; evidência {detail['evidence'][0]['sha256']}; revisão {review['id']}", flush=True)
+            self.assertIn(unreal_mcp.PLUGIN_TOOLSET, report["toolsets"])
+            descriptor_before = descriptor.read_bytes()
+            observed = self._request_through_studio(store, pid, "plugins", {
+                **payload, "editor_run_id": rid, "module_id": mid, "task_id": tid,
+            }, process, deadline)
+            restored = run_history.run_detail(Storage(store.projects_dir), pid, observed["id"])
+            observation = restored["run"]["result"]["plugin_observation"]
+            self.assertEqual(restored["run"]["kind"], "unreal-mcp-plugins")
+            self.assertEqual(restored["run"]["task_id"], tid)
+            self.assertEqual(observation["editor_run_id"], rid)
+            self.assertEqual(observation["count"], len(observation["enabled"]))
+            self.assertIn("PluginToolset", observation["enabled"])
+            self.assertNotIn("AllToolsets", observation["enabled"])
+            self.assertEqual(restored["evidence"][0]["integrity"], "intact")
+            self.assertEqual(restored["run"]["result"]["validation_status"], "not_run")
+            self.assertEqual(descriptor.read_bytes(), descriptor_before)
+            self.assertEqual(run_history.run_detail(Storage(store.projects_dir), pid, called["id"])["reviews"], [review])
+            print(f"ListEnabledPlugins {observed['id']}; {observation['count']} plugins; "
+                  f"evidência {restored['evidence'][0]['sha256']}; "
+                  f"diferenças {[(key, len(values)) for key, values in observation['comparison'].items()]}", flush=True)
         finally:
             if process.is_running():
                 editor_runs.cancel(store, pid, rid, {"confirm": True})

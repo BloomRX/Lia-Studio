@@ -29,7 +29,8 @@ function text(element) {
 async function fixture({disposable = true, archived = false, packageAvailable = true, packageTargets = ["Test"],
   initialRuns = [], detailById = {}, projectOverrides = {}, bindingOverrides = {}, mcpReply = () => ({
     editor_run_id:"editor-fixture",protocol:"2025-03-26",tools:[],toolsets:null,tools_truncated:false,
-  }), tagReply = () => ({id:"tag-read-1",result:{tag_read:{tags:[],count:0,truncated:false,parent_tag:"",editor_run_id:"editor-1"}}})} = {}) {
+  }), tagReply = () => ({id:"tag-read-1",result:{tag_read:{tags:[],count:0,truncated:false,parent_tag:"",editor_run_id:"editor-1"}}}),
+  pluginReply = () => { throw Error("Observação indisponível"); }} = {}) {
   const host = new Element("section");
   let runStarted = false;
   let action = "build";
@@ -48,6 +49,7 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
       if (url.endsWith("/run")) { runStarted = true; action = body.action; return {id:"run-1"}; }
       if (url.endsWith("/mcp/discover")) return mcpReply(body);
       if (url.endsWith("/mcp/tags")) return tagReply(body);
+      if (url.endsWith("/mcp/plugins")) return pluginReply(body);
       const id = url.split("/").at(-1);
       if (method === "GET" && url.includes("/runs/") && detailById[id]) return detailById[id];
       if (url.endsWith("/runs/run-1")) return {id:"run-1", action, status:action === "package" ? "completed" : "running", started_at:"2026-12-06",
@@ -296,5 +298,31 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
   finishTags({...tagResponse,id:"STALE_TAG_READ"});
   await reading;
   assert.ok(descendants(pendingTags.host).every(node=>!String(node.href).includes("STALE_TAG_READ")));
+
+  const pluginButton = f => descendants(f.host).find(node => text(node) === "Observar plugins habilitados");
+  assert.equal(pluginButton(tags).disabled, true);
+  const observed = {id:"plugin-read-1",action:"mcp-plugins",status:"completed",started_at:"2026-12-06T03:00:00Z",
+    result:{plugin_observation:{enabled:["PluginToolset", ...Array.from({length:13}, (_,i)=>"Plugin"+i)],
+      count:14,editor_run_id:"editor-1",inventory_revision:"inventory-1",
+      comparison:{observed_only:["Plugin1"],estimated_only:["Estimated"],indeterminate:[]}}}};
+  const observedFixture = await fixture({mcpReply:()=>({...reply,toolsets:["PluginToolset.PluginToolset"]}),
+    pluginReply:()=>observed});
+  await mcpButton(observedFixture).onclick();
+  assert.equal(pluginButton(observedFixture).disabled,true);
+  const pluginTask = fieldControl(observedFixture,"Task que solicita");
+  pluginTask.value="module/task";
+  pluginTask.onchange();
+  observedFixture.context.confirm=()=>false;
+  await pluginButton(observedFixture).onclick();
+  assert.equal(observedFixture.calls.some(call=>call.url.endsWith("/mcp/plugins")),false);
+  observedFixture.context.confirm=()=>true;
+  await pluginButton(observedFixture).onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(observedFixture.calls.at(-1))),{method:"POST",
+    url:"/api/projects/project-1/unreal/mcp/plugins",body:{revision:"rev-1",port:8000,confirm:true,
+      editor_run_id:reply.editor_run_id,module_id:"module",task_id:"task"}});
+  assert.match(text(observedFixture.host),/14 plugins habilitados observados/);
+  assert.match(text(observedFixture.host),/Só na estimativa do inventário \(1\)/);
+  assert.match(text(observedFixture.host),/Exibindo 12 dos 14/);
+  assert.ok(descendants(observedFixture.host).some(node=>node.tagName==="a" && node.href.endsWith("/run/plugin-read-1")));
   console.log("Unreal UI regression: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -363,6 +363,22 @@ def inventory(storage, pid):
     return _snapshot(storage, pid)[0]
 
 
+def compare_editor(snapshot, enabled):
+    estimates = {item["id"].casefold(): item for item in snapshot["plugins"]}
+    observed = {name.casefold() for name in enabled}
+    comparison = {"observed_only": [], "estimated_only": [], "indeterminate": []}
+    for name in enabled:
+        item = estimates.get(name.casefold())
+        state = item["editor"]["state"] if item else "unknown"
+        if state in ("disabled", "excluded"):
+            comparison["observed_only"].append(name)
+        elif state != "enabled":
+            comparison["indeterminate"].append(name)
+    comparison["estimated_only"] = [item["id"] for key, item in estimates.items()
+                                    if key not in observed and item["editor"]["state"] == "enabled"]
+    return comparison
+
+
 def _selected_dependencies(catalog, selected, editor):
     pending = deque(selected)
     required = dict.fromkeys(selected, True)
