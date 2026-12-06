@@ -42,9 +42,17 @@ Os testes locais usam perfis vazios, adaptadores controlados e um console Window
 
 Na Arena, a prova da ligação entre Task e QA usou uma edição controlada em worktree Git descartável. Após a revisão do diff, o UBT `4c115b1f7aae` compilou o commit `cb4b5dee08d4aab4449a4ba73ae50dfcd790d656` com código zero. A Unreal 5.9.0 executou o PIE `64bf386e4aea` com esse build. A Automation confirmou `BeginPlay` e `PlayerController`, com SHA-256 `7d99d2203fa8e5e4090540ff99e711312538948f73a0b7c11a93d4b26cbbcb13`. O histórico recuperou a evidência, a revisão de fixture `14cb7c8c9bb6` e a relação com a Task após reabrir o armazenamento. A engine atualizou arquivos de configuração da fixture durante o teste. O commit do checkout de origem permaneceu igual.
 
+Na candidata, `python tests/test_unreal_pie.py -v` passou em 194 s com a Unreal 5.9.0 instalada em `F:/UE_5.9`. O UBT `c9a823a11b96` compilou o commit `53a961ca219c49dcd262ab3407d021ed46685577` do worktree aprovado com código zero. A Automation `LiaStudio.Fixture.PlayInEditor` passou na execução `a1e62370a741`, confirmou `BeginPlay` com um `PlayerController` local e produziu o relatório de SHA-256 `8cf1866f22cb0ba5a1a60619798bf4f3c23c6211b67a9c5bc4fa861f39550843`. O Studio recuperou do disco o vínculo com a delegação, o build, a evidência íntegra e a revisão `6e8dabfb4593` com o texto original do critério. O teste registrou as alterações feitas pela engine em dois arquivos de configuração da fixture. A edição do agente foi produzida por um processo controlado. A Task continuou pendente após o teste e a revisão.
+
 ## Prévia Windows da candidata
 
-Abra `dist/previews/04b0e06/LiaStudio/LiaStudio.exe` na candidata e mantenha a pasta do executável inteira. A prévia foi gerada do commit `04b0e0688351fa12a842e0fb8a7f85c8214ccc4c`, com 132 arquivos, 27.058.904 bytes e 16 Skills verificadas do Hub. O SHA-256 do executável é `48f201f74201fa12c9d0e95e62631ec67fda0d18fad733171855e5d730f7d35f`.
+Abra `dist/previews/0f990ae/LiaStudio/LiaStudio.exe` na candidata e mantenha a pasta do executável inteira. A prévia foi gerada do commit `0f990ae80c78d2e80b4a894c86bed20c3f00230a`, com 132 arquivos, 27.072.947 bytes e 16 Skills verificadas do Hub. O SHA-256 do executável é `effec6860cf138ab3c69db3c6a646d7c9a385ec3d40a9d0681d79b9986e523f7`.
+
+No Windows, abri a prévia no WebView2 duas vezes em armazenamento temporário. A Task persistiu após reiniciar, a API consultou os históricos e o Agent Runtime verificou as 16 Skills empacotadas. O launcher encerrou seu servidor local nas duas aberturas. As partes 2, 8 e 10 de `verify_alpha.py` passaram em chamadas independentes.
+
+## Homologação da consulta Claude Code
+
+A consulta original usou a prévia `04b0e0688351fa12a842e0fb8a7f85c8214ccc4c`, com 132 arquivos e 27.058.904 bytes. O SHA-256 do executável é `48f201f74201fa12c9d0e95e62631ec67fda0d18fad733171855e5d730f7d35f`.
 
 No Windows, a prévia identificou Claude Code 2.1.325 e Codex 0.174.0. A API local verificou a conta Claude já cadastrada e abriu o terminal oficial no perfil selecionado. O cadastro persistido permaneceu byte a byte idêntico. A validação verificou a abertura para consulta manual. Os valores de `/model` e `/usage` ficam no terminal e não foram coletados. Os oito testes de contas e a parte 10 de `verify_alpha.py` passaram na candidata. O Chrome verificou a interface a 440 e 1.280 px, incluindo acesso ao atalho via Tab.
 

@@ -17,7 +17,7 @@ Só existem os modos `read_only` e `edit`; não há pedido de aprovação durant
 3. **Vincular o Unreal** (Configuração → editores): `Relatos.uproject` e `UnrealEditor.exe` de `F:\UE_5.9`. Com o Relatos, a aba **Unreal** serve para **inspeção estática**; build, Automation, pacote, abertura do editor, MCP e agentes em `edit` exigem **fixture descartável** (`.lia-disposable`) e, para agentes, o workspace precisa estar em `read_roots`/`edit_roots`.
 4. **Experimentar capacidades em fixture**: copie o projeto para uma pasta descartável (decisão e ação do Dev), marque `.lia-disposable`, habilite lá os plugins `ModelContextProtocol`/`AllToolsets`, abra o editor **pelo Studio** (aba Unreal) e use "Consultar MCP" (descoberta; `ListTags` por Task).
 5. **Delegar** (aba Agentes): habilite o contrato (assinatura existente; API paga é recusada), escolha Task, use "Sugerir Skills", faixa T0–T2, modo leitura primeiro; edição só em fixture; revise o **diff** antes de aceitar (aceite = commit na branch, sem merge).
-6. **Compilar/Testar** pelo adapter Unreal; o veredito é do adapter, não do agente. **Evidências** ficam no histórico de execuções; **retomada**: reabrir o Studio recupera execuções, cadeias (`interrompida` → retomar) e vínculos.
+6. **Compilar e testar a edição** em **Verificação Unreal do worktree**, no detalhe da delegação. Compile o target Editor e selecione o build ao iniciar a Automation. Abra os resultados vinculados para consultar logs e evidências. Na revisão de QA, selecione o critério da Task para registrar o texto e as evidências analisadas. Ao reabrir o Studio, recupere os vínculos no histórico e retome cadeias que estiverem interrompidas.
 
 ## Conferir plugins de um projeto
 
