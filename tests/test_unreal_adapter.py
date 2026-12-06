@@ -98,6 +98,27 @@ class UnrealAdapterTest(unittest.TestCase):
             ua.cancel(self.store, self.pid, started["id"], {"confirm": True})
             self.assertEqual(ua.wait_for(self.store, self.pid, started["id"], 10)["state"], "cancelled")
 
+    def test_test_run_needs_a_real_report_to_count_as_passed(self):
+        (self.game / ua.DISPOSABLE_MARKER).write_text("")
+        for report, expected in ((None, "failed"),
+                                 ({"succeeded": 1, "failed": 0, "notRun": 0, "tests": [{"state": "Success"}]}, "completed"),
+                                 ({"succeeded": 0, "failed": 1, "tests": [{"state": "Fail", "fullTestPath": "A.B"}]}, "failed"),
+                                 ({"succeeded": 0, "failed": 0, "tests": []}, "failed")):
+            with self.subTest(expected=expected, report=report):
+                proc = FakeProcess()
+                proc.done.set()
+                with patch.object(engine_process, "start", return_value=proc) as start:
+                    payload = self.payload(action="test", test_filter="Project")
+                    payload.pop("target")
+                    started = ua.run(self.store, self.pid, payload, installs=self.installs)
+                    folder = ua.report_dir(self.uproject, started["id"])
+                    if report:
+                        folder.mkdir(parents=True)
+                        (folder / "index.json").write_text(json.dumps(report), encoding="utf-8")
+                    done = ua.wait_for(self.store, self.pid, started["id"], 10)
+                self.assertEqual(done["state"], expected)
+                self.assertIn(f"-ReportExportPath={folder}", start.call_args.args[0])
+
     def test_argument_injection_is_rejected(self):
         engine = self.installs[0]
         with self.assertRaises(StorageError):

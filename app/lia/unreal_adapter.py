@@ -157,8 +157,12 @@ def inspect_project(uproject: str, installs: list[dict] | None = None) -> dict:
 
 
 # ------------------------------------------------------------------- comandos
+def report_dir(uproject: Path, rid: str) -> Path:
+    return uproject.parent / "Saved" / "LiaAutomation" / rid
+
+
 def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
-               configuration: str = "Development", test_filter: str = "") -> list[str]:
+               configuration: str = "Development", test_filter: str = "", rid: str = "x") -> list[str]:
     if action == "build":
         if not SAFE.fullmatch(target or "") or configuration not in CONFIGS:
             raise StorageError("target ou configuração inválidos")
@@ -169,7 +173,8 @@ def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
             raise StorageError("filtro de testes inválido")
         return [str(Path(engine["root"]) / CMD_REL), str(uproject),
                 f"-ExecCmds=Automation RunTests {test_filter}; Quit",
-                "-unattended", "-nullrhi", "-nosplash", "-NoSound", "-stdout", "-FullStdOutLogOutput"]
+                "-unattended", "-nullrhi", "-nosplash", "-NoSound", "-stdout", "-FullStdOutLogOutput",
+                f"-ReportExportPath={report_dir(uproject, rid)}"]
     raise StorageError("ação Unreal desconhecida")
 
 
@@ -230,6 +235,20 @@ def list_runs(storage, pid, *, logs=False) -> list[dict]:
     return out
 
 
+def read_automation_report(directory: Path) -> dict | None:
+    """Resumo do index.json da Automation; None se ausente/ilegível (não confirmado)."""
+    try:
+        data = json.loads((directory / "index.json").read_text(encoding="utf-8-sig"))
+        tests = data.get("tests", [])
+        failed = int(data.get("failed", 0))
+        return {"succeeded": int(data.get("succeeded", 0)), "failed": failed,
+                "not_run": int(data.get("notRun", 0)), "total": len(tests),
+                "failed_names": [str(x.get("fullTestPath") or x.get("testDisplayName"))
+                                 for x in tests if x.get("state") == "Fail"][:20]}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def _finish(storage, pid, rid, output, failure=None):
     with storage.stage_lock:
         records = _load(storage, pid)
@@ -245,6 +264,14 @@ def _finish(storage, pid, rid, output, failure=None):
             state = "cancelled" if cancelled else "completed" if code_ == 0 else "failed"
             result = godot_runs._result("cancelled" if cancelled else
                                         "exit_zero" if code_ == 0 else "exit_nonzero", **output)
+            if current["action"] == "test" and state == "completed":
+                report = read_automation_report(report_dir(Path(current["uproject"]), rid))
+                result["automation"] = report
+                if report is None or report["total"] == 0 or report["failed"]:
+                    # Saída 0 da engine não prova testes executados nem aprovados.
+                    state = "failed"
+                    result["code"] = ("no_report" if report is None else
+                                      "no_tests_ran" if report["total"] == 0 else "tests_failed")
         current.update(state=state, result=result,
                        finished_at=max(godot_runs._now(), current["started_at"]))
         validate_entries(records)
@@ -283,16 +310,16 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
     _require_disposable(info)
     action = data["action"]
     uproject = Path(info["uproject"])
+    rid = uuid.uuid4().hex[:12]
     argv = build_argv(info["engine"], uproject, action, target=data.get("target", ""),
                       configuration=data.get("configuration") or "Development",
-                      test_filter=data.get("test_filter", ""))
+                      test_filter=data.get("test_filter", ""), rid=rid)
     with storage.stage_lock:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de executar")
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
-        rid = uuid.uuid4().hex[:12]
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": str(uproject), "target": data.get("target", ""),
                   "configuration": data.get("configuration") or "Development",
