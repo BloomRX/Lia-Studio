@@ -45,9 +45,14 @@ def _unreal_context(storage: Storage, project_id: str, module_id: str, task_id: 
         if (run["module_id"], run["task_id"]) != (module_id, task_id):
             continue
         result = run["result"] or {}
+        source = result.get("source_provenance") or (result.get("package_prerequisite") or {}).get("source_provenance") or {}
+        start_git = (source.get("start") or {}).get("git") or {}
+        provenance = {}
+        if isinstance(commit := start_git.get("commit"), str) and unreal_adapter.GIT_COMMIT.fullmatch(commit):
+            provenance = {"commit": commit, "source_matches": source.get("comparison") == "matching_clean_checkpoints"}
         runs.append({"id": run["id"], "action": run["action"], "status": run["status"],
                      "engine_version": run["engine_version"], "finished_at": run["finished_at"],
-                     "validation": result.get("validation_status", "not_run")})
+                     "validation": result.get("validation_status", "not_run"), **provenance})
     return {"descriptor": Path(config["project_path"]).name if config else None,
             "revision": config["revision"] if config else None,
             "disposable": bool(config and config["disposable"]), "runs": runs[-5:], "total": len(runs)}
@@ -222,6 +227,9 @@ def _render(c: Dict[str, Any], digest: str) -> str:
         lines += [f"- Execuções Unreal desta Task: {unreal['total']}. Consulte o Histórico para evidências e revisão."]
         lines += [f"- Execução `{_text(run['id'])}` ({_text(run['action'])}); UE {_text(run['engine_version'])}; "
                   f"estado {_text(run['status'])}; validação automática {_text(run['validation'])}."
+                  + (f" Git de início `{run['commit']}` "
+                     + ("confirmado nas duas leituras." if run["source_matches"] else "com a origem final inconclusiva.")
+                     if run.get("commit") else "")
                   for run in unreal["runs"]]
         lines += ["- Para uma delegação manual, confirme a raiz e os arquivos autorizados com o Dev. "
                   "Devolva o diff, os comandos executados com seus resultados e os IDs de evidência disponíveis. "

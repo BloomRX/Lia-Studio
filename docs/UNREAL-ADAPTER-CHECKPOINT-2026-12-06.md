@@ -235,3 +235,11 @@ O playtest `c5c600518d5f` abriu o executável Shipping e saiu com código zero. 
 As partes 8 e 10 de `verify_alpha.py` passaram em chamadas separadas. O smoke Shipping com UAT real passou separadamente com `LIA_TEST_UNREAL_SHIPPING=1`. Os testes do adapter também cobriram a recusa em R0, a separação entre executáveis Development e Shipping e o diagnóstico de cook. O painel Shipping foi conferido no Chrome a 1.280 e 440 px com respostas controladas.
 
 A prévia local de `2867299dc3410815ddc1acec5d57db32562e6220` está em `dist/previews/2867299/LiaStudio/`, com 126 arquivos e 26.928.152 bytes. SHA-256 de `LiaStudio.exe` `34614ad8df963b42a2fc7e48833e2b2bf45a5e4fb8929b1cae6aa0ad8146d70a`. A janela nativa abriu, serviu a API em loopback, recuperou 16 Skills e mostrou as configurações de pacote suportadas pela API. A prévia recusou Shipping para uma fixture sem o marcador. O smoke do executável encerrou a janela e o listener. O UAT e o playtest reais foram executados à parte, pelo adapter a partir do código-fonte.
+
+## Origem Git de build, Automation e pacote
+
+Na fixture Git com a Unreal 5.9.0 CL 60738873, o UBT `c9fcd5eac0e3` terminou com código zero. As leituras no início e no término registraram o commit `a40bb673364dd30af0d1d40ce90c6d3901c564c2`, a branch `fixture-pie` e o mesmo SHA-256 do descritor, com Git limpo para o caminho do projeto.
+
+O PIE `cc92ddc7601b` usou esse build, passou a verificação de `BeginPlay` com um `PlayerController` local e voltou do armazenamento com a evidência íntegra, SHA-256 `342d558e2a663f0ff138554358f5428afc42e10f7254ffbed8058e040d93e235`. A Unreal modificou `Config/DefaultEngine.ini` e criou `Config/DefaultInput.ini` durante o teste. O Studio registrou a mudança de origem e preservou o veredito da Automation. A fixture foi removida. O smoke real levou 95 s.
+
+Os testes controlados com Git real verificaram a recusa de Automation vinculada a build cuja origem mudou ou ficou em outro commit. Também verificaram que o playtest mantém a origem do pacote quando a branch já avançou. O handoff inclui o commit de início quando disponível. A UI de histórico foi conferida no Chrome a 1.280 e 440 px com respostas controladas. [Escopo da comparação Git](ENGINE-ADAPTER-ARCHITECTURE.md#origem-git-em-execuções-unreal)

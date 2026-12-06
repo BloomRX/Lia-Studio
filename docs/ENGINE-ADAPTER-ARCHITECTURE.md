@@ -107,3 +107,11 @@ A aplicação recalcula a prévia, compara as revisões e recusa projetos em R0,
 Feche o editor também quando tiver sido aberto fora do Studio. Para restaurar manualmente, confira o hash da cópia e se o `.uproject` atual corresponde à revisão que deseja desfazer. Com o editor fechado, copie a recuperação sobre o descritor da fixture e atualize o inventário. Se houve alterações posteriores, revise a diferença antes de restaurar. A prévia e sua confirmação cobrem uma aplicação pontual. Autorizações persistentes por perfil, execução pela conversa e validação de pacotes ainda têm etapas próprias.
 
 Na Unreal 5.9, restringir o perfil ao alvo Editor separa os módulos do Game target. O cook usa o editor e ainda pode montar plugins e tentar incluir assets gerados do perfil. Para homologar a distribuição, crie uma fixture separada com os plugins de IA desabilitados após conferir dependências de conteúdo e gameplay. A tentativa de excluir a pasta raiz de `ToolsetRegistry` da lista de cook conflitou com `AssetReferenceRestrictions` nesta instalação. [Diagnóstico e teste da distribuição](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md#shipping-com-o-perfil-de-ia)
+
+## Origem Git em execuções Unreal
+
+Build, Automation e empacotamento registram o commit Git completo, a branch ou HEAD destacado, a presença de mudanças locais e o SHA-256 do descritor no início e no término. O changelist da Unreal vem da instalação selecionada. A leitura inicial é persistida antes de iniciar o processo. Registros antigos permanecem legíveis.
+
+O playtest recupera a origem gravada no pacote e verifica o manifesto da distribuição. A branch atual pode avançar após o empacotamento. Para vincular um build como pré-requisito da Automation, a origem observada do build deve permanecer estável e um commit diferente já conhecido exige novo build. Os resultados da execução e a revisão humana ficam separados do estado da origem.
+
+As leituras Git usam o caminho do projeto e armazenam metadados, sem listar nomes ou conteúdo de arquivos modificados. Arquivos ignorados pelo Git, mudanças fora desse caminho e alterações intermediárias revertidas podem ficar fora da comparação. Commits e hashes servem para atribuição e comparação. Reprodutibilidade integral exige verificação própria. [Formato do Git status](https://git-scm.com/docs/git-status)
