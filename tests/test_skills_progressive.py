@@ -1,7 +1,11 @@
 """Listagem de Skills não carrega instruções completas nem executa conteúdo."""
+import hashlib
+import json
 from pathlib import Path
+import stat
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -68,6 +72,34 @@ class TestProgressiveSkills(unittest.TestCase):
                 unlisted.mkdir()
                 (unlisted / "SKILL.md").write_text("# Sem lock\n", encoding="utf-8")
                 self.assertEqual(hub_skills.verified_paths(unlisted.name), {})
+
+    def test_matching_rewritten_receipt_cannot_replace_pinned_skill(self):
+        with tempfile.TemporaryDirectory() as root, installed(Path(root)) as hub:
+            skill_id = "lia-game-qa-plan"
+            self.assertTrue(hub_skills.verified_paths(skill_id))
+            receipt_path = hub / ".hub-install.json"
+            receipt = json.loads(receipt_path.read_bytes())
+            changed = b"# Conteudo divergente\n"
+            (hub / skill_id / "SKILL.md").write_bytes(changed)
+            receipt["skills"][skill_id]["SKILL.md"] = hashlib.sha256(changed).hexdigest()
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+            self.assertEqual(hub_skills.verified_paths(skill_id), {})
+            self.assertNotIn(skill_id, {item["id"] for item in skills.list_skills()})
+
+    def test_hub_reader_does_not_traverse_reparse_points(self):
+        with tempfile.TemporaryDirectory() as root, installed(Path(root)) as hub:
+            skill_id = "lia-game-qa-plan"
+            junction = hub / skill_id / "redirected-directory"
+            junction.mkdir()
+            local_lstat = Path.lstat
+            def inspect(path):
+                if path == junction:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR,
+                                           st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                return local_lstat(path)
+            with patch.object(Path, "lstat", inspect):
+                self.assertEqual(hub_skills.verified_paths(skill_id), {})
+            self.assertTrue(hub_skills.verified_paths(skill_id))
 
     def test_description_is_bounded_and_does_not_parse_untrusted_yaml(self):
         self.assertEqual(skills._description("---\ndescription: >\n  Linha um\n  linha dois\n---\n# Titulo"),

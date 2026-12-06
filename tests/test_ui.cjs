@@ -634,6 +634,22 @@ assert.equal(reloads, 1);
   editorFields['editor-exe-unity'].value = 'C:/other.exe';
   editorHandlers['editor-exe-unity:input']();
   assert.equal(editorFields['editor-launch-unity'].disabled,true);
+  const unrealConfig = {revision:'sha-unreal', executable:'F:/UnrealEditor.exe',
+    project_path:'J:/Relatos/Relatos.uproject', disposable:false};
+  context.fetch=async(url,options)=>{
+    editorCalls.push({url,options});
+    return {ok:true,json:async()=>options.method === 'GET' ? {configurations:{unreal:unrealConfig}} : unrealConfig};
+  };
+  await context.wireConfig('project-1',{entry:{archived:false},modules:[]});
+  assert.equal(editorFields['editor-project-unreal'].value,unrealConfig.project_path);
+  assert.equal(editorFields['editor-launch-unreal'].disabled,true);
+  assert.match(editorFields['editor-status-unreal'].textContent,/R0/);
+  await editorHandlers['editor-save-unreal:click']();
+  assert.equal(editorFields['editor-launch-unreal'].disabled,true);
+  assert.match(editorFields['editor-status-unreal'].textContent,/R0/);
+  unrealConfig.disposable = true;
+  await editorHandlers['editor-save-unreal:click']();
+  assert.equal(editorFields['editor-launch-unreal'].disabled,false);
   assert.match(configHtml, /Encontrar apps locais/);
   const appHandlers = {};
   const appButton = {disabled:false,addEventListener:(_,fn)=>appHandlers.search=fn};

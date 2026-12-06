@@ -56,7 +56,7 @@ class TestCodeDrafts(unittest.TestCase):
         skills.save_skill(self.store, selected["id"], "# Dica\n\nRevisada.\n", selected["revision"])
         with self.assertRaises(storage.StorageError):
             code_drafts.apply(self.store, self.pid, preview["proposal_id"], True)
-        self.assertEqual(self.path.read_text(), self.original)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), self.original)
         with patch.object(code_drafts.local_model_chat, "chat", return_value={"answer": self.generated}):
             new = code_drafts.preview(self.store, self.pid, self.mod["id"], self.task["id"],
                                       "game/loop.py", "mock-model", True, selected["id"])
@@ -77,7 +77,7 @@ class TestCodeDrafts(unittest.TestCase):
             with self.assertRaises(storage.StorageError):
                 code_drafts.preview(self.store, self.pid, self.mod["id"], self.task["id"],
                                     "game/loop.py", "mock-model", True, selected["id"])
-        self.assertEqual(self.path.read_text(), self.original)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), self.original)
         self.assertFalse((self.store.project_path(self.pid) / code_drafts.NAME).exists())
 
     def test_invalid_or_oversized_skill_never_reaches_model(self):
@@ -134,7 +134,7 @@ class TestCodeDrafts(unittest.TestCase):
             self.skipTest("symlink não disponível")
         with self.assertRaises(storage.StorageError):
             code_drafts.create_stub(self.store, self.pid, self.mod["id"], self.task["id"], "game/loop.py", True)
-        self.assertEqual(outside.read_text(), "protected")
+        self.assertEqual(outside.read_text(encoding="utf-8"), "protected")
         self.path.unlink()
         (self.store.project_path(self.pid) / code_drafts.NAME).write_text("{bad", encoding="utf-8")
         with self.assertRaises(storage.StorageError):
@@ -148,14 +148,14 @@ class TestCodeDrafts(unittest.TestCase):
                                     "game/loop.py", "mock-model", False)
             chat.assert_not_called()
         before = self.preview()
-        self.assertEqual(self.path.read_text(), self.original)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), self.original)
         self.assertFalse((self.store.project_path(self.pid) / code_drafts.NAME).exists())
         self.assertIn("+    return 2", before["diff"])
         with self.assertRaises(storage.StorageError):
             code_drafts.apply(self.store, self.pid, before["proposal_id"], False)
         applied = code_drafts.apply(self.store, self.pid, before["proposal_id"], True)
-        self.assertEqual(self.path.read_text(), self.generated)
-        self.assertEqual((self.store.project_path(self.pid) / applied["backup_path"]).read_text(), self.original)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), self.generated)
+        self.assertEqual((self.store.project_path(self.pid) / applied["backup_path"]).read_text(encoding="utf-8"), self.original)
         self.assertFalse(applied["verified_result"])
         self.assertEqual((applied["runtime_id"], applied["state"], applied["validation_status"]),
                          ("local-model-draft", "file_changed", "not_run"))
@@ -175,7 +175,7 @@ class TestCodeDrafts(unittest.TestCase):
             code_drafts.apply(self.store, self.pid, draft["proposal_id"], True)
         self.assertIn("edição do Dev", self.path.read_text(encoding="utf-8"))
         self.assertFalse(list(self.path.parent.glob("*.lia-backup-*")))
-        self.path.write_text(self.original)
+        self.path.write_text(self.original, encoding="utf-8")
         draft = self.preview()
         planning.update_task(self.store, self.pid, self.mod["id"], self.task["id"],
                              {"objective": "outro objetivo"})
@@ -196,7 +196,7 @@ class TestCodeDrafts(unittest.TestCase):
         self.store.write_structured(self.pid, code_drafts.NAME, [{"bad": "schema"}])
         with self.assertRaises(storage.StorageError):
             code_drafts.apply(self.store, self.pid, draft["proposal_id"], True)
-        self.assertEqual(self.path.read_text(), self.original)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), self.original)
 
     def test_partial_index_failure_preserves_generated_file_and_backup_for_inspection(self):
         draft = self.preview()
@@ -204,7 +204,7 @@ class TestCodeDrafts(unittest.TestCase):
             with self.assertRaises(storage.StorageError) as error:
                 code_drafts.apply(self.store, self.pid, draft["proposal_id"], True)
         self.assertNotIn("secret", str(error.exception))
-        self.assertEqual(self.path.read_text(), self.generated)
+        self.assertEqual(self.path.read_text(encoding="utf-8"), self.generated)
         self.assertEqual(len(list(self.path.parent.glob("*.lia-backup-*"))), 1)
         with self.assertRaises(storage.StorageError):
             code_drafts.apply(self.store, self.pid, draft["proposal_id"], True)
@@ -256,7 +256,7 @@ class TestCodeDrafts(unittest.TestCase):
                 with post(path, {"path": "game/loop.py", "model": "mock-model", "confirm_send": True,
                                  "skill_id": selected["id"]}) as response:
                     draft = json.load(response)
-                self.assertEqual(self.path.read_text(), self.original)
+                self.assertEqual(self.path.read_text(encoding="utf-8"), self.original)
                 with post("/code-changes/apply", {"proposal_id": draft["proposal_id"], "confirm": True}) as response:
                     saved = json.load(response)
                     self.assertEqual(response.status, 201)

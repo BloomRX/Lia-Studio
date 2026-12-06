@@ -438,7 +438,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "assets") wireAssets(pid, data);
   if (section === "evidence") wireEvidence(pid);
   if (section === "release") wireRelease(pid, data.release);
-  if (section === "config") wireConfig(pid, data);
+  if (section === "config") wireConfig(pid, data, selectedStage);
   wireChat();
 }
 
@@ -1167,7 +1167,7 @@ const RUN_RESULT = new Map([
   ["syntax_ok", "Sintaxe válida"], ["syntax_error", "Erro de sintaxe"],
   ["timeout", "Tempo limite excedido"], ["process_error", "Falha do processo"],
   ["exit_zero", "Processo encerrado com código 0"], ["exit_nonzero", "Processo encerrado com erro"],
-  ["start_error", "Falha ao iniciar o Godot"], ["supervision_error", "Falha no acompanhamento do processo"],
+  ["start_error", "Falha ao iniciar o processo"], ["supervision_error", "Falha no acompanhamento do processo"],
   ["cancelled", "Cancelamento confirmado"],
 ]);
 const RUN_INTEGRITY = new Map([
@@ -1185,6 +1185,7 @@ function historyLink(pid, stage, ...selection) {
 function runType(kind, action) {
   if (kind === "godot") return action === "editor" ? "Editor Godot" : "Execução no Godot";
   if (kind === "unity" || kind === "unreal") return `Editor ${kind === "unity" ? "Unity" : "Unreal"}`;
+  if (kind === "unreal-playtest") return "Playtest do pacote Win64";
   return kind === "python-ast" ? "Análise sintática Python" : kind;
 }
 
@@ -1237,6 +1238,7 @@ function runEvidenceList(evidence) {
       <dt>Origem</dt><dd>${esc(item.origin === "python-ast-input" ? "Entrada lida pelo parser Python" :
         item.origin === "godot-descriptor" ? "Descritor usado para iniciar o Godot" :
         ["unity-descriptor", "unreal-descriptor"].includes(item.origin) ? "Descritor do editor selecionado" :
+        item.origin === "unreal-playtest-log" ? "Log do playtest Unreal" :
         item.origin === "manual_local_file" ? "Arquivo local registrado manualmente" : item.origin)}</dd>
       <dt>SHA-256 registrado</dt><dd><code>${esc(item.sha256)}</code></dd>
       <dt>Tamanho registrado</dt><dd>${esc(item.bytes)} bytes</dd>
@@ -1260,6 +1262,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
   const allowWrite = Boolean(run.finished_at) && !data.entry.archived;
   const godot = run.kind === "godot";
   const editor = run.kind === "unity" || run.kind === "unreal";
+  const packageRun = run.result?.package_prerequisite?.id;
   const backLink = run.task_id ? historyLink(pid, stage, "task", run.module_id, run.task_id) :
     godot ? godotLink(pid, stage) : editor ? `#/project/${encodeURIComponent(pid)}/config/${stage}` : historyLink(pid, stage);
   const backText = run.task_id ? "Execuções desta Task" : godot ? "Godot" : editor ? "Configuração de editores" : "Histórico de execuções";
@@ -1269,6 +1272,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
       <dl class="history-fields">
         <dt>Execução</dt><dd><code>${esc(run.id)}</code></dd>
         <dt>Task</dt><dd>${esc(taskLabel)}${run.task_id ? ` · <code>${esc(run.task_id)}</code>` : ""}</dd>
+        ${packageRun ? `<dt>Pacote de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", packageRun))}">${esc(packageRun)}</a></dd>` : ""}
         ${(godot || editor) && run.project_path ? `<dt>Descritor</dt><dd><code>${esc(run.project_path)}</code></dd>` : ""}
         ${editor ? `<dt>Formato/versão declarada no descritor</dt><dd>${esc(run.declared_version)}</dd>` : ""}
         <dt>Estado da execução</dt><dd>${pill(RUN_STATUS.get(run.status) || run.status)}</dd>
@@ -1884,7 +1888,8 @@ async function projectAssets(pid, data) {
     <td>${esc(r.integrity)} · licença/engine NÃO verificadas</td>
     <td><button type="button" class="ghost small" data-asset-edit="${i}">Editar metadados</button></td></tr>`).join("")}</tbody></table></div>` : `<div class="empty">Nenhum asset catalogado. Informe o caminho de um arquivo de mídia já presente na pasta do projeto.</div>`;
   return `<h1>Assets do projeto</h1>
-    <div class="banner warn">Catálogo local, não upload: informe apenas arquivos existentes no projeto (até 50 MB). Origem e licença são declarações suas, não validação jurídica. Um hash íntegro não prova integração na engine, QA, qualidade ou permissão de uso. Nenhum arquivo é enviado ou publicado.</div>
+    <section class="card" id="resource-catalog" aria-label="Resource Catalog"></section>
+    <div class="banner warn">Para registrar um arquivo local, informe seu caminho dentro do projeto (até 50 MB). Origem e licença são declaradas por você. O hash confere a integridade dos bytes.</div>
     ${rows}
     <div class="card"><h3 id="asset-form-title">Registrar arquivo local</h3>
       <label for="asset-path">Caminho relativo ao projeto</label><input id="asset-path" placeholder="arte/personagem.png" maxlength="512" />
@@ -1912,6 +1917,8 @@ async function projectAssets(pid, data) {
 
 function wireAssets(pid, data) {
   const get = id => document.getElementById(id);
+  const resourceHost = get("resource-catalog");
+  if (resourceHost) void mountResourceCatalog(pid, data, resourceHost);
   if (!get("asset-save")) return; // erro de leitura do catálogo: só mostrar banner, sem formulário
   const records = data._assets || [];
   // A renderização carrega os registros no próprio workspace, sem confiar no DOM.
@@ -1990,6 +1997,108 @@ function wireAssets(pid, data) {
       finally { button.disabled = false; }
     });
   }
+}
+
+async function mountResourceCatalog(pid, data, host) {
+  const base = `/api/projects/${encodeURIComponent(pid)}/assets/resource-catalog`;
+  const targets = new Map((data.modules || []).flatMap(module => [
+    [`module:${module.id}`, `Módulo ${module.name}`],
+    ...(module.tasks || []).map(task => [`task:${task.id}`, `Task ${task.name}`]),
+  ]));
+  const archived = Boolean(data.entry?.archived);
+  host.innerHTML = `<h2>Resource Catalog</h2><p role="status">Carregando referências…</p>`;
+  let catalog;
+  try { catalog = await api("GET", base); }
+  catch (error) { host.querySelector("p").textContent = `Consulta indisponível. ${error.message}`; return; }
+  if (!host.isConnected) return;
+  host.innerHTML = `<h2>Resource Catalog</h2>
+    <p class="muted">Vincule referências à Task ou ao módulo. Os arquivos e os direitos de uso devem ser conferidos antes da adoção.</p>
+    <div id="resource-links"></div>
+    ${catalog.configured ? `<form id="resource-search">
+      <label for="resource-term">Pesquisar recursos locais</label><input id="resource-term" maxlength="120" required />
+      <button type="submit">Pesquisar</button>
+    </form>
+    ${archived ? "" : `<label for="resource-target">Associar a</label><select id="resource-target"><option value="">Selecione Task ou módulo</option>${[...targets].map(([ref, label]) => `<option value="${esc(ref)}">${esc(label)}</option>`).join("")}</select>`}
+    <div id="resource-results"></div><button type="button" class="ghost" id="resource-more" hidden>Mais resultados</button>` :
+      `<p class="muted">Para pesquisar, configure <code>LIA_RESOURCE_CATALOG_DB</code> e reinicie o Studio.</p>`}
+    <p role="status" class="muted" id="resource-status"></p>`;
+  const control = name => host.querySelector(`#resource-${name}`);
+  const status = control("status");
+  const group = "<ul class=\"clean history-list\">";
+  let items = [], next = null, text = "", busy = false;
+
+  function renderLinks() {
+    control("links").innerHTML = catalog.links.length ? group + catalog.links.map(link =>
+      `<li><strong>${esc(link.resource.name)}</strong> · ${esc(targets.get(link.target_ref) || link.target_ref)}
+       <div class="muted">${esc(link.resource.resource_id)} · ${esc(link.resource.license || "Licença pendente")}</div>
+       ${archived ? "" : `<button type="button" class="ghost small" data-resource-unlink="${esc(link.id)}">Desvincular</button>`}</li>`).join("") + "</ul>" :
+      `<p class="empty">Nenhuma referência vinculada.</p>`;
+  }
+
+  function renderItems() {
+    const target = control("target")?.value;
+    control("results").innerHTML = items.length ? group + items.map((item, index) =>
+      `<li class="card"><strong>${esc(item.name)}</strong> · ${esc(item.category)}
+       ${item.compatibility ? `<div>${esc(item.compatibility)}</div>` : ""}
+       <div class="muted">Disponibilidade: ${esc(item.availability || "desconhecida")} · Aquisição: ${esc(item.acquisition || "desconhecida")}</div>
+       <div class="muted">${esc(item.license || "Licença pendente")} · ${esc(item.rights_class || "Direitos a conferir")}</div>
+       ${archived ? "" : `<button type="button" class="ghost small" data-resource-link="${index}"${target ? "" : " disabled"}>Vincular referência</button>`}</li>`).join("") + "</ul>" : "";
+    control("more").hidden = next === null;
+  }
+
+  async function search(offset) {
+    if (busy) return;
+    busy = true;
+    status.textContent = "Consultando…";
+    try {
+      const page = await api("POST", `${base}/search`, {text, offset});
+      items = offset ? [...items, ...page.items] : page.items;
+      next = page.next_offset;
+      renderItems();
+      status.textContent = items.length ? `${items.length} resultado(s) exibido(s).` : "Nenhum recurso encontrado.";
+    } catch (error) { status.textContent = `Busca indisponível. ${error.message}`; }
+    finally { busy = false; }
+  }
+
+  renderLinks();
+  control("search")?.addEventListener("submit", event => {
+    event.preventDefault();
+    if (busy) return;
+    text = control("term").value.trim();
+    if (!text) return;
+    items = [];
+    next = null;
+    renderItems();
+    void search(0);
+  });
+  control("more")?.addEventListener("click", () => { if (next !== null) void search(next); });
+  control("target")?.addEventListener("change", renderItems);
+  host.addEventListener("click", async event => {
+    if (archived || busy) return;
+    const unlink = event.target.closest("[data-resource-unlink]");
+    const link = event.target.closest("[data-resource-link]");
+    if (!link && !unlink) return;
+    try {
+      busy = true;
+      if (unlink) {
+        if (!confirm("Desvincular esta referência do projeto?")) return;
+        const id = unlink.dataset.resourceUnlink;
+        await api("DELETE", `${base}/links/${encodeURIComponent(id)}`, {confirm: true});
+        catalog.links = catalog.links.filter(item => item.id !== id);
+        status.textContent = "Referência desvinculada.";
+      } else {
+        const item = items[Number(link.dataset.resourceLink)];
+        const target = control("target").value;
+        if (!item || !targets.has(target) || !confirm(`Vincular ${item.name} a ${targets.get(target)}?`)) return;
+        const saved = await api("POST", `${base}/links`, {resource_id: item.resource_id,
+          revision: item.revision, target_ref: target, confirm: true});
+        catalog.links.push(saved);
+        status.textContent = "Referência vinculada.";
+      }
+      renderLinks();
+    } catch (error) { status.textContent = `Não foi possível salvar a referência. ${error.message}`; }
+    finally { busy = false; }
+  });
 }
 
 /* ----- evidence: arquivos locais, sem executar testes ----- */
@@ -2129,13 +2238,25 @@ function projectConfig(pid, data, stage = "preparation") {
         <p id="editor-status-${kind}" class="muted" role="status" aria-live="polite">Sem seleção confirmada.</p>
       </fieldset>`).join("")}
     </div>
+    <section class="card" id="unreal-workspace" aria-label="Build e Automation da Unreal"><p role="status">Carregando vínculo Unreal…</p></section>
+    <div class="card"><h3>Delegação a agentes (Claude Code / Codex, supervisionada)</h3>
+      <p class="muted">Desligada por padrão. Cada execução pede confirmação, usa sua conta do CLI (pode haver custo) e nunca faz merge. Edição só em fixture descartável ou raiz liberada por você. Flags e Job Object não são sandbox.</p>
+      <div id="agent-panel"><span class="muted">Carregando…</span></div>
+    </div>
     <div class="card"><h3>Provedores de IA (offline / simulado)</h3>
       <div class="banner warn">${esc(prov.message||"Sem conexão.")}</div>
       <p class="muted">Modo: <b>${esc(prov.mode||"offline")}</b> · conectado: <b>${prov.connected?"sim":"não"}</b> · simulado: <b>${prov.simulated?"sim":"não"}</b></p>
       <p>Veja e configure provedores em <a href="#/config">Configurações globais</a>.</p>
     </div>`;
 }
-async function wireConfig(pid, data) {
+async function wireConfig(pid, data, stage = "preparation") {
+  const unrealHost = document.getElementById("unreal-workspace");
+  const refreshUnreal = () => {
+    if (unrealHost?.isConnected) {
+      window.mountUnrealPanel?.(pid, [...historyTaskLabels(data.modules || [])], Boolean(data.entry?.archived), stage);
+    }
+  };
+  refreshUnreal();
   const descriptor = document.getElementById("engine-descriptor");
   const inspect = document.getElementById("engine-inspect");
   const output = document.getElementById("engine-inspect-result");
@@ -2217,11 +2338,13 @@ async function wireConfig(pid, data) {
       const exe = get("exe"), project = get("project"), task = get("task");
       const save = get("save"), launch = get("launch"), status = get("status");
       let revision = stored[kind]?.revision || "";
+      let canOpen = kind !== "unreal" || stored[kind]?.disposable === true;
+      const r0Status = "Vínculo salvo em R0. Para abrir a Unreal pelo Studio, selecione uma fixture descartável.";
       if (stored[kind]) {
         exe.value = stored[kind].executable;
         project.value = stored[kind].project_path;
-        launch.disabled = Boolean(data.entry?.archived);
-        status.textContent = "Seleção anterior carregada. Confira os caminhos antes de abrir.";
+        launch.disabled = !canOpen || Boolean(data.entry?.archived);
+        status.textContent = canOpen ? "Seleção anterior carregada. Confira os caminhos antes de abrir." : r0Status;
       }
       const changed = () => { revision = ""; launch.disabled = true; status.textContent = "Seleção alterada. Confira e salve novamente."; };
       exe.addEventListener("input", changed); project.addEventListener("input", changed);
@@ -2233,8 +2356,10 @@ async function wireConfig(pid, data) {
         try {
           const updated = await api("PUT", `${base}/${kind}`, {executable, project_path, confirm:true});
           revision = updated.revision;
-          launch.disabled = false;
-          status.textContent = "Seleção salva. Editor e compatibilidade ainda não verificados.";
+          canOpen = kind !== "unreal" || updated.disposable === true;
+          launch.disabled = !canOpen;
+          status.textContent = canOpen ? "Seleção salva. Editor e compatibilidade ainda não verificados." : r0Status;
+          if (kind === "unreal") refreshUnreal();
         } catch (e) { status.textContent = "Não foi possível salvar: " + e.message; }
         finally { save.disabled = Boolean(data.entry?.archived); }
       });
@@ -2248,9 +2373,12 @@ async function wireConfig(pid, data) {
           const run = await api("POST", `${base}/${kind}/launch`, {revision, module_id, task_id, action:"editor", confirm:true});
           location.hash = historyLink(pid, "preparation", "run", run.id);
         } catch (e) { status.textContent = "Não foi possível abrir: " + e.message; }
-        finally { launch.disabled = !revision || Boolean(data.entry?.archived); }
+        finally { launch.disabled = !canOpen || !revision || Boolean(data.entry?.archived); }
       });
     }
+  }
+  if (window.mountAgentPanel) {
+    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(data.entry?.archived));
   }
   const scan = document.getElementById("godot-scan");
   const version = document.getElementById("godot-version");

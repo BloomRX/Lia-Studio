@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .lia import animation_authoring, forge_animation, app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, editor_runs, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
+from .lia import animation_authoring, forge_animation, app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter,  engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
+from .lia import resource_catalog, unreal_mcp_client
 from .lia.storage import Storage, StorageError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -202,14 +203,16 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "DELETE" and not sub:
         confirm = query.get("confirm", ["false"])[0].lower() == "true"
         with storage.stage_lock:
-            if godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid):
+            if (godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid)
+                or unreal_adapter.has_active(storage, pid)):
                 raise StorageError("encerre a engine antes de excluir este projeto")
             storage.delete_project(pid, confirm=confirm)
         return {"deleted": True}
 
     if method == "POST" and sub == ["archive"]:
         with storage.stage_lock:
-            if godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid):
+            if (godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid)
+                or unreal_adapter.has_active(storage, pid)):
                 raise StorageError("encerre a engine antes de arquivar este projeto")
             return storage.archive_project(pid)
     if method == "POST" and sub == ["reopen"]:
@@ -302,6 +305,85 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return editor_runs.cancel(storage, pid, sub[2], body)
         raise StorageError("rota do editor desconhecida")
+    if sub and sub[0] == "unreal-mcp":
+        if not _local_engine_access(handler):
+            return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
+        port = int(query.get("port", [unreal_mcp_client.DEFAULT_PORT])[0]) if method == "GET" else body.get("port", unreal_mcp_client.DEFAULT_PORT)
+        if method == "GET" and sub == ["unreal-mcp"]:
+            return unreal_mcp_client.probe(port, query.get("workspace", [None])[0])
+        if method == "GET" and sub == ["unreal-mcp", "calls"]:
+            return {"calls": unreal_mcp_client.list_calls(storage, pid)}
+        if method == "POST" and sub == ["unreal-mcp", "toolsets"]:
+            return {"toolsets": unreal_mcp_client.list_toolsets(port, body.get("workspace", ""))}
+        if method == "POST" and sub == ["unreal-mcp", "describe"]:
+            return {"tools": unreal_mcp_client.describe(port, body.get("workspace", ""), body.get("toolsets"))}
+        if method == "POST" and sub == ["unreal-mcp", "call"]:
+            return unreal_mcp_client.call(storage, pid, {**body, "port": port})
+        raise StorageError("rota do Unreal MCP desconhecida")
+    if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
+        if not _local_engine_access(handler):
+            return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
+        if method == "POST" and sub == ["agent-runtime", "suggest"]:
+            if set(body) != {"module_id", "task_id"}:
+                raise StorageError("informe module_id e task_id")
+            return agent_runtime.suggest(storage, pid, body["module_id"], body["task_id"])
+        if method == "GET" and sub == ["agent-runtime", "auth"]:
+            return agent_runtime.auth_overview(storage, pid)
+        if sub == ["agent-runtime"]:
+            if method == "GET":
+                return agent_runtime.get_config(storage, pid)
+            if method == "PUT":
+                return agent_runtime.save_config(storage, pid, body)
+        if sub == ["agent-runs"]:
+            if method == "GET":
+                return {"runs": agent_runtime.list_runs(storage, pid)}
+            if method == "POST":
+                if set(body) >= {"mode", "instruction"} and "prompt" not in body:
+                    body = dict(body)
+                    body["prompt"] = agent_runtime.compose_brief(
+                        storage, pid, body.get("module_id", ""), body.get("task_id", ""), body.pop("instruction"),
+                        mode=body["mode"], tier=body.get("tier", "T1"))
+                return agent_runtime.run(storage, pid, body), 201
+        if method == "POST" and sub == ["agent-runs", "coordinate"]:
+            return agent_runtime.coordinate(storage, pid, body), 201
+        if method == "GET" and sub == ["agent-chains"]:
+            return {"chains": agent_runtime.list_chains(storage, pid)}
+        if method == "POST" and len(sub) == 3 and sub[0] == "agent-chains" and sub[2] == "resume":
+            return agent_runtime.resume_chain(storage, pid, sub[1], body), 201
+        if method == "GET" and len(sub) == 2 and sub[0] == "agent-chains":
+            return agent_runtime.get_chain(storage, pid, sub[1])
+        if sub[0] == "agent-runs" and len(sub) >= 2:
+            if method == "POST" and sub[2:] == ["unreal"]:
+                return agent_runtime.verify_with_unreal(storage, pid, sub[1], body), 201
+            if method == "GET" and len(sub) == 2:
+                return agent_runtime.get_run(storage, pid, sub[1])
+            if method == "GET" and sub[2:] == ["diff"]:
+                return agent_runtime.read_diff(storage, pid, sub[1])
+            if method == "POST" and sub[2:] == ["cancel"]:
+                return agent_runtime.cancel(storage, pid, sub[1], body)
+            if method == "POST" and sub[2:] == ["review"]:
+                return agent_runtime.review(storage, pid, sub[1], body)
+        raise StorageError("rota do Agent Runtime desconhecida")
+    if sub and sub[0] == "unreal":
+        if not _local_engine_access(handler):
+            return {"error": "o adapter Unreal requer o Studio local em loopback"}, 403
+        if method == "GET" and sub == ["unreal", "installs"]:
+            return {"installs": unreal_adapter.discover_installs()}
+        if method == "POST" and sub == ["unreal", "inspect"]:
+            if set(body) != {"uproject"} or type(body["uproject"]) is not str:
+                raise StorageError("informe o caminho do .uproject")
+            return unreal_adapter.inspect_project(body["uproject"])
+        if method == "GET" and sub == ["unreal", "workspace"]:
+            return unreal_adapter.workspace(storage, pid)
+        if method == "GET" and sub == ["unreal", "runs"]:
+            return {"runs": unreal_adapter.list_runs(storage, pid)}
+        if method == "GET" and len(sub) == 3 and sub[1] == "runs":
+            return unreal_adapter.get_run(storage, pid, sub[2])
+        if method == "POST" and sub == ["unreal", "run"]:
+            return unreal_adapter.run(storage, pid, body), 201
+        if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
+            return unreal_adapter.cancel(storage, pid, sub[2], body)
+        raise StorageError("rota Unreal desconhecida")
     if sub and sub[0] == "godot":
         if not _local_engine_access(handler):
             return {"error": "a integração Godot requer o Studio local"}, 403
@@ -354,6 +436,19 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "POST" and sub == ["gameplay-loop", "observations"]:
         return gameplay_loop.add_observation(storage, pid, body), 201
 
+    if sub[:2] == ["assets", "resource-catalog"]:
+        if not _local_engine_access(handler):
+            return {"error": "Resource Catalog disponível somente no Studio local"}, 403
+        if method == "GET" and len(sub) == 2:
+            return {"configured": resource_catalog.configured(), "links": assets.list_resource_links(storage, pid)}
+        if method == "POST" and sub[2:] == ["search"]:
+            storage.project_path(pid)
+            return resource_catalog.search(body)
+        if method == "POST" and sub[2:] == ["links"]:
+            return assets.link_resource(storage, pid, body), 201
+        if method == "DELETE" and len(sub) == 4 and sub[2] == "links":
+            return assets.unlink_resource(storage, pid, sub[3], body)
+        raise StorageError("rota do Resource Catalog desconhecida")
     if method == "GET" and sub == ["assets"]:
         return {"assets": assets.list_assets(storage, pid)}
     if method == "POST" and sub == ["assets"]:

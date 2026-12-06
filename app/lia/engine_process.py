@@ -60,6 +60,7 @@ CANCEL_EXIT_CODE = 1223  # ERROR_CANCELLED
 _ERROR_BROKEN_PIPE = 109
 _OUTPUT_LIMIT = 256 * 1024  # bytes per stream, including output from descendants
 _READ_SIZE = 64 * 1024
+_TAIL_LIMIT = 64 * 1024
 _LAUNCH_LOCK = threading.Lock()
 
 
@@ -67,6 +68,23 @@ def minimal_env() -> dict[str, str]:
     """Allow only OS discovery, temporary and user-data directories for Godot."""
     keys = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
     return {key: os.environ[key] for key in keys if os.environ.get(key)}
+
+
+_BUILD_KEYS = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "APPDATA",
+               "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
+               "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "ALLUSERSPROFILE", "PUBLIC",
+               "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "COMPUTERNAME", "COMSPEC",
+               "PATHEXT", "PATH", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS")
+
+
+def build_env() -> dict[str, str]:
+    """Ambiente para UBT/MSVC: caminhos do sistema e do usuário, sem variáveis arbitrárias.
+
+    Não repassa chaves de API, tokens nem o restante do ambiente do Studio; o PATH é
+    necessário às ferramentas do compilador. Não é sandbox: o processo ainda lê o disco
+    como o usuário.
+    """
+    return {key: os.environ[key] for key in _BUILD_KEYS if os.environ.get(key)}
 
 
 def _check_win32(success):
@@ -109,6 +127,7 @@ class _Capture:
         self.pipe = pipe
         self.data = bytearray()
         self.truncated = False
+        self.tail = bytearray()  # últimos bytes: o evento final pode vir após o limite do início
         self.eof = False
 
     def read(self):
@@ -128,6 +147,8 @@ class _Capture:
             return False
         remaining = _OUTPUT_LIMIT - len(self.data)
         self.data.extend(block[:remaining])
+        self.tail.extend(block)
+        del self.tail[:-_TAIL_LIMIT]
         self.truncated |= len(block) > remaining
         return bool(block)
 
@@ -157,6 +178,11 @@ class EngineProcess:
             if self._job is not None:
                 _winapi.CloseHandle(self._job)
                 self._job = None
+
+    def tail_text(self) -> str:
+        """Final do stdout (até 64 KB), útil quando o início foi truncado."""
+        with self._capture_lock:
+            return self._stdout.tail.decode("utf-8", errors="replace")
 
     def snapshot(self) -> dict:
         """Copy the bounded, in-memory output read by the waiting thread."""
@@ -212,7 +238,7 @@ class EngineProcess:
                     _winapi.CloseHandle(self._stderr.pipe)
 
 
-def start(argv: list[str], cwd: Path) -> EngineProcess:
+def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -248,7 +274,7 @@ def start(argv: list[str], cwd: Path) -> EngineProcess:
                 )
                 process, thread, _, _ = _winapi.CreateProcess(
                     argv[0], subprocess.list2cmdline(argv), None, None, True,
-                    _CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW, minimal_env(), str(cwd), startup,
+                    _CREATE_SUSPENDED | subprocess.CREATE_NO_WINDOW, minimal_env() if env is None else env, str(cwd), startup,
                 )
                 temporary.callback(_winapi.CloseHandle, thread)
                 failure.callback(_winapi.CloseHandle, process)

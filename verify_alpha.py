@@ -72,6 +72,11 @@ CHECKS = {
     "godot": ("Descoberta e descritores Godot", [sys.executable, "tests/test_godot.py"]),
     "engine_process": ("Supervisão Windows da engine", [sys.executable, "tests/test_engine_process.py"]),
     "godot_runs": ("API e histórico Godot com processo controlado", [sys.executable, "tests/test_godot_runs.py"]),
+    "agent_brief": ("Brief de 8 campos, faixas por evidência e sugestão de Skills", [sys.executable, "tests/test_agent_brief.py"]),
+    "agent_runtime": ("Agent Runtime supervisionado: contrato, worktree, revisão, retomada (CLI falso)", [sys.executable, "tests/test_agent_runtime.py"]),
+    "unreal_package": ("Empacotamento Unreal Win64 (opt-in)", [sys.executable, "tests/test_unreal_package.py"]),
+    "unreal_pie": ("Smoke real PIE Unreal (opt-in)", [sys.executable, "tests/test_unreal_pie.py"]),
+    "unreal_adapter": ("Adapter Unreal: descoberta, inspeção, build/teste com supervisor falso", [sys.executable, "tests/test_unreal_adapter.py"]),
     "editor_runs": ("Editores Unity/Unreal opt-in com supervisor falso", [sys.executable, "tests/test_editor_runs.py"]),
     "run_history": ("Histórico persistente de execuções", [sys.executable, "tests/test_run_history.py"]),
     "integration": ("Fluxo HTTP integrado sem promover gates", [sys.executable, "tests/test_integrated_flow.py"]),
@@ -89,6 +94,7 @@ CHECKS = {
     "dependency_layers": ("Dependências por camada e Skills sem cópia", [sys.executable, "tests/test_dependency_layers.py"]),
     "parts": ("Cobertura dos blocos curtos", [sys.executable, "tests/test_verify_parts.py"]),
     "compile": ("Compilação sintática", [sys.executable, "-m", "compileall", "-q", "app", "desktop.py"]),
+    "unreal_ui": ("Painel de build e Automation da Unreal", ["node", "tests/test_unreal_ui.cjs"]),
     "ui": ("Regressão da UI", ["node", "tests/test_ui.cjs"]),
     "js": ("Sintaxe JS", ["node", "--check", "app/static/app.js"]),
 }
@@ -101,9 +107,9 @@ PARTS = (
     ("HTTP: jornada, documentos, evidências e provedores", ("core-5",)),
     ("HTTP: Sessions, recuperação e descoberta local", ("core-6",)),
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "godot", "engine_process")),
-    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs")),
+    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_pie", "unreal_package", "agent_runtime", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
-    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "js")),
+    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "unreal_ui", "js")),
 )
 
 
@@ -119,7 +125,7 @@ def run_check(key: str) -> bool:
         index = int(key.split("-")[1]) - 1
         return check(PARTS[index][0], [sys.executable, "tests/test_core.py", "-q", *CORE_PARTS[index]])
     label, command = CHECKS[key]
-    if key in ("ui", "js", "start_routes_ui", "animation_ui"):
+    if key in ("ui", "js", "start_routes_ui", "animation_ui", "unreal_ui"):
         node = shutil.which("node")
         if not node:
             print(f"\n== {label}: NÃO EXECUTADO (Node.js indisponível) ==", flush=True)
@@ -130,6 +136,9 @@ def run_check(key: str) -> bool:
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    for stream in (sys.stdout, sys.stderr):  # Windows: pipes usam cp1252 e quebram em '→'
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     if sys.version_info < (3, 9):
         print("A Alpha exige Python 3.9 ou posterior.")
         return 1

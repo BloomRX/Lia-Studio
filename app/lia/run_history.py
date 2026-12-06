@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 
-from . import editor_runs, evidence, godot_runs, validation_sessions
+from . import editor_runs, evidence, godot_runs, unreal_adapter, validation_sessions
 from .storage import MARKDOWN_DOCS, STRUCTURED_FILES, StorageError
 
 NAME = "run_history.json"
@@ -102,6 +102,7 @@ def list_runs(storage, pid, *, include_engine=True):
         if include_engine:
             runs.extend(godot_runs.public_run(storage, pid, run) for run in godot_runs._load(storage, pid))
             runs.extend(editor_runs.public_run(storage, pid, run) for run in editor_runs._load(storage, pid))
+            runs.extend(unreal_adapter.list_runs(storage, pid))
         return sorted(runs, key=lambda run: run["started_at"], reverse=True)
 
 
@@ -109,8 +110,10 @@ def _run_context(storage, pid, run_id, *, include_engine):
     parser = validation_sessions._load(storage, pid)
     engines = godot_runs._load(storage, pid)
     editors = editor_runs._load(storage, pid)
-    runs = {run["id"]: run for run in (*parser, *engines, *editors)}
-    if len(runs) != len(parser) + len(engines) + len(editors):
+    unreal = unreal_adapter._load(storage, pid)
+    records = (*parser, *engines, *editors, *unreal)
+    runs = {run["id"]: run for run in records}
+    if len(runs) != len(records):
         raise StorageError("identidade duplicada no histórico de execuções")
     run = runs.get(run_id)
     if run is None or (not include_engine and "action" in run):
@@ -153,10 +156,14 @@ def run_detail(storage, pid, run_id, *, include_engine=True):
     with storage.stage_lock:
         run, events = _run_context(storage, pid, run_id, include_engine=include_engine)
         engine = "action" in run
-        public = (editor_runs.public_run(storage, pid, run, logs=True) if "engine" in run else
+        unreal = "uproject" in run
+        public = (unreal_adapter.public_run(storage, pid, run, logs=True) if unreal else
+                  editor_runs.public_run(storage, pid, run, logs=True) if "engine" in run else
                   godot_runs.public_run(storage, pid, run, logs=True) if engine else
                   _public_run(run, validation_sessions.is_active(pid, run_id)))
-    if engine:
+    if unreal:
+        source = unreal_adapter.run_evidence(run)
+    elif engine:
         source = (editor_runs.descriptor_evidence(storage, pid, run) if "engine" in run else
                   godot_runs.descriptor_evidence(storage, pid, run))
     else:
