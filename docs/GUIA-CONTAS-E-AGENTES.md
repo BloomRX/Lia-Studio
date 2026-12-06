@@ -31,7 +31,13 @@ Os testes locais usam perfis vazios, adaptadores controlados e um console Window
 
 ## Prévia Windows da candidata
 
-Abra `dist/previews/d11f08d/LiaStudio/LiaStudio.exe` no checkout da candidata e mantenha a pasta do executável inteira. A distribuição local foi gerada do commit `d11f08db3e82e7f0fceef10a68adc2471a9b6e81`, com 132 arquivos, 27.051.404 bytes e 16 Skills verificadas do Hub. O SHA-256 de `LiaStudio.exe` é `6a1f234d099c13a9e6806eafd8ad7d1bb0fd2d1396c2a08aee9f0a583c617f8f`.
+Abra `dist/previews/4a09753/LiaStudio/LiaStudio.exe` na candidata e mantenha a pasta do executável inteira. A prévia foi gerada do commit `4a097531e83103887a53ef3a030777d2fb2da051`, com 132 arquivos, 27.056.447 bytes e 16 Skills verificadas do Hub. O SHA-256 do executável é `62dc7ab665cf07699aec88d40896704f6fc1bffeb73e9f69ebc0fb30717a5b99`.
+
+No Windows, o pacote npm em `%APPDATA%\npm` retornou seis modelos com o CLI 0.164.0. O pacote associado ao `codex.cmd` do terminal, no prefixo `%LOCALAPPDATA%\Programs\node-v24.22.2-win-x64`, retornou oito em cada um dos quatro perfis consultados, incluindo GPT-6.2 Astra e GPT-6.2 Sol. O catálogo oficial informou `low`, `medium`, `high`, `xhigh`, `max` e `ultra` para os dois modelos. A janela WebView2 e a API em loopback da prévia repetiram a consulta e preservaram o cadastro byte a byte. Dois perfis continuaram com limite de uso. A verificação consultou metadados e não iniciou inferência.
+
+## Progresso, revisão e cancelamento
+
+A prévia `d11f08d` foi gerada do commit `d11f08db3e82e7f0fceef10a68adc2471a9b6e81`, com 132 arquivos, 27.051.404 bytes e 16 Skills verificadas do Hub. O SHA-256 do executável é `6a1f234d099c13a9e6806eafd8ad7d1bb0fd2d1396c2a08aee9f0a583c617f8f`.
 
 Com a prévia aberta no WebView2, exercitei pela API local uma Task, uma conta de teste e a Skill verificada `lia-task-handoff`. Um executável controlado em C# emitiu eventos e editou um arquivo em worktree descartável. A lista exibiu o progresso em execução. O diff `90b56141bd310ac7dea1697377d900f9dad94c01ff013877de42edc7cf955615` da execução `44ffc3dd5098` foi aprovado no commit `7771017` do worktree. O supervisor registrou cancelamento com código `1223` para `0b5b988511e0`, e o Studio retomou a sessão vinculada em `a7aee4c5090c`. O histórico e o diff retornaram após fechar e reabrir a prévia. A resposta em memória deixou de estar disponível após reiniciar. Os processos e seus listeners foram encerrados, e as fixtures temporárias foram removidas.
 

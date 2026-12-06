@@ -3,7 +3,7 @@
 Estado: **prévia executável**, não release. Relatos permanece em **R0**: o Studio só lê/inspeciona; nada abaixo modifica `J:\BloomStudios\Relatos` nem avança a R1 sem autorização do Dev.
 
 ## Abrir
-Abra `dist/previews/d11f08d/LiaStudio/LiaStudio.exe` no checkout da candidata e mantenha os arquivos da pasta juntos. A prévia usa WebView2 e carrega 16 Skills verificadas ao lado do executável. Para outras builds, o Hub materializa as Skills em `.agents/skills` com `desktop/prepare_hub_skills.ps1`. O Studio salva dados em `%USERPROFILE%\LiaStudioProjects` ou na pasta definida por `LIA_PROJECTS_DIR`. [Prévia atual, Contas e agentes](GUIA-CONTAS-E-AGENTES.md#prévia-windows-da-candidata) · [Histórico da homologação Unreal](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md)
+Abra a prévia indicada em **Contas e agentes** no checkout da candidata e mantenha os arquivos da pasta juntos. A prévia usa WebView2 e carrega 16 Skills verificadas ao lado do executável. Para outras builds, o Hub materializa as Skills em `.agents/skills` com `desktop/prepare_hub_skills.ps1`. O Studio salva dados em `%USERPROFILE%\LiaStudioProjects` ou na pasta definida por `LIA_PROJECTS_DIR`. [Prévia atual, Contas e agentes](GUIA-CONTAS-E-AGENTES.md#prévia-windows-da-candidata) · [Histórico da homologação Unreal](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md)
 
 ## Antes de compilar
 Feche o Unreal Editor antes de **Compilar/Testar/Empacotar**. Com o Live Coding ativo o UnrealBuildTool recusa (exit 6). O Studio agora avisa e não inicia a execução se detectar um editor aberto; ele não enxerga o estado do Live Coding.
