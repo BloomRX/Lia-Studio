@@ -158,7 +158,8 @@ class UnrealPieTest(unittest.TestCase):
         storage = Storage(folder / "studio")
         pid = storage.create_project("Teste PIE")["id"]
         mid = planning.create_module(storage, pid, {"name": "PIE"})["id"]
-        tid = planning.create_task(storage, pid, mid, {"name": "Confirmar BeginPlay"})["id"]
+        criterion = "Confirmar BeginPlay com PlayerController local"
+        tid = planning.create_task(storage, pid, mid, {"name": "Confirmar BeginPlay", "verify": criterion})["id"]
         common = {"uproject": str(descriptor), "module_id": mid, "task_id": tid, "confirm": True}
 
         def execute(timeout, **options):
@@ -205,6 +206,19 @@ class UnrealPieTest(unittest.TestCase):
         self.assertIn(b"with a local PlayerController", report_path.read_bytes())
         self.assertTrue(any(PIE_TEST in line for line in diagnostics), diagnostics)
         print(f"PIE {run['id']}: {PIE_TEST}; SHA-256 {result['automation']['sha256']}", flush=True)
+
+        review = run_history.add_review(restarted, pid, run["id"], {
+            "decision": "needs_review", "reviewer": "Fixture PIE", "comment": "Registro de homologação do fluxo de revisão.",
+            "criterion": {"id": "task-verify", "revision": detail["review_context"]["revision"]},
+        })
+        planning.update_task(restarted, pid, mid, tid, {"verify": "Critério revisado após a execução"})
+        reopened = run_history.run_detail(Storage(storage.projects_dir), pid, run["id"])
+        self.assertEqual(reopened["reviews"], [review])
+        self.assertEqual(review["criterion"]["text"], criterion)
+        self.assertEqual(review["evidence_ids"], [detail["evidence"][0]["id"]])
+        self.assertEqual(reopened["run"]["result"]["validation_status"], "passed")
+        self.assertEqual(planning.get_modules(restarted, pid)[0]["tasks"][0]["status"], "pendente")
+        print(f"Revisão de fixture {review['id']}: critério preservado após editar e reabrir", flush=True)
 
 
 if __name__ == "__main__":

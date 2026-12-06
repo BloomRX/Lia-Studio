@@ -1265,12 +1265,22 @@ function runReviewList(reviews) {
     ${pill(RUN_REVIEW_DECISION.get(review.decision) || review.decision)}
     <p>${esc(review.reviewer)} · ${esc(review.recorded_at)} · <code>${esc(review.id)}</code></p>
     <p class="history-note">${esc(review.comment)}</p>
+    ${review.criterion ? `<p class="history-note"><strong>${esc(reviewCriterionLabel(review.criterion.id))}</strong> · ${esc(review.criterion.text)}</p>` : ""}
     ${review.supersedes ? `<p class="muted">Revisão anterior <code>${esc(review.supersedes)}</code></p>` : ""}
     ${review.evidence_ids?.length ? `<p class="muted">Evidências na revisão ${review.evidence_ids.map(id => `<code>${esc(id)}</code>`).join(", ")}</p>` : ""}
   </li>`).join("")}</ol>` : '<p class="empty">Nenhuma revisão humana registrada.</p>';
 }
 
-function runDetails(pid, data, stage, {run, evidence, reviews}) {
+function reviewCriterionLabel(id) {
+  return id === "task-verify" ? "Verificação da Task" : `Aceite do módulo ${id.slice("module-acceptance-".length)}`;
+}
+
+function reviewCriterionOptions(context) {
+  return `<option value="">Revisão geral da execução</option>${(context?.criteria || []).map(item =>
+    `<option value="${esc(item.id)}">${esc(reviewCriterionLabel(item.id))} · ${esc(item.text)}</option>`).join("")}`;
+}
+
+function runDetails(pid, data, stage, {run, evidence, reviews, review_context: reviewContext}) {
   const taskLabel = historyTaskLabels(data.modules).get(`${run.module_id}/${run.task_id}`) || run.task_id || "Sem Task";
   const allowWrite = Boolean(run.finished_at) && !data.entry.archived;
   const godot = run.kind === "godot";
@@ -1333,6 +1343,10 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
         <input id="history-reviewer" name="reviewer" maxlength="120" required />
         <label for="history-decision">Decisão</label>
         <select id="history-decision" name="decision">${[...RUN_REVIEW_DECISION].map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select>
+        ${reviewContext ? `<label for="history-criterion">Critério avaliado</label>
+        <select id="history-criterion" name="criterion" data-revision="${esc(reviewContext.revision)}">${reviewCriterionOptions(reviewContext)}</select>
+        <p class="history-note" id="history-criterion-text" aria-live="polite" hidden></p>
+        <button type="button" class="ghost" id="history-refresh-criteria">Atualizar critérios</button>` : ""}
         <label for="history-comment">Comentário</label>
         <textarea id="history-comment" name="comment" maxlength="4000" required></textarea>
         <button type="submit">Salvar revisão humana</button>
@@ -1425,6 +1439,34 @@ function wireRunHistory(pid, stage, selection, current) {
     ["history-review", "reviews", ["reviewer", "decision", "comment"], "Revisão registrada."],
   ];
   let submitting = false;
+  const criterion = document.getElementById("history-criterion");
+  const criterionText = document.getElementById("history-criterion-text");
+  const refreshCriteria = document.getElementById("history-refresh-criteria");
+  const showCriterion = () => {
+    criterionText.hidden = !criterion.value;
+    criterionText.textContent = criterion.value ? criterion.selectedOptions[0].textContent : "";
+  };
+  if (criterion) {
+    criterion.onchange = showCriterion;
+    refreshCriteria.onclick = async () => {
+      if (submitting || !current()) return;
+      const status = criterion.form.querySelector("[role=status]");
+      submitting = refreshCriteria.disabled = true;
+      status.textContent = "Atualizando critérios…";
+      try {
+        const { review_context: context } = await api("GET", base);
+        if (!current()) return;
+        criterion.innerHTML = reviewCriterionOptions(context);
+        criterion.dataset.revision = context?.revision || "";
+        showCriterion();
+        status.textContent = context ? "Critérios atualizados. Selecione o critério avaliado." : "Sem critérios disponíveis para esta execução.";
+      } catch (e) {
+        if (current()) status.textContent = "Não foi possível atualizar os critérios. " + e.message;
+      } finally {
+        submitting = refreshCriteria.disabled = false;
+      }
+    };
+  }
   for (const [formId, endpoint, fields, message] of forms) {
     const form = document.getElementById(formId);
     if (!form) continue;
@@ -1438,12 +1480,16 @@ function wireRunHistory(pid, stage, selection, current) {
         status.textContent = "Preencha todos os campos.";
         return;
       }
+      if (endpoint === "reviews" && criterion?.value) {
+        payload.criterion = {id: criterion.value, revision: criterion.dataset.revision};
+      }
       submitting = controls.disabled = true;
       status.textContent = "Salvando…";
       try {
         await api("POST", `${base}/${endpoint}`, payload);
         if (!current()) return;
         form.reset();
+        if (endpoint === "reviews" && criterion) showCriterion();
         status.textContent = message;
         try {
           const { evidence, reviews } = await api("GET", base);
