@@ -381,6 +381,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "GET" and len(sub) == 3 and sub[1] == "runs":
             return unreal_adapter.get_run(storage, pid, sub[2])
         if method == "POST" and sub == ["unreal", "run"]:
+            unreal_preflight.check(body.get("action") if type(body) is dict else "")
             return unreal_adapter.run(storage, pid, body), 201
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return unreal_adapter.cancel(storage, pid, sub[2], body)

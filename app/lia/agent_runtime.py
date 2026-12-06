@@ -923,7 +923,7 @@ def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
     """Constrói/testa o resultado de uma edição de agente NO worktree dela, via API pública do
     ``unreal_adapter`` (mantido pelo Codex). As travas do adapter (fixture .lia-disposable,
     engine verificada) continuam valendo; aqui só se vincula o resultado à execução do agente."""
-    from . import unreal_adapter  # import tardio: o adapter evolui em paralelo
+    from . import unreal_adapter, unreal_preflight  # import tardio: o adapter evolui em paralelo
     allowed = {"action", "target", "configuration", "test_filter", "confirm"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("action") not in ("build", "test")):
@@ -938,6 +938,7 @@ def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
     body = {k: data[k] for k in ("target", "configuration", "test_filter") if k in data}
     body.update(action=data["action"], uproject=str(projects[0]), module_id=r["module_id"],
                 task_id=r["task_id"], confirm=True)
+    unreal_preflight.check(body.get("action", ""))
     started = unreal_adapter.run(storage, pid, body)
     link = {"unreal_run_id": started["id"], "action": data["action"]}
     with storage.stage_lock:

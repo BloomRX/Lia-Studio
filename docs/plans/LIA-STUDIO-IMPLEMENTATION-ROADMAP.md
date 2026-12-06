@@ -32,6 +32,17 @@ O perfil `unreal-ai-editor` agrupa `ModelContextProtocol`, `AllToolsets`, `Tools
 
 Os modos do Runtime regem autorização. A conta do Windows, a engine e o executor determinam as permissões técnicas efetivas. Allowlists, worktrees, Job Objects, metadados MCP e declarações de permissão têm escopo próprio e são insuficientes para comprovar isolamento de arquivos, rede e credenciais. [Contrato de integração e divisão de arquivos](../ENGINE-ADAPTER-ARCHITECTURE.md#integração-do-inventário-com-o-agent-runtime)
 
+### Limitações abertas da candidata (prioritárias, NÃO concluídas)
+
+| Pendência | Estado real em 2026-12-06 |
+| --- | --- |
+| Modos de permissão | Só existem `read_only` e `edit`, com confirmação por execução e revisão de diff. Planejamento, Solicitar aprovação, Automático, Aceitar edições e Acesso completo continuam **propostos**; configuração global/projeto/sessão não existe. |
+| Aprovação durante a execução | Não existe. Os CLIs rodam com `approval_policy="never"`; o Studio não recebe nem retransmite pedidos de permissão do agente. A aprovação é antes (confirm) e depois (diff). |
+| Ativação de plugins | A aplicação confirmada do Codex só vale em fixtures descartáveis. Relatos exige autorização do Dev; a validação do pacote Shipping e a reversão pela UI seguem pendentes. Nada disso é sandbox. |
+| Operações modificadoras via Unreal MCP | **Recusadas** para agentes e rotas diretas. Só há descoberta e leituras por contrato por ferramenta (ListTags). Escrita exige autorização por ferramenta, fixture `.lia-disposable`, confirmação e revisão própria: não coberta pelo diff. |
+| Live Coding / editor aberto | O Studio agora checa editores abertos antes de build/teste/pacote e orienta o Dev (`unreal_preflight`); não enxerga o estado do Live Coding. A fusão com o painel do adapter (Codex) segue pendente. |
+| Agente LLM real | NÃO EXECUTADO; depende do Dev testar `claude -p` atrás do gateway. |
+
 ## Plano histórico (Agent 0)
 
 As ondas abaixo registram a proposta anterior e seus critérios. A ordem e a distribuição de responsabilidades vigentes estão na tabela acima.
