@@ -1185,10 +1185,11 @@ function historyLink(pid, stage, ...selection) {
   return `#/project/${encodeURIComponent(pid)}/runs/${stage}${selection.length ? "/" + selection.map(encodeURIComponent).join("/") : ""}`;
 }
 
-function runType(kind, action) {
+function runType(kind, action, configuration) {
   if (kind === "godot") return action === "editor" ? "Editor Godot" : "Execução no Godot";
   if (kind === "unity" || kind === "unreal") return `Editor ${kind === "unity" ? "Unity" : "Unreal"}`;
   if (kind === "unreal-playtest") return "Playtest do pacote Win64";
+  if (kind === "unreal-package") return "Pacote Win64 " + (configuration || "Development");
   if (kind === "unreal-mcp-tags") return "Gameplay Tags · Unreal MCP";
   if (kind === "unreal-mcp-plugins") return "Plugins habilitados no editor · Unreal MCP";
   return kind === "python-ast" ? "Análise sintática Python" : kind;
@@ -1223,7 +1224,7 @@ async function projectRunHistory(pid, data, stage, selection) {
       <select id="history-task"><option value="">Todas as Tasks</option>${[...labels].map(([key, label]) =>
         `<option value="${esc(key)}"${key === taskKey ? " selected" : ""}>${esc(label)} (${esc(key)})</option>`).join("")}</select>
       ${rows.length ? `<ul class="clean history-list">${rows.map(run => `<li class="card">
-        <strong>${esc(runType(run.kind, run.action))}</strong> ${pill(RUN_STATUS.get(run.status) || run.status)}
+        <strong>${esc(runType(run.kind, run.action, run.configuration))}</strong> ${pill(RUN_STATUS.get(run.status) || run.status)}
         <div>${esc(run.task_id ? labels.get(`${run.module_id}/${run.task_id}`) : "Sem Task")} · <code>${esc(run.id)}</code></div>
         <div class="muted">${esc(run.started_at)}${run.finished_at ? " → " + esc(run.finished_at) : ""}</div>
         <a href="${esc(historyLink(pid, stage, "run", run.id))}">Abrir detalhes <span class="muted">(${esc(run.id)})</span></a>
@@ -1277,7 +1278,7 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
   const backText = run.task_id ? "Execuções desta Task" : godot ? "Godot" : editor ? "Configuração de editores" : "Histórico de execuções";
   return `<a href="${esc(backLink)}">← ${backText}</a>
     <section class="card history-list">
-      <h2>${esc(runType(run.kind, run.action))}</h2>
+      <h2>${esc(runType(run.kind, run.action, run.configuration))}</h2>
       <dl class="history-fields">
         <dt>Execução</dt><dd><code>${esc(run.id)}</code></dd>
         <dt>Task</dt><dd>${esc(taskLabel)}${run.task_id ? ` · <code>${esc(run.task_id)}</code>` : ""}</dd>

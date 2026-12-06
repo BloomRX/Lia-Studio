@@ -38,6 +38,7 @@ AUTOMATION_TIMEOUT_S = 20 * 60
 PACKAGE_TIMEOUT_S = 25 * 60
 PLAYTEST_LOG_LIMIT = 8 * 1024 ** 2
 CONFIGS = ("Development", "DebugGame", "Shipping", "Test", "Debug")
+PACKAGE_CONFIGS = ("Development", "Shipping")
 SAFE = re.compile(r"[A-Za-z0-9_.\-+]{1,128}")
 FILTER = re.compile(r"[A-Za-z0-9_.\-+ ]{1,128}")
 STATES = godot_runs.STATES
@@ -176,6 +177,7 @@ def workspace(storage, pid, *, installs=None):
         return {"binding": None, "project": None}
     project = inspect_project(config["project_path"], installs)
     project["package_targets"] = [target for target in project["targets"] if _is_game_target(project, target)]
+    project["package_configurations"] = list(PACKAGE_CONFIGS)
     return {"binding": config, "project": project}
 
 
@@ -210,8 +212,9 @@ def _package_root(record):
 
 
 def _package_executable(record):
+    suffix = "-Win64-Shipping" if record["configuration"] == "Shipping" else ""
     return (_package_root(record) / Path(record["uproject"]).stem / "Binaries" / "Win64"
-            / (record["target"] + ".exe"))
+            / (record["target"] + suffix + ".exe"))
 
 
 def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
@@ -229,13 +232,13 @@ def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
                 "-unattended", "-nullrhi", "-nosplash", "-NoSound", "-stdout", "-FullStdOutLogOutput",
                 f"-ReportExportPath={report_dir(uproject, rid)}"]
     if action == "package":
-        if configuration != "Development" or not SAFE.fullmatch(target or ""):
-            raise StorageError("empacotamento exige target Game e configuração Development")
+        if configuration not in PACKAGE_CONFIGS or not SAFE.fullmatch(target or ""):
+            raise StorageError("empacotamento exige target Game e configuração Development ou Shipping")
         if not engine.get("package_available"):
             raise StorageError("AutomationTool.exe indisponível nesta instalação Unreal")
         output = package_dir(uproject, rid)
         return [str(Path(engine["root"]) / UAT_REL), "BuildCookRun", f"-project={uproject}",
-                f"-target={target}", "-platform=Win64", "-clientconfig=Development",
+                f"-target={target}", "-platform=Win64", f"-clientconfig={configuration}",
                 "-build", "-cook", "-stage", "-pak", "-package", "-archive",
                 f"-archivedirectory={output}", "-unattended", "-nop4", "-nosubmit",
                 "-NoCompile", "-utf8output"]
@@ -615,6 +618,12 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequ
                 else:
                     artifact["manifest"] = _package_manifest(current)
                     result["package"] = artifact
+            elif current["action"] == "package" and state == "failed":
+                for line in (result["stdout"] + "\n" + result["stderr"]).splitlines():
+                    if ("LogCook: Error:" in line and "/ToolsetRegistry/ToolsetManifestSeed" in line
+                            and "/Script/ToolsetRegistry.ToolsetRegistryManifest" in line):
+                        result["code"] = "toolset_registry_cook"
+                        break
         if current["action"] == "playtest":
             result["package_prerequisite"] = current["result"]["package_prerequisite"]
             log = _evidence_bytes(playtest_dir(Path(current["uproject"]), rid) / "game.log", PLAYTEST_LOG_LIMIT)

@@ -15,7 +15,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   };
   const field = (title, control) => node("label", {}, title, control);
   const option = (label, value) => node("option", {textContent: label, value});
-  const actionName = action => ({build: "Build UBT", test: "Automation", package: "Pacote Win64 Development",
+  const actionName = (action, configuration) => ({build: "Build UBT", test: "Automation", package: "Pacote Win64 " + (configuration || "Development"),
     "mcp-tags": "Gameplay Tags · Unreal MCP",
     "mcp-plugins": "Plugins do editor · Unreal MCP",
     playtest: "Playtest do pacote Win64"})[action] || action;
@@ -37,7 +37,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
 
   let binding = null, project = null, runs = [], busy = false, request = 0, selectedRun = "";
   let mcpView = 0;
-  let launchControls, task, target, testFilter, prerequisite, build, test, packageTarget, packageButton;
+  let launchControls, task, target, testFilter, prerequisite, build, test, packageTarget, packageConfiguration, packageButton;
   const writable = () => !archived && binding && project?.disposable && project.engine_found;
 
   function canPlaytest(run) {
@@ -122,11 +122,14 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
     packageTarget = node("select");
     (project.package_targets || []).forEach(name => packageTarget.append(option(name, name)));
     if (!packageTarget.options.length) packageTarget.append(option("Nenhum target Game declarado", ""));
-    packageButton = node("button", {type: "button"}, "Gerar pacote Win64 Development");
+    packageConfiguration = node("select");
+    (project.package_configurations || ["Development"]).forEach(name => packageConfiguration.append(option(name, name)));
+    packageButton = node("button", {type: "button"}, "Gerar pacote Win64");
     launchControls = node("fieldset", {},
       field("Task vinculada (opcional)", task), field("Target de build · Win64 Development", target),
       build, field("Filtro de testes Automation", testFilter), field("Build Editor anterior (opcional)", prerequisite), test,
-      field("Target Game do pacote · Win64 Development", packageTarget), packageButton);
+      field("Target Game do pacote · Win64", packageTarget),
+      field("Configuração do pacote Win64", packageConfiguration), packageButton);
     if (!project.engine?.package_available) workspace.append(node("p", {className: "muted"},
       "Empacotamento indisponível nesta instalação. Confira as ferramentas de packaging da engine."));
     launchControls.style.border = "0";
@@ -304,7 +307,7 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
       const open = node("button", {type: "button", className: "ghost small"}, "Abrir detalhes");
       open.onclick = () => loadDetails(run.id);
       list.append(node("article", {className: "card"},
-        node("strong", {}, actionName(run.action)),
+        node("strong", {}, actionName(run.action, run.configuration)),
         node("p", {}, (statusNames.get(run.status) || run.status) + " · " + run.started_at),
         node("code", {}, run.id), node("div", {className: "actions"}, open,
           node("a", {href: historyLink(pid, stage, "run", run.id)}, "Histórico, evidências e revisões"))));
@@ -321,13 +324,15 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
       const observation = run.result?.plugin_observation;
       const output = tagRead || observation ? null : (run.finished_at ? run.result : run.live);
       const panel = node("section", {className: "card"},
-        node("h3", {}, actionName(run.action) + " · " + run.id),
+        node("h3", {}, actionName(run.action, run.configuration) + " · " + run.id),
         node("p", {}, statusNames.get(run.status) || run.status),
         node("p", {}, "Início " + run.started_at + " · Término " + (run.finished_at || "pendente")));
       panel.style.overflowWrap = "anywhere";
       if (run.target) panel.append(node("p", {}, "Target " + run.target + " · " + run.configuration));
       if (run.test_filter) panel.append(node("p", {}, "Filtro " + run.test_filter));
       if (run.result) {
+        if (run.result.code === "toolset_registry_cook") panel.append(node("p", {className: "banner warn"},
+          "O cook tentou incluir assets do ToolsetRegistry. Confira as dependências do jogo e use uma fixture de distribuição com o perfil de IA desabilitado."));
         if (tagRead) {
           panel.append(node("p", {}, tagRead.count + " tag(s) retornada(s) · Tag pai " + (tagRead.parent_tag || "todas")),
             node("p", {}, "Editor ", node("code", {}, tagRead.editor_run_id)));
@@ -351,6 +356,9 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
         }
         if (run.result.log) panel.append(node("p", {}, "Log registrado · SHA-256 ",
           node("code", {}, run.result.log.sha256), " · " + run.result.log.bytes + " bytes"));
+        else if (run.action === "playtest" && run.configuration === "Shipping") {
+          panel.append(node("p", {className: "muted"}, "Este pacote Shipping não gerou log. Registre outras evidências no histórico."));
+        }
         if (run.result.package) {
           const artifact = run.result.package;
           panel.append(node("h4", {}, "Artefato do pacote"),
@@ -439,7 +447,8 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
         || project?.disposable !== snapshot.project?.disposable
         || project?.engine_found !== snapshot.project?.engine_found
         || project?.engine?.package_available !== snapshot.project?.engine?.package_available
-        || JSON.stringify(project?.package_targets) !== JSON.stringify(snapshot.project?.package_targets);
+        || JSON.stringify(project?.package_targets) !== JSON.stringify(snapshot.project?.package_targets)
+        || JSON.stringify(project?.package_configurations) !== JSON.stringify(snapshot.project?.package_configurations);
       binding = snapshot.binding;
       project = snapshot.project;
       runs = history.runs;
@@ -458,20 +467,24 @@ window.mountUnrealPanel = async function mountUnrealPanel(pid, tasks, archived, 
   async function launch(action) {
     if (busy || !current() || !writable() || launchControls.disabled) return;
     if (action === "build" && !target.value) return;
-    if (action === "package" && (packageButton.disabled || !packageTarget.value)) return;
+    if (action === "package" && (packageButton.disabled || !packageTarget.value || !packageConfiguration.value)) return;
+    const configuration = action === "package" ? packageConfiguration.value : undefined;
     const filter = testFilter.value.trim();
     if (action === "test" && !filter) {
       status.textContent = "Informe o filtro de testes Automation.";
       testFilter.focus();
       return;
     }
-    if (!confirm(actionName(action) + "?\nProjeto: "
+    if (!confirm(actionName(action, configuration) + "?\nProjeto: "
       + binding.project_path + "\nEngine: " + (project.engine?.root || binding.executable)
-      + (action === "package" ? "\nTarget: " + packageTarget.value + " · Win64 Development" : "")
+      + (action === "package" ? "\nTarget: " + packageTarget.value + " · Win64" : "")
       + "\nEsta ação escreve no projeto descartável e executa código com as permissões da sua conta.")) return;
     const [module_id, task_id] = task.value ? task.value.split("/") : ["", ""];
     const body = {revision: binding.revision, confirm: true, action, module_id, task_id};
-    if (action === "build" || action === "package") body.target = action === "package" ? packageTarget.value : target.value;
+    if (action === "package") {
+      body.target = packageTarget.value;
+      body.configuration = configuration;
+    } else if (action === "build") body.target = target.value;
     else {
       body.test_filter = filter;
       if (prerequisite.value) body.build_run_id = prerequisite.value;

@@ -19,6 +19,10 @@ Abra **Configurações → Engines**, selecione o projeto vinculado e procure o 
 
 Uma prévia elegível em fixture exibe **Aplicar na fixture**. Feche o editor antes de confirmar. O Studio informa o arquivo atualizado e o caminho da cópia de recuperação. Reabra a fixture e use **Observar plugins habilitados** no painel Unreal para conferir a sessão. [Aplicação e recuperação em fixtures](ENGINE-ADAPTER-ARCHITECTURE.md#aplicação-e-recuperação-em-fixtures)
 
+## Gerar um pacote de distribuição
+
+No código publicado, vincule uma fixture de distribuição separada. Revise as dependências e desabilite nela os plugins de IA usados apenas na autoria. Abra **Unreal**, selecione a Task, o target Game e a configuração **Shipping**, e confirme **Gerar pacote Win64**. Depois, abra o resultado e escolha **Abrir pacote para playtest**. Shipping pode executar sem gerar log. Registre as evidências disponíveis e a revisão humana no histórico da Task. [Empacotamento e teste em fixture](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md#shipping-com-o-perfil-de-ia)
+
 ## Para habilitar o Unreal MCP no próprio Relatos (ação do Dev, fora do Studio)
 No `Relatos.uproject`, os plugins `ModelContextProtocol`, `AllToolsets` (e `AIAssistant`) estão `Enabled: false`; `.mcp.json`/`.codex/config.toml` já apontam para `http://127.0.0.1:8000/mcp`. O Studio **não** altera isso. Lembre: o servidor é experimental e **sem autenticação**.
 

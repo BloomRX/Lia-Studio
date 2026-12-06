@@ -97,7 +97,7 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
   assert.ok(active.calls.some(call => call.method === "POST" && call.url.endsWith("/cancel/run-1")));
   assert.ok(descendants(active.host).some(node => node.tagName === "a" && node.href.endsWith("/run/run-1")));
 
-  const findPackage = host => descendants(host).find(node => text(node) === "Gerar pacote Win64 Development");
+  const findPackage = host => descendants(host).find(node => text(node) === "Gerar pacote Win64");
   for (const settings of [{disposable:false}, {archived:true}, {packageAvailable:false}, {packageTargets:[]}]) {
     const blocked = await fixture(settings);
     await findPackage(blocked.host).onclick();
@@ -114,7 +114,7 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
   assert.match(packageConsent, /Pacote Win64 Development/);
   const packagePost = packaged.calls.find(call => call.method === "POST");
   assert.deepEqual(JSON.parse(JSON.stringify(packagePost.body)), {
-    revision:"rev-1",confirm:true,action:"package",module_id:"",task_id:"",target:"Test",
+    revision:"rev-1",confirm:true,action:"package",module_id:"",task_id:"",target:"Test",configuration:"Development",
   });
   assert.match(text(packaged.host), /Pacote Win64 Development.*Artefato do pacote/);
   assert.match(text(packaged.host), /Saved\/<Game>\.exe/);
@@ -123,6 +123,15 @@ async function fixture({disposable = true, archived = false, packageAvailable = 
   assert.ok(descendants(packaged.host).every(node => node.tagName !== "Game"));
   assert.equal(packaged.calls.filter(call => call.method === "POST").length,1);
   assert.match(text(packaged.host), /Gere outro pacote para registrar o manifesto/);
+  const shipping = await fixture({projectOverrides:{package_configurations:["Development","Shipping"]}});
+  const packageConfiguration = descendants(shipping.host).find(node => node.tagName === "label" &&
+    text(node).startsWith("Configuração do pacote")).children.at(-1);
+  packageConfiguration.value = "Shipping";
+  let shippingConsent;
+  shipping.context.confirm = message => {shippingConsent = message; return true;};
+  await findPackage(shipping.host).onclick();
+  assert.match(shippingConsent,/Pacote Win64 Shipping/);
+  assert.equal(shipping.calls.find(call => call.method === "POST").body.configuration,"Shipping");
 
   const packageRun = {id:"package-1",action:"package",status:"completed",module_id:"module",task_id:"task",
     uproject:"J:/Fixture/Test.uproject",engine_version:"5.9.0",started_at:"2026-12-06",finished_at:"2026-12-06T12:00:00Z",

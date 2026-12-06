@@ -478,6 +478,8 @@ def _plan(storage, pid, data):
             "A prévia preserva as configurações existentes. Novas referências ficam limitadas ao alvo Editor.",
             "O inventário é estático. Overrides de target, caminhos externos e o editor podem mudar o resultado.",
             "Confira dependências e o pacote Shipping com UBT antes de distribuir. Origem local não confirma licença.",
+            *(["Na Unreal 5.9, o cook pode carregar o ToolsetRegistry mesmo com referências restritas ao Editor. Valide a distribuição em uma cópia com o perfil de IA desabilitado."]
+              if profile and snapshot["installation"]["version"].startswith("5.9.") else []),
             *(["Referências existentes podem incluir estes plugins em Shipping: " + ", ".join(existing_shipping) + "."]
               if existing_shipping else []),
             *(["Projeto em R0. Esta prévia não autoriza mudanças no descritor."] if snapshot["project"]["mode"] == "r0" else []),

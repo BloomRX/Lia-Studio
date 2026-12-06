@@ -57,9 +57,9 @@ class UnrealAdapterTest(unittest.TestCase):
         return {"action": "build", "uproject": str(self.uproject), "module_id": self.mid,
                 "task_id": self.tid, "target": "GameEditor", "confirm": True, **extra}
 
-    def write_package(self, run_id):
+    def write_package(self, run_id, executable_name="Game.exe"):
         archive = ua.package_dir(self.uproject, run_id) / "Windows/Game"
-        executable = archive / "Binaries/Win64/Game.exe"
+        executable = archive / "Binaries/Win64" / executable_name
         executable.parent.mkdir(parents=True)
         executable.write_bytes(b"MZfixture")
         paks = archive / "Content/Paks"
@@ -80,8 +80,11 @@ class UnrealAdapterTest(unittest.TestCase):
         self.assertFalse(info["disposable"] or info["engine_verified"] or info["gameplay_verified"])
 
     def test_real_project_without_marker_is_refused_before_any_process(self):
-        with patch.object(engine_process, "start") as start, self.assertRaises(StorageError):
-            ua.run(self.store, self.pid, self.payload(), installs=self.installs)
+        (self.game / "Source/Game.Target.cs").write_text("    Type = TargetType.Game;\n")
+        with patch.object(engine_process, "start") as start:
+            for payload in (self.payload(), self.payload(action="package", target="Game", configuration="Shipping")):
+                with self.assertRaisesRegex(StorageError, "fixture descartável"):
+                    ua.run(self.store, self.pid, payload, installs=self.installs)
         start.assert_not_called()
 
     def test_build_flow_completes_and_survives_restart(self):
@@ -293,6 +296,56 @@ class UnrealAdapterTest(unittest.TestCase):
         (paks / "Game-Windows.utoc").write_bytes(b"missing matching ucas")
         detail = run_history.run_detail(self.store, self.pid, rid)
         self.assertEqual(detail["evidence"][0]["integrity"], "unavailable")
+
+    def test_shipping_uses_only_the_shipping_archive_and_keeps_configuration_in_history(self):
+        (self.game / ua.DISPOSABLE_MARKER).touch()
+        (self.game / "Source/Game.Target.cs").write_text("    Type = TargetType.Game;\n")
+        config = editor_runs.save_config(self.store, self.pid, "unreal", {
+            "project_path": str(self.uproject), "confirm": True,
+            "executable": str(Path(self.installs[0]["root"]) / ua.EDITOR_REL),
+        })
+        packager, playtest = FakeProcess(), FakeProcess()
+        self.addCleanup(packager.done.set)
+        self.addCleanup(playtest.done.set)
+        with patch.object(engine_process, "start", side_effect=[packager, playtest]) as start:
+            with self.assertRaisesRegex(StorageError, "Development ou Shipping"):
+                ua.run(self.store, self.pid, self.payload(action="package", target="Game", configuration="Debug"),
+                       installs=self.installs)
+            start.assert_not_called()
+            started = ua.run(self.store, self.pid, self.payload(action="package", target="Game", configuration="Shipping"),
+                             installs=self.installs)
+            self.assertIn("-clientconfig=Shipping", start.call_args.args[0])
+            unpacked, _ = self.write_package(started["id"], "Game-Win64-Shipping.exe")
+            unpacked.with_name("Game.exe").write_bytes(b"MZdevelopment")
+            packager.done.set()
+            packed = ua.wait_for(self.store, self.pid, started["id"], 10)
+            self.assertEqual(packed["result"]["package"]["path"], str(unpacked))
+            rid = ua.run(self.store, self.pid, {"action": "playtest", "revision": config["revision"],
+                                              "package_run_id": packed["id"], "confirm": True}, installs=self.installs)["id"]
+            self.assertEqual(Path(start.call_args.args[0][0]), unpacked)
+            playtest.done.set()
+            ua.wait_for(self.store, self.pid, rid, 10)
+        detail = run_history.run_detail(Storage(self.store.projects_dir), self.pid, rid)
+        self.assertEqual(detail["run"]["configuration"], "Shipping")
+        self.assertEqual(detail["run"]["result"]["validation_status"], "not_run")
+
+    def test_cooker_diagnosis_keeps_failure_without_package_or_validation(self):
+        (self.game / ua.DISPOSABLE_MARKER).touch()
+        (self.game / "Source/Game.Target.cs").write_text("    Type = TargetType.Game;\n")
+        proc = FakeProcess(code=25)
+        proc.done.set()
+        diagnostic = ("LogCook: Error: Failed to cook /ToolsetRegistry/ToolsetManifestSeed/_Generated_/Input "
+                      "because /Script/ToolsetRegistry.ToolsetRegistryManifest is unavailable.")
+        with (patch.object(proc, "snapshot", return_value={"stdout": diagnostic, "stderr": "", "truncated": False}),
+              patch.object(engine_process, "start", return_value=proc)):
+            started = ua.run(self.store, self.pid, self.payload(action="package", target="Game", configuration="Shipping"),
+                             installs=self.installs)
+            run = ua.wait_for(self.store, self.pid, started["id"], 10)
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["result"]["code"], "toolset_registry_cook")
+        self.assertEqual(run["result"]["exit_code"], 25)
+        self.assertEqual(run["result"]["validation_status"], "not_run")
+        self.assertNotIn("package", run["result"])
 
     def test_playtest_inherits_task_and_rejects_modified_package_or_r0(self):
         marker = self.game / ua.DISPOSABLE_MARKER
