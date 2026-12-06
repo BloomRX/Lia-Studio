@@ -196,6 +196,44 @@ class UnrealAdapterTest(unittest.TestCase):
         report.unlink()
         self.assertEqual(run_history.run_detail(restarted, self.pid, rid)["evidence"][0]["integrity"], "unavailable")
 
+    def test_automation_records_compatible_build_and_rejects_stale_descriptor(self):
+        (self.game / ua.DISPOSABLE_MARKER).write_text("")
+        built, automation = FakeProcess(), FakeProcess()
+        built.done.set()
+        with patch.object(engine_process, "start", side_effect=[built, automation]) as start:
+            build = ua.run(self.store, self.pid, self.payload(), installs=self.installs)
+            ua.wait_for(self.store, self.pid, build["id"], 10)
+            request = self.payload(action="test", test_filter="Project", build_run_id=build["id"])
+            request.pop("target")
+            original = self.uproject.read_bytes()
+            self.uproject.write_bytes(original + b"\n")
+            with self.assertRaisesRegex(StorageError, "build incompatível"):
+                ua.run(self.store, self.pid, request, installs=self.installs)
+            self.assertEqual(start.call_count, 1)
+            self.uproject.write_bytes(original)
+            self.addCleanup(automation.done.set)
+            run = ua.run(self.store, self.pid, request, installs=self.installs)
+            folder = ua.report_dir(self.uproject, run["id"])
+            folder.mkdir(parents=True)
+            (folder / "index.json").write_text(
+                '{"succeeded": 1, "tests": [{"state": "Success"}]}', encoding="utf-8")
+            automation.done.set()
+            record = ua.wait_for(Storage(self.store.projects_dir), self.pid, run["id"], 10)
+        self.assertEqual(record["result"]["build_prerequisite"]["id"], build["id"])
+        self.assertEqual(record["result"]["validation_status"], "passed")
+
+    def test_worker_start_failure_cancels_process_and_records_failure(self):
+        (self.game / ua.DISPOSABLE_MARKER).write_text("")
+        with patch.object(ua, "threading") as threading_api, \
+             patch.object(engine_process, "start") as launch:
+            threading_api.Thread.return_value.start.side_effect = RuntimeError("fixture")
+            run = ua.run(self.store, self.pid, self.payload(), installs=self.installs)
+        launch.return_value.cancel.assert_called_once()
+        launch.return_value.wait.assert_called_once_with(timeout=5)
+        self.assertEqual(run["status"], "failed")
+        self.assertEqual(run["result"]["code"], "supervision_error")
+        self.assertFalse(ua.has_active(self.store, self.pid))
+
     def test_argument_injection_is_rejected(self):
         engine = self.installs[0]
         with self.assertRaises(StorageError):

@@ -330,7 +330,22 @@ def run_evidence(record):
             "recorded_at": record["finished_at"] or record["started_at"]}
 
 
-def _finish(storage, pid, rid, output, failure=None, *, descriptor=None):
+def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor):
+    build = next((item for item in records if item["id"] == run_id), None)
+    if (not build or build["action"] != "build" or build["state"] != "completed"
+        or not build["finished_at"] or (build["result"] or {}).get("exit_code") != 0):
+        raise StorageError("escolha um build UBT concluído com código de saída zero")
+    if (os.path.normcase(build["uproject"]) != os.path.normcase(info["uproject"])
+        or build["engine_version"] != info["engine"]["version"]
+        or (build["module_id"], build["task_id"]) != (module_id, task_id)
+        or (build["result"] or {}).get("descriptor") != descriptor
+        or not build["target"].endswith("Editor")):
+        raise StorageError("build incompatível com o projeto, o descritor, a engine ou a Task")
+    return {"id": build["id"], "target": build["target"], "configuration": build["configuration"],
+            "finished_at": build["finished_at"], "descriptor_sha256": descriptor["sha256"]}
+
+
+def _finish(storage, pid, rid, output, failure=None, *, descriptor=None, prerequisite=None):
     with storage.stage_lock:
         records = _load(storage, pid)
         current = next((r for r in records if r["id"] == rid), None)
@@ -357,6 +372,8 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None):
                     result["validation_status"] = "passed"
         if descriptor is not None:
             result["descriptor"] = descriptor
+        if prerequisite is not None:
+            result["build_prerequisite"] = prerequisite
         current.update(state=state, result=result,
                        finished_at=max(godot_runs._now(), current["started_at"]))
         validate_entries(records)
@@ -364,14 +381,14 @@ def _finish(storage, pid, rid, output, failure=None, *, descriptor=None):
         return current
 
 
-def _wait(storage, pid, rid, process, descriptor):
+def _wait(storage, pid, rid, process, descriptor, prerequisite):
     try:
         output = process.wait()
     except Exception:
         output = None
     try:
         _finish(storage, pid, rid, output, None if output is not None else "supervision_error",
-                descriptor=descriptor)
+                descriptor=descriptor, prerequisite=prerequisite)
     except (OSError, StorageError):
         pass
     finally:
@@ -385,7 +402,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
     if os.name != "nt":
         raise StorageError("build/testes Unreal exigem Studio em Windows")
     allowed = {"action", "uproject", "module_id", "task_id", "target", "configuration",
-               "test_filter", "confirm", "revision"}
+               "test_filter", "confirm", "revision", "build_run_id"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("action") not in ACTIONS
             or any(type(data.get(k, "")) is not str for k in allowed - {"confirm"})):
@@ -396,6 +413,11 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
     info = inspect_project(project_path, installs)
     _require_disposable(info)
     action = data["action"]
+    build_run_id = data.get("build_run_id")
+    if build_run_id is not None and (action != "test" or not validation_sessions.ID.fullmatch(build_run_id)):
+        raise StorageError("build_run_id deve identificar um build anterior para a Automation")
+    if action == "build" and data.get("target") not in info["targets"]:
+        raise StorageError("selecione um target declarado pelo projeto Unreal")
     uproject = Path(info["uproject"])
     rid = uuid.uuid4().hex[:12]
     argv = build_argv(info["engine"], uproject, action, target=data.get("target", ""),
@@ -408,30 +430,50 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         _selected_project(storage, pid, data)  # revalida a revisão sob o lock de gravação
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
+        records = _load(storage, pid)
         descriptor = None
-        if action == "build":
+        prerequisite = None
+        if action == "build" or build_run_id:
             raw = _evidence_bytes(uproject, 256 * 1024)
             if raw is None:
-                raise StorageError("não foi possível registrar o descritor do build Unreal")
+                raise StorageError("não foi possível registrar o descritor Unreal")
             descriptor = {"sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw)}
+        if build_run_id:
+            prerequisite = _build_prerequisite(records, build_run_id, info, mid, tid, descriptor)
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": str(uproject), "target": data.get("target", ""),
                   "configuration": data.get("configuration") or "Development",
                   "test_filter": data.get("test_filter", ""),
                   "engine_version": info["engine"]["version"], "state": "running",
                   "started_at": godot_runs._now(), "finished_at": None, "result": None}
-        records = _load(storage, pid)
         records.append(record)
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
             process = engine_process.start(argv, uproject.parent, engine_process.build_env())
         except OSError:
-            _finish(storage, pid, rid, None, "start_error", descriptor=descriptor)
+            _finish(storage, pid, rid, None, "start_error", descriptor=descriptor, prerequisite=prerequisite)
             return list_runs(storage, pid)[-1]
         with _lock:
             _active[_key(storage, pid, rid)] = process
-    threading.Thread(target=_wait, args=(storage, pid, rid, process, descriptor), daemon=True).start()
+        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, descriptor, prerequisite),
+                                  daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            try:
+                try:
+                    process.cancel()
+                finally:
+                    process.wait(timeout=5)
+            except (OSError, TimeoutError, RuntimeError):
+                pass
+            finally:
+                with _lock:
+                    _active.pop(_key(storage, pid, rid), None)
+            failed = _finish(storage, pid, rid, None, "supervision_error",
+                             descriptor=descriptor, prerequisite=prerequisite)
+            return public_run(storage, pid, failed)
     return {k: record[k] for k in _FIELDS if k != "result"} | {"status": "running"}
 
 
