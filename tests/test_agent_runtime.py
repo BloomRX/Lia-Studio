@@ -1,6 +1,7 @@
 """Agent Runtime: contrato, worktree, revisão e retomada com supervisor falso (nenhum CLI real)."""
 import json
 import subprocess
+import os
 import sys
 import tempfile
 import threading
@@ -344,6 +345,76 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertEqual(out["unreal_run_id"], "u1")
         linked = ar.get_run(self.store, self.pid, started["id"])["result"]["unreal_runs"]
         self.assertEqual(linked, [{"unreal_run_id": "u1", "action": "build"}])
+
+    def _chain_state(self, cid):
+        for _ in range(100):
+            state = ar.get_chain(self.store, self.pid, cid)
+            if state["state"] != "running":
+                return state
+            threading.Event().wait(0.1)
+        raise AssertionError("cadeia não terminou")
+
+    def test_chain_is_persisted_interrupted_after_restart_and_resumable(self):
+        cfg = self.contract()
+        base = {"module_id": self.mid, "task_id": self.tid, "workspace": str(self.ws),
+                "revision": cfg["revision"], "confirm": True}
+        steps = [{"agent": "claude", "mode": "read_only", "instruction": "a"},
+                 {"agent": "claude", "mode": "read_only", "instruction": "b"}]
+        outcomes = [FakeProcess(), FakeProcess(code=3), FakeProcess()]
+        with patch.object(engine_process, "start", side_effect=lambda *a, **k: outcomes.pop(0)):
+            chain = ar.coordinate(self.store, self.pid, {**base, "steps": steps})
+            failed = self._chain_state(chain["id"])
+            self.assertEqual((failed["state"], [s["state"] for s in failed["steps"]]), ("failed", ["completed", "failed"]))
+            reopened = Storage(self.root / "studio")  # reinício: estado vem do disco
+            self.assertEqual(ar.get_chain(reopened, self.pid, chain["id"])["state"], "failed")
+            resumed = ar.resume_chain(self.store, self.pid, chain["id"],
+                                      {"workspace": str(self.ws), "revision": cfg["revision"], "confirm": True})
+            self.assertEqual(resumed["resumed_from_step"], 2)
+            done = self._chain_state(chain["id"])
+        self.assertEqual((done["state"], [s["state"] for s in done["steps"]]), ("completed", ["completed", "completed"]))
+        # cadeia 'running' sem driver (processo do Studio morreu) aparece como interrompida
+        records = self.store.read_structured(self.pid, ar.CHAIN_FILE)
+        records[0].update(state="running", finished_at=None)
+        records[0]["steps"][1].update(state="running")
+        self.store.write_history(self.pid, ar.CHAIN_FILE, records)
+        self.assertEqual(ar.get_chain(self.store, self.pid, chain["id"])["state"], "interrupted")
+        with self.assertRaises(StorageError):
+            ar.resume_chain(self.store, self.pid, "naoexiste", {"workspace": "x", "revision": "y", "confirm": True})
+
+    def test_reconcile_marks_orphan_runs_and_checkpoints_partial_edit(self):
+        cfg = self.contract()
+        (self.ws / ".lia-disposable").write_text("")
+        git(self.ws, "add", "-A")
+        git(self.ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m")
+        holder = []
+        def fake_start(argv, cwd, env=None):
+            holder.append(cwd)
+            return FakeProcess(stdout="", hold=True)
+        with patch.object(engine_process, "start", side_effect=fake_start):
+            started = ar.run(self.store, self.pid, self.payload(cfg, mode="edit"))
+            (holder[0] / "parcial.txt").write_text("meio caminho", encoding="utf-8")
+            with ar._lock:
+                proc = ar._active.pop(ar._key(self.store, self.pid, started["id"]))  # simula morte do Studio
+            self.assertEqual(ar.reconcile(self.store, self.pid), [started["id"]])
+        item = ar.get_run(self.store, self.pid, started["id"])
+        self.assertEqual((item["state"], item["result"]["code"], item["review"]), ("failed", "interrupted", "pending"))
+        self.assertEqual(item["result"]["diff"]["files"], ["parcial.txt"])
+        self.assertEqual(ar.reconcile(self.store, self.pid), [])  # idempotente
+        proc.cancel()
+        threading.Event().wait(0.5)
+
+    @unittest.skipUnless(sys.platform == "win32", "Job Object real só no Windows")
+    def test_real_process_timeout_kills_the_job_tree(self):
+        cfg = self.contract(agents={"claude": {"executable": str(self.exes["claude"]), "max_budget_usd": 0.5,
+                                               "timeout_s": 10, "billing": "subscription", "model": ""}})
+        powershell = os.path.join(os.environ.get("SystemRoot", "C:/Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        sleeper = [powershell, "-NoProfile", "-Command", "Start-Sleep -Seconds 120"]
+        with patch.object(ar, "build_argv", return_value=sleeper):
+            started = ar.run(self.store, self.pid, self.payload(cfg))
+            self.assertTrue(ar.has_active(self.store, self.pid))
+            done = self.finish(started["id"])
+        self.assertEqual((done["state"], done["result"]["code"]), ("failed", "timeout"))
+        self.assertFalse(ar.has_active(self.store, self.pid))
 
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])

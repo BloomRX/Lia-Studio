@@ -295,6 +295,10 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                 return agent_runtime.run(storage, pid, body), 201
         if method == "POST" and sub == ["agent-runs", "coordinate"]:
             return agent_runtime.coordinate(storage, pid, body), 201
+        if method == "GET" and sub == ["agent-chains"]:
+            return {"chains": agent_runtime.list_chains(storage, pid)}
+        if method == "POST" and len(sub) == 3 and sub[0] == "agent-chains" and sub[2] == "resume":
+            return agent_runtime.resume_chain(storage, pid, sub[1], body), 201
         if method == "GET" and len(sub) == 2 and sub[0] == "agent-chains":
             return agent_runtime.get_chain(storage, pid, sub[1])
         if sub[0] == "agent-runs" and len(sub) >= 2:
