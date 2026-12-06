@@ -20,7 +20,7 @@ import threading
 import uuid
 from pathlib import Path
 
-from . import engine_process, godot, godot_runs, validation_sessions
+from . import editor_runs, engine_process, godot, godot_runs, validation_sessions
 from .storage import StorageError
 
 NAME = "unreal_runs.json"
@@ -115,7 +115,7 @@ def _install_for(association: str, installs: list[dict]) -> dict | None:
 # ------------------------------------------------------------------ inspeção
 def _git(cwd: Path, *args: str) -> str | None:
     try:
-        out = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+        out = subprocess.run(["git", "--no-optional-locks", "-C", str(cwd), *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
                              timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -154,6 +154,27 @@ def inspect_project(uproject: str, installs: list[dict] | None = None) -> dict:
         "disposable": (root / DISPOSABLE_MARKER).is_file(),
         "engine_verified": False, "gameplay_verified": False,
     }
+
+
+def workspace(storage, pid, *, installs=None):
+    """Reabre o vínculo externo persistido pelo fluxo de editores do Studio."""
+    config = editor_runs.get_config(storage, pid).get("unreal")
+    if config is None:
+        return {"binding": None, "project": None}
+    return {"binding": config, "project": inspect_project(config["project_path"], installs)}
+
+
+def _selected_project(storage, pid, data):
+    if "revision" not in data:
+        if "uproject" not in data:
+            raise StorageError("informe um .uproject ou a revisão do projeto vinculado")
+        return data["uproject"]
+    if "uproject" in data:
+        raise StorageError("selecione apenas uma origem para o .uproject")
+    binding = editor_runs.get_config(storage, pid).get("unreal")
+    if not binding or binding["revision"] != data["revision"]:
+        raise StorageError("vínculo Unreal mudou; consulte o workspace e confirme novamente")
+    return binding["project_path"]
 
 
 # ------------------------------------------------------------------- comandos
@@ -220,34 +241,61 @@ def has_active(storage, pid) -> bool:
         return any(k[:2] == (storage.projects_dir, pid) for k in _active)
 
 
+def _public_run(storage, pid, record, *, logs=False):
+    with _lock:
+        live = _active.get(_key(storage, pid, record["id"]))
+    item = {**record, "status": record["state"] if live is not None or record["finished_at"] else "interrupted"}
+    if record["result"] and not logs:
+        item["result"] = {k: v for k, v in record["result"].items() if k not in ("stdout", "stderr")}
+    if logs and live is not None and record["finished_at"] is None:
+        partial = godot_runs._result("running", **live.snapshot())
+        item["live"] = {k: partial[k] for k in ("stdout", "stderr", "truncated", "warnings", "errors")}
+    return item
+
+
 def list_runs(storage, pid, *, logs=False) -> list[dict]:
     with storage.stage_lock:
-        records = _load(storage, pid)
-    out = []
-    for r in records:
-        with _lock:
-            live = _active.get(_key(storage, pid, r["id"])) is not None
-        item = dict(r)
-        item["status"] = r["state"] if (live or r["finished_at"]) else "interrupted"  # reinício
-        if r["result"] and not logs:
-            item["result"] = {k: v for k, v in r["result"].items() if k not in ("stdout", "stderr")}
-        out.append(item)
-    return out
+        return [_public_run(storage, pid, record, logs=logs) for record in _load(storage, pid)]
 
+
+def get_run(storage, pid, rid) -> dict:
+    with storage.stage_lock:
+        record = next((item for item in _load(storage, pid) if item["id"] == rid), None)
+        if record is None:
+            raise StorageError("execução Unreal não encontrada neste projeto")
+        return _public_run(storage, pid, record, logs=True)
 
 def read_automation_report(directory: Path) -> dict | None:
-    """Resumo do index.json da Automation; None se ausente/ilegível (não confirmado)."""
+    """Valida totais e estados do relatório da Unreal Automation."""
     try:
-        data = json.loads((directory / "index.json").read_text(encoding="utf-8-sig"))
-        tests = data.get("tests", [])
-        failed = int(data.get("failed", 0))
-        return {"succeeded": int(data.get("succeeded", 0)), "failed": failed,
-                "not_run": int(data.get("notRun", 0)), "total": len(tests),
-                "failed_names": [str(x.get("fullTestPath") or x.get("testDisplayName"))
-                                 for x in tests if x.get("state") == "Fail"][:20]}
-    except (OSError, ValueError, TypeError, AttributeError):
+        path = godot._local_path(directory / "index.json")
+        if not path.is_file():
+            return None
+        with path.open("rb") as stream:
+            raw = stream.read(8 * 1024 * 1024 + 1)
+        if len(raw) > 8 * 1024 * 1024:
+            return None
+        data = json.loads(raw.decode("utf-8-sig"))
+    except (OSError, ValueError, StorageError):
         return None
-
+    if type(data) is not dict or type(data.get("tests")) is not list:
+        return None
+    counters = ("succeeded", "succeededWithWarnings", "failed", "notRun", "inProcess")
+    counts = {key: data.get(key, 0) for key in counters}
+    if any(type(value) is not int or value < 0 for value in counts.values()):
+        return None
+    tests = data["tests"]
+    if len(tests) != sum(counts.values()) or any(type(test) is not dict for test in tests):
+        return None
+    failures = [test for test in tests if test.get("state") == "Fail"]
+    successes = sum(test.get("state") == "Success" for test in tests)
+    passed = counts["succeeded"] + counts["succeededWithWarnings"]
+    if len(failures) != counts["failed"] or successes != passed:
+        return None
+    return {"succeeded": passed, "failed": counts["failed"], "not_run": counts["notRun"],
+            "in_process": counts["inProcess"], "total": len(tests),
+            "failed_names": [str(test.get("fullTestPath") or test.get("testDisplayName") or "")[:256]
+                             for test in failures[:20]]}
 
 def _finish(storage, pid, rid, output, failure=None):
     with storage.stage_lock:
@@ -267,11 +315,13 @@ def _finish(storage, pid, rid, output, failure=None):
             if current["action"] == "test" and state == "completed":
                 report = read_automation_report(report_dir(Path(current["uproject"]), rid))
                 result["automation"] = report
-                if report is None or report["total"] == 0 or report["failed"]:
-                    # Saída 0 da engine não prova testes executados nem aprovados.
+                if report is None or not report["total"] or report["failed"] or report["succeeded"] != report["total"]:
                     state = "failed"
                     result["code"] = ("no_report" if report is None else
-                                      "no_tests_ran" if report["total"] == 0 else "tests_failed")
+                                      "no_tests_ran" if not report["total"] else
+                                      "tests_failed" if report["failed"] else "tests_incomplete")
+                else:
+                    result["validation_status"] = "passed"
         current.update(state=state, result=result,
                        finished_at=max(godot_runs._now(), current["started_at"]))
         validate_entries(records)
@@ -299,14 +349,15 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
     if os.name != "nt":
         raise StorageError("build/testes Unreal exigem Studio em Windows")
     allowed = {"action", "uproject", "module_id", "task_id", "target", "configuration",
-               "test_filter", "confirm"}
+               "test_filter", "confirm", "revision"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("action") not in ACTIONS
             or any(type(data.get(k, "")) is not str for k in allowed - {"confirm"})):
         raise StorageError("confirme a ação Unreal e informe campos válidos")
     mid, tid = data.get("module_id", ""), data.get("task_id", "")
     godot_runs._validate_target(storage, pid, mid, tid)
-    info = inspect_project(data["uproject"], installs)
+    project_path = _selected_project(storage, pid, data)
+    info = inspect_project(project_path, installs)
     _require_disposable(info)
     action = data["action"]
     uproject = Path(info["uproject"])
@@ -318,6 +369,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None) -> dict
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de executar")
+        _selected_project(storage, pid, data)  # revalida a revisão sob o lock de gravação
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
@@ -365,7 +417,7 @@ def wait_for(storage, pid, rid, timeout=600) -> dict:
     import time
     end = time.monotonic() + timeout
     while time.monotonic() < end:
-        item = next(r for r in list_runs(storage, pid, logs=True) if r["id"] == rid)
+        item = get_run(storage, pid, rid)
         if item["finished_at"]:
             return item
         time.sleep(0.5)

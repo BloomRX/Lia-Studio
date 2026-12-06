@@ -37,3 +37,15 @@ Divisão com o Codex: `docs/COORDENACAO-PARALELA-CODEX-CLAUDE-2026-12-06.md`.
 **Verificado:** suíte `agent_runtime` (8 testes, CLI falso, repositório Git real) e `verify_alpha` partes 1, 8 e 10 em PASS; painel renderizado no Studio real (Windows); `claude 2.1.325` e `codex-cli 0.164.0` localizados e flags conferidas em `--help`.
 
 **NÃO EXECUTADO:** nenhuma execução real de `claude`/`codex` (custo/conta do Dev; CLAUDE.md exige que o Dev teste atrás do gateway e aprove). Teste sugerido (leitura, ~US$ 0,10): habilitar contrato na UI e delegar uma análise `read_only` em uma fixture. Também não feito: Codex com retomada, coordenação multiagente, Hub/Skills/MCP na delegação, integração do diff do agente com build/teste do adapter Unreal, executável Windows regerado.
+
+## Incremento de vínculo e Automation no Studio local
+
+O adapter consulta o vínculo Unreal de `editor_config.json`, salvo pela rota existente `PUT /api/projects/{pid}/editor-runs/unreal`. `GET /api/projects/{pid}/unreal/workspace` retorna a seleção persistida e a inspeção do projeto. `POST /unreal/run` aceita a revisão desse vínculo em lugar do caminho avulso, e revalida a revisão antes de iniciar o processo. `GET /unreal/runs/{id}` consulta logs parciais e resultado terminal. A lista continua resumida.
+
+O veredito da Automation exige totais coerentes com os registros individuais e que todos os testes tenham concluído com sucesso. Saída zero com relatório ausente, sem testes, contraditório ou incompleto não produz validação aprovada. O veredito da Automation pertence à execução e não altera a Task.
+
+Validação HTTP local em Windows, UE 5.9.0 CL 60738873. Usei armazenamento temporário e a fixture existente `Lia-Studio-fixtures/LiaFixture`, cujo marcador permite modificações. Vinculei `Relatos.uproject`, reabri o armazenamento e confirmei a recusa de execução em R0. O SHA-256 do descritor e a saída de `git status --porcelain=v1 -b` do Relatos coincidiram antes e depois. Na fixture, `Automation RunTests System.Core.Math`, execução `a8cf9f39a089`, concluiu com 40 sucessos, zero falhas, zero pendentes e código de saída zero. A execução estava ligada a uma Task e reapareceu após reabrir o armazenamento.
+
+A integração deste incremento foi exercitada pela API. O fluxo visual completo do Studio, o encaminhamento real de agentes com orçamento zero e o aceite de gameplay continuam pendentes. A evidência da Automation cobre o conjunto System.Core.Math da engine.
+
+SHA-256 do relatório Automation: 0463397142bc83729ffd06a53fdb7a95a947501b63ec9b3d8180ff9a88718a58.

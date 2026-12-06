@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import engine_process, planning, unreal_adapter as ua
+from app.lia import editor_runs, engine_process, planning, unreal_adapter as ua
 from app.lia.storage import Storage, StorageError
 
 
@@ -83,13 +83,52 @@ class UnrealAdapterTest(unittest.TestCase):
             self.assertTrue(argv[0].endswith("UnrealBuildTool.exe"))
             self.assertIn("GameEditor", argv)
             self.assertTrue(ua.has_active(self.store, self.pid))
+            self.assertEqual(ua.get_run(self.store, self.pid, started["id"])["live"]["stdout"], "Build ok\n")
+            self.assertNotIn("live", ua.list_runs(self.store, self.pid)[0])
             with self.assertRaises(StorageError):
                 ua.run(self.store, self.pid, self.payload(), installs=self.installs)
             proc.done.set()
             done = ua.wait_for(self.store, self.pid, started["id"], 10)
         self.assertEqual(done["state"], "completed")
         again = Storage(self.root / "studio")  # novo objeto = reinício
-        self.assertEqual(ua.list_runs(again, self.pid)[0]["status"], "completed")
+        summary = ua.list_runs(again, self.pid)[0]
+        self.assertEqual(summary["status"], "completed")
+        self.assertNotIn("stdout", summary["result"])
+        self.assertEqual(ua.get_run(again, self.pid, started["id"])["result"]["stdout"], "Build ok\n")
+        with self.assertRaises(StorageError):
+            ua.get_run(again, self.pid, "000000000000")
+
+    def test_linked_workspace_survives_restart_and_rejects_stale_revision(self):
+        self.assertEqual(ua.workspace(self.store, self.pid), {"binding": None, "project": None})
+        binding = editor_runs.save_config(self.store, self.pid, "unreal", {
+            "executable": str(Path(self.installs[0]["root"]) / ua.EDITOR_REL),
+            "project_path": str(self.uproject), "confirm": True})
+        restarted = Storage(self.store.projects_dir)
+        state = ua.workspace(restarted, self.pid, installs=self.installs)
+        self.assertEqual(state["binding"]["revision"], binding["revision"])
+        self.assertEqual(state["project"]["uproject"], str(self.uproject))
+        payload = self.payload(revision=binding["revision"])
+        payload.pop("uproject")
+        with patch.object(engine_process, "start") as start:
+            with self.assertRaisesRegex(StorageError, "R0"):
+                ua.run(restarted, self.pid, payload, installs=self.installs)
+            with self.assertRaisesRegex(StorageError, "vínculo Unreal mudou"):
+                ua.run(restarted, self.pid, {**payload, "revision": "stale"}, installs=self.installs)
+            start.assert_not_called()
+
+    def test_invalid_and_incomplete_automation_reports(self):
+        directory = self.root / "report"
+        directory.mkdir()
+        report = directory / "index.json"
+        for bad in ({"succeeded": 1, "tests": [{"state": "NotRun"}]},
+                    {"succeeded": True, "tests": [{"state": "Success"}]},
+                    {"failed": -1, "tests": []}):
+            with self.subTest(bad=bad):
+                report.write_text(json.dumps(bad), encoding="utf-8")
+                self.assertIsNone(ua.read_automation_report(directory))
+        report.write_text(json.dumps({"succeeded": 1, "notRun": 1,
+                                     "tests": [{"state": "Success"}, {"state": "NotRun"}]}), encoding="utf-8")
+        self.assertEqual(ua.read_automation_report(directory)["not_run"], 1)
 
     def test_cancel_and_interrupted_after_restart(self):
         (self.game / ua.DISPOSABLE_MARKER).write_text("")
@@ -103,10 +142,10 @@ class UnrealAdapterTest(unittest.TestCase):
         for report, expected in ((None, "failed"),
                                  ({"succeeded": 1, "failed": 0, "notRun": 0, "tests": [{"state": "Success"}]}, "completed"),
                                  ({"succeeded": 0, "failed": 1, "tests": [{"state": "Fail", "fullTestPath": "A.B"}]}, "failed"),
-                                 ({"succeeded": 0, "failed": 0, "tests": []}, "failed")):
+                                 ({"succeeded": 0, "failed": 0, "tests": []}, "failed"),
+                                 ({"succeeded": 1, "notRun": 1, "tests": [{"state": "Success"}, {"state": "NotRun"}]}, "failed")):
             with self.subTest(expected=expected, report=report):
                 proc = FakeProcess()
-                proc.done.set()
                 with patch.object(engine_process, "start", return_value=proc) as start:
                     payload = self.payload(action="test", test_filter="Project")
                     payload.pop("target")
@@ -115,8 +154,10 @@ class UnrealAdapterTest(unittest.TestCase):
                     if report:
                         folder.mkdir(parents=True)
                         (folder / "index.json").write_text(json.dumps(report), encoding="utf-8")
+                    proc.done.set()
                     done = ua.wait_for(self.store, self.pid, started["id"], 10)
                 self.assertEqual(done["state"], expected)
+                self.assertEqual(done["result"]["validation_status"], "passed" if expected == "completed" else "not_run")
                 self.assertIn(f"-ReportExportPath={folder}", start.call_args.args[0])
 
     def test_argument_injection_is_rejected(self):

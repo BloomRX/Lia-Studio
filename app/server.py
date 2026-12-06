@@ -167,14 +167,16 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "DELETE" and not sub:
         confirm = query.get("confirm", ["false"])[0].lower() == "true"
         with storage.stage_lock:
-            if godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid):
+            if (godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid)
+                or unreal_adapter.has_active(storage, pid)):
                 raise StorageError("encerre a engine antes de excluir este projeto")
             storage.delete_project(pid, confirm=confirm)
         return {"deleted": True}
 
     if method == "POST" and sub == ["archive"]:
         with storage.stage_lock:
-            if godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid):
+            if (godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid)
+                or unreal_adapter.has_active(storage, pid)):
                 raise StorageError("encerre a engine antes de arquivar este projeto")
             return storage.archive_project(pid)
     if method == "POST" and sub == ["reopen"]:
@@ -303,8 +305,12 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if set(body) != {"uproject"} or type(body["uproject"]) is not str:
                 raise StorageError("informe o caminho do .uproject")
             return unreal_adapter.inspect_project(body["uproject"])
+        if method == "GET" and sub == ["unreal", "workspace"]:
+            return unreal_adapter.workspace(storage, pid)
         if method == "GET" and sub == ["unreal", "runs"]:
             return {"runs": unreal_adapter.list_runs(storage, pid)}
+        if method == "GET" and len(sub) == 3 and sub[1] == "runs":
+            return unreal_adapter.get_run(storage, pid, sub[2])
         if method == "POST" and sub == ["unreal", "run"]:
             return unreal_adapter.run(storage, pid, body), 201
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
