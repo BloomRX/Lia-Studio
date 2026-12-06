@@ -361,7 +361,11 @@ class AgentRuntimeTest(unittest.TestCase):
         steps = [{"agent": "claude", "mode": "read_only", "instruction": "a"},
                  {"agent": "claude", "mode": "read_only", "instruction": "b"}]
         outcomes = [FakeProcess(), FakeProcess(code=3), FakeProcess()]
-        with patch.object(engine_process, "start", side_effect=lambda *a, **k: outcomes.pop(0)):
+        started_argv = []
+        def fake_start(argv, *a, **k):
+            started_argv.append(argv)
+            return outcomes.pop(0)
+        with patch.object(engine_process, "start", side_effect=fake_start):
             chain = ar.coordinate(self.store, self.pid, {**base, "steps": steps})
             failed = self._chain_state(chain["id"])
             self.assertEqual((failed["state"], [s["state"] for s in failed["steps"]]), ("failed", ["completed", "failed"]))
@@ -370,6 +374,9 @@ class AgentRuntimeTest(unittest.TestCase):
             resumed = ar.resume_chain(self.store, self.pid, chain["id"],
                                       {"workspace": str(self.ws), "revision": cfg["revision"], "confirm": True})
             self.assertEqual(resumed["resumed_from_step"], 2)
+            done_wait = self._chain_state(chain["id"])
+            self.assertIn("metadados do passo 1", " ".join(started_argv[-1]))
+            self.assertEqual(done_wait["state"], "completed")
             done = self._chain_state(chain["id"])
         self.assertEqual((done["state"], [s["state"] for s in done["steps"]]), ("completed", ["completed", "completed"]))
         # cadeia 'running' sem driver (processo do Studio morreu) aparece como interrompida
@@ -434,28 +441,15 @@ class AgentRuntimeTest(unittest.TestCase):
                 ar.run(self.store, self.pid, self.payload(cfg))
         self.assertIn("credenciais", str(caught.exception))
 
-    def test_run_with_official_mcp_requires_matching_editor(self):
+    def test_mcp_attachment_requires_tool_authorization_before_probing_or_spawning(self):
         from app.lia import unreal_mcp_client as unreal_mcp
         cfg = self.contract()
-        good = {"reachable": True, "official_epic_server": True, "matches_workspace": True}
-        for seen in ({"reachable": False}, {**good, "matches_workspace": False}):
-            with patch.object(unreal_mcp, "probe", return_value=seen), \
-                    patch.object(engine_process, "start", side_effect=AssertionError("não deve iniciar")):
-                with self.assertRaises(StorageError):
-                    ar.run(self.store, self.pid, {**self.payload(cfg), "unreal_mcp_port": 8000})
-        (self.ws / ".lia-disposable").write_text("")
-        git(self.ws, "add", "-A")
-        git(self.ws, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "m")
-        seen_argv = []
-        def fake_start(argv, cwd, env=None):
-            seen_argv.append(argv)
-            return FakeProcess()
-        with patch.object(unreal_mcp, "probe", return_value=good), patch.object(engine_process, "start", side_effect=fake_start):
-            started = ar.run(self.store, self.pid, {**self.payload(cfg), "unreal_mcp_port": 8000})
-            self.finish(started["id"])
-        flat = " ".join(seen_argv[0])
-        self.assertIn("mcp__unreal-mcp__describe_tools", flat)
-        self.assertNotIn("mcp__unreal-mcp__call_tool", flat)
+        with patch.object(unreal_mcp, "probe") as probe, patch.object(engine_process, "start") as start:
+            for mode in ("read_only", "edit"):
+                with self.assertRaisesRegex(StorageError, "autorização por ferramenta"):
+                    ar.run(self.store, self.pid, self.payload(cfg, mode=mode, unreal_mcp_port=8000))
+            probe.assert_not_called()
+            start.assert_not_called()
 
     def test_prompt_and_codex_argv_rules(self):
         exe = str(self.exes["codex"])
