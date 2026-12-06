@@ -272,6 +272,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
         if not _local_engine_access(handler):
             return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
+        if method == "GET" and sub == ["agent-runtime", "auth"]:
+            return agent_runtime.auth_overview(storage, pid)
         if sub == ["agent-runtime"]:
             if method == "GET":
                 return agent_runtime.get_config(storage, pid)

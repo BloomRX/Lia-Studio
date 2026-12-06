@@ -723,3 +723,15 @@ def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
         result["unreal_runs"] = (result.get("unreal_runs") or []) + [link]
     _update(storage, pid, rid, result=result)
     return {**link, "agent_run_id": rid, "note": "O veredito vem do adapter Unreal, não do agente."}
+
+
+def auth_overview(storage, pid) -> dict:
+    """Modo de cobrança detectado para cada agente configurado (sem credenciais)."""
+    with storage.stage_lock:
+        cfg = _load_config(storage, pid)
+    out = {}
+    for agent, item in cfg["agents"].items():
+        auth = classify_auth(agent, item["executable"])
+        out[agent] = {**auth, "contract_billing": item["billing"],
+                      "allowed": auth["mode"] in BILLING_ALLOWED and auth["mode"] == item["billing"]}
+    return {"agents": out, "policy": "API paga e modo desconhecido são sempre recusados."}
