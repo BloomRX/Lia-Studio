@@ -75,7 +75,7 @@ class AgentRuntimeTest(unittest.TestCase):
 
     def contract(self, enabled=True, **extra):
         cfg = {"enabled": enabled, "agents": {"claude": {"executable": str(self.exes["claude"]),
-               "max_budget_usd": 0.5, "timeout_s": 60, "billing": "subscription", "model": ""}}, "edit_roots": [], "confirm": True}
+               "max_budget_usd": 0.5, "timeout_s": 60, "billing": "subscription", "model": ""}}, "edit_roots": [], "read_roots": [str(self.ws)], "confirm": True}
         cfg.update(extra)
         return ar.save_config(self.store, self.pid, cfg)
 
@@ -99,7 +99,7 @@ class AgentRuntimeTest(unittest.TestCase):
             ar.run(self.store, self.pid, self.payload(cfg))
         start.assert_not_called()
         with self.assertRaises(StorageError):
-            ar.save_config(self.store, self.pid, {"enabled": True, "agents": {}, "edit_roots": [], "confirm": False})
+            ar.save_config(self.store, self.pid, {"enabled": True, "agents": {}, "edit_roots": [], "read_roots": [], "confirm": False})
 
     def test_contract_limits_and_executable_name(self):
         bad = {"claude": {"executable": str(self.exes["claude"]), "max_budget_usd": 50, "timeout_s": 60, "billing": "subscription", "model": ""}}
@@ -195,6 +195,19 @@ class AgentRuntimeTest(unittest.TestCase):
         self.finish(second["id"])
         reopened = Storage(self.root / "studio")
         self.assertEqual(len(ar.list_runs(reopened, self.pid)), 3)
+
+    def test_unmarked_workspace_is_refused_until_dev_lists_it(self):
+        other = self.root / "real"
+        other.mkdir()
+        git(other, "init", "-q")
+        cfg = self.contract()
+        with patch.object(engine_process, "start") as start, self.assertRaises(StorageError):
+            ar.run(self.store, self.pid, self.payload(cfg, workspace=str(other)))
+        start.assert_not_called()
+        cfg = self.contract(read_roots=[str(other)])
+        with patch.object(engine_process, "start", return_value=FakeProcess()):
+            started = ar.run(self.store, self.pid, self.payload(cfg, workspace=str(other)))
+        self.finish(started["id"])
 
     def test_paid_or_unknown_billing_is_refused_and_billing_is_split(self):
         cfg = self.contract()

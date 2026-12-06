@@ -50,15 +50,17 @@ BRANCH = "lia/agent/{}"
 
 # ---------------------------------------------------------------- configuração
 def _default_config() -> dict:
-    return {"enabled": False, "agents": {}, "edit_roots": []}
+    return {"enabled": False, "agents": {}, "edit_roots": [], "read_roots": []}
 
 
 def _config_valid(cfg) -> None:
-    if (type(cfg) is not dict or set(cfg) != {"enabled", "agents", "edit_roots"}
+    if (type(cfg) is not dict or set(cfg) != {"enabled", "agents", "edit_roots", "read_roots"}
             or type(cfg["enabled"]) is not bool or type(cfg["agents"]) is not dict
             or set(cfg["agents"]) - set(AGENTS) or type(cfg["edit_roots"]) is not list
-            or len(cfg["edit_roots"]) > 16
-            or any(type(r) is not str or not 0 < len(r) <= 4096 for r in cfg["edit_roots"])):
+            or len(cfg["edit_roots"]) > 16 or type(cfg["read_roots"]) is not list
+            or len(cfg["read_roots"]) > 16
+            or any(type(r) is not str or not 0 < len(r) <= 4096
+                   for r in cfg["edit_roots"] + cfg["read_roots"])):
         raise StorageError("configuração do Agent Runtime inválida")
     for item in cfg["agents"].values():
         if (type(item) is not dict
@@ -102,17 +104,18 @@ def get_config(storage, pid) -> dict:
 
 
 def save_config(storage, pid, data) -> dict:
-    if (type(data) is not dict or set(data) != {"enabled", "agents", "edit_roots", "confirm"}
+    if (type(data) is not dict or set(data) != {"enabled", "agents", "edit_roots", "read_roots", "confirm"}
             or data["confirm"] is not True):
         raise StorageError("confirme o contrato do Agent Runtime (executáveis, orçamento, tempo)")
-    cfg = {k: data[k] for k in ("enabled", "agents", "edit_roots")}
+    cfg = {k: data[k] for k in ("enabled", "agents", "edit_roots", "read_roots")}
     _config_valid(cfg)
     for agent, item in cfg["agents"].items():
         exe = godot._executable(item["executable"])
         if exe.name.casefold() != AGENTS[agent]:
             raise StorageError(f"o executável de {agent} deve se chamar {AGENTS[agent]}")
         item["executable"] = str(exe)
-    cfg["edit_roots"] = [str(godot._local_path(Path(r))) for r in cfg["edit_roots"]]
+    for key in ("edit_roots", "read_roots"):
+        cfg[key] = [str(godot._local_path(Path(r))) for r in cfg[key]]
     with storage.stage_lock:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
@@ -188,6 +191,13 @@ def _norm(p) -> str:
     return os.path.normcase(os.path.normpath(str(p)))
 
 
+def _read_allowed(workspace: Path, cfg: dict) -> bool:
+    """Leitura por agente envia conteúdo ao provedor e, no Codex, NÃO é confinada ao workspace.
+    Só fixture descartável ou raiz que o Dev liberou explicitamente."""
+    return (workspace / ".lia-disposable").is_file() or any(
+        _norm(workspace) == _norm(r) for r in cfg["read_roots"] + cfg["edit_roots"])
+
+
 def _edit_allowed(workspace: Path, cfg: dict) -> bool:
     return (workspace / ".lia-disposable").is_file() or any(
         _norm(workspace) == _norm(r) for r in cfg["edit_roots"])
@@ -204,10 +214,13 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
         raise StorageError("sessão para retomada inválida")
     if agent == "claude":
         tools = "Read,Grep,Glob" + (",Edit,Write" if mode == "edit" else "")
+        # Regras de permissão com escopo no cwd: "Read" sem especificador libera QUALQUER caminho
+        # (comprovado em teste real). Isto é defesa em profundidade, NÃO sandbox.
+        scoped = ",".join(f"{t}(./**)" for t in tools.split(","))
         # --tools limita o conjunto disponível; MCP/skills/configs de usuário ficam de fora
         # (contexto mínimo e nada herdado). Teto de custo EQUIVALENTE, não cobrança.
         argv = [exe, "-p", prompt, "--output-format", "stream-json", "--verbose",
-                "--max-budget-usd", f"{budget:.2f}", "--tools", tools, "--allowedTools", tools,
+                "--max-budget-usd", f"{budget:.2f}", "--tools", tools, "--allowedTools", scoped,
                 "--disallowedTools", CLAUDE_DENY, "--strict-mcp-config", "--disable-slash-commands",
                 "--setting-sources", "project"]
         if model:
@@ -221,7 +234,8 @@ def build_argv(agent: str, exe: str, prompt: str, mode: str, cwd: Path, *, budge
         sandbox = "workspace-write" if mode == "edit" else "read-only"
         base = [exe, "exec"]
         common = ["--json", "--ignore-user-config", "--ignore-rules",
-                  "-c", 'approval_policy="never"', "-c", f'sandbox_mode="{sandbox}"']
+                  "-c", 'approval_policy="never"', "-c", 'windows.sandbox="unelevated"',
+                  "-c", f'sandbox_mode="{sandbox}"']
         if model:
             common += ["-m", model]
         if resume:
@@ -471,6 +485,9 @@ def run(storage, pid, data: dict) -> dict:
     workspace = godot._local_path(Path(data["workspace"]))
     if not workspace.is_dir() or _norm(_git_out(workspace, "rev-parse", "--show-toplevel")) != _norm(workspace):
         raise StorageError("o workspace deve ser a raiz de um repositório Git")
+    if not _read_allowed(workspace, cfg):
+        raise StorageError("workspace não liberado para agentes: use fixture .lia-disposable ou "
+                           "libere a raiz em 'read_roots' (o conteúdo vai ao provedor; Relatos: R0)")
     rid = uuid.uuid4().hex[:12]
     cwd, branch, resume = workspace, "", None
     if data.get("resume_of"):
