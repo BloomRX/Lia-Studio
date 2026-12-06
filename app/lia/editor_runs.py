@@ -149,6 +149,27 @@ def has_active(storage, pid):
         return any(key[:2] == (storage.projects_dir, pid) for key in _active)
 
 
+def active_unreal_editor(storage, pid, revision):
+    """Return the live supervisor for the current disposable Unreal binding."""
+    with storage.stage_lock:
+        _active_project(storage, pid)
+        config = _configs(storage, pid).get("unreal")
+        if not config or revision != _revision("unreal", config):
+            raise StorageError("vínculo Unreal mudou; confirme novamente")
+        descriptor = godot._local_path(Path(config["project_path"]))
+        if not is_unreal_fixture(descriptor.parent):
+            raise StorageError("Unreal MCP exige uma fixture descartável; projeto permanece em R0")
+        with _lock:
+            for run in _load(storage, pid):
+                if (run["engine"] != "unreal" or run["state"] != "running" or run["finished_at"] is not None
+                    or Path(run["project_path"]) != descriptor or Path(run["executable"]) != Path(config["executable"])):
+                    continue
+                process = _active.get(_key(storage, pid, run["id"]))
+                if process is not None and process.is_running():
+                    return run["id"], descriptor.stem, process
+        raise StorageError("abra o editor da fixture pelo Studio antes de consultar o Unreal MCP")
+
+
 def public_run(storage, pid, item, *, logs=False):
     with _lock:
         process = _active.get(_key(storage, pid, item["id"]))

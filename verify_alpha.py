@@ -76,6 +76,9 @@ CHECKS = {
     "agent_runtime": ("Agent Runtime supervisionado: contrato, worktree, revisão, retomada (CLI falso)", [sys.executable, "tests/test_agent_runtime.py"]),
     "unreal_package": ("Empacotamento Unreal Win64 (opt-in)", [sys.executable, "tests/test_unreal_package.py"]),
     "unreal_pie": ("Smoke real PIE Unreal (opt-in)", [sys.executable, "tests/test_unreal_pie.py"]),
+    "unreal_mcp": ("Descoberta Unreal MCP com servidor controlado", [sys.executable, "tests/test_unreal_mcp.py"]),
+    "unreal_mcp_client": ("Contrato experimental do cliente Unreal MCP", [sys.executable, "tests/test_unreal_mcp_client.py"]),
+    "unreal_mcp_live": ("Descoberta real Unreal MCP (opt-in)", [sys.executable, "tests/test_unreal_mcp_live.py"]),
     "unreal_adapter": ("Adapter Unreal: descoberta, inspeção, build/teste com supervisor falso", [sys.executable, "tests/test_unreal_adapter.py"]),
     "editor_runs": ("Editores Unity/Unreal opt-in com supervisor falso", [sys.executable, "tests/test_editor_runs.py"]),
     "run_history": ("Histórico persistente de execuções", [sys.executable, "tests/test_run_history.py"]),
@@ -104,7 +107,7 @@ PARTS = (
     ("HTTP: jornada, documentos, evidências e provedores", ("core-5",)),
     ("HTTP: Sessions, recuperação e descoberta local", ("core-6",)),
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "godot", "engine_process")),
-    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_pie", "unreal_package", "agent_runtime", "agent_brief")),
+    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_client", "unreal_mcp_live", "agent_runtime", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
     ("Integração, desktop falso, compilação e UI", ("integration", "assets", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "unreal_ui", "js")),
 )

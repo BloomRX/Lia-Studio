@@ -273,18 +273,9 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if sub and sub[0] == "unreal-mcp":
         if not _local_engine_access(handler):
             return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
-        port = int(query.get("port", [unreal_mcp_client.DEFAULT_PORT])[0]) if method == "GET" else body.get("port", unreal_mcp_client.DEFAULT_PORT)
-        if method == "GET" and sub == ["unreal-mcp"]:
-            return unreal_mcp_client.probe(port, query.get("workspace", [None])[0])
         if method == "GET" and sub == ["unreal-mcp", "calls"]:
             return {"calls": unreal_mcp_client.list_calls(storage, pid)}
-        if method == "POST" and sub == ["unreal-mcp", "toolsets"]:
-            return {"toolsets": unreal_mcp_client.list_toolsets(port, body.get("workspace", ""))}
-        if method == "POST" and sub == ["unreal-mcp", "describe"]:
-            return {"tools": unreal_mcp_client.describe(port, body.get("workspace", ""), body.get("toolsets"))}
-        if method == "POST" and sub == ["unreal-mcp", "call"]:
-            return unreal_mcp_client.call(storage, pid, {**body, "port": port})
-        raise StorageError("rota do Unreal MCP desconhecida")
+        raise StorageError("use a descoberta Unreal MCP no editor vinculado; chamadas diretas aguardam autorização por ferramenta")
     if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
         if not _local_engine_access(handler):
             return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
@@ -332,6 +323,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if sub and sub[0] == "unreal":
         if not _local_engine_access(handler):
             return {"error": "o adapter Unreal requer o Studio local em loopback"}, 403
+        if method == "POST" and sub == ["unreal", "mcp", "discover"]:
+            return unreal_mcp.discover(storage, pid, body)
         if method == "GET" and sub == ["unreal", "installs"]:
             return {"installs": unreal_adapter.discover_installs()}
         if method == "POST" and sub == ["unreal", "inspect"]:
