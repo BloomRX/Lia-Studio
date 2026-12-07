@@ -13,15 +13,16 @@ import os
 import re
 import socket
 from contextlib import nullcontext
-from threading import Lock, Thread
+from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_plugins, unreal_preflight
+from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins, unreal_preflight
 from .lia.storage import FieldError, Storage, StorageError, storage_id
+from .lia import resource_admission
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -371,6 +372,17 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             raise StorageError("use apenas parâmetros doc para selecionar documentos")
         return project_source.context(storage, pid, query.get("doc", []))
 
+    if sub == ["knowledge"] and method == "GET":
+        if not _local_engine_access(handler):
+            return {"error": "o conhecimento técnico do projeto exige Studio local"}, 403
+        terms = query.get("query", [])
+        candidates = query.get("include_candidates", ["false"])
+        if (query.keys() - {"query", "include_candidates"} or len(terms) != 1 or not 1 <= len(terms[0]) <= 600
+                or candidates not in (["false"], ["true"])):
+            raise FieldError("query", "consulta técnica inválida", "um texto de até 600 caracteres",
+                             "informe um problema, código de erro ou recurso da engine")
+        return {"references": project_source.knowledge_for_task(storage, pid, terms[0], include_candidates=candidates == ["true"])}
+
     if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
         if not _local_engine_access(handler):
             return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
@@ -445,6 +457,14 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if getattr(handler.server, "coordinator_only", False):
                 return headless.unreal_plugin_status(storage, pid, query)
             return unreal_plugins.inventory(storage, pid)
+        if sub == ["unreal", "development-resources"]:
+            if method != "GET":
+                return {"error": "o inventário de recursos Unreal aceita apenas GET"}, 405
+            if body or urlparse(handler.path).query:
+                raise StorageError("consulte os recursos da instalação vinculada com GET sem parâmetros ou corpo")
+            if getattr(handler.server, "coordinator_only", False):
+                return headless.unreal_resource_inventory(storage, pid)
+            return unreal_development_resources.inventory(storage, pid)
         if method == "POST" and sub == ["unreal", "plugins", "plan"]:
             return unreal_plugins.plan(storage, pid, body)
         if method == "POST" and sub == ["unreal", "plugins", "apply"]:
@@ -527,6 +547,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             return resource_catalog.search(body)
         if method == "POST" and sub[2:] == ["links"]:
             return assets.link_resource(storage, pid, body), 201
+        if method == "POST" and len(sub) == 5 and sub[2] == "links" and sub[4] == "materialize":
+            return assets.materialize_resource(storage, pid, sub[3], body)
         if method == "DELETE" and len(sub) == 4 and sub[2] == "links":
             return assets.unlink_resource(storage, pid, sub[3], body)
         raise StorageError("rota do Resource Catalog desconhecida")
@@ -835,6 +857,11 @@ class Handler(BaseHTTPRequestHandler):
         except agent_runtime.ProjectBusy as e:
             return headless.Blocked("project_busy", "dependency", str(e),
                                     "aguarde a execução ativa ou revise a divisão dos arquivos e das Tasks").payload(), 409
+        except resource_admission.Busy as e:
+            payload = headless.Blocked("resource_pressure", "dependency", str(e),
+                                       "aguarde os recursos e repita o mesmo pedido").payload()
+            payload["resource_admission"] = e.pressure
+            return payload, 409
         except FieldError as e:
             return e.payload, e.status
         except StorageError as e:
@@ -897,7 +924,8 @@ class Handler(BaseHTTPRequestHandler):
                     _send_json(self, payload, status)
                 finally:
                     if stopping:
-                        Thread(target=self.server.shutdown, daemon=True).start()
+                        # ThreadingHTTPServer already runs this handler outside serve_forever.
+                        self.server.shutdown()
             return
 
         # arquivos estáticos

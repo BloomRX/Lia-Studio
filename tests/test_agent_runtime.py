@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import agent_accounts, agent_budget, agent_observation, agent_runtime as ar, engine_process, planning
+from app.lia import agent_accounts, agent_budget, agent_observation, agent_runtime as ar, engine_process, planning, resource_admission
 from app.lia.storage import Storage, StorageError
 
 CLAUDE_STREAM = "\n".join(json.dumps(e) for e in (
@@ -52,6 +52,9 @@ class FakeProcess:
         self.done.set()
         return True
 
+    def close(self):
+        self.cancel()
+
 
 def git(cwd, *a):
     subprocess.run(["git", "-C", str(cwd), *a], check=True, capture_output=True)
@@ -59,6 +62,7 @@ def git(cwd, *a):
 
 class AgentRuntimeTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(16 * 1024**3, 8 * 1024**3, 8)))
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.root = root
         self.store = Storage(root / "studio")

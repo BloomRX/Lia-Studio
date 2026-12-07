@@ -150,6 +150,12 @@ def has_active(storage, pid):
         return any(key[:2] == (storage.projects_dir, pid) for key in _active)
 
 
+def active_paths(storage, pid):
+    with _active_lock:
+        ids = {key[2] for key in _active if key[:2] == (storage.projects_dir, pid)}
+    return [Path(item["project_path"]).parent for item in _load(storage, pid) if item["id"] in ids] if ids else []
+
+
 def public_run(storage, pid, run, *, logs=False):
     with _active_lock:
         process = _active.get(_key(storage, pid, run["id"]))
@@ -221,7 +227,7 @@ def _finish(storage, pid, rid, output, failure=None):
         return current
 
 
-def _wait(storage, pid, rid, process):
+def _wait(storage, pid, rid, process, reservation=None):
     failure = None
     try:
         output = process.wait()
@@ -240,10 +246,12 @@ def _wait(storage, pid, rid, process):
         finally:
             with _active_lock:
                 _active.pop(_key(storage, pid, rid), None)
+            if reservation:
+                reservation.release()
 
 
 def launch(storage, pid, data):
-    from . import agent_runtime, editor_runs
+    from . import agent_runtime, editor_runs, resource_admission
     if (type(data) is not dict or set(data) != {"action", "module_id", "task_id", "confirm", "revision"}
         or data["confirm"] is not True or data["action"] not in ACTIONS
         or any(type(data[k]) is not str for k in ("module_id", "task_id", "revision"))):
@@ -255,19 +263,18 @@ def launch(storage, pid, data):
         if data["revision"] != _with_revision(config)["revision"]:
             raise StorageError("a configuração mudou; recarregue e confirme novamente")
         _validate_target(storage, pid, mid, tid)
-        if agent_runtime.has_active(storage, pid):
-            raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de iniciar a Godot")
         if has_active(storage, pid) or editor_runs.has_active(storage, pid):
             raise StorageError("já existe uma engine ativa neste projeto")
     prepared = godot.prepare(storage, pid, config["executable"], config["project_path"])
     argv = [prepared["executable"], "--path", prepared["project_dir"]]
     if data["action"] == "editor":
         argv.append("--editor")
-    with storage.stage_lock:
+    kind = "editor" if data["action"] == "editor" else "game"
+    with storage.stage_lock, resource_admission.reserve(kind) as reservation:
         _require_active_project(storage, pid)
         _validate_target(storage, pid, mid, tid)
-        if agent_runtime.has_active(storage, pid):
-            raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de iniciar a Godot")
+        if agent_runtime.has_edit_at(storage, pid, prepared["project_dir"]):
+            raise agent_runtime.ProjectBusy("uma edição usa este projeto Godot; aguarde sua conclusão")
         if _config(storage, pid) != config or has_active(storage, pid) or editor_runs.has_active(storage, pid):
             raise StorageError("a configuração ou a execução mudou; revise antes de continuar")
         current_descriptor = godot.inspect_descriptor(storage, pid, config["project_path"])
@@ -291,17 +298,17 @@ def launch(storage, pid, data):
             return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
         with _active_lock:
             _active[_key(storage, pid, rid)] = process
-        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process), daemon=True)
         try:
+            worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, reservation), daemon=True)
             worker.start()
         except RuntimeError:
             try:
-                process.cancel()
-                process.wait()
+                process.close()
             finally:
                 with _active_lock:
                     _active.pop(_key(storage, pid, rid), None)
             return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
+        reservation.retain()
         return public_run(storage, pid, record)
 
 

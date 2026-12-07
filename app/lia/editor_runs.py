@@ -149,6 +149,17 @@ def has_active(storage, pid):
         return any(key[:2] == (storage.projects_dir, pid) for key in _active)
 
 
+def _project_root(engine, descriptor):
+    return descriptor.parent.parent if engine == "unity" else descriptor.parent
+
+
+def active_paths(storage, pid):
+    with _lock:
+        ids = {key[2] for key in _active if key[:2] == (storage.projects_dir, pid)}
+    return [_project_root(item["engine"], Path(item["project_path"])) for item in _load(storage, pid)
+            if item["id"] in ids] if ids else []
+
+
 def active_unreal_editor(storage, pid, revision):
     """Return the live supervisor for the current disposable Unreal binding."""
     with storage.stage_lock:
@@ -208,7 +219,7 @@ def _finish(storage, pid, rid, output, failure=None):
         return current
 
 
-def _wait(storage, pid, rid, process):
+def _wait(storage, pid, rid, process, reservation=None):
     try:
         output = process.wait()
     except Exception:
@@ -220,10 +231,12 @@ def _wait(storage, pid, rid, process):
     finally:
         with _lock:
             _active.pop(_key(storage, pid, rid), None)
+        if reservation:
+            reservation.release()
 
 
 def launch(storage, pid, engine, data):
-    from . import agent_runtime
+    from . import agent_runtime, resource_admission
     if not _platform():
         raise StorageError("abrir Unity/Unreal exige Studio em Windows com supervisão")
     if (engine not in ENGINES or type(engine) is not str or type(data) is not dict
@@ -238,16 +251,15 @@ def launch(storage, pid, engine, data):
         if config is None or data["revision"] != _revision(engine, config):
             raise StorageError("configuração alterada; recarregue e confirme novamente")
         godot_runs._validate_target(storage, pid, mid, tid)
-        if agent_runtime.has_active(storage, pid):
-            raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de abrir o editor")
         if has_active(storage, pid) or godot_runs.has_active(storage, pid):
             raise StorageError("encerre a engine ativa neste projeto antes de abrir outra")
     exe, descriptor, metadata, signature = _inspect(storage, pid, engine, config)
-    with storage.stage_lock:
+    cwd = _project_root(engine, descriptor)
+    with storage.stage_lock, resource_admission.reserve("editor") as reservation:
         _active_project(storage, pid)
         godot_runs._validate_target(storage, pid, mid, tid)
-        if agent_runtime.has_active(storage, pid):
-            raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de abrir o editor")
+        if agent_runtime.has_edit_at(storage, pid, cwd):
+            raise agent_runtime.ProjectBusy("uma edição usa o mesmo projeto; aguarde antes de abrir o editor")
         if (_configs(storage, pid).get(engine) != config or has_active(storage, pid)
             or godot_runs.has_active(storage, pid)):
             raise StorageError("configuração ou execução mudou; confirme novamente")
@@ -275,22 +287,22 @@ def launch(storage, pid, engine, data):
         storage.write_history(pid, NAME, records)
         argv = [str(exe), "-projectPath", str(descriptor.parent.parent)] if engine == "unity" else [str(exe), str(descriptor)]
         try:
-            process = engine_process.start(argv, descriptor.parent.parent if engine == "unity" else descriptor.parent)
+            process = engine_process.start(argv, cwd)
         except OSError:
             return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
         with _lock:
             _active[_key(storage, pid, rid)] = process
-        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process), daemon=True)
         try:
+            worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, reservation), daemon=True)
             worker.start()
         except RuntimeError:
             try:
-                process.cancel()
-                process.wait()
+                process.close()
             finally:
                 with _lock:
                     _active.pop(_key(storage, pid, rid), None)
             return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
+        reservation.retain()
         return public_run(storage, pid, record)
 
 

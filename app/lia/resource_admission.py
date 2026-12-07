@@ -1,0 +1,143 @@
+"""Host pressure and startup reservations for the existing process supervisors."""
+from __future__ import annotations
+
+import os
+from collections import Counter
+from dataclasses import dataclass
+from threading import Lock
+from time import monotonic
+
+from .storage import StorageError
+
+MIB = 1024 ** 2
+# Provisional startup reservations, in MiB. Steady-state use is reflected in the
+# host's available memory. These estimates are neither measurements nor limits.
+STARTUP_MIB = {"read_only": 192, "edit": 320, "build": 1536, "test": 1536, "package": 2048,
+               "editor": 2048, "playtest": 1024, "game": 768, "archive": 512}
+ENGINE_WORK = frozenset(STARTUP_MIB) - {"read_only", "edit"}
+SETTLE_SECONDS = 12
+_lock = Lock()
+_leases = {}
+_cpu_previous = None
+_cpu_percent = None
+
+
+@dataclass(frozen=True)
+class Sample:
+    total_bytes: int | None = None
+    available_bytes: int | None = None
+    cpu_busy_percent: float | None = None
+    gpu_busy_percent: float | None = None
+    vram_available_bytes: int | None = None
+    graphics: dict | None = None
+
+
+class Busy(StorageError):
+    def __init__(self, reason, pressure):
+        super().__init__(reason)
+        self.pressure = pressure
+
+
+def _sample():
+    global _cpu_previous, _cpu_percent
+    if os.name != "nt":
+        return Sample()
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    class MemoryStatus(ct.Structure):
+        _fields_ = [("length", wt.DWORD), ("load", wt.DWORD), ("total", ct.c_uint64), ("available", ct.c_uint64),
+                    ("total_page", ct.c_uint64), ("available_page", ct.c_uint64), ("total_virtual", ct.c_uint64),
+                    ("available_virtual", ct.c_uint64), ("extended", ct.c_uint64)]
+
+    kernel = ct.WinDLL("kernel32", winmode=0x800)
+    memory = MemoryStatus(length=ct.sizeof(MemoryStatus))
+    memory_status = kernel.GlobalMemoryStatusEx(ct.byref(memory))
+    idle, system, user = wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
+    if kernel.GetSystemTimes(ct.byref(idle), ct.byref(system), ct.byref(user)):
+        def ticks(value):
+            return (value.dwHighDateTime << 32) | value.dwLowDateTime
+        now = (monotonic(), ticks(idle), ticks(system) + ticks(user))
+        if _cpu_previous and now[0] - _cpu_previous[0] >= .5:
+            total = now[2] - _cpu_previous[2]
+            inactive = now[1] - _cpu_previous[1]
+            _cpu_percent = round(100 * (total - inactive) / total, 1) if total > 0 and 0 <= inactive <= total else None
+            _cpu_previous = now
+        elif _cpu_previous is None:
+            _cpu_previous = now
+    else:
+        _cpu_previous = _cpu_percent = None
+    from . import windows_graphics_pressure
+    graphics = windows_graphics_pressure.sample()
+    return Sample(memory.total if memory_status else None, memory.available if memory_status else None, _cpu_percent,
+                  graphics.gpu_busy_percent, graphics.vram_available_bytes, graphics.as_dict())
+
+
+def _pressure(sample, now):
+    reserve = sum(STARTUP_MIB[kind] * MIB for kind, started in _leases.values() if now - started < SETTLE_SECONDS)
+    return {"memory_total_bytes": sample.total_bytes, "memory_available_bytes": sample.available_bytes,
+            "memory_startup_reserved_bytes": reserve,
+            "memory_headroom_bytes": max(512 * MIB, sample.total_bytes // 12) if sample.total_bytes else None,
+            "cpu_busy_percent": sample.cpu_busy_percent, "gpu_busy_percent": sample.gpu_busy_percent,
+            "vram_available_bytes": sample.vram_available_bytes,
+            "graphics": sample.graphics,
+            "active_by_kind": dict(Counter(kind for kind, _ in _leases.values()))}
+
+
+def status():
+    with _lock:
+        return _pressure(_sample(), monotonic())
+
+
+def _denial(kind, pressure):
+    free, headroom = pressure["memory_available_bytes"], pressure["memory_headroom_bytes"]
+    if free is None or headroom is None:
+        if pressure["active_by_kind"]:
+            return "a disponibilidade de memória está desconhecida com trabalho ativo"
+    elif free - pressure["memory_startup_reserved_bytes"] < headroom + STARTUP_MIB[kind] * MIB:
+        return "memória disponível insuficiente para iniciar esta operação"
+    cpu = pressure["cpu_busy_percent"]
+    if cpu is not None and cpu >= (98 if kind == "read_only" else 95):
+        return "CPU sob pressão para iniciar esta operação"
+    if kind in ("editor", "game", "playtest"):
+        gpu, vram = pressure["gpu_busy_percent"], pressure["vram_available_bytes"]
+        if gpu is not None and gpu >= 95 or vram is not None and vram < 512 * MIB:
+            return "GPU sob pressão ou memória gráfica insuficiente para iniciar esta operação"
+    return None
+
+
+def check(kind):
+    pressure = status()
+    if reason := _denial(kind, pressure):
+        raise Busy(reason, pressure)
+
+
+class _Reservation:
+    def __init__(self):
+        self.retained = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *error):
+        if not self.retained:
+            self.release()
+
+    def retain(self):
+        self.retained = True
+
+    def release(self):
+        with _lock:
+            _leases.pop(self, None)
+
+
+def reserve(kind):
+    with _lock:
+        sample = _sample()
+        now = monotonic()
+        pressure = _pressure(sample, now)
+        if reason := _denial(kind, pressure):
+            raise Busy(reason, pressure)
+        lease = _Reservation()
+        _leases[lease] = (kind, now)
+        return lease

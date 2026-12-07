@@ -34,6 +34,7 @@ MCP_REPORTS = {
     MCP_TAGS_ACTION: ("tag_read", "mcp_tags_read", 64 * 1024),
     MCP_PLUGINS_ACTION: ("plugin_observation", "mcp_plugins_read", 2 * 1024 * 1024),
 }
+BUILD_TIMEOUT_S = 60 * 60
 AUTOMATION_TIMEOUT_S = 20 * 60
 PACKAGE_TIMEOUT_S = 25 * 60
 PLAYTEST_LOG_LIMIT = 8 * 1024 ** 2
@@ -130,7 +131,8 @@ def _install_for(association: str, installs: list[dict]) -> dict | None:
 def _git(cwd: Path, *args: str) -> str | None:
     try:
         out = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False)
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.strip() if out.returncode == 0 else None
@@ -335,6 +337,12 @@ def _key(storage, pid, rid):
 def has_active(storage, pid) -> bool:
     with _lock:
         return any(k[:2] == (storage.projects_dir, pid) for k in _active)
+
+
+def active_paths(storage, pid):
+    with _lock:
+        ids = {key[2] for key in _active if key[:2] == (storage.projects_dir, pid)}
+    return [Path(item["uproject"]).parent for item in _load(storage, pid) if item["id"] in ids] if ids else []
 
 
 def public_run(storage, pid, record, *, logs=False):
@@ -696,7 +704,7 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None):
         return current
 
 
-def _wait(storage, pid, rid, process, source_path, timeout):
+def _wait(storage, pid, rid, process, source_path, timeout, reservation=None):
     output, failure = None, None
     try:
         output = process.wait(timeout=timeout)
@@ -713,6 +721,8 @@ def _wait(storage, pid, rid, process, source_path, timeout):
     finally:
         with _lock:
             _active.pop(_key(storage, pid, rid), None)
+        if reservation:
+            reservation.release()
 
 
 def _is_game_target(info, target):
@@ -731,7 +741,7 @@ def _is_game_target(info, target):
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None,
         approved_worktree: Path | None = None, technical_approval: str | None = None) -> dict:
     """Start a supervised Unreal operation or a playtest from a recorded package."""
-    from . import agent_runtime
+    from . import agent_runtime, resource_admission
     if os.name != "nt":
         raise StorageError("build, testes e pacotes Unreal exigem Studio em Windows")
     allowed = {"action", "uproject", "module_id", "task_id", "target", "configuration",
@@ -773,13 +783,13 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     if not playtest:
         argv = build_argv(info["engine"], uproject, action, target=target, configuration=configuration,
                           test_filter=data.get("test_filter", ""), rid=rid)
-    with storage.stage_lock:
+    with storage.stage_lock, resource_admission.reserve(action) as reservation:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de executar")
         _selected_project(storage, pid, data)  # revalida a revisão sob o lock de gravação
-        if agent_runtime.has_active(storage, pid):
-            raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de iniciar a Unreal")
+        if agent_runtime.has_edit_at(storage, pid, cwd):
+            raise agent_runtime.ProjectBusy("uma edição usa este worktree; aguarde antes de iniciar a Unreal")
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
         _require_disposable(info, approved_worktree)
@@ -841,17 +851,14 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             return list_runs(storage, pid)[-1]
         with _lock:
             _active[_key(storage, pid, rid)] = process
-        timeout = {"test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
-        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, None if playtest else uproject, timeout),
-                                  daemon=True)
+        timeout = {"build": BUILD_TIMEOUT_S, "test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
         try:
+            worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, None if playtest else uproject, timeout, reservation),
+                                      daemon=True)
             worker.start()
         except RuntimeError:
             try:
-                try:
-                    process.cancel()
-                finally:
-                    process.wait(timeout=5)
+                process.close()
             except (OSError, TimeoutError, RuntimeError):
                 pass
             finally:
@@ -859,6 +866,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                     _active.pop(_key(storage, pid, rid), None)
             failed = _finish(storage, pid, rid, None, "supervision_error")
             return public_run(storage, pid, failed)
+        reservation.retain()
     return {k: record[k] for k in _FIELDS if k != "result"} | {"status": "running"}
 
 

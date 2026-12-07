@@ -1,0 +1,296 @@
+"""Closed Unreal operations for a scoped worker while its provider turn is active."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from time import monotonic, sleep
+
+from . import agent_runtime as runtime, engine_process, godot, resource_admission, unreal_adapter, unreal_plugins, unreal_preflight
+from .storage import StorageError
+
+_DIAGNOSTIC = re.compile(r"(?i)\b(?:error|fatal|warning|C4458|failed)\b")
+_TOOLS = {
+    "lia_unreal_status": (None, "Consulte a instalação e os targets Unreal do worktree.", {}),
+    "lia_unreal_build": ("build", "Compile a edição em um snapshot local e consulte os diagnósticos.",
+                         {"target": {"type": "string", "description": "Target Editor declarado no projeto."}}),
+    "lia_unreal_test": ("test", "Execute Automation no snapshot que tem build aprovado pelo adapter.",
+                        {"test_filter": {"type": "string", "description": "Filtro de teste Automation."}}),
+}
+
+
+def supervisor_supports_worker_code() -> bool:
+    """Job Objects supervise processes. Worker code needs separately verified containment."""
+    return False
+
+
+def definitions(actions):
+    actions = tuple(actions) if supervisor_supports_worker_code() else ()
+    return [{"type": "function", "name": name, "description": note, "inputSchema": {"type": "object", "properties": fields,
+             "required": list(fields), "additionalProperties": False}}
+            for name, (action, note, fields) in _TOOLS.items() if action is None or action in actions]
+
+
+def _temporary_git(cwd, index, *args):
+    env = {**engine_process.build_env(), "GIT_INDEX_FILE": str(index)}
+    try:
+        result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
+                                env=env, capture_output=True, timeout=90, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StorageError("não foi possível preparar o snapshot da edição") from exc
+    if result.returncode:
+        raise StorageError("o Git recusou a criação do snapshot da edição")
+    return result.stdout
+
+
+def _tree(storage_path, cwd, base, write_paths):
+    allowed = set(map(runtime._path_key, write_paths))
+    with TemporaryDirectory(prefix=".validation-index-", dir=storage_path) as folder:
+        index = Path(folder) / "index"
+        _temporary_git(cwd, index, "read-tree", base)
+        _temporary_git(cwd, index, "add", "-A", "--", ".", f":(exclude,top,literal){runtime.ENGINE_REQUEST_FILE}")
+        names = _temporary_git(cwd, index, "diff", "--cached", "--no-renames", "--name-only", "-z", base)
+        for raw in names.split(b"\0"):
+            if raw and runtime._path_key(raw.decode("utf-8")) not in allowed:
+                raise StorageError("a edição contém arquivos fora do escopo autorizado para validar")
+        return _temporary_git(cwd, index, "write-tree").decode("ascii").strip()
+
+
+def _summary(run, cwd, *, reused=False):
+    result = run.get("result") or {}
+    log = (result.get("stdout") or "") + "\n" + (result.get("stderr") or "")
+    diagnostics = []
+    for line in log.splitlines():
+        if _DIAGNOSTIC.search(line):
+            diagnostics.append(line.replace(str(cwd), ".")[:350])
+    return {"ok": run["status"] == "completed", "run_id": run["id"], "action": run["action"],
+            "state": run["status"], "code": result.get("code"), "exit_code": result.get("exit_code"),
+            "validation": result.get("validation_status"), "diagnostics": diagnostics[:10], "reused": reused,
+            "automation": result.get("automation")}
+
+
+def _private_directory(path):
+    godot._local_path(path.parent)
+    if not os.path.lexists(path):
+        path.mkdir(exist_ok=True)
+    if not godot._local_path(path).is_dir():
+        raise StorageError("o diretório de snapshots da Unreal é inválido")
+
+
+def _clean_snapshot(path, commit):
+    path = godot._local_path(path)
+    if not godot._local_path(path / ".git").is_file():
+        raise StorageError("o snapshot Unreal não é um worktree de validação")
+    if (runtime._git_out(path, "rev-parse", "HEAD") != commit
+            or runtime._git_out(path, "-c", "core.fsmonitor=false", "status", "--porcelain",
+                                "--untracked-files=normal", "--ignore-submodules=none")):
+        raise StorageError("o snapshot de validação Unreal foi alterado")
+
+
+def _verified_run(run, record, storage_path, descriptor, commit):
+    result = run.get("result") or {}
+    source = result.get("source_provenance") or {}
+    checkpoints = [(source.get(point) or {}).get("git") or {} for point in ("start", "finish")]
+    return (run.get("finished_at") is not None and run.get("status") == "completed" and result.get("exit_code") == 0
+            and result.get("agent_run_id") == record["id"]
+            and result.get("technical_approval") == record["execution_policy"].get("authority_id")
+            and (run["module_id"], run["task_id"]) == (record["module_id"], record["task_id"])
+            and Path(run["uproject"]) == descriptor and source.get("comparison") == "matching_clean_checkpoints"
+            and all(git.get("commit") == commit and git.get("branch") is None and git.get("dirty") is False
+                    for git in checkpoints)
+            and (run["action"] != "test" or result.get("validation_status") == "passed")
+            and unreal_adapter.run_evidence(run, storage_path)["integrity"] == "intact")
+
+
+def final_evidence(storage, pid, record, cwd):
+    """Match intact terminal evidence to the staged delivery and its detached worktree."""
+    tree = runtime._git_out(cwd, "write-tree")
+    required = record["execution_policy"]["engine_actions"]
+    storage_path = storage.project_path(pid)
+    snapshot = storage_path / "agent_validation_worktrees" / record["id"] / tree
+    verified_snapshot = {}
+    builds, tests = {}, []
+    for run in unreal_adapter.list_runs(storage, pid):
+        result = run.get("result") or {}
+        provenance = result.get("source_provenance") or {}
+        commit = ((provenance.get("start") or {}).get("git") or {}).get("commit")
+        action = run["action"]
+        if (result.get("agent_run_id") != record["id"] or action not in required or run["status"] != "completed"
+                or not isinstance(commit, str) or not unreal_adapter.GIT_COMMIT.fullmatch(commit)
+                or Path(run["uproject"]).parent != snapshot):
+            continue
+        if commit not in verified_snapshot:
+            try:
+                _clean_snapshot(snapshot, commit)
+                verified_snapshot[commit] = runtime._git_out(snapshot, "rev-parse", "HEAD^{tree}") == tree
+            except StorageError:
+                verified_snapshot[commit] = False
+        if not verified_snapshot[commit] or not _verified_run(run, record, storage_path, Path(run["uproject"]), commit):
+            continue
+        if action == "build":
+            builds[run["id"]] = run
+        elif action == "test":
+            tests.append(run)
+    found = {"build": next(reversed(builds))} if builds else {}
+    for test in reversed(tests):
+        result = test["result"]
+        build_id = (result.get("build_prerequisite") or {}).get("id")
+        build = builds.get(build_id)
+        if (build and test["engine_version"] == build["engine_version"]
+                and result["source_provenance"].get("engine_changelist")
+                == build["result"]["source_provenance"].get("engine_changelist")):
+            found.update(build=build_id, test=test["id"])
+            break
+    missing = [action for action in required if action not in found]
+    return {"status": "pending" if missing else "verified", "git_tree": tree, "evidence": found, "missing": missing}
+
+
+class WorkerEngine:
+    def __init__(self, storage, pid, record, authority, authorize):
+        self.storage, self.pid = storage, pid
+        self.record, self.authority, self.authorize = record, authority, authorize
+        self.cwd = Path(record["cwd"])
+        self.dir = storage.project_path(pid)
+        self.snapshot_root = self.dir / "agent_validation_worktrees" / record["id"]
+        self.actions = tuple(authority["scope"]["engine_actions"])
+        self._snapshots = {}
+
+    def _descriptor(self, cwd):
+        projects = sorted(godot._local_path(cwd).glob("*.uproject"))
+        if len(projects) != 1:
+            raise StorageError("o worktree deve conter exatamente um descritor Unreal na raiz")
+        return godot._local_path(projects[0])
+
+    def _project_status(self):
+        descriptor = self._descriptor(self.cwd)
+        project, _digest = unreal_plugins._read_descriptor(descriptor, ".uproject")
+        install = unreal_adapter._install_for(str(project.get("EngineAssociation", "")), unreal_adapter.discover_installs())
+        targets = []
+        source = descriptor.parent / "Source"
+        if os.path.lexists(source):
+            source = godot._local_path(source)
+            targets = sorted(path.name.removesuffix(".Target.cs") for path in source.glob("*.Target.cs")
+                             if godot._local_path(path).is_file())
+        supported = supervisor_supports_worker_code()
+        return {"ok": bool(install), "engine_version": install["version"] if install else None,
+                "targets": targets[:20], "actions": list(self.actions) if supported else [], "worker_code_supported": supported}
+
+    def _snapshot_commit(self):
+        policy = self.record["execution_policy"]
+        base = policy["base_commit"]
+        godot._local_path(self.dir)
+        godot._local_path(self.cwd)
+        if not runtime._matching_worktree(self.cwd, base, self.record["branch"]):
+            raise StorageError("a branch ou revisão base da edição mudou")
+        tree = _tree(self.dir, self.cwd, base, policy["write_paths"])
+        if not unreal_adapter.GIT_COMMIT.fullmatch(tree):
+            raise StorageError("a árvore Git do snapshot Unreal é inválida")
+        path = self.snapshot_root / tree
+        if tree in self._snapshots:
+            commit = self._snapshots[tree]
+            _clean_snapshot(path, commit)
+            return path, commit
+        for folder in (self.snapshot_root.parent, self.snapshot_root):
+            _private_directory(folder)
+        if os.path.lexists(path):
+            raise StorageError("já existe um worktree não reconhecido para o snapshot Unreal")
+        commit = runtime._git_out(self.cwd, "-c", "commit.gpgSign=false", "-c", "user.name=Lia Studio", "-c",
+                                  "user.email=studio@lia.local", "commit-tree", tree, "-p", base,
+                                  "-m", "Snapshot de validação do worker")
+        runtime._git_out(self.cwd, "-c", f"core.hooksPath={os.devnull}", "worktree", "add", "--detach", str(path), commit)
+        _clean_snapshot(path, commit)
+        self._snapshots[tree] = commit
+        return path, commit
+
+    def _runs(self, commit, installation, descriptor):
+        for run in unreal_adapter.list_runs(self.storage, self.pid):
+            result = run.get("result") or {}
+            source = result.get("source_provenance") or {}
+            if (run["action"] in self.actions and run["engine_version"] == installation["version"]
+                    and source.get("engine_changelist") == installation.get("changelist")
+                    and _verified_run(run, self.record, self.dir, descriptor, commit)):
+                yield run
+
+    def _check_active(self, is_cancelled):
+        if is_cancelled() or runtime._process_for(self.storage, self.pid, self.record) is None:
+            raise StorageError("o turno do worker encerrou")
+
+    def _start(self, name, arguments, is_cancelled):
+        with self.storage.stage_lock:
+            self._check_active(is_cancelled)
+            self.authorize(runtime._load_config(self.storage, self.pid))
+            action, _, fields = _TOOLS[name]
+            if not isinstance(arguments, dict) or arguments.keys() != fields.keys() or any(type(v) is not str for v in arguments.values()):
+                raise StorageError("argumentos da operação Unreal inválidos")
+            if action is None:
+                return self._project_status(), None
+            if action not in self.actions:
+                raise StorageError("operação Unreal fora da autoridade do worker")
+            if not supervisor_supports_worker_code():
+                raise StorageError("o supervisor atual não oferece isolamento verificado para executar código do worker")
+            pattern = unreal_adapter.SAFE if action == "build" else unreal_adapter.FILTER
+            if not pattern.fullmatch(next(iter(arguments.values()))):
+                raise StorageError("target ou filtro da Unreal inválido")
+            if action == "build" and not arguments["target"].endswith("Editor"):
+                raise StorageError("escolha um target Editor declarado no projeto")
+            resource_admission.check(action)
+            unreal_preflight.check(action)
+            snapshot, commit = self._snapshot_commit()
+            descriptor = self._descriptor(snapshot)
+            install = unreal_adapter.inspect_project(str(descriptor))["engine"]
+            if not install:
+                raise StorageError("instalação Unreal indisponível para o snapshot")
+            extra = {}
+            if action == "test":
+                runs = list(self._runs(commit, install, descriptor))
+                build = next((item for item in reversed(runs) if item["action"] == "build"), None)
+                if build is None:
+                    raise StorageError("compile primeiro o snapshot atual com o target Editor e evidência íntegra")
+                extra["build_run_id"] = build["id"]
+                for item in reversed(runs):
+                    prerequisite = (item.get("result") or {}).get("build_prerequisite") or {}
+                    if (item["action"] == "test" and item.get("test_filter") == arguments["test_filter"]
+                            and prerequisite.get("id") == build["id"]):
+                        cached = unreal_adapter.get_run(self.storage, self.pid, item["id"])
+                        if not _verified_run(cached, self.record, self.dir, descriptor, commit):
+                            continue
+                        self._check_active(is_cancelled)
+                        return _summary(cached, snapshot, reused=True), None
+            _clean_snapshot(snapshot, commit)
+            self.authorize(runtime._load_config(self.storage, self.pid))
+            self._check_active(is_cancelled)
+            run = unreal_adapter.run(self.storage, self.pid, {**arguments, **extra, "action": action, "confirm": True,
+                    "uproject": str(descriptor), "module_id": self.record["module_id"], "task_id": self.record["task_id"]},
+                    installs=[install], agent_run_id=self.record["id"], approved_worktree=snapshot,
+                    technical_approval=self.authority["id"])
+            return None, (run["id"], snapshot, descriptor, commit)
+
+    def __call__(self, name, arguments, is_cancelled):
+        try:
+            immediate, operation = self._start(name, arguments, is_cancelled)
+            if immediate is not None:
+                return immediate
+            rid, snapshot, descriptor, commit = operation
+        except resource_admission.Busy as exc:
+            return {"ok": False, "code": "resource_pressure", "message": str(exc), "pressure": exc.pressure}
+        except (KeyError, OSError, ValueError, StorageError) as exc:
+            return {"ok": False, "code": "engine_operation_blocked",
+                    "message": str(exc) if isinstance(exc, StorageError) else "não foi possível preparar a operação Unreal"}
+        cancel_deadline = None
+        while True:
+            run = unreal_adapter.get_run(self.storage, self.pid, rid)
+            if run["finished_at"]:
+                if run["status"] == "completed" and not _verified_run(run, self.record, self.dir, descriptor, commit):
+                    return {"ok": False, "code": "engine_evidence_unavailable", "run_id": rid}
+                return _summary(run, snapshot)
+            if is_cancelled() and cancel_deadline is None:
+                cancel_deadline = monotonic() + 10
+                try:
+                    unreal_adapter.cancel(self.storage, self.pid, rid, {"confirm": True})
+                except StorageError:
+                    pass  # The process may have ended while the cancellation was requested.
+            if cancel_deadline is not None and monotonic() >= cancel_deadline:
+                return {"ok": False, "code": "engine_cancellation_pending", "run_id": rid}
+            sleep(.15)

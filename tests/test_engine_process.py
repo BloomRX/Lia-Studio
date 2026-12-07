@@ -119,6 +119,21 @@ class TestEngineProcess(unittest.TestCase):
                 if supervisor.poll() is None:
                     supervisor.kill()
 
+    def test_persistent_bootstrap_releases_only_after_handoff(self):
+        code = ("import time; from pathlib import Path\n"
+                "deadline = time.monotonic() + 10\n"
+                "while time.monotonic() < deadline and not Path('exit.txt').exists(): time.sleep(.02)\n")
+        process = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.folder, handoff=True)
+        self.addCleanup(process.close)
+        with self.child_handle(process.pid) as child:
+            try:
+                self.assertTrue(process.handoff())
+                process.close()
+                self.assertFalse(child.finished(0))
+            finally:
+                (self.folder / "exit.txt").touch()
+            self.assertTrue(child.finished(5000))
+
     def test_snapshot_includes_output_while_process_is_running(self):
         process = self.start("import sys,time; print('ready', flush=True); "
                              "print('diagnostic', file=sys.stderr, flush=True); time.sleep(30)")

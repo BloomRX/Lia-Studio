@@ -1,0 +1,147 @@
+"""Revisable technical references for briefs and handoffs, kept in Git."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Source:
+    repository: str
+    revision: str
+    path: str
+    section: str
+
+
+@dataclass(frozen=True)
+class Lesson:
+    id: str
+    revision: int
+    scope: str
+    evidence: str
+    signals: tuple[str, ...]
+    problem: str
+    cause: str
+    remedy: str
+    regression: str
+    environment: str
+    sources: tuple[Source, ...]
+    engine: str | None = None
+    engine_version: str | None = None
+    project: str | None = None
+    active: bool = True
+
+
+def relatos(revision, path, section):
+    return Source("BloomRX/Relatos", revision, path, section)
+
+
+_LAB = "31924815a6c94b599baf538f892a4e0db8521ae5"
+_ANIMATION = "bd2c8533d88b4d25cdf34084fcb689017e78d4bf"
+_REVIEW = "2cbee73b46b387f196078743628c827155b961fd"
+_CORE = "f64728ef7ffc30c007719be03f8e594ff40200a7"
+_PILOT = "1373e752214402764715dc92fd9b960bedf11857"
+_ENV = "Relatos R1, Windows 11, UE 5.9.0 CL 60738873 conforme os relatórios do projeto."
+
+LESSONS = (
+    Lesson(
+        id="ue59-enhanced-input-default-keys", revision=1, scope="engine", evidence="reported_runtime",
+        signals=("enhanced input", "default_key_mappings", "input mapping context", "ia_pause", "teclado não move"),
+        problem="Os callbacks do Enhanced Input funcionavam, mas as teclas físicas não acionavam o mapeamento do Lab.",
+        cause="O script preenchia a lista legada `mappings`; a UE 5.9 usou `default_key_mappings` no asset observado.",
+        remedy="Ao gerar o Input Mapping Context na UE 5.9, preencha `default_key_mappings` e confirme a carga do asset.",
+        regression="Rode PauseInput e confirme W/Esc por teclado na janela autorizada do cliente; input injetado sozinho não prova os mappings físicos.",
+        environment=_ENV, engine="unreal", engine_version="5.9",
+        sources=(relatos(_LAB, "docs/R1-CHARACTER-LAB-REPORT.md", "Matriz R1: input real e PauseInput"),),
+    ),
+    Lesson(
+        id="ue-verify-plugin-activation", revision=1, scope="engine", evidence="reviewed_source",
+        signals=("dependência de plugin", "plugin desabilitado", "plugin desativado", "chaosclothasset", "dataflow"),
+        problem="O inventário do piloto apontou ChaosClothAsset/Dataflow disponível em uma instalação com plugin desativado.",
+        cause="Binários ou descritores presentes na instalação não demonstram que o projeto ativa o plugin e suas dependências.",
+        remedy="Consulte o inventário de plugins para editor e runtime e confira o `.uproject` antes de escolher API ou dependência de build.",
+        regression="Em fixture autorizada, verifique carga/build com as dependências requeridas; registre o estado do plugin e o resultado real.",
+        environment=_ENV, engine="unreal",
+        sources=(relatos(_PILOT, "docs/R1-CHARACTER-STUDIO-PILOT.md", "Inventário e candidato ChaosClothAsset/Dataflow"),),
+    ),
+    Lesson(
+        id="ue59-animgraph-python-authoring", revision=1, scope="engine", evidence="reported_runtime",
+        signals=("animgraph python", "commandlet", "find_output_pin", "editor_state_machine_graph", "autoria de grafo"),
+        problem="O Python da UE 5.9 não expôs parte da autoria de estados, pinos e reconstrução de nós do AnimGraph do Relatos.",
+        cause="Na API usada, faltaram ação de paleta e `find_output_pin`; a matriz de pinos opcionais chegou como cópia ao Python.",
+        remedy="Confirme as APIs no ambiente autorizado. No editor, o Relatos usou um helper C++ Editor-only para criar estados e reconstruir pinos.",
+        regression="Compile o grafo, confirme os nós/pinos e valide AnimBaseline em cliente. O relatório do editor não homologa o mesmo fluxo em commandlet.",
+        environment=_ENV, engine="unreal", engine_version="5.9",
+        sources=(relatos(_ANIMATION, "docs/R1-ANIM-BASELINE.md", "Integração da rodada f9e7a150cfc6"),),
+    ),
+    Lesson(
+        id="ue59-animgraph-pose-space", revision=1, scope="engine", evidence="reported_runtime",
+        signals=("espaço de pose", "pose space", "localtocomponentspace", "componenttolocalspace", "stride warping", "footik"),
+        problem="O AnimBP precisava conectar nós que recebem ou produzem poses em espaços diferentes.",
+        cause="No grafo observado, warping e Modify Bone usavam espaço de componente e Rotate Root Bone e FootIK usavam espaço local.",
+        remedy="Confirme o espaço de cada pino; coloque LocalToComponentSpace antes do bloco de controles e ComponentToLocalSpace ao retornar.",
+        regression="Compile o grafo, verifique as transições de espaço e confira a pose na execução com os perfis representativos.",
+        environment=_ENV, engine="unreal", engine_version="5.9",
+        sources=(relatos(_ANIMATION, "docs/R1-ANIM-BASELINE.md", "Integração: espaços de pose e resultados"),),
+    ),
+    Lesson(
+        id="ue59-distance-matching-curve", revision=1, scope="engine", evidence="reported_runtime",
+        signals=("distance matching", "distancecurvemodifier", "r1_distance_fallback", "curva de distância", "root motion is disabled"),
+        problem="O modifier de distância falhou com root motion desativado e clipes sem trajetória útil não produziram curva crescente.",
+        cause="As cópias de trabalho `_DM` não tinham root motion ativo antes de aplicar DistanceCurveModifier.",
+        remedy="Habilite root motion nas cópias antes do modifier, preserve o clipe-fonte e use o fallback temporal quando a curva não for utilizável.",
+        regression="Confirme extensão da curva em cm, chaves e progressão. Valide Start/Stop via evaluator no AnimBaseline do cliente.",
+        environment=_ENV, engine="unreal", engine_version="5.9",
+        sources=(relatos(_ANIMATION, "docs/R1-ANIM-BASELINE.md", "Correções e resultados da rodada f9e7a150cfc6"),),
+    ),
+    Lesson(
+        id="relatos-traversal-assertions", revision=1, scope="project", evidence="reviewed_source",
+        signals=("relatos.r1.traversal", "lowceilingcrouched", "falso positivo de travessia", "teto baixo", "crouch traversal"),
+        problem="Traversal podia aprovar ausência de avanço ou vetor zero, e o pedido de levantar ocorria fora do trecho com teto baixo.",
+        cause="A posição final era usada sem confirmar posse, avanço, tick do CMC e meia-altura da cápsula.",
+        remedy="Confirme posse e avanço, peça levantar embaixo do teto, confira postura e cápsula após o tick e teste retorno em pé após a saída.",
+        regression="Rode Traversal em cada perfil. Confira que o teste falha se o pawn desaparece, não se move ou levanta sob o teto.",
+        environment=_ENV, project="bloomrx/relatos",
+        sources=(relatos(_REVIEW, "docs/R1-REVIEW-CORE.md", "Traversal pode passar sem exercer o bloqueio de levantar"),
+                 relatos(_CORE, "docs/R1-CORE-FIXES.md", "Resultados de Edge e LowCeilingCrouched")),
+    ),
+    Lesson(
+        id="relatos-cpp-shadowing-c4458", revision=1, scope="project", evidence="unconfirmed",
+        signals=("c4458", "variável ocultando membro", "shadowing acharacter"),
+        problem="A missão relata uma falha C4458 por sombreamento de membro herdado de ACharacter.",
+        cause="O identificador exato e o diagnóstico do compilador ainda precisam de confirmação no log original.",
+        remedy="Confirme o símbolo indicado no diagnóstico e renomeie a variável local com escopo estreito.",
+        regression="Repita UBT para o mesmo target. Exija build completo e ausência do diagnóstico C4458 para o símbolo afetado.",
+        environment=_ENV, project="bloomrx/relatos",
+        sources=(relatos(_CORE, "docs/R1-CORE-FIXES.md", "Histórico de correções de compilação sem diagnóstico C4458"),),
+    ),
+    Lesson(
+        id="relatos-capture-game-viewport", revision=1, scope="project", evidence="reported_runtime",
+        signals=("mannequinshots", "captura visual", "captura de janela", "screenshot", "highresshot"),
+        problem="Uma imagem ausente, de vista antiga ou do desktop inteiro não valida a perspectiva ou pose do personagem.",
+        cause="A captura precisa corresponder ao cliente, perfil e câmera da operação autorizada; presença de AnimInstance é insuficiente.",
+        remedy="Restrinja a captura à viewport da engine ou à área do cliente autorizado e associe arquivo, build, perfil e vista ao ensaio.",
+        regression="Confirme que a captura nova foi produzida na vista esperada. Mantenha separados o resultado técnico e o aceite visual.",
+        environment=_ENV, project="bloomrx/relatos",
+        sources=(relatos(_LAB, "docs/R1-CHARACTER-LAB-REPORT.md", "Matriz R1: imagens de 1P na área do cliente"),
+                 relatos(_REVIEW, "docs/R1-REVIEW-CORE.md", "MannequinShots pode aprovar capturas ausentes ou de ângulo errado")),
+    ),
+    Lesson(
+        id="lia-preserve-partial-worktree", revision=1, scope="ecosystem", evidence="reported_runtime",
+        signals=("recuperar execução interrompida", "recuperar diff", "reconciliar entrega", "execução failed", "patch manual"),
+        problem="Uma entrega útil ficou em um run `failed`; o coordenador precisou reaplicar o patch antes dos gates da Unreal.",
+        cause="O estado do worker bloqueou `/unreal`, embora o diff estivesse disponível para inspeção.",
+        remedy="Preserve o primeiro run, a sessão e o diff. Verifique o conteúdo integrado e use o fluxo de recuperação autorizado antes de tentar reaplicar.",
+        regression="Separe a falha original do build e Automation posteriores; confirme igualdade dos arquivos antes de declarar reconciliação.",
+        environment=_ENV,
+        sources=(relatos(_ANIMATION, "docs/R1-ANIM-BASELINE.md", "Integração do run 86a006025345"),),
+    ),
+    Lesson(
+        id="lia-windows-headless-process-lifetime", revision=1, scope="ecosystem", evidence="reported_runtime",
+        signals=("terminal órfão", "0x800700e8", "console headless", "fixture de terminal", "descendentes windows"),
+        problem="Uma fixture que abria um console real deixou uma aba de erro no Windows Terminal.",
+        cause="A fixture solicitou CREATE_NEW_CONSOLE. O host delegado do Terminal exibiu ERROR_NO_DATA após falha do pipe.",
+        remedy="Execute fixtures com pipes e Job Object; intercepte a criação para testar flags interativas. Confirme o vínculo antes de encerrar processos.",
+        regression="Verifique saída com erro, timeout, cancelamento e queda do supervisor. Use handles para comprovar o término dos filhos da fixture.",
+        environment="Windows 11 e Python 3.14, com Windows Terminal como host de console.",
+        sources=(Source("BloomRX/Lia-Studio", "3771c15f5e37578b0a4394e10a3892b06d226f6f",
+                        "docs/SUPERVISAO-PROCESSOS-WINDOWS.md", "Incidente de 7 de dezembro de 2026"),),
+    ),
+)

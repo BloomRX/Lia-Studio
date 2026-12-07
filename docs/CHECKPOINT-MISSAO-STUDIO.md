@@ -2,7 +2,7 @@
 
 **Candidata** `candidate/integrada-20261206`  
 **Referência inicial** `e869f50`  
-**Estado** Integração e revisão em 7 de dezembro de 2026
+**Estado** Incremento integrado em 7 de dezembro de 2026. Missão em andamento.
 
 ## Missão
 
@@ -13,10 +13,11 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 | Frente | Responsabilidade | Estado e evidência |
 | --- | --- | --- |
 | Recuperação | Validar trabalho parcial e reconciliar entregas legadas com o Git do projeto | Sete testes focados passaram, incluindo retomada com nova sessão, orçamento acumulado, ampliação de escopo autorizada e reconciliação com aprovação vinculada ao SHA. |
-| Recursos | Reutilizar o Resource Catalog e materializar itens selecionados de ZIP, RAR e 7Z | Oito testes com arquivos compactados passaram. O catálogo distingue aquisição declarada de licença documentada. A preparação usa armazenamento administrativo separado. A descoberta de templates e componentes oficiais da Unreal segue delegada. |
-| Conhecimento técnico | Recuperar seletivamente lições versionadas e evidências do R1 | Cinco testes do seletor passaram. Cinco referências Git foram conferidas. O teste comparativo de reincidência em sessão nova segue delegado. |
-| Concorrência e worker durante a execução | Integrar pressão de recursos e conflitos ao runtime e disponibilizar Unreal durante o turno | Fixture controlada admitiu 1, 4 e 10 leituras durante um build, recusou a próxima sob pressão de memória injetada e retomou a admissão após recuperação. Duas fixtures do worker passaram, incluindo erro C4458, correção, reteste e recusa de evidência de uma versão anterior. |
-| Processos Windows | Investigar a janela de fixture e a vida útil de Python, Node, Codex, Unreal, compiladores e serviços auxiliares | Origem da janela comprovada pelo comando visível. A janela com a única aba da fixture foi fechada. Os serviços e hosts sem prova de abandono foram preservados. Supervisão e regressões em integração. [Registro para agentes](SUPERVISAO-PROCESSOS-WINDOWS.md) |
+| Recursos | Reutilizar o Resource Catalog e materializar itens selecionados de ZIP, RAR e 7Z | Oito testes com arquivos compactados passaram. A consulta somente leitura à UE 5.9 instalada encontrou 33 templates, 9 feature packs, 5 seções de código, 2 de documentação e 31 descritores de plugins de animação. Classe, rig e licença de assets continuam sujeitos à verificação. |
+| Conhecimento técnico | Recuperar seletivamente lições versionadas e evidências do R1 | Cinco testes do seletor passaram. Cinco referências Git do R1 foram conferidas. Em duas sessões controladas, a regressão de Enhanced Input observou 0 de 2 ações operantes sem a referência e 2 de 2 com a lição sobre `default_key_mappings`. |
+| Concorrência e worker durante a execução | Integrar pressão de recursos e conflitos ao runtime e disponibilizar Unreal durante o turno | Fixture admitiu 1, 4 e 10 leituras durante um build, recusou a próxima sob pressão de memória injetada e retomou a admissão após recuperação. Seis testes cobriram status, recusa no supervisor atual, C4458, correção, reteste e integridade da evidência. |
+| Processos Windows | Investigar a janela de fixture e a vida útil de Python, Node, Codex, Unreal, compiladores e serviços auxiliares | Origem da janela comprovada pelo comando visível. A única aba da fixture foi fechada. A supervisão e a documentação inicial foram publicadas em `3771c15`. As regressões adicionais cobrem subprocesso Node, transferência do serviço após prontidão e interrupção de um bootstrap. [Registro para agentes](SUPERVISAO-PROCESSOS-WINDOWS.md) |
+| Simplificação | Aplicar o escopo já autorizado à delegação e reduzir decisões manuais | Uma concessão cobriu duas Tasks independentes sem informar seu ID. A fixture registrou uma correção, dois builds, duas execuções de Automation e dois aceites técnicos. A tentativa fora do escopo foi recusada. O [guia headless](USO-HEADLESS.md) registra o comparativo. |
 
 ## Resultados e métricas disponíveis
 
@@ -25,19 +26,18 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 - **Unreal real em projeto descartável** UBT `3af06051d6f8` e PIE `0fe654fa7442` passaram na UE 5.9 instalada. A evidência do PIE tem SHA-256 `423cd0368d41f16184e78fd901c657a50261c18ffafcc4569656f9beb6ff3660`. A revisão de teste `b613b6553d75` foi recuperada após reabrir o armazenamento. O teste completo levou 201,550 segundos. A inferência do agente nessa verificação foi controlada pela fixture.
 - **Codex CLI oficial** A versão 0.174.0 aceitou o registro das ferramentas em uma sessão de perfil vazio. A verificação oficial ocorreu sem `turn/start`. Compilar, corrigir e testar dentro do turno foi exercitado em transporte controlado, sem consumo de assinatura.
 - **Telemetria** A recuperação em fixture registrou duas chamadas e 22 tokens reportados e bloqueou a terceira chamada. A amostra gráfica nativa identificou a RX 580 e nove motores. A folga global da VRAM permanece indisponível. A comparação de intervenções e retrabalho no fluxo completo ainda está em construção.
-- **Processos Windows** As regressões focadas confirmaram limpeza após falha, timeout, cancelamento, falha ao criar a thread supervisora, fechamento de pipe e queda do supervisor. A parte 7 do gate passou usando o novo executor headless.
+- **Processos Windows** As regressões focadas confirmaram limpeza após falha, timeout, cancelamento, falha ao criar a thread supervisora, fechamento de pipe e queda do supervisor. Um processo real de Node teve o término do filho confirmado pelo handle após falhar. O bootstrap do coordenador foi ensaiado com um armazenamento descartável, incluindo prontidão, reutilização e encerramento normal.
 
 ## Impedimentos e limites de validação
 
 - A franquia e a configuração de cobrança das quatro assinaturas de worker continuam sem comprovação. A delegação de implementação usa subagentes nativos. A homologação do turno de inferência usa fixtures.
-- O gate `python -B verify_alpha.py --part 8` passou na reexecução. Os testes opt-in que pedem componentes externos ficaram desativados nesse gate. O UBT e o PIE acima foram executados em separado. A primeira execução encontrou falhas de recuperação enquanto o código ainda estava sendo alterado.
-- A revisão independente encontrou pendências na fronteira de execução da Unreal, na autorização durante retomadas e no vínculo entre binários e snapshots. O código de execução durante o turno ainda está em revisão e os resultados acima referem-se a fixtures.
+- As partes 7, 8, 9 e 10 de `python -B verify_alpha.py` passaram no Windows. A parte 8 passou após ajustes nas fixtures de supervisão, na seleção da política e na validação de retomadas. Os testes opt-in ficaram desativados nos gates. O UBT e o PIE acima foram executados em separado.
+- A revisão independente manteve apenas o status Unreal disponível durante o turno no supervisor atual. UBT e Automation executam código do projeto com privilégios do usuário. As operações automáticas no turno continuam bloqueadas até haver contenção comprovada; os testes desse protocolo usam fixtures. As operações confiáveis já autorizadas pelo coordenador continuam disponíveis depois do turno.
 
 ## Próximas ações
 
-1. Corrigir e retestar os achados de segurança, retomada e integridade. Publicar o código integrado em incrementos validados.
-2. Integrar descoberta de templates, código-fonte e documentação da instalação para consultas seletivas antes de delegar.
-3. Reduzir as etapas do primeiro uso e medir o fluxo comparável de duas entregas, incluindo chamadas do coordenador, intervenções humanas e retrabalho.
-4. Demonstrar prevenção de um erro conhecido com uma nova sessão controlada e executar o gate final com as regressões adicionadas.
+1. Usar a descoberta da instalação para enriquecer decisões de delegação sem colocar o inventário inteiro no contexto. Continuar a simplificação do primeiro uso e da conciliação de entregas.
+2. Verificar a fronteira de contenção necessária antes de habilitar build e teste durante o turno real. Manter a execução física da Unreal em fixtures autorizadas, separada do consumo de assinatura.
+3. Ampliar o comparativo com medidas de retrabalho, intervenções e telemetria reportada quando houver amostra comprovável.
 
 O coordenador atualiza este arquivo a cada checkpoint publicado. O [guia headless](USO-HEADLESS.md) descreve as operações disponíveis na candidata.

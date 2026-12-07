@@ -10,8 +10,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from . import (code_drafts, conflicts, draft_jobs, editor_runs, evidence, gameplay_loop, planning, qa,
-               sessions, unreal_adapter, validation_sessions)
+from . import (code_drafts, conflicts, draft_jobs, editor_runs, evidence, gameplay_loop, knowledge, planning,
+               project_source, qa, sessions, unreal_adapter, validation_sessions)
 from .storage import Storage, StorageError
 
 NAME = "HANDOFF.md"
@@ -129,6 +129,9 @@ def _context(storage: Storage, project_id: str, module_id: str, task_id: str) ->
     unreal = _unreal_context(storage, project_id, module_id, task_id)
     if unreal["descriptor"] or unreal["total"]:
         context["unreal"] = unreal
+    query = " ".join(_text(task.get(key, "")) for key in ("name", "objective", "verify"))
+    if lessons := project_source.knowledge_for_task(storage, project_id, query[:knowledge.MAX_QUERY_CHARS]):
+        context["technical_references"] = lessons
     return context
 
 
@@ -180,6 +183,8 @@ def _render(c: Dict[str, Any], digest: str) -> str:
                   f"relatos manuais: {loop['observations_total']}; "
                   f"desatualizados após revisão: {loop['stale_reports']}.",
                   "- Consulte gameplay_loop.json localmente após revisar privacidade; nenhum relato é evidência validada."]
+    if c.get("technical_references"):
+        lines += ["", "## Referências técnicas", "", knowledge.brief_context(c["technical_references"])]
     lines += ["", "## QA e histórico", "",
               "- Verificações ligadas a este módulo/tarefa por ID (declarações manuais; evidência bruta apenas em qa.json):"]
     lines += [f"- `{_text(q.get('id'))}` [{_text(q.get('result'))}] alvo {_text(q.get('target_ref'))}; "

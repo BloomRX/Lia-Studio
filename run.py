@@ -22,6 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from app.lia import engine_process
 from app.lia.local_server import active, enroll_owner, reset_owner
 from app.lia.storage import StorageError, default_projects_dir, storage_id  # noqa: E402
 
@@ -76,12 +77,12 @@ def ensure(port):
     if _instance(port, expected_store):
         return {"url": f"http://127.0.0.1:{port}", "state": "reused"}
     env = dict(os.environ, HOST="127.0.0.1", PORT=str(port))
-    launcher = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve()), "--coordinator"], env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0,
-        start_new_session=os.name != "nt",
-    )
+    script = Path(__file__).resolve()
+    command = [sys.executable, str(script), "--coordinator"]
+    bootstrap = engine_process.start(command, script.parent, env, handoff=True) if os.name == "nt" else None
+    launcher = None if bootstrap else subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
+                                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                                        start_new_session=True)
     handed_off = False
     try:
         deadline = time.monotonic() + 12
@@ -89,6 +90,8 @@ def ensure(port):
             try:
                 listening_port = _service_port(root, port)
                 if _instance(listening_port, expected_store):
+                    if bootstrap:
+                        bootstrap.handoff()
                     handed_off = True
                     return {"url": f"http://127.0.0.1:{listening_port}", "state": "ready"}
             except TimeoutError:
@@ -96,7 +99,9 @@ def ensure(port):
             time.sleep(0.15)
         raise ValueError("o Studio não respondeu dentro do prazo")
     finally:
-        if not handed_off and launcher.poll() is None:
+        if bootstrap:
+            bootstrap.close()
+        elif not handed_off and launcher.poll() is None:
             try:
                 launcher.terminate()
             except ProcessLookupError:
@@ -108,7 +113,10 @@ def ensure(port):
                     launcher.kill()
                 except ProcessLookupError:
                     pass
-                launcher.wait(timeout=4)
+                try:
+                    launcher.wait(timeout=4)
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError("o encerramento do servidor recém-iniciado não foi confirmado") from exc
 
 
 def stop(port):

@@ -1,5 +1,6 @@
 """Read the optional local Resource Catalog SQLite v3 contract."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -19,6 +20,23 @@ _COLUMNS = "r.id," + ",".join(f"substr(r.{field},1,256) AS {field}" for field in
 _KINDS_SQL = ",".join("?" for _ in KINDS)
 _FILTER = f"r.active=1 AND r.kind IN ({_KINDS_SQL})"
 PAGE_SIZE = 20
+ARCHIVE_FORMATS = {"zip", "rar", "7z"}
+ACQUISITIONS = {"confirmed", "owner_attested"}
+
+
+@dataclass(frozen=True)
+class ArchiveMember:
+    resource_id: str
+    archive_id: str
+    archive: Path
+    archive_format: str
+    archive_bytes: int
+    archive_mtime_ns: int
+    member: str
+    size: int | None
+    crc32: str | None
+    acquisition: str
+    verified_rights: tuple[str, ...]
 
 
 def configured():
@@ -92,3 +110,52 @@ def lookup(resource_id):
     if row is None:
         raise StorageError("recurso indisponível no catálogo atual; pesquise novamente")
     return _item(row)
+
+
+def archive_member(resource_id, revision):
+    """Resolve an indexed member internally. Catalog archive paths never leave the service."""
+    if type(resource_id) is not str or not RESOURCE_ID.fullmatch(resource_id):
+        raise StorageError("identificador de recurso inválido")
+    with _connection() as db:
+        row = db.execute(
+            f"SELECT {_COLUMNS},r.size,r.details,p.id AS archive_id,p.path AS archive_path,"
+            "p.size AS archive_bytes,p.mtime_ns AS archive_mtime_ns,p.format AS archive_format,"
+            "p.acquisition AS archive_acquisition FROM resources r JOIN resources p ON p.id=r.parent_id "
+            "WHERE r.id=? AND r.active=1 AND r.kind='component' AND r.availability='in_archive' "
+            "AND p.active=1 AND p.kind='package' AND p.availability='local'",
+            (resource_id,),
+        ).fetchone()
+        if row is None:
+            raise StorageError("o recurso não é um membro indexado de um pacote local ativo")
+        if _item(row)["revision"] != revision:
+            raise StorageError("metadados do recurso mudaram; pesquise e confirme novamente")
+        rights = db.execute(
+            "SELECT layer FROM rights WHERE id=? AND status='verified' "
+            "AND terms_url IS NOT NULL AND trim(terms_url)!='' AND evidence IS NOT NULL AND trim(evidence)!='' "
+            "AND length(layer) BETWEEN 1 AND 64 ORDER BY layer LIMIT 16",
+            (resource_id,),
+        ).fetchall()
+    acquisition = row["acquisition"]
+    if acquisition in (None, "unknown"):
+        acquisition = row["archive_acquisition"]
+    if acquisition not in ACQUISITIONS or row["archive_acquisition"] not in ACQUISITIONS:
+        raise StorageError("o pacote e o recurso exigem aquisição confirmada ou declarada pelo proprietário")
+    if (row["archive_format"] not in ARCHIVE_FORMATS or type(row["archive_path"]) is not str
+            or not 1 <= len(row["archive_path"]) <= 4096 or type(row["archive_bytes"]) is not int
+            or row["archive_bytes"] <= 0 or type(row["archive_mtime_ns"]) is not int):
+        raise StorageError("metadados do pacote ZIP, RAR ou 7Z indisponíveis")
+    try:
+        raw = row["details"]
+        if type(raw) is not str or len(raw) > 8192:
+            raise ValueError("dados inválidos")
+        details = json.loads(raw)
+        member = details.get("member") if type(details) is dict else None
+        crc = details.get("crc32") if type(details) is dict else None
+        if (type(member) is not str or crc is not None
+                and (type(crc) is not str or not re.fullmatch(r"[0-9a-fA-F]{8}", crc))):
+            raise ValueError("membro inválido")
+    except (ValueError, RecursionError) as exc:
+        raise StorageError("metadados do membro de arquivo compactado inválidos") from exc
+    return ArchiveMember(resource_id, row["archive_id"], Path(row["archive_path"]), row["archive_format"],
+                         row["archive_bytes"], row["archive_mtime_ns"], member, row["size"], crc, acquisition,
+                         tuple(right["layer"] for right in rights))

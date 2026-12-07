@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from . import knowledge
 from .storage import StorageError
 
 TIERS = ("T0", "T1", "T2", "T3", "T4", "T5")
@@ -62,7 +63,7 @@ def suggest(task: dict, skills: list, limit: int = 3) -> dict:
 
 
 def compose_brief(task: dict, instruction: str, *, mode: str, tier: str, read_paths=(), write_paths=(),
-                  test_command: str = "") -> str:
+                  test_command: str = "", lessons=()) -> str:
     """Oito campos. Contexto mínimo: só fatos da Task (dados do projeto, não ordens)."""
     if mode == "read_only" and write_paths:
         raise StorageError("caminho de escrita informado em modo somente leitura")
@@ -81,4 +82,6 @@ def compose_brief(task: dict, instruction: str, *, mode: str, tier: str, read_pa
         f"7. {RETURN_FORMAT}",
         f"8. Faixa de capacidade: {tier}.",
     ]
+    if references := knowledge.brief_context(lessons):
+        lines.insert(3, references)
     return "\n".join(lines)

@@ -214,7 +214,7 @@ def _public(storage, account_id, row):
             **({"client_open": True} if activity == "inspect" else {})}
 
 
-def list_accounts(storage, candidates, sessions=None):
+def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=True):
     clis = {agent: find_executable(agent, candidates) for agent in AGENTS}
     stamps = {agent: _executable_stamp(exe) for agent, exe in clis.items()}
     with _LOCK:
@@ -230,7 +230,8 @@ def list_accounts(storage, candidates, sessions=None):
             account["sessions"] = sessions.get(account["id"], 0) if account["agent"] == "codex" else None
     return {"accounts": accounts, "agents": [
         {"id": agent, "provider": info["provider"], "label": info["label"],
-         "available": clis[agent] is not None, "cli": cli_info(agent, clis[agent]), "native": agent == "claude"}
+         "available": clis[agent] is not None, "cli": cli_info(agent, clis[agent], inspect_version=inspect_cli_versions),
+         "native": agent == "claude"}
         for agent, info in AGENTS.items()]}
 
 

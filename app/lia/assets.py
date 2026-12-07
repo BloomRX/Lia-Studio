@@ -6,12 +6,14 @@ integridade dos bytes, nunca direitos, qualidade visual, build ou uso no jogo.
 from __future__ import annotations
 import hashlib
 import json
+import os
 import re
+from tempfile import TemporaryDirectory
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from . import evidence, qa, resource_catalog
+from . import evidence, godot, qa, resource_admission, resource_archive, resource_catalog
 from .storage import Storage, StorageError
 
 NAME = "assets.json"
@@ -163,6 +165,87 @@ def unlink_resource(storage: Storage, project_id: str, link_id, data):
             raise StorageError("referência do Resource Catalog não encontrada")
         storage.write_history(project_id, NAME, remaining)
         return {"id": link_id, "removed": True}
+
+
+def _archive_link(storage, project_id, link_id):
+    if (storage.get_entry(project_id) or {}).get("archived"):
+        raise StorageError("reabra o projeto para preparar recursos")
+    link = next((item for item in list_resource_links(storage, project_id) if item["id"] == link_id), None)
+    if link is None:
+        raise StorageError("referência do Resource Catalog não encontrada")
+    return link
+
+
+def _staging_parent(storage, project_id):
+    owner = godot._local_path(storage.projects_dir)
+    for name in (".resource-staging", project_id):
+        path = owner / name
+        path.mkdir(exist_ok=True)
+        owner = godot._local_path(path)
+    return owner
+
+
+def _staged_asset(directory, leaf, provenance):
+    """Validate a published receipt against current catalog metadata and file contents."""
+    directory = godot._local_path(directory)
+    receipt = godot._local_path(directory / "receipt.json")
+    if not receipt.is_file() or receipt.stat().st_size > 8192:
+        raise StorageError("recibo do recurso preparado inválido")
+    try:
+        record = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise StorageError("não foi possível ler o recibo do recurso preparado") from exc
+    if type(record) is not dict or record.keys() != provenance.keys() | {"sha256", "bytes"}:
+        raise StorageError("recibo do recurso preparado inválido")
+    if any(record[key] != value for key, value in provenance.items()):
+        raise StorageError("a preparação anterior corresponde a outros metadados; crie um vínculo atualizado")
+    artifact = godot._local_path(directory / leaf)
+    if not artifact.is_file() or evidence._hash_file(artifact) != (record["sha256"], record["bytes"]):
+        raise StorageError("a integridade do recurso preparado mudou")
+    return {**record, "staged_path": str(artifact), "reused": True}
+
+
+def materialize_resource(storage: Storage, project_id: str, link_id, data):
+    """Stage one linked archive member atomically, outside game and agent worktrees."""
+    if (type(project_id) is not str or not ID.fullmatch(project_id) or type(link_id) is not str
+            or not ID.fullmatch(link_id) or type(data) is not dict or set(data) != {"confirm"}
+            or data["confirm"] is not True):
+        raise StorageError("confirme a preparação privada de um recurso vinculado")
+    with storage.stage_lock:
+        link = _archive_link(storage, project_id, link_id)
+    resource = link["resource"]
+    source = resource_catalog.archive_member(resource["resource_id"], resource["revision"])
+    leaf = resource_archive.member_name(source.member).name
+    provenance = {"link_id": link_id, "resource_id": source.resource_id, "resource_revision": resource["revision"],
+                  "archive_id": source.archive_id, "archive_format": source.archive_format,
+                  "archive_bytes": source.archive_bytes, "archive_mtime_ns": source.archive_mtime_ns,
+                  "member": source.member, "acquisition": source.acquisition, "license": resource["license"],
+                  "verified_license_layers": list(source.verified_rights), "purpose": "private_local_review",
+                  "engine_integrated": False}
+    try:
+        with storage.stage_lock:
+            parent = _staging_parent(storage, project_id)
+        final = parent / link_id
+        if os.path.lexists(final):
+            return _staged_asset(final, leaf, provenance)
+        with resource_admission.reserve("archive"), TemporaryDirectory(prefix=".archive-", dir=parent) as temporary:
+            stage = Path(temporary) / "ready"
+            stage.mkdir()
+            result = resource_archive.copy_member(source, stage / leaf)
+            record = {**provenance, **result}
+            with (stage / "receipt.json").open("x", encoding="utf-8") as stream:
+                json.dump(record, stream, ensure_ascii=False, sort_keys=True)
+            with storage.stage_lock:
+                if _archive_link(storage, project_id, link_id) != link:
+                    raise StorageError("o vínculo do recurso mudou durante a preparação")
+                if resource_catalog.archive_member(resource["resource_id"], resource["revision"]) != source:
+                    raise StorageError("a origem ou os direitos do recurso mudaram durante a preparação")
+                if os.path.lexists(final):
+                    return _staged_asset(final, leaf, provenance)
+                stage.rename(final)
+        return {**record, "staged_path": str(final / leaf), "reused": False}
+    except OSError as exc:
+        raise StorageError("não foi possível preparar o asset na pasta privada do Studio") from exc
 
 
 def _validate_target(storage: Storage, project_id: str, ref: str) -> None:

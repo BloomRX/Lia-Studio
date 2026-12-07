@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from itertools import islice
 from pathlib import Path
 import stat
 
-from . import agent_runtime, editor_runs, engine_inspection, godot, unreal_adapter
+from . import agent_runtime, editor_runs, engine_inspection, godot, knowledge, unreal_adapter
 from .storage import StorageError
 
 DOCUMENTS = (
@@ -146,6 +147,31 @@ def _files(root, selected):
 def repository(root):
     path = unreal_adapter._git(root, "rev-parse", "--show-toplevel")
     return str(godot._local_path(Path(path))) if path else None
+
+
+def knowledge_for_task(storage, pid, query, *, workspace=None, include_candidates=False):
+    """Reuse the bound project and installed engine for a selective brief."""
+    if not knowledge.has_match(query, include_candidates=include_candidates):
+        return []
+    try:
+        _, descriptor, kind, root = source_of(storage, pid)
+    except StorageError:
+        return []
+    engine_version = None
+    if kind == "unreal":
+        try:
+            with descriptor.open("rb") as stream:
+                raw = stream.read(engine_inspection.MAX_DESCRIPTOR_BYTES + 1)
+            if len(raw) <= engine_inspection.MAX_DESCRIPTOR_BYTES:
+                data = json.loads(raw.decode("utf-8-sig"))
+                if isinstance(data, dict) and isinstance(association := data.get("EngineAssociation"), str):
+                    install = unreal_adapter._install_for(association, unreal_adapter.discover_installs())
+                    engine_version = install["version"] if install else None
+        except (OSError, ValueError, RecursionError):
+            pass  # Generic and project-specific references remain usable.
+    origin = unreal_adapter._git(Path(workspace) if workspace else root, "config", "--local", "--get", "remote.origin.url")
+    return knowledge.recommend(query, engine=kind, engine_version=engine_version,
+                               repository=knowledge.repository_identity(origin), include_candidates=include_candidates)
 
 
 def context(storage, pid, selected=()):

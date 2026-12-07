@@ -163,13 +163,14 @@ class _Capture:
 
 
 class EngineProcess:
-    def __init__(self, process, pid, job, stdout, stderr, stdin=None):
+    def __init__(self, process, pid, job, stdout, stderr, stdin=None, *, handoff=False):
         self._process = process
         self.pid = pid
         self._job = job
         self._stdout = _Capture(stdout)
         self._stderr = _Capture(stderr)
         self._stdin = stdin
+        self._handoff = handoff
         self._stdin_lock = threading.Lock()
         self._job_lock = threading.Lock()
         self._wait_lock = threading.Lock()
@@ -199,7 +200,8 @@ class EngineProcess:
         if self._process is None:
             return
         try:
-            _winapi.WaitForSingleObject(self._process, 5000)
+            if _winapi.WaitForSingleObject(self._process, 5000) != _winapi.WAIT_OBJECT_0:
+                raise OSError("o encerramento do processo supervisionado não foi confirmado")
         finally:
             _winapi.CloseHandle(self._process)
             self._process = None
@@ -217,6 +219,22 @@ class EngineProcess:
             self._close_job()
             with self._wait_lock:
                 self._dispose()
+
+    def handoff(self):
+        """Release a persistent service after its caller verifies readiness."""
+        with self._wait_lock, self._job_lock:
+            if not self._handoff:
+                raise ValueError("esta execução não permite transferência de supervisão")
+            if self._job is None or _winapi.WaitForSingleObject(self._process, 0) != _winapi.WAIT_TIMEOUT:
+                return False
+            limits = _ExtendedLimits()
+            _check_win32(_kernel.SetInformationJobObject(self._job, _JOB_EXTENDED_LIMIT_INFORMATION,
+                                                          ctypes.byref(limits), ctypes.sizeof(limits)))
+            _winapi.CloseHandle(self._job)
+            self._job = None
+            _winapi.CloseHandle(self._process)
+            self._process = None
+            return True
 
     def tail_text(self) -> str:
         """Final do stdout (até 64 KB), útil quando o início foi truncado."""
@@ -303,7 +321,7 @@ class EngineProcess:
 
 
 def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False,
-          memory_limit_bytes: int | None = None) -> EngineProcess:
+          memory_limit_bytes: int | None = None, handoff=False) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -313,6 +331,8 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
 
     if console and stdin_pipe:
         raise ValueError("console interativo e entrada por pipe são exclusivos")
+    if handoff and (console or stdin_pipe or memory_limit_bytes is not None):
+        raise ValueError("o bootstrap persistente usa execução headless sem pipes ou limite de Job")
     if memory_limit_bytes is not None and (type(memory_limit_bytes) is not int
                                            or not 0 < memory_limit_bytes <= ctypes.c_size_t(-1).value):
         raise ValueError("limite de memória do Job inválido")
@@ -345,12 +365,19 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
                     child_handles.callback(_winapi.CloseHandle, inherited)
                     return reader, inherited
 
-                stdout, child_stdout = output_pipe()
-                stderr, child_stderr = output_pipe()
+                if handoff:
+                    stdout = stderr = None
+                    devnull = os.open(os.devnull, os.O_WRONLY | os.O_BINARY)
+                    child_handles.callback(os.close, devnull)
+                    child_stdout = child_stderr = _inheritable(msvcrt.get_osfhandle(devnull))
+                    child_handles.callback(_winapi.CloseHandle, child_stdout)
+                else:
+                    stdout, child_stdout = output_pipe()
+                    stderr, child_stderr = output_pipe()
                 startup = subprocess.STARTUPINFO(
                     dwFlags=subprocess.STARTF_USESTDHANDLES, hStdInput=stdin,
                     hStdOutput=child_stdout, hStdError=child_stderr,
-                    lpAttributeList={"handle_list": [stdin, child_stdout, child_stderr]},
+                    lpAttributeList={"handle_list": list(dict.fromkeys((stdin, child_stdout, child_stderr)))},
                 )
                 window = subprocess.CREATE_NO_WINDOW
             process, thread, pid, _ = _winapi.CreateProcess(
@@ -361,7 +388,7 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
             failure.callback(_winapi.CloseHandle, process)
             failure.callback(_terminate_startup, process)
         _check_win32(_kernel.AssignProcessToJobObject(job, process))
-        result = EngineProcess(process, pid, job, stdout, stderr, stdin_writer)
+        result = EngineProcess(process, pid, job, stdout, stderr, stdin_writer, handoff=handoff)
         resume_count = _kernel.ResumeThread(thread)
         _check_win32(resume_count != 0xFFFFFFFF)
         if resume_count != 1:

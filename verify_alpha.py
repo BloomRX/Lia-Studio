@@ -9,6 +9,7 @@ juntas cobrem os mesmos testes da execução completa. Node é opcional e a UI
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -82,6 +83,14 @@ CHECKS = {
     "unreal_mcp": ("Descoberta Unreal MCP com servidor controlado", [sys.executable, "tests/test_unreal_mcp.py"]),
     "unreal_mcp_live": ("Descoberta real Unreal MCP (opt-in)", [sys.executable, "tests/test_unreal_mcp_live.py"]),
     "headless": ("Vínculo e contexto headless local", [sys.executable, "tests/test_headless.py"]),
+    "headless_recovery": ("Recuperação e reconciliação de entregas headless", [sys.executable, "tests/test_headless_recovery.py"]),
+    "worker_engine": ("Autocorreção e validação Unreal no turno do worker", [sys.executable, "tests/test_worker_engine.py"]),
+    "resource_admission": ("Admissão de processos por pressão do host", [sys.executable, "tests/test_resource_admission.py"]),
+    "windows_graphics_pressure": ("Amostragem nativa de GPU e memória gráfica", [sys.executable, "tests/test_windows_graphics_pressure.py"]),
+    "resource_archives": ("Preparação seletiva de recursos compactados", [sys.executable, "tests/test_resource_archive_access.py"]),
+    "studio_knowledge": ("Conhecimento técnico seletivo com evidência versionada", [sys.executable, "tests/test_studio_knowledge.py"]),
+    "knowledge_regression": ("Regressão de Enhanced Input em nova sessão controlada", [sys.executable, "tests/test_knowledge_regression.py"]),
+    "unreal_development_resources": ("Templates e recursos de instalações Unreal vinculadas", [sys.executable, "tests/test_unreal_development_resources.py"]),
     "unreal_preflight": ("Aviso de editor Unreal aberto antes de compilar", [sys.executable, "tests/test_unreal_preflight.py"]),
     "unreal_adapter": ("Adapter Unreal: descoberta, inspeção, build/teste com supervisor falso", [sys.executable, "tests/test_unreal_adapter.py"]),
     "editor_runs": ("Editores Unity/Unreal opt-in com supervisor falso", [sys.executable, "tests/test_editor_runs.py"]),
@@ -116,7 +125,7 @@ PARTS = (
     ("HTTP: jornada, documentos, evidências e provedores", ("core-5",)),
     ("HTTP: Sessions, recuperação e descoberta local", ("core-6",)),
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "unreal_plugins", "godot", "engine_process")),
-    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "headless", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "codex_transport", "agent_brief")),
+    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "headless", "headless_recovery", "worker_engine", "resource_admission", "windows_graphics_pressure", "resource_archives", "studio_knowledge", "knowledge_regression", "unreal_development_resources", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "codex_transport", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
     ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "agent_accounts_ui", "agent_account_selection", "unreal_ui", "js")),
 )
@@ -124,7 +133,26 @@ PARTS = (
 
 def check(label: str, command: list[str]) -> bool:
     print(f"\n== {label} ==", flush=True)
-    return subprocess.run(command, cwd=ROOT, check=False).returncode == 0
+    if os.name != "nt":
+        return subprocess.run(command, cwd=ROOT, check=False).returncode == 0
+    from app.lia import engine_process
+
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    try:
+        process = engine_process.start(command, ROOT, env)
+        try:
+            result = process.wait()
+        finally:
+            process.close()
+    except (OSError, ValueError, RuntimeError):
+        print("Falha na supervisão da verificação no Windows.", file=sys.stderr)
+        return False
+    for stream in ("stdout", "stderr"):
+        if result[stream]:
+            print(result[stream], end="", flush=True, file=getattr(sys, stream))
+    if result["truncated"]:
+        print("A saída desta verificação excedeu o limite de captura.", file=sys.stderr)
+    return result["exit_code"] == 0
 
 
 def run_check(key: str) -> bool:

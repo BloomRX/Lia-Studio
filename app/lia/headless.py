@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, codex_transport, editor_runs, godot_runs, hub_skills, local_server, planning, project_source, skills, unreal_adapter, unreal_plugins, validation_sessions
+from . import unreal_development_resources
 from .storage import FieldError, StorageError
 
 _LOCK = threading.Lock()
@@ -17,6 +18,7 @@ _PENDING = set()
 APPROVALS = "coordinator_requests.json"
 APPROVAL_STATES = {(): "pending", ("approve",): "approved", ("deny",): "denied", ("approve", "revoke"): "revoked"}
 DEVELOPMENT = "development_scope"
+RECONCILE_DELIVERY = "reconcile_delivery"
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
 _NO_OWNER = object()
 
@@ -59,8 +61,14 @@ def coordinator_route(method, parts):
         return method == "PUT"  # owner credential required.
     if len(sub) == 3 and sub[0] == "agent-runs" and sub[2] == "owner-review":
         return method == "PUT" and bool(validation_sessions.ID.fullmatch(sub[1]))
+    if sub[:2] == ["assets", "resource-catalog"]:
+        return ((method == "GET" and len(sub) == 2)
+                or (method == "POST" and sub[2:] in (["search"], ["links"]))
+                or (method == "POST" and len(sub) == 5 and sub[2] == "links" and sub[4] == "materialize"
+                    and bool(validation_sessions.ID.fullmatch(sub[3]))))
     if method == "GET":
-        if sub in (["context"], ["capabilities"], ["agent-runs"], ["runs"], ["unreal", "runs"], ["unreal", "plugins"]):
+        if sub in (["context"], ["capabilities"], ["knowledge"], ["agent-runs"], ["runs"],
+                   ["unreal", "runs"], ["unreal", "plugins"], ["unreal", "development-resources"]):
             return True
         if len(sub) == 2 and sub[0] in ("runs", "agent-runs"):
             return bool(validation_sessions.ID.fullmatch(sub[1]))
@@ -79,8 +87,8 @@ def coordinator_route(method, parts):
 
 
 def has_jobs(storage):
-    return any(runtime.has_active(storage, row["id"]) or unreal_adapter.has_active(storage, row["id"])
-               for row in storage.list_projects())
+    return any(supervisor.has_active(storage, row["id"]) for row in storage.list_projects()
+               for supervisor in (runtime, unreal_adapter, godot_runs, editor_runs))
 
 
 @contextmanager
@@ -98,9 +106,10 @@ def _submission(key):
 
 
 def capabilities(storage, pid):
+    from . import resource_admission
     context = project_source.context(storage, pid)
-    config = runtime.get_config(storage, pid)
-    agent_info = agent_accounts.list_accounts(storage, config["candidates"])
+    config = runtime.get_contract(storage, pid)
+    agent_info = agent_accounts.list_accounts(storage, runtime.discover_clis(), inspect_cli_versions=False)
     available = []
     repo = (context["git"] or {}).get("root")
     modes = []
@@ -136,6 +145,8 @@ def capabilities(storage, pid):
         engine_tools = [
             {"tool": "plugin_inventory", "access": "coordinator_read", "binding_matches": bound,
              "route": "unreal/plugins", "verification": "descriptor_inventory"},
+            {"tool": "development_resources", "access": "coordinator_read", "binding_matches": bound,
+             "route": "unreal/development-resources", "verification": "local_installation_inventory"},
             {"tool": "unreal_mcp", "access": "owner", "binding_matches": bound,
              "route": "unreal/mcp/discover", "verification": "requires_live_editor_query"},
             {"tool": "unreal_python", "access": "official_editor", "binding_matches": bound,
@@ -143,9 +154,28 @@ def capabilities(storage, pid):
         ]
     return {"agents": available, "accounts": accounts, "verified_skills": verified,
             "engine": engine["id"], "engine_operations": engine_ops, "engine_tools": engine_tools,
-            "runtime_revision": config["revision"], "parallel_edits": config.get("parallel_edits", False),
+            "runtime_revision": config["revision"], "parallel_edits": config.get("parallel_edits", True),
             "additional_budget_usd": 0,
-            "parallelism_per_project": runtime.MAX_PARALLEL_EDITS if config.get("parallel_edits") else 1}
+            "parallelism_per_project": None if config.get("parallel_edits", True) else 1,
+            "resource_admission": resource_admission.status()}
+
+
+def _read_bound_unreal(storage, pid, read_inventory):
+    _, descriptor, kind, _ = project_source.source_of(storage, pid)
+    binding = editor_runs.get_config(storage, pid).get("unreal")
+    if kind != "unreal" or not binding or Path(binding["project_path"]) != descriptor:
+        raise Blocked("unreal_editor_binding_required", "dependency", "o editor Unreal não está vinculado a este descritor",
+                      "confirme o executável e o descritor nas configurações do projeto")
+    observed = read_inventory(storage, pid)
+    current = editor_runs.get_config(storage, pid).get("unreal") or {}
+    if observed.get("binding_revision") != binding["revision"] or current.get("revision") != binding["revision"]:
+        raise Blocked("unreal_editor_binding_changed", "dependency", "o vínculo Unreal mudou durante a leitura",
+                      "consulte as capacidades e repita a consulta para o projeto vinculado")
+    return observed
+
+
+def unreal_resource_inventory(storage, pid):
+    return _read_bound_unreal(storage, pid, unreal_development_resources.inventory)
 
 
 def unreal_plugin_status(storage, pid, query):
@@ -153,15 +183,7 @@ def unreal_plugin_status(storage, pid, query):
     if (query.keys() != {"plugin"} or not 1 <= len(wanted) <= 12
             or any(not unreal_plugins.ID.fullmatch(value) for value in wanted)):
         raise StorageError("selecione até 12 plugins com parâmetros plugin")
-    _, descriptor, kind, _ = project_source.source_of(storage, pid)
-    binding = editor_runs.get_config(storage, pid).get("unreal")
-    if kind != "unreal" or not binding or Path(binding["project_path"]) != descriptor:
-        raise Blocked("unreal_editor_binding_required", "dependency", "o editor Unreal não está vinculado a este descritor",
-                      "confirme o executável e o descritor nas configurações do projeto")
-    observed = unreal_plugins.inventory(storage, pid)
-    if observed.get("binding_revision") != binding["revision"]:
-        raise Blocked("unreal_editor_binding_changed", "dependency", "o vínculo Unreal mudou durante a leitura",
-                      "consulte as capacidades e repita a consulta para o projeto vinculado")
+    observed = _read_bound_unreal(storage, pid, unreal_plugins.inventory)
     asked = {value.casefold(): value for value in wanted}
     plugins = [item for item in observed["plugins"] if item["id"].casefold() in asked]
     listed = {item["id"].casefold() for item in plugins}
@@ -243,8 +265,13 @@ def _delegate(storage, pid, entry, root, body):
     config, approved, workspace = _approved_workspace(storage, pid, root, agent, body["mode"])
     selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason", "transport", "write_paths", "specs")
                  if k in body}
-    if config.get("parallel_edits") and "write_paths" in selection and "account_id" not in selection:
-        raise StorageError("informe a conta explicitamente para reservar um escopo de edição paralela")
+    authority_id = body.get("authority_id")
+    if body["mode"] == "edit" and "authority_id" not in body and body.get("write_paths"):
+        with storage.stage_lock:
+            current = runtime._load_config(storage, pid)
+            authority_id, account_id = _select_development(storage, pid, current, workspace, body, approved["billing"])
+        if account_id is not None:
+            selection["account_id"] = account_id
     if approved["billing"] == "subscription" and "account_id" not in selection:
         chosen = agent_accounts.default_account(storage, agent)
         if chosen is None:
@@ -258,7 +285,6 @@ def _delegate(storage, pid, entry, root, body):
     if agent == "claude" and approved["billing"] == "subscription" and "maxReportedTokens" in body.get("budget", {}):
         raise Blocked("agent_budget_unavailable", "dependency", "o console Claude não informa tokens ao Studio",
                       "consulte /usage no cliente oficial ou use um orçamento de chamadas para esta Task")
-    authority_id = body.get("authority_id")
     if body["mode"] != "edit" and "authority_id" in body:
         raise StorageError("a autoridade de desenvolvimento exige uma edição com worktree")
     approval = None
@@ -282,7 +308,7 @@ def _delegate(storage, pid, entry, root, body):
 
 
 def _approved_workspace(storage, pid, root, agent, mode):
-    config = runtime.get_config(storage, pid)
+    config = runtime.get_contract(storage, pid)
     approved = config["agents"].get(agent)
     if not config["enabled"] or not approved:
         raise Blocked("contract_required", "authorization", "o agente escolhido exige contrato aprovado",
@@ -299,12 +325,17 @@ def _approved_workspace(storage, pid, root, agent, mode):
     return config, approved, workspace
 
 
-def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, options, *, approval=None, authorize=None):
-    prompt = runtime.compose_brief(storage, pid, mid, tid, instruction, mode=mode, tier=options.get("tier", "T1"))
+def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, options, *, approval=None, authorize=None,
+           extend_scope=False, new_session=False):
+    task = runtime.task_of(storage, pid, mid, tid)
+    query = " ".join((task["name"], instruction, task.get("verify", "")))
+    lessons = project_source.knowledge_for_task(storage, pid, query, workspace=workspace)
+    prompt = agent_brief.compose_brief(task, instruction, mode=mode, tier=options.get("tier", "T1"), lessons=lessons)
     try:
         return runtime.run(storage, pid, {**options, "agent": agent, "mode": mode,
             "revision": config["revision"], "workspace": str(workspace), "module_id": mid, "task_id": tid,
-            "prompt": prompt, "confirm": True}, authority=approval, authorize_start=authorize)
+            "prompt": prompt, "confirm": True}, authority=approval, authorize_start=authorize,
+            extend_scope=extend_scope, new_session=new_session)
     except codex_transport.LocalConfigBlocked as exc:
         raise Blocked("app_server_local_config", "authorization", str(exc),
                       "preserve a configuração local e solicite uma execução CLI com outro request_id") from exc
@@ -337,10 +368,14 @@ def validate_approvals(records):
                     or record["state"] not in ("approved", "revoked")):
                 raise StorageError("vínculo da autoridade de desenvolvimento inválido")
             _development_scope(record["scope"])
-        elif (keys != common | {"run_id", "diff_sha256", "write_paths"} or record["action"] != "technical_review"
+        elif (record["action"] not in ("technical_review", RECONCILE_DELIVERY)
+              or keys != common | {"run_id", "diff_sha256", "commit" if record["action"] == RECONCILE_DELIVERY else "write_paths"}
               or type(record["run_id"]) is not str or not validation_sessions.ID.fullmatch(record["run_id"])
               or type(record["diff_sha256"]) is not str or not re.fullmatch(r"[a-f0-9]{64}", record["diff_sha256"])):
             raise StorageError("solicitação de revisão técnica inválida")
+        elif record["action"] == RECONCILE_DELIVERY:
+            if type(record["commit"]) is not str or not runtime.GIT_REVISION.fullmatch(record["commit"]):
+                raise StorageError("commit de reconciliação inválido na autorização")
         else:
             runtime.write_paths(record["write_paths"])
         states = []
@@ -414,6 +449,46 @@ def grant_development(storage, pid, body):
         return grant, 201
 
 
+def _development_scope_covers(scope, agent, account_id, paths, request_id):
+    roots = [runtime._path_key(path) for path in scope["write_roots"]]
+    return (agent in scope["agents"] and (account_id is None or account_id in scope["account_ids"])
+            and ("request_id" not in scope or scope["request_id"] == request_id) and bool(paths)
+            and all(any(path == root or path.startswith(root + "/") for root in roots)
+                    for path in map(runtime._path_key, paths)))
+
+
+def _select_development(storage, pid, config, workspace, body, billing):
+    agent = body["agent"]
+    selected = body.get("account_id")
+    generation = _owner_generation(storage)
+    revision = _development_revision(config)
+    matches = []
+    for grant in _approvals(storage, pid).values():
+        if (grant["action"] != DEVELOPMENT or _approval_view(grant, generation)["state"] != "approved"
+                or grant["contract_revision"] != revision or Path(grant["workspace"]) != workspace):
+            continue
+        scope = grant["scope"]
+        accounts = [selected] if selected is not None or billing != "subscription" else scope["account_ids"]
+        for account_id in accounts:
+            if not _development_scope_covers(scope, agent, account_id, body["write_paths"], body["request_id"]):
+                continue
+            if account_id is not None:
+                try:
+                    profile = agent_accounts.get_selection(storage, account_id, agent)
+                except StorageError:
+                    continue
+                if billing == "subscription" and not profile["subscription_only"]:
+                    continue
+            matches.append((grant["id"], account_id))
+    default = agent_accounts.default_account(storage, agent) if selected is None and billing == "subscription" else None
+    if default is not None:
+        matches = [match for match in matches if match[1] == default] or matches
+    if len(matches) > 1:
+        raise Blocked("development_policy_ambiguous", "authorization", "mais de uma concessão e conta atendem à edição",
+                      "o coordenador deve selecionar a conta e autoridade em uso para esta Task")
+    return matches[0] if matches else (None, selected)
+
+
 def _check_development(storage, pid, authority_id, config, workspace, agent, account_id, paths, request_id):
     records = _approvals(storage, pid)
     authorities = {key: item for key, item in records.items() if item["action"] == DEVELOPMENT}
@@ -423,14 +498,9 @@ def _check_development(storage, pid, authority_id, config, workspace, agent, acc
     grant = authorities.get(authority_id) if isinstance(authority_id, str) else None
     if not grant or _approval_view(grant, _owner_generation(storage))["state"] != "approved":
         raise Blocked("development_authority_required", "authorization", "a edição exige autoridade de desenvolvimento vigente", denial)
-    scope = grant["scope"]
     if grant["contract_revision"] != _development_revision(config) or Path(grant["workspace"]) != workspace:
         raise Blocked("development_authority_stale", "authorization", "o contrato ou a raiz autorizada mudou", denial)
-    roots = [runtime._path_key(path) for path in scope["write_roots"]]
-    if (agent not in scope["agents"] or account_id is not None and account_id not in scope["account_ids"]
-            or "request_id" in scope and request_id != scope["request_id"] or not paths
-            or any(not any(path == root or path.startswith(root + "/") for root in roots)
-                   for path in map(runtime._path_key, paths))):
+    if not _development_scope_covers(grant["scope"], agent, account_id, paths, request_id):
         raise Blocked("development_scope_denied", "authorization", "agente, conta, solicitação ou arquivos fora do escopo", denial)
     return grant
 
@@ -469,38 +539,56 @@ def approval_status(storage, pid, approval_id=None):
         return _approval_view(records[approval_id], generation)
 
 
-def _technical_scope(storage, pid, rid, *, reconciliation=False):
+def _technical_scope(storage, pid, rid, *, reconciliation=False, allow_partial=False):
     entry, _, _, root = project_source.source_of(storage, pid)
     if entry.get("archived"):
         raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto")
-    run, cwd, digest = runtime.technical_candidate(storage, pid, rid, reconciliation=reconciliation)
-    _, _, workspace = _approved_workspace(storage, pid, root, run["agent"], "edit")
+    run, cwd, digest = runtime.technical_candidate(storage, pid, rid, reconciliation=reconciliation,
+                                                   allow_partial=allow_partial)
+    if reconciliation:
+        # Observing an external integration does not grant the right to edit or build.
+        repository = project_source.repository(root)
+        workspace = Path(repository) if repository else None
+    else:
+        _, _, workspace = _approved_workspace(storage, pid, root, run["agent"], "edit")
     if Path(run["workspace"]) != workspace:
         raise Blocked("workspace_not_approved", "authorization", "a edição não pertence à raiz Git autorizada",
                       "selecione uma entrega do mesmo projeto")
-    runtime._check_technical_checkout(run, cwd, digest)
+    if not reconciliation:
+        runtime._check_technical_checkout(run, cwd, digest)
     return run, digest
 
 
 def request_approval(storage, pid, body):
     rid = body.get("run_id")
-    if body.keys() != {"action", "run_id"} or body.get("action") != "technical_review":
-        raise FieldError("action", "tipo de autorização inválido", "technical_review e run_id",
+    action = body.get("action")
+    reconciliation = action == RECONCILE_DELIVERY
+    if (action not in ("technical_review", RECONCILE_DELIVERY)
+            or body.keys() != ({"action", "run_id", "commit"} if reconciliation else {"action", "run_id"})):
+        raise FieldError("action", "tipo de autorização inválido", "technical_review ou reconcile_delivery com commit Git",
                          "solicite revisão de uma execução de edição deste projeto")
     if type(rid) is not str or not validation_sessions.ID.fullmatch(rid):
         raise FieldError("run_id", "identificador inválido", "ID de execução do Agent Runtime",
                          "consulte GET /api/projects/<id>/agent-runs")
     with storage.stage_lock:
-        run, digest = _technical_scope(storage, pid, rid)
+        run, digest = _technical_scope(storage, pid, rid, reconciliation=reconciliation, allow_partial=True)
+        if reconciliation:
+            commit = body.get("commit")
+            if type(commit) is not str or not runtime.GIT_REVISION.fullmatch(commit):
+                raise FieldError("commit", "revisão inválida", "SHA Git completo",
+                                 "informe o commit integrado no ramo do projeto vinculado")
+            runtime.integration_proof(run, Path(run["cwd"]), digest, commit)
+        details = {"commit": commit} if reconciliation else {"write_paths": run["execution_policy"]["write_paths"]}
         records = _approvals(storage, pid)
         generation = _owner_generation(storage)
-        existing = next((item for item in records.values() if item.get("run_id") == rid and item.get("diff_sha256") == digest
+        existing = next((item for item in records.values() if item["action"] == action and item.get("run_id") == rid
+                         and item.get("diff_sha256") == digest and all(item.get(k) == v for k, v in details.items())
                          and item.get("owner_generation") == (None if generation is _NO_OWNER else generation)), None)
         if existing:
             return existing, 200
         rid_approval = uuid.uuid4().hex[:12]
-        request = {"id": rid_approval, "action": "technical_review", "run_id": rid, "diff_sha256": digest,
-                   "write_paths": run["execution_policy"]["write_paths"], "state": "pending",
+        request = {"id": rid_approval, "action": action, "run_id": rid, "diff_sha256": digest,
+                   **details, "state": "pending",
                    "requested_at": godot_runs._now(), "decisions": []}
         if generation not in (_NO_OWNER, None):
             request["owner_generation"] = generation
@@ -525,9 +613,14 @@ def decide_approval(storage, pid, approval_id, body):
             raise FieldError("decision", "transição incompatível com o estado atual", "approve/deny pendente ou revoke aprovada",
                              "consulte o estado atual da solicitação", status=409)
         if decision == "approve":
-            run, digest = _technical_scope(storage, pid, request["run_id"])
-            if digest != request["diff_sha256"] or run["execution_policy"]["write_paths"] != request["write_paths"]:
+            reconciliation = request["action"] == RECONCILE_DELIVERY
+            run, digest = _technical_scope(storage, pid, request["run_id"], reconciliation=reconciliation, allow_partial=True)
+            if digest != request["diff_sha256"]:
                 raise StorageError("o diff ou o escopo desta solicitação mudou")
+            if reconciliation:
+                runtime.integration_proof(run, Path(run["cwd"]), digest, request["commit"])
+            elif run["execution_policy"]["write_paths"] != request["write_paths"]:
+                raise StorageError("o escopo desta solicitação mudou")
         record = {**request, "state": target[decision], "decisions": [*request["decisions"],
                   {"decision": decision, "actor": "owner", "recorded_at": godot_runs._now()}]}
         records = _approvals(storage, pid)
@@ -545,22 +638,30 @@ def _run_authority(storage, pid, run, config=None):
                               task.get("operational_request", {}).get("id"))
 
 
-def _grant(storage, pid, rid, approval_id, *, reconciliation=False):
+def _grant(storage, pid, rid, approval_id, *, integration_commit=None, partial_validation=False):
+    reconciliation = integration_commit is not None
     if approval_id is None:
-        run, digest = _technical_scope(storage, pid, rid, reconciliation=reconciliation)
-        authority = _run_authority(storage, pid, run)
-        if authority is not None:
-            return {**authority, "diff_sha256": digest}
+        run, digest = _technical_scope(storage, pid, rid, reconciliation=reconciliation, allow_partial=partial_validation)
+        if run.get("execution_policy", {}).get("base_commit"):
+            authority = _run_authority(storage, pid, run)
+            if authority is not None:
+                return {**authority, "diff_sha256": digest}
     if type(approval_id) is not str or not validation_sessions.ID.fullmatch(approval_id):
         raise Blocked("technical_approval_required", "authorization", "a revisão técnica exige uma autorização do proprietário",
-                      "solicite technical_review em POST /api/projects/<id>/approvals e use o ID aprovado")
+                      "solicite technical_review ou reconcile_delivery em POST /api/projects/<id>/approvals e use o ID aprovado")
     approval = approval_status(storage, pid, approval_id)
-    if approval["state"] != "approved" or approval["run_id"] != rid or approval["action"] != "technical_review":
+    allowed_actions = ("technical_review", RECONCILE_DELIVERY) if reconciliation else ("technical_review",)
+    if approval["state"] != "approved" or approval["action"] not in allowed_actions or approval.get("run_id") != rid:
         raise Blocked("technical_approval_required", "authorization", "a autorização não está aprovada para esta execução",
                       "consulte a solicitação desta entrega e aguarde a aprovação")
-    run, digest = _technical_scope(storage, pid, rid, reconciliation=reconciliation)
-    if digest != approval["diff_sha256"] or run["execution_policy"]["write_paths"] != approval["write_paths"]:
+    run, digest = _technical_scope(storage, pid, rid, reconciliation=reconciliation, allow_partial=True)
+    if digest != approval["diff_sha256"]:
         raise StorageError("o diff ou o escopo desta solicitação mudou")
+    if approval["action"] == RECONCILE_DELIVERY:
+        if approval["commit"] != integration_commit:
+            raise StorageError("a autorização corresponde a outro commit de integração")
+    elif run.get("execution_policy", {}).get("write_paths") != approval["write_paths"]:
+        raise StorageError("o escopo desta solicitação mudou")
     return approval
 
 
@@ -580,7 +681,12 @@ def review_edit(storage, pid, rid, body):
         raise FieldError("decision", "o coordenador registra somente aceite técnico com aprovação delimitada",
                          "decision=accept, confirm=true e approval_id", "consulte a autorização desta execução")
     with storage.stage_lock:
-        return runtime.accept_technically(storage, pid, rid, _grant(storage, pid, rid, body.get("approval_id")))
+        grant = _grant(storage, pid, rid, body.get("approval_id"))
+        validation = (previous.get("result") or {}).get("worker_engine_validation")
+        if body.get("approval_id") is None and validation and validation["status"] != "verified":
+            raise Blocked("engine_validation_pending", "dependency", "o diff final ainda não tem as evidências Unreal exigidas",
+                          "retome a edição para compilar e testar o conteúdo final ou solicite uma exceção individual")
+        return runtime.accept_technically(storage, pid, rid, grant)
 
 
 def accept_as_owner(storage, pid, rid, body):
@@ -606,10 +712,11 @@ def validate_edit(storage, pid, rid, body):
     _, _, workspace = _approved_workspace(storage, pid, root, previous["agent"], "edit")
     if Path(previous["workspace"]) != workspace:
         raise StorageError("a edição não pertence à raiz Git vinculada")
-    if "approval_id" in body or previous.get("execution_policy", {}).get("authority_id") or "worker_request" in body:
+    if ("approval_id" in body or previous.get("execution_policy", {}).get("authority_id") or "worker_request" in body
+            or previous["state"] != "completed"):
         body = dict(body)
         with storage.stage_lock:
-            approval = _grant(storage, pid, rid, body.pop("approval_id", None))
+            approval = _grant(storage, pid, rid, body.pop("approval_id", None), partial_validation=True)
             if "worker_request" in body:
                 index = body.pop("worker_request")
                 requests = (previous.get("result") or {}).get("worker_engine_requests", [])
@@ -630,14 +737,17 @@ def reconcile_edit(storage, pid, rid, body):
     if (body.keys() - {"commit", "approval_id"} or type(commit) is not str or not runtime.GIT_REVISION.fullmatch(commit)):
         raise StorageError("informe o SHA Git completo da integração externa")
     with storage.stage_lock:
-        _grant(storage, pid, rid, body.get("approval_id"), reconciliation=True)
+        _grant(storage, pid, rid, body.get("approval_id"), integration_commit=commit)
         return runtime.reconcile_integration(storage, pid, rid, commit)
 
 
 def resume(storage, pid, rid, body, *, require_authority=False):
-    if (type(body) is not dict or body.keys() != {"instruction"} or type(body["instruction"]) is not str
-            or not 1 <= len(body["instruction"].strip()) <= 600 or "\x00" in body["instruction"]):
+    if (type(body) is not dict or body.keys() - {"instruction", "add_write_paths", "authority_id", "new_session"}
+            or type(body.get("instruction")) is not str or not 1 <= len(body["instruction"].strip()) <= 600
+            or "\x00" in body["instruction"] or type(body.get("new_session", False)) is not bool
+            or "authority_id" in body and "add_write_paths" not in body and not body.get("new_session")):
         raise StorageError("informe uma instrução curta para retomar a sessão")
+    new_session = body.get("new_session", False)
     entry, _, _, root = project_source.source_of(storage, pid)
     if entry.get("archived"):
         raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
@@ -646,24 +756,48 @@ def resume(storage, pid, rid, body, *, require_authority=False):
     config, _, workspace = _approved_workspace(storage, pid, root, agent, mode)
     if Path(previous["workspace"]) != workspace:
         raise StorageError("a sessão não pertence à raiz Git vinculada")
-    if not previous["finished_at"] or not (previous.get("result") or {}).get("session_id"):
+    if not previous["finished_at"] or not new_session and not (previous.get("result") or {}).get("session_id"):
         raise Blocked("session_unavailable", "dependency", "a execução não tem sessão retomável",
-                      "aguarde a execução ou inicie uma nova solicitação")
+                      "aguarde a execução ou abra uma nova sessão a partir de um checkpoint de edição autorizado")
     tier = previous.get("execution_policy", {}).get("tier", "T1")
     options = {"resume_of": rid, "tier": tier,
                "tier_reason": "Retomar sessão na faixa de capacidade já registrada."}
     if previous.get("account"):
         options["account_id"] = previous["account"]["id"]
+    extend_scope = "add_write_paths" in body
+    previous_paths = previous.get("execution_policy", {}).get("write_paths", [])
+    if new_session and (mode != "edit" or not previous_paths):
+        raise StorageError("uma nova sessão no checkpoint exige uma edição com escopo registrado")
+    if extend_scope:
+        if mode != "edit" or not previous_paths:
+            raise StorageError("só uma edição com escopo registrado pode ampliar os caminhos na retomada")
+        held = {runtime._path_key(path) for path in previous_paths}
+        new_paths = [path for path in runtime.write_paths(body["add_write_paths"]) if runtime._path_key(path) not in held]
+        if not new_paths:
+            raise StorageError("informe ao menos um caminho adicional para ampliar o escopo")
+        options["write_paths"] = runtime.write_paths([*previous_paths, *new_paths])
     approval = authorize = None
     if mode == "edit":
         def authorize(current):
+            if extend_scope or new_session:
+                authority_id = body.get("authority_id", previous.get("execution_policy", {}).get("authority_id"))
+                task = runtime.task_of(storage, pid, previous["module_id"], previous["task_id"])
+                grant = _check_development(storage, pid, authority_id, current, workspace, agent, options.get("account_id"),
+                                           options.get("write_paths", previous_paths), task.get("operational_request", {}).get("id"))
+                if grant is None:
+                    raise Blocked("development_authority_required", "authorization", "a retomada do checkpoint exige autoridade de desenvolvimento",
+                                  "solicite ao proprietário uma autoridade que cubra todos os caminhos")
+                return grant
             return _run_authority(storage, pid, previous, current)
         with storage.stage_lock:
             approval = authorize(runtime._load_config(storage, pid))
+            if extend_scope or new_session:
+                runtime.check_edit_checkpoint(storage, pid, previous)
     if require_authority and not approval:
         raise Blocked("development_authority_required", "authorization", "o pedido de correção precisa de autoridade de desenvolvimento",
                       "solicite ao proprietário uma autoridade para este escopo")
     execution = _start(storage, pid, config, workspace, agent, mode, previous["module_id"], previous["task_id"],
-                       body["instruction"], options, approval=approval, authorize=authorize)
+                       body["instruction"], options, approval=approval, authorize=authorize, extend_scope=extend_scope,
+                       new_session=new_session)
     return {"run_id": execution["id"], "task_id": previous["task_id"],
             **({"handoff": execution["handoff"]} if "handoff" in execution else {})}

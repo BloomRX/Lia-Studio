@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
-from app.lia import agent_accounts, agent_runtime, codex_transport, editor_runs, engine_process, headless, local_server, planning, run_history, sessions, unreal_adapter, windows_consent
+from app.lia import agent_accounts, agent_runtime, codex_transport, editor_runs, engine_process, headless, local_server, planning, resource_admission, run_history, sessions, unreal_adapter, windows_consent
 from app.lia.storage import Storage, StorageError, storage_id
 import run
 from test_agent_runtime import FakeProcess
@@ -24,6 +24,8 @@ from test_agent_runtime import FakeProcess
 
 class HeadlessTests(unittest.TestCase):
     def setUp(self):
+        if self._testMethodName != "test_headless_with_real_ubt_and_pie":
+            self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(16 * 1024**3, 8 * 1024**3, 8)))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(
             prefix="lia-headless-", dir=os.environ.get("LIA_TEST_UNREAL_TEMP")))).resolve()
         self.store = Storage(self.root / "studio")
@@ -92,22 +94,22 @@ class HeadlessTests(unittest.TestCase):
         old = self.request("GET", base + "/capabilities")[1]["runtime_revision"]
         endpoint = base + "/agent-runtime/parallel-edits"
         self.coordinator()
-        update = {"parallel_edits": True, "revision": old}
+        update = {"parallel_edits": False, "revision": old}
         for credential in (None, "Bearer " + "z" * 43):
             status, error = self.request("PUT", endpoint, update, authorization=credential)
             self.assertEqual((status, error["validation"]["field"]), (403, "Authorization"))
         invalid, error = self.request("PUT", endpoint, {**update, "revision": "private-string"}, authorization=auth)
         self.assertEqual((invalid, error["validation"]["field"]), (400, "revision"))
         self.assertNotIn("private-string", json.dumps(error))
-        status, enabled = self.request("PUT", endpoint, update, authorization=auth)
-        self.assertEqual((status, enabled["parallel_edits"]), (200, True))
-        invalid, stale = self.request("PUT", endpoint, {**update, "parallel_edits": False}, authorization=auth)
+        status, serial = self.request("PUT", endpoint, update, authorization=auth)
+        self.assertEqual((status, serial["parallel_edits"]), (200, False))
+        invalid, stale = self.request("PUT", endpoint, {**update, "parallel_edits": True}, authorization=auth)
         self.assertEqual((invalid, stale["validation"]["field"]), (409, "revision"))
         self.assertEqual(self.request("PUT", base + "/agent-runtime", {}, authorization=auth)[0], 403)
         with patch.object(server, "storage", Storage(self.store.projects_dir)):
             code, caps = self.request("GET", base + "/capabilities")
-            self.assertEqual((code, caps["parallel_edits"], caps["parallelism_per_project"]), (200, True, 2))
-            self.assertEqual(caps["runtime_revision"], enabled["revision"])
+            self.assertEqual((code, caps["parallel_edits"], caps["parallelism_per_project"]), (200, False, 1))
+            self.assertEqual(caps["runtime_revision"], serial["revision"])
 
     @unittest.skipUnless(os.name == "nt", "Redefinição exige Windows Hello")
     def test_owner_reset_requires_interaction_windows_verification_and_idle_storage(self):
@@ -325,8 +327,9 @@ class HeadlessTests(unittest.TestCase):
               patch.object(unreal_adapter, "discover_installs", return_value=[engine]),
               patch("app.lia.unreal_preflight.check"), patch.object(engine_process, "start", side_effect=start)):
             runs = []
+            automatic = {key: value for key, value in delegate.items() if key != "authority_id"}
             for name in ("A", "B"):
-                task = ok("POST", "/delegate", {**delegate, "request_id": f"task-{name}-scope", "write_paths": [f"Source/{name}.cpp"]}, 201)
+                task = ok("POST", "/delegate", {**automatic, "request_id": f"task-{name}-scope", "write_paths": [f"Source/{name}.cpp"]}, 201)
                 route = "/agent-runs/" + task["run_id"]
                 initial = finish(route)
                 self.assertEqual(initial["execution_policy"]["authority_id"], aid)
@@ -784,6 +787,66 @@ class HeadlessTests(unittest.TestCase):
                     session.cancel()
 
     @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_adaptive_admission_uses_host_pressure_and_admits_readers_during_build(self):
+        (self.game / ".lia-disposable").touch()
+        (self.game / "Source").mkdir()
+        (self.game / "Source" / "FixtureEditor.Target.cs").write_text("// fixture", encoding="utf-8")
+        self.commit_fixture()
+        _, link = self.link(self.game)
+        pid = link["project_id"]
+        base = f"/api/projects/{pid}"
+        exe = self.root / "codex.exe"
+        exe.touch()
+        agent_runtime.save_config(self.store, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(exe), "max_budget_usd": .05, "timeout_s": 60, "billing": "local_model", "model": ""}},
+            "edit_roots": [], "read_roots": [str(self.game)], "confirm": True})
+        self.coordinator()
+        fixture_engine = {"root": str(self.root / "UE"), "label": "5.9", "version": "5.9.0", "changelist": 1, "verified": True}
+        processes = []
+
+        def start(argv, cwd, env=None):
+            process = FakeProcess(stdout="", hold=True)
+            processes.append(process)
+            return process
+
+        def delegate(index):
+            return self.request("POST", base + "/delegate", {"request_id": f"adaptive-{index}", "title": "Leitura local",
+                "instruction": "Analise a especificação", "agent": "codex", "mode": "read_only"})
+
+        with (patch.object(agent_runtime, "classify_auth", return_value={"mode": "local_model", "plan": None}),
+              patch.object(engine_process, "start", side_effect=start)):
+            try:
+                status, first = delegate(1)
+                self.assertEqual(status, 201, first)
+                build = unreal_adapter.run(self.store, pid, {"action": "build", "target": "FixtureEditor",
+                    "confirm": True, "uproject": str(self.descriptor)}, installs=[fixture_engine])
+                runs = [first["run_id"]]
+                for index in range(2, 11):
+                    status, reply = delegate(index)
+                    self.assertEqual(status, 201, reply)
+                    runs.append(reply["run_id"])
+                    if index in (4, 10):
+                        caps = self.request("GET", base + "/capabilities")[1]
+                        self.assertIsNone(caps["parallelism_per_project"])
+                        self.assertEqual(caps["resource_admission"]["active_by_kind"], {"read_only": index, "build": 1})
+                with patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(16 * 1024**3, 1024**3, 80)):
+                    status, refused = delegate(11)
+                self.assertEqual((status, refused["blocker"]["code"]), (409, "resource_pressure"))
+                self.assertEqual(len(processes), 11)
+                status, retry = delegate(11)
+                self.assertEqual(status, 201, retry)
+                runs.append(retry["run_id"])
+            finally:
+                for process in processes:
+                    process.done.set()
+                deadline = time.monotonic() + 10
+                while resource_admission.status()["active_by_kind"] and time.monotonic() < deadline:
+                    time.sleep(.05)
+        self.assertFalse(resource_admission.status()["active_by_kind"])
+        self.assertTrue(all(agent_runtime.get_run(self.store, pid, rid)["finished_at"] for rid in runs))
+        self.assertEqual(unreal_adapter.get_run(self.store, pid, build["id"])["result"]["exit_code"], 0)
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
     def test_scoped_edits_share_project_without_sharing_worktree_or_account(self):
         git = ["git", "-C", str(self.game)]
         subprocess.run([*git, "add", "."], check=True)
@@ -797,7 +860,7 @@ class HeadlessTests(unittest.TestCase):
         contract = {"enabled": True, "agents": {"codex": {"executable": str(exe), "max_budget_usd": .05,
                     "timeout_s": 25, "billing": "subscription", "model": ""}},
                     "edit_roots": [str(self.game)], "read_roots": [], "confirm": True}
-        self.assertEqual(self.request("PUT", base + "/agent-runtime", contract)[0], 200)
+        self.assertEqual(self.request("PUT", base + "/agent-runtime", {**contract, "parallel_edits": False})[0], 200)
         self.assertEqual(self.request("GET", base + "/capabilities")[1]["parallelism_per_project"], 1)
         accounts = []
         profiles = []
@@ -851,7 +914,7 @@ class HeadlessTests(unittest.TestCase):
                 code, config = self.request("PUT", base + "/agent-runtime", contract)
                 self.assertEqual((code, config["parallel_edits"]), (200, True))
                 self.coordinator()
-                self.assertEqual(self.request("GET", base + "/capabilities")[1]["parallelism_per_project"], 2)
+                self.assertIsNone(self.request("GET", base + "/capabilities")[1]["parallelism_per_project"])
                 blocked, detail = delegate(1, "a.TXT")
                 self.assertEqual((blocked, detail["blocker"]["code"]), (409, "project_busy"))
                 self.assertIn("sobrepõem", detail["error"])
@@ -865,8 +928,9 @@ class HeadlessTests(unittest.TestCase):
                         "write_paths": ["B.txt"]})
                 code, second = delegate(1, "B.txt")
                 self.assertEqual(code, 201, second)
-                blocked, detail = delegate(2, "C.txt")
-                self.assertEqual((blocked, detail["blocker"]["code"]), (409, "project_busy"))
+                with patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(16 * 1024**3, 1024**3, 20)):
+                    blocked, detail = delegate(2, "C.txt")
+                self.assertEqual((blocked, detail["blocker"]["code"]), (409, "resource_pressure"))
                 self.assertEqual(len(set(profiles)), 2)
                 url = base + "/agent-runs/" + first["run_id"]
                 self.assertEqual(self.request("POST", url + "/cancel", {"confirm": True})[0], 200)
@@ -1025,7 +1089,7 @@ class HeadlessTests(unittest.TestCase):
 
         def cli(*args):
             return subprocess.run([sys.executable, launcher, *args], env=env, capture_output=True,
-                                  text=True, timeout=25)
+                                  text=True, timeout=25, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
         started = cli("--ensure", "--port", str(port))
         self.assertEqual(started.returncode, 0, started)
@@ -1051,6 +1115,29 @@ class HeadlessTests(unittest.TestCase):
             self.assertEqual(stopped.returncode, 0, stopped)
             self.assertEqual(json.loads(stopped.stdout), {"state": "stopped"})
         self.assertEqual(local_server.active(self.store.projects_dir), (False, None))
+
+    def test_interrupted_launcher_only_reaps_its_new_process(self):
+        from unittest.mock import Mock, call
+
+        launcher = Mock()
+        launcher.poll.return_value = None
+        launcher.wait.side_effect = [subprocess.TimeoutExpired("fixture", 4), 0]
+        with (patch.object(run, "default_projects_dir", return_value=self.store.projects_dir),
+              patch.object(run, "_service_port", return_value=8081),
+              patch.object(run, "_instance", side_effect=[False, KeyboardInterrupt]),
+              patch.object(run.subprocess, "Popen", return_value=launcher) as start,
+              patch.object(run.engine_process, "start", return_value=launcher) as start_job):
+            with self.assertRaises(KeyboardInterrupt):
+                run.ensure(8081)
+        if os.name == "nt":
+            start.assert_not_called()
+            start_job.assert_called_once()
+            self.assertEqual(launcher.method_calls, [call.close()])
+        else:
+            start_job.assert_not_called()
+            start.assert_called_once()
+            self.assertEqual(launcher.method_calls, [call.poll(), call.terminate(), call.wait(timeout=4),
+                                                      call.kill(), call.wait(timeout=4)])
 
     def test_server_discovery_reuses_only_matching_storage(self):
         port = self.http.server_address[1]

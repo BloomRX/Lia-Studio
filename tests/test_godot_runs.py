@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import engine_process, godot, godot_runs, planning, run_history
+from app.lia import engine_process, godot, godot_runs, planning, resource_admission, run_history
 from app.lia.storage import Storage, StorageError
 
 
@@ -36,6 +36,8 @@ class FakeProcess:
 
 class TestGodotRuns(unittest.TestCase):
     def setUp(self):
+        if not os.environ.get("LIA_TEST_GODOT_EXE"):
+            self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(16 * 1024**3, 8 * 1024**3, 8)))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = Storage(self.root / "studio")
         self.pid = self.store.create_project("Studio fixture")["id"]

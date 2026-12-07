@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, engine_process, planning, run_history, unreal_adapter as ua
+from app.lia import editor_runs, engine_process, planning, resource_admission, run_history, unreal_adapter as ua
 from app.lia.storage import Storage, StorageError
 
 
@@ -32,6 +32,7 @@ class FakeProcess:
 
 class UnrealAdapterTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(16 * 1024**3, 8 * 1024**3, 8)))
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.root = root
         engine = root / "UE_5.9"
@@ -296,8 +297,7 @@ class UnrealAdapterTest(unittest.TestCase):
              patch.object(engine_process, "start") as launch:
             threading_api.Thread.return_value.start.side_effect = RuntimeError("fixture")
             run = ua.run(self.store, self.pid, self.payload(), installs=self.installs)
-        launch.return_value.cancel.assert_called_once()
-        launch.return_value.wait.assert_called_once_with(timeout=5)
+        launch.return_value.close.assert_called_once()
         self.assertEqual(run["status"], "failed")
         self.assertEqual(run["result"]["code"], "supervision_error")
         self.assertFalse(ua.has_active(self.store, self.pid))
