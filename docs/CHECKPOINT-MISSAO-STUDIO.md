@@ -2,7 +2,7 @@
 
 **Candidata** `candidate/integrada-20261206`  
 **Referência inicial** `e869f50`  
-**Estado** Em implementação em 7 de dezembro de 2026
+**Estado** Integração e revisão em 7 de dezembro de 2026
 
 ## Missão
 
@@ -12,23 +12,30 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 
 | Frente | Responsabilidade | Estado e evidência |
 | --- | --- | --- |
-| Recuperação | Validar trabalho parcial e reconciliar entregas legadas com o Git do projeto | Implementação em revisão. A primeira execução de `python tests/test_headless_recovery.py -v` passou três cenários com worktrees descartáveis e adapter controlado. A auditoria de integração permanece em aberto. |
-| Recursos | Reutilizar o Resource Catalog e materializar itens selecionados de ZIP, RAR e 7Z | Implementação em teste. Os registros do catálogo já distinguem aquisição declarada e evidência de licença. A materialização usa armazenamento administrativo separado do checkout do jogo. |
-| Conhecimento técnico | Recuperar seletivamente lições versionadas e evidências do R1 | O seletor e a preparação do brief estão em integração. As referências precisam de conferência e a prova de prevenção de reincidência ainda está em aberto. |
-| Concorrência e worker durante a execução | Integrar pressão de recursos e conflitos ao runtime, depois conectar operações Unreal ao turno ativo | CPU, memória disponível e reservas de início estão em implementação. A admissão adaptativa, os cenários de 1, 4 e 10 agentes e o ciclo de correção durante um turno ainda precisam de homologação. |
+| Recuperação | Validar trabalho parcial e reconciliar entregas legadas com o Git do projeto | Sete testes focados passaram, incluindo retomada com nova sessão, orçamento acumulado, ampliação de escopo autorizada e reconciliação com aprovação vinculada ao SHA. |
+| Recursos | Reutilizar o Resource Catalog e materializar itens selecionados de ZIP, RAR e 7Z | Oito testes com arquivos compactados passaram. O catálogo distingue aquisição declarada de licença documentada. A preparação usa armazenamento administrativo separado. A descoberta de templates e componentes oficiais da Unreal segue delegada. |
+| Conhecimento técnico | Recuperar seletivamente lições versionadas e evidências do R1 | Cinco testes do seletor passaram. Cinco referências Git foram conferidas. O teste comparativo de reincidência em sessão nova segue delegado. |
+| Concorrência e worker durante a execução | Integrar pressão de recursos e conflitos ao runtime e disponibilizar Unreal durante o turno | Fixture controlada admitiu 1, 4 e 10 leituras durante um build, recusou a próxima sob pressão de memória injetada e retomou a admissão após recuperação. Duas fixtures do worker passaram, incluindo erro C4458, correção, reteste e recusa de evidência de uma versão anterior. |
 
 ## Resultados e métricas disponíveis
 
 - O checkout da candidata estava limpo e alinhado ao remoto em `e869f50` no início da missão. O checkout do Relatos tinha trabalho local em andamento e fica fora das alterações e testes.
 - A verificação somente informativa da Alethe confirmou a versão 19 e a presença dos CLIs Codex e Claude. Ela não comprovou capacidade ou franquia das quatro contas de worker. A execução delegada desta rodada usa subagentes nativos e suas validações usam fixtures.
-- A instalação Unreal foi localizada. Uma leitura do host registrou cerca de 2 GiB de memória disponível, uma amostra pontual. O build real aguarda folga verificada e será executado separadamente das operações pesadas.
-- Ainda não há medição comparável de tokens, retrabalho, intervenções humanas ou economia do novo fluxo. As próximas provas devem registrar os dados disponíveis sem estimar o que o provedor não informa.
+- **Unreal real em projeto descartável** UBT `3af06051d6f8` e PIE `0fe654fa7442` passaram na UE 5.9 instalada. A evidência do PIE tem SHA-256 `423cd0368d41f16184e78fd901c657a50261c18ffafcc4569656f9beb6ff3660`. A revisão de teste `b613b6553d75` foi recuperada após reabrir o armazenamento. O teste completo levou 201,550 segundos. A inferência do agente nessa verificação foi controlada pela fixture.
+- **Codex CLI oficial** A versão 0.174.0 aceitou o registro das ferramentas em uma sessão de perfil vazio. A verificação oficial ocorreu sem `turn/start`. Compilar, corrigir e testar dentro do turno foi exercitado em transporte controlado, sem consumo de assinatura.
+- **Telemetria** A recuperação em fixture registrou duas chamadas e 22 tokens reportados e bloqueou a terceira chamada. A amostra gráfica nativa identificou a RX 580 e nove motores. A folga global da VRAM permanece indisponível. A comparação de intervenções e retrabalho no fluxo completo ainda está em construção.
+
+## Impedimentos e limites de validação
+
+- A franquia e a configuração de cobrança das quatro assinaturas de worker continuam sem comprovação. A delegação de implementação usa subagentes nativos. A homologação do turno de inferência usa fixtures.
+- O gate `python -B verify_alpha.py --part 8` passou na reexecução. Os testes opt-in que pedem componentes externos ficaram desativados nesse gate. O UBT e o PIE acima foram executados em separado. A primeira execução encontrou falhas de recuperação enquanto o código ainda estava sendo alterado.
+- A revisão independente encontrou pendências na fronteira de execução da Unreal, na autorização durante retomadas e no vínculo entre binários e snapshots. O código de execução durante o turno ainda está em revisão e os resultados acima referem-se a fixtures.
 
 ## Próximas ações
 
-1. Integrar e validar os incrementos de recursos, recuperação e conhecimento. Publicar os commits com os comandos de teste e a distinção entre execução controlada e real.
-2. Homologar concorrência de 1, 4 e 10 workers em fixtures com sinais reproduzíveis, incluindo sobrecarga, conflitos, dependências e leitura durante build.
-3. Usar o adapter Unreal para entregar ao worker, durante a execução, resultados de compilação e testes e permitir uma correção antes do encerramento. Validar também o checkpoint recuperável.
-4. Executar a homologação real em projeto descartável quando houver recursos e reunir o relatório comparativo de configurações, chamadas, intervenções e retrabalho.
+1. Corrigir e retestar os achados de segurança, retomada e integridade. Publicar o código integrado em incrementos validados.
+2. Integrar descoberta de templates, código-fonte e documentação da instalação para consultas seletivas antes de delegar.
+3. Reduzir as etapas do primeiro uso e medir o fluxo comparável de duas entregas, incluindo chamadas do coordenador, intervenções humanas e retrabalho.
+4. Demonstrar prevenção de um erro conhecido com uma nova sessão controlada e executar o gate final com as regressões adicionadas.
 
 O coordenador atualiza este arquivo a cada checkpoint publicado. O [guia headless](USO-HEADLESS.md) descreve as operações disponíveis na candidata.
