@@ -330,7 +330,9 @@ def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, 
     task = runtime.task_of(storage, pid, mid, tid)
     query = " ".join((task["name"], instruction, task.get("verify", "")))
     lessons = project_source.knowledge_for_task(storage, pid, query, workspace=workspace)
-    prompt = agent_brief.compose_brief(task, instruction, mode=mode, tier=options.get("tier", "T1"), lessons=lessons)
+    resources = project_source.resources_for_task(storage, pid, query)
+    prompt = agent_brief.compose_brief(task, instruction, mode=mode, tier=options.get("tier", "T1"),
+                                      lessons=lessons, resources=resources)
     try:
         return runtime.run(storage, pid, {**options, "agent": agent, "mode": mode,
             "revision": config["revision"], "workspace": str(workspace), "module_id": mid, "task_id": tid,

@@ -7,8 +7,9 @@ import os
 from pathlib import Path
 import re
 import stat
+import unicodedata
 
-from . import editor_runs, godot, resource_catalog, unreal_adapter, unreal_plugins
+from . import assets, editor_runs, godot, resource_catalog, unreal_adapter, unreal_plugins
 from .engine_inspection import MAX_DESCRIPTOR_BYTES
 from .storage import StorageError
 
@@ -22,6 +23,15 @@ _MAX_DIRECTORY_ENTRIES = 512
 _MAX_ANIMATION_ENTRIES = 2048
 _MAX_ANIMATION_DEPTH = 7
 _MAX_LIBRARY_FOLDERS = 32
+_BRIEF_LIMIT = 4
+_RESOURCE_SIGNALS = {
+    "templates": frozenset(("template", "templates", "starter", "modelo", "third person", "first person", "top down")),
+    "animation": frozenset(("animation", "animations", "animacao", "animacoes", "motion matching", "control rig", "animgraph")),
+    "plugins": frozenset(("plugin", "plugins", "enhanced input", "niagara", "metasounds", "control rig", "motion matching")),
+    "source": frozenset(("engine source", "engine documentation", "codigo fonte da engine", "documentacao da engine")),
+    "assets": frozenset(("assets", "asset", "fbx", "gltf", "textura", "rig")),
+}
+_GENERIC = frozenset(("template", "templates", "modelo", "plugin", "plugins", "animation", "animacao", "source", "engine"))
 _DOCS = {
     "installation": "https://dev.epicgames.com/documentation/en-us/unreal-engine/install-unreal-engine",
     "templates": "https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-templates-reference",
@@ -303,3 +313,107 @@ def inventory(storage, pid):
         raise StorageError("vincule o UnrealEditor.exe de uma instalação Unreal 5.x")
     result = inspect_install(exe.parents[3])
     return {**result, "binding_revision": binding["revision"], "catalog_animation": _catalog_animation()}
+
+
+def _words(value):
+    spaced = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+    flat = unicodedata.normalize("NFKD", spaced).encode("ascii", "ignore").decode().casefold()
+    return " ".join(re.findall(r"[a-z0-9]+", flat))
+
+
+def requested_sections(query):
+    words = f" {_words(query)} "
+    return {section for section, signals in _RESOURCE_SIGNALS.items() if any(f" {signal} " in words for signal in signals)}
+
+
+def task_references(storage, pid, descriptor, query, sections):
+    """Select stable identifiers for a worker without sending inventory prose or paths."""
+    terms = frozenset(_words(query).split()) - _GENERIC
+    candidates = []
+
+    def add(kind, identifier, label, state, revision, *, fallback=False):
+        if not isinstance(identifier, str) or not resource_catalog.RESOURCE_ID.fullmatch(identifier):
+            return
+        score = len(terms & set(_words(label).split()))
+        if score or fallback:
+            candidates.append((score, kind, identifier, state, revision))
+
+    binding, install = None, None
+    if sections - {"assets"}:
+        try:
+            saved = editor_runs.get_config(storage, pid).get("unreal")
+            if saved and Path(saved["project_path"]) == descriptor:
+                binding = saved
+                exe = godot._local_path(Path(binding["executable"]))
+                base = exe.parents[3] if len(exe.parents) >= 4 else None
+                if base and exe == base / unreal_adapter.EDITOR_REL and _metadata(base, unreal_adapter.VERSION_REL, []):
+                    install = unreal_adapter.read_install(base)
+            else:
+                spec, _ = unreal_plugins._read_descriptor(descriptor, ".uproject")
+                association = spec.get("EngineAssociation")
+                if isinstance(association, str) and association:
+                    install = unreal_adapter._install_for(association, unreal_adapter.discover_installs())
+        except (StorageError, OSError):
+            pass
+
+    if install and install["verified"]:
+        root = godot._local_path(Path(install["root"]))
+        issues = []
+        if sections & {"templates", "animation"}:
+            templates, _ = _templates(root, issues)
+            for row in templates:
+                if "templates" in sections or row["animation_declared"]:
+                    add("template instalado", row["id"], f'{row["id"]} {row["name"]}',
+                        "criação permitida pelo descritor" if row["allows_project_creation"] else "consulte os metadados de criação",
+                        row["template_defs_sha256"], fallback="templates" in sections or row["animation_declared"])
+        if "source" in sections:
+            for name in ("Source", "Documentation"):
+                if _local_sections(root, name, issues)["path"]:
+                    add("diretório da instalação", f"Engine.{name}", name, "presente", None, fallback=True)
+        if "plugins" in sections:
+            try:
+                report = (unreal_plugins.inventory(storage, pid) if binding else
+                          unreal_plugins.associated_inventory(descriptor, install))
+                if report.get("binding_revision") == (binding or {}).get("revision"):
+                    for row in report["plugins"]:
+                        state = row["editor"]["state"]
+                        add("plugin Unreal", row["id"], f'{row["id"]} {row["name"]}',
+                            {"enabled": "habilitado no descritor do Editor", "disabled": "desabilitado no descritor do Editor"}.get(state, "consulte a configuração efetiva"),
+                            report["inventory_revision"])
+            except (StorageError, OSError):
+                pass
+        if binding and editor_runs.get_config(storage, pid).get("unreal") != binding:
+            candidates.clear()
+
+    if "animation" in sections:
+        for search in _catalog_animation()["searches"]:
+            for row in search["items"]:
+                add("Resource Catalog", row["resource_id"], row["name"], "verifique disponibilidade e licença", row["revision"], fallback=True)
+
+    if sections & {"assets", "animation"}:
+        try:
+            for row in assets._load(storage, pid):
+                if "path" in row:
+                    add("asset registrado no projeto", row["id"], Path(row["path"]).stem,
+                        "confirme os bytes, a autoria e a licença", row["sha256"])
+                else:
+                    resource = row["resource"]
+                    add("recurso vinculado ao projeto", resource["resource_id"], resource["name"],
+                        "confirme a revisão e a licença", resource["revision"])
+        except StorageError:
+            pass
+
+    results, seen = [], set()
+    ranked = sorted(candidates, key=lambda row: (-row[0], row[1], row[2].casefold(), row[2]))
+    # Keep the best hit per source before adding more entries from that source.
+    for distinct_kind in (True, False):
+        used = set()
+        for _, kind, identifier, state, revision in ranked:
+            if (kind, identifier) in seen or distinct_kind and kind in used:
+                continue
+            seen.add((kind, identifier))
+            used.add(kind)
+            results.append(f"{kind} {identifier} ({state})" + (f" @{revision[:12]}" if revision else ""))
+            if len(results) == _BRIEF_LIMIT:
+                return results
+    return results

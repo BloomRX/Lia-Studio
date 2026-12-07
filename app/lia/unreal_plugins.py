@@ -323,7 +323,10 @@ def _target_states(records, specs, refs, dependencies, suppress_defaults, contex
 
 
 def _snapshot(storage, pid):
-    config = editor_runs.get_config(storage, pid).get("unreal")
+    return _inspect_configuration(editor_runs.get_config(storage, pid).get("unreal"))
+
+
+def _inspect_configuration(config):
     response = {"schema_version": 1, "engine": "unreal", "status": "unlinked", "plugins": [], "issues": []}
     if config is None:
         return response, None
@@ -370,6 +373,14 @@ def _snapshot(storage, pid):
 
 def inventory(storage, pid):
     return _snapshot(storage, pid)[0]
+
+
+def associated_inventory(descriptor, installation):
+    """Read plugin states from a detected association without storing an editor binding."""
+    base = Path(installation["root"])
+    return _inspect_configuration({"executable": str(base / unreal_adapter.EDITOR_REL),
+                                   "project_path": str(descriptor), "revision": None,
+                                   "disposable": editor_runs.is_unreal_fixture(descriptor.parent)})[0]
 
 
 def compare_editor(snapshot, enabled):

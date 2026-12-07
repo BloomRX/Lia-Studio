@@ -18,6 +18,7 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 | Concorrência e worker durante a execução | Integrar pressão de recursos e conflitos ao runtime e disponibilizar Unreal durante o turno | Fixture admitiu 1, 4 e 10 leituras durante um build, recusou a próxima sob pressão de memória injetada e retomou a admissão após recuperação. Seis testes cobriram status, recusa no supervisor atual, C4458, correção, reteste e integridade da evidência. |
 | Processos Windows | Investigar a janela de fixture e a vida útil de Python, Node, Codex, Unreal, compiladores e serviços auxiliares | Origem da janela comprovada pelo comando visível. A única aba da fixture foi fechada. A supervisão e a documentação inicial foram publicadas em `3771c15`. As regressões adicionais cobrem subprocesso Node, transferência do serviço após prontidão e interrupção de um bootstrap. [Registro para agentes](SUPERVISAO-PROCESSOS-WINDOWS.md) |
 | Simplificação | Aplicar o escopo já autorizado à delegação e reduzir decisões manuais | Uma concessão cobriu duas Tasks independentes sem informar seu ID. A fixture registrou uma correção, dois builds, duas execuções de Automation e dois aceites técnicos. A tentativa fora do escopo foi recusada. O [guia headless](USO-HEADLESS.md) registra o comparativo. |
+| Descoberta na delegação | Incluir referências antes de iniciar o worker | A prévia e o brief usam a mesma seleção de até quatro referências. A fixture identificou template, asset do projeto e plugin desabilitado sem cadastrar o editor. A análise do fluxo anterior e atual está no [comparativo operacional](COMPARATIVO-OPERACIONAL-STUDIO.md). |
 
 ## Resultados e métricas disponíveis
 
@@ -27,16 +28,19 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 - **Codex CLI oficial** A versão 0.174.0 aceitou o registro das ferramentas em uma sessão de perfil vazio. A verificação oficial ocorreu sem `turn/start`. Compilar, corrigir e testar dentro do turno foi exercitado em transporte controlado, sem consumo de assinatura.
 - **Telemetria** A recuperação em fixture registrou duas chamadas e 22 tokens reportados e bloqueou a terceira chamada. A amostra gráfica nativa identificou a RX 580 e nove motores. A folga global da VRAM permanece indisponível. A comparação de intervenções e retrabalho no fluxo completo ainda está em construção.
 - **Processos Windows** As regressões focadas confirmaram limpeza após falha, timeout, cancelamento, falha ao criar a thread supervisora, fechamento de pipe e queda do supervisor. Um processo real de Node teve o término do filho confirmado pelo handle após falhar. O bootstrap do coordenador foi ensaiado com um armazenamento descartável, incluindo prontidão, reutilização e encerramento normal.
+- **Descoberta real da Unreal** Uma consulta seletiva com descritor descartável encontrou quatro referências na instalação UE 5.9, incluindo `TP_ThirdPerson`, `ControlRig` e `Engine.Documentation`. A consulta leu metadados e não abriu o editor. Os 11 testes do inventário passaram com a leitura opt-in da instalação habilitada.
 
 ## Impedimentos e limites de validação
 
 - A franquia e a configuração de cobrança das quatro assinaturas de worker continuam sem comprovação. A delegação de implementação usa subagentes nativos. A homologação do turno de inferência usa fixtures.
+- A delegação nativa desta rodada retornou falta de créditos no workspace. O incremento prosseguiu localmente com orçamento adicional zero.
 - As partes 7, 8, 9 e 10 de `python -B verify_alpha.py` passaram no Windows. A parte 8 passou após ajustes nas fixtures de supervisão, na seleção da política e na validação de retomadas. Os testes opt-in ficaram desativados nos gates. O UBT e o PIE acima foram executados em separado.
 - A revisão independente manteve apenas o status Unreal disponível durante o turno no supervisor atual. UBT e Automation executam código do projeto com privilégios do usuário. As operações automáticas no turno continuam bloqueadas até haver contenção comprovada; os testes desse protocolo usam fixtures. As operações confiáveis já autorizadas pelo coordenador continuam disponíveis depois do turno.
+- A sondagem do Windows encontrou hipervisor ativo e o serviço `vmcompute` em execução. O comando `wsb` e o executável do Windows Sandbox ficaram indisponíveis nos caminhos consultados. A compatibilidade do UBT e do Automation com uma fronteira AppContainer permanece sem ensaio. [Windows Sandbox](https://learn.microsoft.com/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file) · [AppContainer](https://learn.microsoft.com/en-us/windows/win32/secauthz/implementing-an-appcontainer)
 
 ## Próximas ações
 
-1. Usar a descoberta da instalação para enriquecer decisões de delegação sem colocar o inventário inteiro no contexto. Continuar a simplificação do primeiro uso e da conciliação de entregas.
+1. Simplificar o primeiro uso com uma entrada de política por projeto e um ato explícito do proprietário, mantendo o runtime e as autorizações existentes.
 2. Verificar a fronteira de contenção necessária antes de habilitar build e teste durante o turno real. Manter a execução física da Unreal em fixtures autorizadas, separada do consumo de assinatura.
 3. Ampliar o comparativo com medidas de retrabalho, intervenções e telemetria reportada quando houver amostra comprovável.
 

@@ -17,7 +17,7 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
-from app.lia import editor_runs, resource_catalog, unreal_adapter, unreal_development_resources as resources
+from app.lia import assets, editor_runs, headless, project_source, resource_catalog, unreal_adapter, unreal_development_resources as resources
 from app.lia.engine_inspection import MAX_DESCRIPTOR_BYTES
 from app.lia.storage import Storage, StorageError
 
@@ -88,6 +88,50 @@ Categories=Ignored
                            headers={"Content-Type": "application/json"})
             response = client.getresponse()
             return response.status, json.loads(response.read())
+
+    def test_delegation_uses_selective_resources_without_an_editor_binding(self):
+        self.descriptor.write_text('{"FileVersion":3,"EngineAssociation":"5.9","Plugins":[{"Name":"EnhancedInput","Enabled":false}]}',
+                                   encoding="utf-8")
+        self.store.bind_project_source(self.pid, {"engine": "unreal", "descriptor": str(self.descriptor)})
+        for name in ("ThirdPerson", "Flying", "Puzzle", "Vehicle", "FirstPerson"):
+            self.template(name)
+        self.write("Engine/Plugins/EnhancedInput/EnhancedInput.uplugin", b'{"FileVersion":3,"EnabledByDefault":true}')
+        asset = self.store.project_path(self.pid) / "MannequinIdle.fbx"
+        asset.write_bytes(b"fixture")
+        record = assets.register(self.store, self.pid, {"path": asset.name, "category": "model_3d", "source_kind": "own",
+            "source_ref": "", "license_note": "", "target_ref": "", "note": "metadata must not reach the prompt"})
+        with (patch.object(unreal_adapter, "discover_installs", return_value=[unreal_adapter.read_install(self.engine)]),
+              patch.object(headless.runtime, "task_of", return_value={"name": "Third Person template", "verify": "asset Mannequin Idle"}),
+              patch.object(headless.runtime, "run", return_value={"id": "fixture"}) as run):
+            task_query = "Third Person template, asset Mannequin Idle e plugin Enhanced Input"
+            headless._start(self.store, self.pid, {"revision": "revision"}, self.descriptor.parent, "codex", "read_only",
+                            "module", "task", task_query, {})
+            references = project_source.resources_for_task(self.store, self.pid, task_query)
+            service = self.http()
+            service.coordinator_only = True
+            code, preview = self.request(service, "GET", suffix="?query=" + quote(task_query))
+        self.assertEqual(code, 200, preview)
+        self.assertEqual(preview, {"references": references, "context_authority": "reference"})
+        self.assertEqual(len(references), 4)
+        self.assertTrue(any("template instalado ThirdPerson" in item for item in references))
+        self.assertTrue(any(f"asset registrado no projeto {record['id']}" in item for item in references))
+        self.assertTrue(any("EnhancedInput (desabilitado no descritor do Editor)" in item for item in references))
+        prompt = run.call_args.args[2]["prompt"]
+        for item in references:
+            self.assertIn(item, prompt)
+        self.assertNotIn(str(self.engine), prompt)
+        self.assertNotIn("metadata must not reach", prompt)
+        self.assertNotIn("A fixture saying", prompt)
+
+    def test_unrelated_query_does_not_scan_installations(self):
+        with patch.object(unreal_adapter, "discover_installs", side_effect=AssertionError("must not scan")):
+            self.assertEqual(project_source.resources_for_task(self.store, self.pid, "Revisar checkpoints Git"), [])
+
+    def test_invalid_association_does_not_block_the_optional_references(self):
+        self.descriptor.write_text('{"FileVersion":3,"EngineAssociation":[]}', encoding="utf-8")
+        self.store.bind_project_source(self.pid, {"engine": "unreal", "descriptor": str(self.descriptor)})
+        with patch.object(unreal_adapter, "discover_installs", side_effect=AssertionError("no association to resolve")):
+            self.assertEqual(project_source.resources_for_task(self.store, self.pid, "Third Person template"), [])
 
     def test_discovers_resources_from_descriptors_and_leaves_engine_unchanged(self):
         self.bind()

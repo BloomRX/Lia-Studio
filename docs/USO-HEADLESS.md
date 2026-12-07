@@ -138,9 +138,13 @@ No fim de cada edição com `write_paths`, o Studio compara o diff Git com os ar
 
 `GET $project/unreal/development-resources` examina a instalação do editor vinculada ao mesmo descritor do projeto. A resposta reúne templates, feature packs, pastas de código e documentação, descritores de plugins de animação e referências pesquisáveis do catálogo local. Consulte também o inventário de plugins para conferir a configuração efetiva. A descoberta de candidatos de animação usa os nomes das pastas e a presença de `.uasset`. Confirme classe, rig e licença antes de reutilizar um arquivo.
 
+Use `GET $project/unreal/development-resources?query=<pedido>` para pré-visualizar até quatro referências relevantes. A delegação prepara o mesmo recorte a partir da Task. O Studio consulta somente as áreas relacionadas ao pedido e pode usar a instalação detectada pelo `EngineAssociation` do projeto. A seleção guarda identificadores e estados observados nos descritores. A presença no inventário não concede permissão de instalação, ativação ou reutilização.
+
 `POST $project/assets/resource-catalog/links/<id>/materialize` com `{"confirm":true}` prepara apenas o membro selecionado de um ZIP, RAR ou 7Z vinculado. O Studio preserva o arquivo compactado, verifica o fingerprint, registra SHA-256 da cópia e reaproveita o recibo quando íntegro. A cópia fica no armazenamento administrativo. O fluxo aceita recursos compatíveis de até 50 MiB por membro. RAR e 7Z dependem do `tar` do sistema. A declaração de aquisição e a licença documentada são campos distintos.
 
 ### Chamadas comparáveis
+
+O [comparativo operacional](COMPARATIVO-OPERACIONAL-STUDIO.md) reúne a candidata de origem, as fixtures atuais e os limites de medição.
 
 Em um projeto existente ainda sem operação interna, partindo do mesmo contrato já autorizado, o fluxo anterior exigia sete chamadas ou operações para vincular o editor, ler contexto, consultar contas, criar módulo, criar Task, consultar a revisão do contrato e solicitar execução. Com o fluxo headless, após localizar o servidor são quatro chamadas para o caminho com contexto e capacidades, uma para vínculo, uma para contexto, uma para capacidades e uma para delegação. Cai de dois cadastros manuais de planejamento para zero. A confirmação do contrato permanece uma etapa do proprietário por escopo autorizado. A consulta de resultado, o aceite do diff e a confirmação da engine continuam etapas próprias quando aplicáveis.
 

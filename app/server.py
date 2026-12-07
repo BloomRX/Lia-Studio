@@ -460,8 +460,11 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if sub == ["unreal", "development-resources"]:
             if method != "GET":
                 return {"error": "o inventário de recursos Unreal aceita apenas GET"}, 405
+            if query.keys() == {"query"} and not body and len(query["query"]) == 1 and 1 <= len(query["query"][0]) <= 1200:
+                return {"references": project_source.resources_for_task(storage, pid, query["query"][0]),
+                        "context_authority": "reference"}
             if body or urlparse(handler.path).query:
-                raise StorageError("consulte os recursos da instalação vinculada com GET sem parâmetros ou corpo")
+                raise StorageError("use GET sem corpo, com query de até 1200 caracteres ou sem parâmetros para o inventário")
             if getattr(handler.server, "coordinator_only", False):
                 return headless.unreal_resource_inventory(storage, pid)
             return unreal_development_resources.inventory(storage, pid)

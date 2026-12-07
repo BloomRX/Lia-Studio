@@ -63,7 +63,7 @@ def suggest(task: dict, skills: list, limit: int = 3) -> dict:
 
 
 def compose_brief(task: dict, instruction: str, *, mode: str, tier: str, read_paths=(), write_paths=(),
-                  test_command: str = "", lessons=()) -> str:
+                  test_command: str = "", lessons=(), resources=()) -> str:
     """Oito campos. Contexto mínimo: só fatos da Task (dados do projeto, não ordens)."""
     if mode == "read_only" and write_paths:
         raise StorageError("caminho de escrita informado em modo somente leitura")
@@ -84,4 +84,7 @@ def compose_brief(task: dict, instruction: str, *, mode: str, tier: str, read_pa
     ]
     if references := knowledge.brief_context(lessons):
         lines.insert(3, references)
+    if resources:
+        lines.insert(3, "Recursos locais candidatos (metadados): " + ", ".join(resources)
+                     + ". Confira adequação e direitos antes de criar uma alternativa ou reutilizar conteúdo.")
     return "\n".join(lines)
