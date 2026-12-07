@@ -221,6 +221,18 @@ class Storage:
                 raise
             return entry
 
+    def bind_project_source(self, project_id: str, source: dict) -> Dict[str, Any]:
+        with self.stage_lock:
+            idx = self._read_index()
+            for entry in idx["projects"]:
+                if entry["id"] == project_id:
+                    if entry.get("source") and entry["source"] != source:
+                        raise StorageError("o projeto já tem um vínculo de origem")
+                    entry["source"] = source
+                    self._write_index(idx)
+                    return entry
+            raise StorageError(f"projeto não encontrado: {project_id}")
+
     def update_entry(self, project_id: str, **fields) -> Dict[str, Any]:
         with self.stage_lock:
             idx = self._read_index()

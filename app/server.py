@@ -358,6 +358,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "GET" and len(sub) == 2 and sub[0] == "agent-chains":
             return agent_runtime.get_chain(storage, pid, sub[1])
         if sub[0] == "agent-runs" and len(sub) >= 2:
+            if method == "POST" and sub[2:] == ["continue"]:
+                return headless.resume(storage, pid, sub[1], body), 201
             if method == "POST" and sub[2:] == ["unreal"]:
                 return agent_runtime.verify_with_unreal(storage, pid, sub[1], body), 201
             if method == "GET" and len(sub) == 2:

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
-from app.lia import agent_runtime, engine_process, planning
+from app.lia import agent_runtime, editor_runs, engine_process, planning, unreal_adapter
 from app.lia.storage import Storage, storage_id
 import run
 from test_agent_runtime import FakeProcess
@@ -22,7 +22,8 @@ from test_agent_runtime import FakeProcess
 
 class HeadlessTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="lia-headless-", dir=os.environ.get("LIA_TEST_UNREAL_TEMP")))).resolve()
         self.store = Storage(self.root / "studio")
         self.game = self.root / "game"
         self.game.mkdir()
@@ -68,8 +69,27 @@ class HeadlessTests(unittest.TestCase):
             self.assertEqual(content["documents"][0]["content"], "Contexto original")
             self.assertEqual(len(content["documents"][0]["sha256"]), 64)
         self.assertEqual(self.request("GET", url + "?doc=.env")[0], 400)
+        self.assertEqual(self.request("GET", url + "?doc=../studio/lia_index.json")[0], 400)
+        (self.game / "decisions").mkdir()
+        (self.game / "decisions" / "DR-01.md").write_text("Decisão original", encoding="utf-8")
+        code, decisions = self.request("GET", url + "?doc=decisions/DR-01.md")
+        self.assertEqual(code, 200, decisions)
+        selected = next(item for item in decisions["documents"] if item["selected"])
+        self.assertEqual(selected["content"], "Decisão original")
         self.assertEqual((self.game / "PROJECT_INDEX.md").read_bytes(), b"Contexto original")
         self.assertEqual(self.descriptor.read_bytes(), b'{"FileVersion":3,"EngineAssociation":"5.9"}')
+
+    def test_existing_editor_binding_reuses_project_planning_and_configuration(self):
+        pid = self.store.create_project("Trabalho existente")["id"]
+        module = planning.create_module(self.store, pid, {"name": "Módulo do proprietário"})
+        exe = self.root / "UnrealEditor.exe"
+        exe.touch(mode=0o700)
+        binding = editor_runs.save_config(self.store, pid, "unreal", {
+            "executable": str(exe), "project_path": str(self.descriptor), "confirm": True})
+        self.assertEqual(self.link(self.game), (200, {"project_id": pid, "created": False, "archived": False}))
+        self.assertEqual(planning.get_modules(self.store, pid), [module])
+        self.assertEqual(editor_runs.get_config(self.store, pid)["unreal"]["revision"], binding["revision"])
+        self.assertEqual(len(self.store.list_projects()), 1)
 
     def test_ambiguous_folder_requires_descriptor_without_creating_a_studio_project(self):
         (self.game / "project.godot").write_text("config_version=5", encoding="utf-8")
@@ -126,6 +146,11 @@ class HeadlessTests(unittest.TestCase):
             with patch.object(server, "storage", Storage(self.store.projects_dir)):
                 self.assertEqual(self.request("POST", base + "/delegate", body), (200, {**first, "reused": True}))
                 self.assertEqual(self.request("POST", base + "/delegate", {**body, "title": "Diferente"})[0], 400)
+                resume_url = f"{base}/agent-runs/{first['run_id']}/continue"
+                status, resumed = self.request("POST", resume_url, {"instruction": "Continue a consulta"})
+                self.assertEqual(status, 201, resumed)
+                self.assertEqual(wait_for(resumed["run_id"])["resume_of"], first["run_id"])
+                self.assertIn("fixture-session", start.call_args.args[0])
             second = {**body, "request_id": "editar-123", "title": "Editar fixture", "mode": "edit"}
             status, blocked = self.request("POST", base + "/delegate", second)
             self.assertEqual((status, blocked["blocker"]["code"]), (409, "workspace_not_approved"))
@@ -137,10 +162,114 @@ class HeadlessTests(unittest.TestCase):
             status, diff = self.request("GET", f"{base}/agent-runs/{edit['id']}/diff")
             self.assertEqual(status, 200, diff)
             self.assertIn("Alteração na fixture", diff["diff"])
-            self.assertEqual(start.call_count, 2)
+            self.assertEqual(start.call_count, 3)
         self.assertFalse((self.game / "HANDOFF.md").exists())
         modules = planning.get_modules(self.store, pid)
         self.assertEqual([task["status"] for task in modules[0]["tasks"]], ["pendente", "pendente"])
+
+    @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_ROOT"),
+                         "Unreal real opt-in via LIA_TEST_UNREAL_ROOT")
+    def test_headless_with_real_ubt_and_pie(self):
+        from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
+
+        engine = unreal_adapter.read_install(os.environ["LIA_TEST_UNREAL_ROOT"], label="5.9")
+        self.assertTrue(engine["verified"], engine)
+        fixture = self.root / "pie"
+        descriptor = create_fixture(fixture, engine["label"])
+        (fixture / "PROJECT_INDEX.md").write_text("Contexto de teste original.", encoding="utf-8")
+        (fixture / ".gitignore").write_text("/Binaries/\n/DerivedDataCache/\n/Intermediate/\n/Saved/\n")
+        git = ["git", "-C", str(fixture)]
+        subprocess.run([*git, "init", "-qb", "fixture"], check=True)
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "fixture"], check=True)
+        source_head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        created, linked = self.link(fixture)
+        self.assertEqual(created, 201, linked)
+        pid = linked["project_id"]
+        base = f"/api/projects/{pid}"
+        status, context = self.request("GET", base + "/context?doc=PROJECT_INDEX.md")
+        self.assertEqual(status, 200, context)
+        self.assertEqual(context["documents"][0]["content"], "Contexto de teste original.")
+
+        codex = self.root / "codex.exe"
+        codex.touch()
+        contract = {"enabled": True, "agents": {"codex": {"executable": str(codex),
+                    "max_budget_usd": 0.05, "timeout_s": 40, "billing": "local_model", "model": ""}},
+                    "edit_roots": [str(fixture)], "read_roots": [], "confirm": True}
+        work = {"request_id": "pie-edit-001", "title": "Preparar prova em fixture", "agent": "codex",
+                "mode": "edit", "instruction": "Registre a execução em HANDOFF.md",
+                "verify": "Confirmar BeginPlay com PlayerController"}
+        refused, blocker = self.request("POST", base + "/delegate", work)
+        self.assertEqual((refused, blocker["blocker"]["code"]), (409, "contract_required"))
+        agent_runtime.save_config(self.store, pid, contract)
+        child = [sys.executable, "-I", "-S", "-B", "-c",
+                 "from pathlib import Path; Path('HANDOFF.md').write_text('PIE fixture', encoding='utf-8')"]
+
+        def post(endpoint, body):
+            status, reply = self.request("POST", base + endpoint, body)
+            self.assertEqual(status, 201, reply)
+            return reply
+
+        def get(endpoint):
+            status, reply = self.request("GET", base + endpoint)
+            self.assertEqual(status, 200, reply)
+            return reply
+
+        def finish(endpoint, cancel, timeout):
+            deadline = time.monotonic() + timeout
+            try:
+                while time.monotonic() < deadline:
+                    run = get(endpoint)
+                    if run["status"] not in {"running", "cancellation_pending"}:
+                        return run
+                    time.sleep(.5)
+                self.fail("a operação excedeu o prazo da fixture")
+            finally:
+                if get(endpoint)["status"] == "running":
+                    self.request("POST", base + cancel, {"confirm": True})
+                    for _ in range(45):
+                        time.sleep(.5)
+                        if get(endpoint)["status"] not in {"running", "cancellation_pending"}:
+                            break
+
+        with (patch.object(agent_runtime, "classify_auth", return_value={"mode": "local_model", "plan": None}),
+              patch.object(agent_runtime, "build_argv", return_value=child)):
+            edit = post("/delegate", work)
+            edit_url = "/agent-runs/" + edit["run_id"]
+            completed = finish(edit_url, edit_url + "/cancel", 55)
+            self.assertEqual((completed["status"], completed["review"]), ("completed", "pending"))
+        self.assertIn("+PIE fixture", get(edit_url + "/diff")["diff"])
+        status, approved = self.request("POST", base + edit_url + "/review", {"decision": "accept", "confirm": True})
+        self.assertEqual((status, approved["review"]), (200, "accepted"))
+
+        def engine_run(action, timeout, **options):
+            rid = post(edit_url + "/unreal", {"action": action, "confirm": True, **options})["unreal_run_id"]
+            print(f"Headless {action} {rid}", flush=True)
+            return finish("/unreal/runs/" + rid, "/unreal/cancel/" + rid, timeout)
+
+        with patch.object(unreal_adapter, "discover_installs", return_value=[engine]):
+            build = engine_run("build", 360, target=PROJECT + "Editor")
+            self.assertEqual((build["status"], build["result"]["exit_code"]), ("completed", 0))
+            self.assertTrue(build["result"]["source_provenance"]["start"]["git"]["commit"].startswith(approved["commit"]))
+            pie = engine_run("test", 240, test_filter=PIE_TEST, build_run_id=build["id"])
+        self.assertEqual(pie["result"]["validation_status"], "passed", pie["result"]["code"])
+        self.assertEqual(pie["result"]["automation"]["succeeded"], 1)
+        path = "/runs/" + pie["id"]
+        detail = get(path)
+        evidence, = detail["evidence"]
+        self.assertEqual(evidence["integrity"], "intact")
+        review = post(path + "/reviews", {"decision": "needs_review", "reviewer": "Fixture de homologação",
+                      "comment": "Evidência olhada na fixture",
+                      "criterion": {"id": "task-verify", "revision": detail["review_context"]["revision"]}})
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            self.assertEqual(get(path)["reviews"], [review])
+            self.assertEqual(get(edit_url)["result"]["unreal_runs"][-1]["unreal_run_id"], pie["id"])
+            self.assertEqual(get(path)["evidence"][0]["integrity"], "intact")
+        self.assertEqual(pie["result"]["build_prerequisite"]["id"], build["id"])
+        self.assertEqual(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip(), source_head)
+        self.assertFalse((descriptor.parent / "HANDOFF.md").exists())
+        print(f"PIE {pie['id']} · evidência {evidence['sha256']} · revisão {review['id']} recuperada", flush=True)
 
     def test_server_discovery_reuses_only_matching_storage(self):
         port = self.http.server_address[1]

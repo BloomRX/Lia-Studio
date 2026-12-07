@@ -7,7 +7,7 @@ from itertools import islice
 from pathlib import Path
 import stat
 
-from . import agent_runtime, engine_inspection, godot, unreal_adapter
+from . import agent_runtime, editor_runs, engine_inspection, godot, unreal_adapter
 from .storage import StorageError
 
 DOCUMENTS = (
@@ -62,11 +62,29 @@ def link(storage, body):
     engine_inspection.inspect_external(None, "", kind, str(descriptor), True)
     source = {"engine": kind, "descriptor": str(descriptor)}
     with storage.stage_lock:
-        for entry in storage.list_projects():
-            if entry.get("source") == source:
-                return {"project_id": entry["id"], "created": False, "archived": entry.get("archived", False)}
+        entries = storage.list_projects()
+        existing = next((entry for entry in entries if entry.get("source") == source), None)
+        if existing:
+            return _result(existing, created=False)
+        if kind in editor_runs.ENGINES:
+            matches = [entry for entry in entries if not entry.get("source")
+                       and _existing_editor_matches(storage, entry["id"], kind, descriptor)]
+            if len(matches) > 1:
+                raise StorageError("mais de um projeto do Studio já usa este editor; resolva o vínculo existente")
+            if matches:
+                entry = storage.bind_project_source(matches[0]["id"], source)
+                return _result(entry, created=False)
         entry = storage.create_project(root.name if kind != "unreal" else descriptor.stem, source=source)
-        return {"project_id": entry["id"], "created": True, "archived": False}
+        return _result(entry, created=True)
+
+
+def _result(entry, *, created):
+    return {"project_id": entry["id"], "created": created, "archived": entry.get("archived", False)}
+
+
+def _existing_editor_matches(storage, pid, kind, descriptor):
+    config = editor_runs.get_config(storage, pid).get(kind)
+    return config and Path(config["project_path"]) == descriptor
 
 
 def source_of(storage, pid):
@@ -82,9 +100,22 @@ def source_of(storage, pid):
     return entry, descriptor, kind, _root(descriptor, kind)
 
 
+def _document_paths(root):
+    paths = list(DOCUMENTS)
+    for folder in ("docs", "decisions", "handoff"):
+        try:
+            directory = godot._local_path(root / folder)
+            candidates = [item.relative_to(root).as_posix() for item in islice(directory.iterdir(), 64)
+                          if item.suffix.casefold() == ".md" and not item.name.startswith(".")]
+        except (OSError, StorageError):
+            continue
+        paths.extend(item for item in sorted(candidates) if item not in paths)
+    return paths[:32]
+
+
 def _files(root, selected):
     documents, seen = [], set()
-    for relative in DOCUMENTS:
+    for relative in _document_paths(root):
         file = root / relative
         try:
             file = godot._local_path(file)
@@ -118,7 +149,7 @@ def repository(root):
 
 
 def context(storage, pid, selected=()):
-    if len(selected) > 3 or len(set(selected)) != len(selected) or any(item not in DOCUMENTS for item in selected):
+    if len(selected) > 3 or len(set(selected)) != len(selected):
         raise StorageError("selecione até três documentos da lista do projeto")
     entry, descriptor, kind, root = source_of(storage, pid)
     metadata = engine_inspection.inspect_external(None, "", kind, str(descriptor), True)

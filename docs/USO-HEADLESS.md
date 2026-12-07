@@ -13,7 +13,7 @@ $context = Invoke-RestMethod "$api/projects/$($link.project_id)/context"
 $context.documents
 ```
 
-A mesma pasta ou descritor recupera o vínculo persistido. Uma pasta ambígua pede o caminho exato do descritor. Os arquivos administrativos ficam em `LIA_PROJECTS_DIR` ou na pasta padrão do Studio. A consulta informa a engine, a instalação verificada quando o adapter a identifica, a raiz e revisão Git e um índice curto de documentos conhecidos. Para ler o texto escolhido, acrescente parâmetros como `?doc=PROJECT_INDEX.md&doc=docs/GDD.md`. Cada resposta inclui os hashes dos arquivos selecionados. Trate o conteúdo como referência do jogo e controle o que será incluído em uma delegação.
+A mesma pasta ou descritor recupera o vínculo persistido. Um descritor já vinculado a um projeto Unreal ou Unity mantém o mesmo projeto, com seu planejamento e suas execuções. Uma pasta ambígua pede o caminho exato do descritor. Os arquivos administrativos ficam em `LIA_PROJECTS_DIR` ou na pasta padrão do Studio. A consulta informa a engine, a instalação verificada quando o adapter a identifica, a raiz e revisão Git e um índice curto de documentos conhecidos. Para ler o texto escolhido, acrescente parâmetros como `?doc=PROJECT_INDEX.md&doc=docs/GDD.md`. Cada resposta inclui os hashes dos arquivos selecionados. Trate o conteúdo como referência do jogo e controle o que será incluído em uma delegação.
 
 `--ensure` usa a porta `8080` ou a definida por `PORT` ou `--port`. A porta precisa pertencer a uma instância compatível com o mesmo armazenamento. Para uma instância já aberta em outra porta, informe essa porta. Para acompanhar a execução do servidor diretamente e encerrá-lo com Ctrl+C, inicie `python run.py`. Mantenha um servidor por armazenamento.
 
@@ -46,14 +46,28 @@ Um HTTP 409 traz `blocker.code`, `blocker.category` e `blocker.action`. Depois d
 | --- | --- |
 | Acompanhar | `GET $run` |
 | Cancelar | `POST $run/cancel` com `{"confirm":true}` |
-| Retomar | `POST $project/agent-runs` com `resume_of`, IDs do módulo/Task retornados, agente, modo, instrução, raiz, revisão do contrato e mesma conta/perfil |
+| Retomar | `POST $run/continue` com `{"instruction":"Continue a tarefa"}`. O Studio recupera a Task, o modo e a conta originais. |
 | Conferir alterações | `GET $run/diff` |
 | Revisão do proprietário | `POST $run/review`, com decisão e confirmação explícita |
 | Validar a edição Unreal em fixture | `POST $run/unreal`, com ação `build` e target Editor, ou ação `test` com o filtro e o `build_run_id` associado. Cada operação pede confirmação. |
 | Consultar evidência | `GET $project/runs/<id-da-execução-Unreal>` |
 
-O servidor atende um projeto por vez no Agent Runtime. O endpoint de coordenação funciona em loopback e usa as permissões e os perfis locais já existentes. Processos da mesma conta do Windows compartilham a fronteira de confiança da API histórica. O Studio mantém a decisão de aceite no fluxo explícito de revisão, e o resultado da engine fica no histórico da Task.
+O Agent Runtime permite uma execução ativa por projeto. O endpoint de coordenação funciona em loopback e usa as permissões e os perfis locais já existentes. A fronteira de confiança da API histórica é a máquina local. O Studio mantém a decisão de aceite no fluxo explícito de revisão, e o resultado da engine fica no histórico da Task.
 
 ### Chamadas comparáveis
 
-Em um projeto existente ainda sem operação interna, partindo do mesmo contrato já autorizado, o fluxo anterior exigia vincular o editor, ler contexto separadamente, consultar contas/CLI, criar módulo e Task, consultar a revisão do contrato e solicitar execução. Com o fluxo headless, após localizar o servidor são quatro chamadas para o caminho com contexto e capacidades, uma para vínculo, uma para contexto, uma para capacidades e uma para delegação. Cai de dois cadastros manuais de planejamento para zero. A confirmação do contrato permanece uma etapa do proprietário por escopo autorizado. A consulta de resultado, o aceite do diff e a confirmação da engine continuam etapas próprias quando aplicáveis.
+Em um projeto existente ainda sem operação interna, partindo do mesmo contrato já autorizado, o fluxo anterior exigia sete chamadas ou operações para vincular o editor, ler contexto, consultar contas, criar módulo, criar Task, consultar a revisão do contrato e solicitar execução. Com o fluxo headless, após localizar o servidor são quatro chamadas para o caminho com contexto e capacidades, uma para vínculo, uma para contexto, uma para capacidades e uma para delegação. Cai de dois cadastros manuais de planejamento para zero. A confirmação do contrato permanece uma etapa do proprietário por escopo autorizado. A consulta de resultado, o aceite do diff e a confirmação da engine continuam etapas próprias quando aplicáveis.
+
+### Validação no Windows
+
+`python run.py --ensure --port 18142` iniciou a API em um armazenamento temporário e a chamada seguinte reutilizou a mesma instância. Os testes locais cobrem o vínculo idempotente, a recuperação do vínculo de editor e seu planejamento, a seleção de contexto, os bloqueios de autorização, a retomada com o mesmo registro e a edição em worktree. As partes 8 e 10 de `verify_alpha.py` passaram nos incrementos da candidata. Os testes opt-in rodaram à parte.
+
+Para reproduzir a delegação controlada com a Unreal real, use a instalação local e uma pasta de fixtures descartáveis.
+
+```powershell
+$env:LIA_TEST_UNREAL_ROOT = 'F:\UE_5.9'
+$env:LIA_TEST_UNREAL_TEMP = 'J:\Lia\Lia-Studio-fixtures'
+python tests/test_headless.py HeadlessTests.test_headless_with_real_ubt_and_pie -v
+```
+
+Na UE 5.9.0 CL 60738873, o UBT `d401eddcf892` compilou com código zero e a Automation `aa0e9acebc80` passou no PIE. Após reabrir o armazenamento, a API devolveu a evidência íntegra de SHA-256 `32b30cd4ac0cddd793febefc4177161c308495ebf43c43a73716462475cf498b` e a revisão de fixture `cfb3a3927176`. O CLI da delegação foi um processo controlado, e o teste verificou que o checkout Git de origem permaneceu intacto. Nenhuma assinatura foi usada.

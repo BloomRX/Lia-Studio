@@ -118,21 +118,8 @@ def delegate(storage, pid, body):
 def _delegate(storage, pid, entry, root, body):
     if entry.get("archived"):
         raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
-    config = runtime.get_config(storage, pid)
     agent = body["agent"]
-    approved = config["agents"].get(agent)
-    if not config["enabled"] or not approved:
-        raise Blocked("contract_required", "authorization", "o agente escolhido exige contrato aprovado",
-                      "o proprietário pode aprovar o contrato existente em Conversas e agentes")
-    repo = project_source.repository(root)
-    if not repo:
-        raise Blocked("git_required", "dependency", "o Agent Runtime exige um repositório Git",
-                      "use um vínculo dentro de um repositório Git autorizado")
-    roots = config["edit_roots"] if body["mode"] == "edit" else config["read_roots"] + config["edit_roots"]
-    workspace = Path(repo)
-    if workspace not in [Path(item) for item in roots]:
-        raise Blocked("workspace_not_approved", "authorization", "a raiz Git não consta no contrato para este modo",
-                      "peça ao proprietário para aprovar a raiz e o modo no contrato existente")
+    config, approved, workspace = _approved_workspace(storage, pid, root, agent, body["mode"])
     selection = {k: body[k] for k in ("account_id", "model", "effort", "skills") if k in body}
     if approved["billing"] == "subscription" and "account_id" not in selection:
         chosen = agent_accounts.default_account(storage, agent)
@@ -147,14 +134,61 @@ def _delegate(storage, pid, entry, root, body):
     previous = runtime.initial_task_run(storage, pid, mid, tid)
     if previous:
         return {"module_id": mid, "task_id": tid, "run_id": previous, "reused": True}
-    prompt = runtime.compose_brief(storage, pid, mid, tid, body["instruction"], mode=body["mode"])
+    execution = _start(storage, pid, config, workspace, agent, body["mode"], mid, tid, body["instruction"], selection)
+    return {"module_id": mid, "task_id": tid, "run_id": execution["id"], "reused": False,
+            **({"handoff": execution["handoff"]} if "handoff" in execution else {})}
+
+
+def _approved_workspace(storage, pid, root, agent, mode):
+    config = runtime.get_config(storage, pid)
+    approved = config["agents"].get(agent)
+    if not config["enabled"] or not approved:
+        raise Blocked("contract_required", "authorization", "o agente escolhido exige contrato aprovado",
+                      "o proprietário pode aprovar o contrato existente em Conversas e agentes")
+    repo = project_source.repository(root)
+    if not repo:
+        raise Blocked("git_required", "dependency", "o Agent Runtime exige um repositório Git",
+                      "use um vínculo dentro de um repositório Git autorizado")
+    roots = config["edit_roots"] if mode == "edit" else config["read_roots"] + config["edit_roots"]
+    workspace = Path(repo)
+    if workspace not in [Path(item) for item in roots]:
+        raise Blocked("workspace_not_approved", "authorization", "a raiz Git não consta no contrato para este modo",
+                      "peça ao proprietário para aprovar a raiz e o modo no contrato existente")
+    return config, approved, workspace
+
+
+def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, options):
+    prompt = runtime.compose_brief(storage, pid, mid, tid, instruction, mode=mode)
     try:
-        execution = runtime.run(storage, pid, {**selection, "agent": agent, "mode": body["mode"],
+        return runtime.run(storage, pid, {**options, "agent": agent, "mode": mode,
             "revision": config["revision"], "workspace": str(workspace), "module_id": mid, "task_id": tid,
             "prompt": prompt, "confirm": True})
     except agent_accounts.ExecutionBlocked as exc:
         owner_approval = exc.code in {"subscription_confirmation_required", "included_quota_unconfirmed"}
         raise Blocked(exc.code, "authorization" if owner_approval else "dependency", str(exc),
                       "verifique a conta no cliente oficial e use o mesmo request_id após resolver") from exc
-    return {"module_id": mid, "task_id": tid, "run_id": execution["id"], "reused": False,
+
+
+
+def resume(storage, pid, rid, body):
+    if (type(body) is not dict or body.keys() != {"instruction"} or type(body["instruction"]) is not str
+            or not 1 <= len(body["instruction"].strip()) <= 600 or "\x00" in body["instruction"]):
+        raise StorageError("informe uma instrução curta para retomar a sessão")
+    entry, _, _, root = project_source.source_of(storage, pid)
+    if entry.get("archived"):
+        raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
+    previous = runtime.get_run(storage, pid, rid)
+    agent, mode = previous["agent"], previous["mode"]
+    config, _, workspace = _approved_workspace(storage, pid, root, agent, mode)
+    if Path(previous["workspace"]) != workspace:
+        raise StorageError("a sessão não pertence à raiz Git vinculada")
+    if not previous["finished_at"] or not (previous.get("result") or {}).get("session_id"):
+        raise Blocked("session_unavailable", "dependency", "a execução não tem sessão retomável",
+                      "aguarde a execução ou inicie uma nova solicitação")
+    options = {"resume_of": rid}
+    if previous.get("account"):
+        options["account_id"] = previous["account"]["id"]
+    execution = _start(storage, pid, config, workspace, agent, mode, previous["module_id"], previous["task_id"],
+                       body["instruction"], options)
+    return {"run_id": execution["id"], "task_id": previous["task_id"],
             **({"handoff": execution["handoff"]} if "handoff" in execution else {})}
