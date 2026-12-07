@@ -18,6 +18,21 @@ class PreflightTests(unittest.TestCase):
                 self.assertIn("Live Coding", str(raised.exception))
                 self.assertIn("42", str(raised.exception))
 
+    def test_unreal_http_route_runs_preflight_before_starting_engine(self):
+        from app import server
+        handler = mock.Mock(client_address=("127.0.0.1", 34000))
+        handler.server.server_address = ("127.0.0.1", 8080)
+        paths = ["api", "projects", "a" * 12, "unreal", "run"]
+        handler.path = "/" + "/".join(paths)
+        handler.command = "POST"
+        handler._body = {"action": "package"}
+        with (mock.patch.object(unreal_preflight, "_editors", return_value=[{"pid": 42}]),
+              mock.patch.object(server.unreal_adapter, "run") as start):
+            response, status = server.Handler._dispatch_api(handler)
+        self.assertEqual(status, 400, response)
+        self.assertIn("Live Coding", response["error"])
+        start.assert_not_called()
+
     def test_no_editor_or_other_actions_pass(self):
         with mock.patch.object(unreal_preflight, "_editors", return_value=[]):
             unreal_preflight.check("build")
