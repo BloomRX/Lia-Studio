@@ -374,7 +374,8 @@ def _model_list(rpc):
             if not isinstance(label, str) or not 0 < len(label.strip()) <= 120 or not label.isprintable():
                 label = model
             models[model] = {"id": model, "label": label, "efforts": efforts,
-                             "default_effort": row.get("defaultReasoningEffort") if row.get("defaultReasoningEffort") in efforts else None}
+                             "default_effort": row.get("defaultReasoningEffort") if row.get("defaultReasoningEffort") in efforts else None,
+                             **({"is_default": True} if row.get("isDefault") is True else {})}
         next_cursor = result.get("nextCursor")
         if not isinstance(next_cursor, str) or not next_cursor:
             return list(models.values())

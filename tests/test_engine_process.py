@@ -38,6 +38,7 @@ class TestEngineProcess(unittest.TestCase):
         argv = [sys.executable, "-I", "-S", "-B", "-c", "import sys; print('terminal fixture'); sys.exit(7)"]
         process = engine_process.start(argv, self.folder, console=True)
         self.assertEqual(process.wait(10), {"exit_code": 7, "stdout": "", "stderr": "", "truncated": False})
+        self.assertIsNone(process.output_silence_ms())
         self.assertFalse(process.is_running())
 
 
@@ -56,6 +57,7 @@ class TestEngineProcess(unittest.TestCase):
                 self.assertEqual(snapshot["stdout"].strip(), "ready")
                 self.assertEqual(snapshot["stderr"].strip(), "diagnostic")
                 self.assertFalse(snapshot["truncated"])
+                self.assertGreaterEqual(process.output_silence_ms(), 0)
                 self.assertFalse(future.done())
             finally:
                 process.cancel()

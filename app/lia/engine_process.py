@@ -167,6 +167,7 @@ class EngineProcess:
         self._wait_lock = threading.Lock()
         self._capture_lock = threading.Lock()
         self._result = None
+        self._last_output = None
 
     def is_running(self) -> bool:
         with self._job_lock:
@@ -197,10 +198,19 @@ class EngineProcess:
             return {"stdout": self._stdout.text(), "stderr": self._stderr.text(),
                     "truncated": self._stdout.truncated or self._stderr.truncated}
 
+    def output_silence_ms(self) -> int | None:
+        """Time since last bytes reached the supervisor, independent of CLI activity."""
+        with self._capture_lock:
+            if self._last_output is None:
+                return None
+            return round((time.monotonic() - self._last_output) * 1000)
+
     def _drain(self):
         with self._capture_lock:
             stdout = self._stdout.read()
             stderr = self._stderr.read()
+            if stdout or stderr:
+                self._last_output = time.monotonic()
             return stdout or stderr
 
     def _drain_after_exit(self):

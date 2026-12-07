@@ -8,7 +8,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import agent_accounts, agent_runtime as runtime, hub_skills, planning, project_source, skills, unreal_adapter, validation_sessions
+from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, hub_skills, planning, project_source, skills, unreal_adapter, validation_sessions
 from .storage import StorageError
 
 _LOCK = threading.Lock()
@@ -88,9 +88,10 @@ def capabilities(storage, pid):
         allowed = config["agents"].get(row["id"])
         available.append({"id": row["id"], "cli_detected": row["available"],
                           "transport": "interactive" if row["native"] else "supervised",
+                          "token_observation": "official_client" if row["native"] else "cli_stream",
                           "billing": allowed["billing"] if allowed else None,
                           "contract_enabled": config["enabled"] and allowed is not None})
-    accounts = [{key: row[key] for key in ("id", "agent", "name", "default", "enabled", "state", "subscription_only")}
+    accounts = [{key: row[key] for key in ("id", "agent", "name", "default", "enabled", "state", "subscription_only", "limits")}
                 for row in agent_info["accounts"]]
     verified = [item["id"] for item in skills.list_skills(storage) if item.get("origin") == "hub"
                 and hub_skills.verified_paths(item["id"])]
@@ -109,7 +110,7 @@ def capabilities(storage, pid):
 
 def _fields(body):
     required = {"request_id", "title", "instruction", "agent", "mode"}
-    optional = {"verify", "account_id", "model", "effort", "skills"}
+    optional = {"verify", "account_id", "model", "effort", "skills", "tier", "tier_reason", "budget"}
     if type(body) is not dict or not required <= body.keys() or body.keys() - (required | optional):
         raise StorageError("informe request_id, title, instruction, agent e mode da delegação")
     for key, limit in (("title", 120), ("instruction", 600), ("verify", 500)):
@@ -124,6 +125,11 @@ def _fields(body):
     if ("model" in body and (type(body["model"]) is not str or not runtime.MODEL.fullmatch(body["model"]))
             or not agent_accounts.valid_effort(body["agent"], body.get("effort", ""))):
         raise StorageError("modelo ou esforço inválido")
+    reason = body.get("tier_reason", "")
+    if type(reason) is not str or len(reason) > 500:
+        raise StorageError("informe um motivo curto para a faixa de capacidade")
+    agent_brief.validate_tier(body.get("tier", "T1"), reason)
+    agent_budget.validate(body.get("budget", {}))
     runtime.skill_context(body.get("skills", []))
 
 
@@ -143,7 +149,7 @@ def _task(storage, pid, body, digest):
             module = planning.create_module(storage, pid, {"name": "Solicitações operacionais"}, purpose="headless")
         task = planning.create_task(storage, pid, module["id"],
                                     {"name": body["title"], "verify": body.get("verify", "")},
-                                    request={"id": body["request_id"], "sha256": digest})
+                                    request={"id": body["request_id"], "sha256": digest, "budget": body.get("budget", {})})
         return module["id"], task["id"]
 
 
@@ -160,7 +166,7 @@ def _delegate(storage, pid, entry, root, body):
         raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
     agent = body["agent"]
     config, approved, workspace = _approved_workspace(storage, pid, root, agent, body["mode"])
-    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills") if k in body}
+    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason") if k in body}
     if approved["billing"] == "subscription" and "account_id" not in selection:
         chosen = agent_accounts.default_account(storage, agent)
         if chosen is None:
@@ -169,6 +175,9 @@ def _delegate(storage, pid, entry, root, body):
         selection["account_id"] = chosen
     if "account_id" not in selection and ({"model", "effort"} & selection.keys()):
         raise StorageError("modelo e esforço exigem uma conta gerenciada")
+    if agent == "claude" and approved["billing"] == "subscription" and "maxReportedTokens" in body.get("budget", {}):
+        raise Blocked("agent_budget_unavailable", "dependency", "o console Claude não informa tokens ao Studio",
+                      "consulte /usage no cliente oficial ou use um orçamento de chamadas para esta Task")
     digest = hashlib.sha256(json.dumps({**body, **selection}, sort_keys=True).encode()).hexdigest()
     mid, tid = _task(storage, pid, body, digest)
     previous = runtime.initial_task_run(storage, pid, mid, tid)
@@ -198,11 +207,14 @@ def _approved_workspace(storage, pid, root, agent, mode):
 
 
 def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, options):
-    prompt = runtime.compose_brief(storage, pid, mid, tid, instruction, mode=mode)
+    prompt = runtime.compose_brief(storage, pid, mid, tid, instruction, mode=mode, tier=options.get("tier", "T1"))
     try:
         return runtime.run(storage, pid, {**options, "agent": agent, "mode": mode,
             "revision": config["revision"], "workspace": str(workspace), "module_id": mid, "task_id": tid,
             "prompt": prompt, "confirm": True})
+    except agent_budget.Blocked as exc:
+        raise Blocked(exc.code, "dependency", str(exc),
+                      "revise o histórico desta Task e o orçamento antes de solicitar outra chamada") from exc
     except agent_accounts.ExecutionBlocked as exc:
         owner_approval = exc.code in {"subscription_confirmation_required", "included_quota_unconfirmed"}
         raise Blocked(exc.code, "authorization" if owner_approval else "dependency", str(exc),
@@ -238,7 +250,9 @@ def resume(storage, pid, rid, body):
     if not previous["finished_at"] or not (previous.get("result") or {}).get("session_id"):
         raise Blocked("session_unavailable", "dependency", "a execução não tem sessão retomável",
                       "aguarde a execução ou inicie uma nova solicitação")
-    options = {"resume_of": rid}
+    tier = previous.get("execution_policy", {}).get("tier", "T1")
+    options = {"resume_of": rid, "tier": tier,
+               "tier_reason": "Retomar sessão na faixa de capacidade já registrada."}
     if previous.get("account"):
         options["account_id"] = previous["account"]["id"]
     execution = _start(storage, pid, config, workspace, agent, mode, previous["module_id"], previous["task_id"],

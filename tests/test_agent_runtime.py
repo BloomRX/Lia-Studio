@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import agent_accounts, agent_runtime as ar, engine_process, planning
+from app.lia import agent_accounts, agent_budget, agent_observation, agent_runtime as ar, engine_process, planning
 from app.lia.storage import Storage, StorageError
 
 CLAUDE_STREAM = "\n".join(json.dumps(e) for e in (
@@ -318,6 +318,9 @@ class AgentRuntimeTest(unittest.TestCase):
                 self.assertEqual(active["progress"]["tools"], {"file_change": 1})
                 self.assertEqual(active["account"], {"id": account_id, "name": "Conta da fixture"})
                 detail = request("GET", f"/{rid}")
+                for snapshot in (active, detail):
+                    silence = snapshot["progress"]["observation"].pop("output_silence_ms")
+                    self.assertGreaterEqual(silence, 0)
                 self.assertEqual(active["progress"], detail["progress"])
                 self.assertNotIn("Sentinela privada", json.dumps([active, detail], ensure_ascii=False))
             finally:
@@ -418,6 +421,23 @@ class AgentRuntimeTest(unittest.TestCase):
             self.assertEqual(result["code"], "terminal_closed")
             self.assertFalse(result["verified_result"])
             self.assertEqual(ar.account_sessions(self.store), {})
+
+    def test_managed_codex_adapts_effort_to_tier_only_with_catalog_support(self):
+        account = self.managed_account("codex", "Conta da fixture")
+        cfg = self.contract(agents={"codex": {"executable": str(self.exes["codex"]), "max_budget_usd": 0.5,
+                                              "timeout_s": 60, "billing": "subscription", "model": ""}})
+        model = {"id": "catalog-model", "is_default": True, "default_effort": "low", "efforts": ["low", "medium"]}
+        status = {"state": "connected", "_identity": "a" * 64, "limits": [{"used_percent": 5}], "models": [model]}
+        payload = self.payload(cfg, agent="codex", account_id=account, tier="T2")
+        with (patch.object(agent_accounts, "probe", return_value=status),
+              patch.object(engine_process, "start", side_effect=lambda *args: FakeProcess(stdout="")) as start):
+            first = self.finish(ar.run(self.store, self.pid, payload)["id"])
+            self.assertEqual((first["model"], first["effort"]), ("catalog-model", "medium"))
+            self.assertIn('model_reasoning_effort="medium"', start.call_args.args[0])
+            model["efforts"] = ["low"]
+            second = self.finish(ar.run(self.store, self.pid, payload)["id"])
+            self.assertEqual(second["effort"], "low")
+            self.assertIn('model_reasoning_effort="low"', start.call_args.args[0])
 
     def test_legacy_cloud_contract_cannot_send_or_resume_without_account(self):
         cfg = self.contract(billing="subscription")
@@ -577,6 +597,35 @@ class AgentRuntimeTest(unittest.TestCase):
             self.assertEqual(start.call_args_list[0].args[2]["CODEX_HOME"], start.call_args.args[2]["CODEX_HOME"])
             self.assertEqual(self.finish(next_run["id"])["resume_of"], rid)
             self.assertEqual(ar.get_run(restarted, self.pid, rid), prior)
+
+    def test_observation_distinguishes_tool_activity_from_unknown_inference_or_idle(self):
+        stream = "\n".join(json.dumps(event) for event in (
+            {"type": "turn.started"},
+            {"type": "item.started", "item": {"id": "t1", "type": "command_execution", "command": "PRIVATE"}},
+        ))
+        phase = agent_observation.observe("codex", stream, stream, truncated=False)
+        self.assertEqual((phase["phase"], phase["tool_calls_observed"]), ("tool_active", 1))
+        self.assertIsNone(phase["counted_tokens"])
+        self.assertIsNone(phase["idle_duration_ms"])
+        self.assertIsNone(phase["context_window_limit_tokens"])
+        self.assertNotIn("PRIVATE", json.dumps(phase))
+        native = agent_observation.observe("claude", stream, stream, truncated=False, native=True, elapsed_ms=42)
+        self.assertIsNone(native["turns_started"])
+        self.assertEqual((native["phase"], native["elapsed_ms"]), ("native_console", 42))
+
+    def test_alethe_budget_does_not_treat_missing_or_partial_usage_as_zero(self):
+        result = '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":50,"output_tokens":20}}'
+        partial = agent_observation.observe("codex", "", result, truncated=True)
+        self.assertEqual(partial["counted_tokens"], 170)
+        self.assertFalse(partial["tokens_complete"])
+        run = {"result": {"code": "timeout", "observation": partial},
+               "execution_policy": {"estimated_prompt_tokens": 30}}
+        with self.assertRaisesRegex(agent_budget.Blocked, "consumo completo"):
+            agent_budget.check({"maxReportedTokens": 1000}, [run], 35)
+        with self.assertRaisesRegex(agent_budget.Blocked, "chamadas"):
+            agent_budget.check({"maxCalls": 1}, [run], 35)
+        self.assertEqual(agent_budget.totals([run])["reported_tokens"], 170)
+        self.assertEqual(agent_budget.check({"maxCalls": 2}, [run], 35)["calls"], 1)
 
     def test_nonzero_exit_and_cli_reported_error_are_failures(self):
         cfg = self.contract()

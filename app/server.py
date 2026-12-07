@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import agent_accounts, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_plugins, unreal_preflight
+from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_plugins, unreal_preflight
 from .lia.storage import Storage, StorageError, storage_id
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -770,6 +770,9 @@ class Handler(BaseHTTPRequestHandler):
             return None
         except headless.Blocked as e:
             return e.payload(), 409
+        except agent_budget.Blocked as e:
+            return headless.Blocked(e.code, "dependency", str(e),
+                                    "revise o histórico e o orçamento desta Task").payload(), 409
         except StorageError as e:
             return {"error": str(e)}, 400
         except (ValueError, KeyError):

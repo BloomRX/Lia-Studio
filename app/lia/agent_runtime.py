@@ -24,8 +24,9 @@ import subprocess
 import threading
 import uuid
 from pathlib import Path
+from time import monotonic
 
-from . import agent_accounts, agent_brief, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
+from . import agent_accounts, agent_brief, agent_budget, agent_observation, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
 from .storage import StorageError
 
 NAME = "agent_runs.json"
@@ -461,6 +462,7 @@ def final_text(agent: str, head: str, tail: str) -> str:
 _FIELDS = {"id", "agent", "mode", "module_id", "task_id", "workspace", "cwd", "branch",
            "resume_of", "prompt_sha256", "state", "review", "started_at", "finished_at", "result"}
 _ACCOUNT_FIELDS = {"account", "model", "effort", "transport"}
+_POLICY_FIELDS = {"execution_policy"}
 
 
 def _managed_record(r):
@@ -479,13 +481,21 @@ def validate_entries(records) -> None:
         raise StorageError("histórico do Agent Runtime inválido")
     seen = set()
     for r in records:
-        if (type(r) is not dict or r.keys() not in (_FIELDS, _FIELDS | _ACCOUNT_FIELDS) or r["agent"] not in AGENTS
+        if (type(r) is not dict or r.keys() - _POLICY_FIELDS not in (_FIELDS, _FIELDS | _ACCOUNT_FIELDS) or r["agent"] not in AGENTS
                 or r["mode"] not in MODES or type(r["id"]) is not str
                 or not validation_sessions.ID.fullmatch(r["id"]) or r["id"] in seen
                 or r["state"] not in STATES or r["review"] not in REVIEWS
                 or any(type(r[k]) is not str for k in ("workspace", "cwd"))
                 or "account" in r and not _managed_record(r)):
             raise StorageError("registro do Agent Runtime inválido")
+        if "execution_policy" in r:
+            policy = r["execution_policy"]
+            if (not isinstance(policy, dict) or policy.keys() != {"estimated_prompt_tokens", "tier", "effort", "budget"}
+                    or type(policy["estimated_prompt_tokens"]) is not int or policy["estimated_prompt_tokens"] < 0
+                    or policy["tier"] not in agent_brief.TIERS
+                    or not agent_accounts.valid_effort(r["agent"], policy["effort"])):
+                raise StorageError("política de execução inválida")
+            agent_budget.validate(policy["budget"])
         seen.add(r["id"])
 
 
@@ -516,13 +526,20 @@ def _public(r, process=None, *, unreal_runs=()) -> dict:
     if "account" in r:
         item.update(model=r["model"], effort=r["effort"], transport=r["transport"],
                     account={k: r["account"][k] for k in ("id", "name")})
+    if "execution_policy" in r:
+        item["execution_policy"] = r["execution_policy"]
     item["status"] = r["state"]
     item["result"] = r["result"]
     links = _unreal_links(r, unreal_runs)
     if links:
         item["result"] = {**(r["result"] or {}), "unreal_runs": links}
     if process is not None and r.get("transport") != "native":
-        item["progress"] = summarize_stream(r["agent"], process.snapshot()["stdout"], process.tail_text())
+        snapshot, tail = process.snapshot(), process.tail_text()
+        item["progress"] = summarize_stream(r["agent"], snapshot["stdout"], tail)
+        item["progress"]["observation"] = agent_observation.observe(
+            r["agent"], snapshot["stdout"], tail, truncated=snapshot["truncated"])
+        silence = getattr(process, "output_silence_ms", None)
+        item["progress"]["observation"]["output_silence_ms"] = silence() if silence else None
     return item
 
 
@@ -632,40 +649,54 @@ def _finish_run(storage, pid, rid, state, result, *, worktree=None):
         if diff:
             result["diff"] = diff
             review = "pending"
+        budget = current.get("execution_policy", {}).get("budget", {})
+        limit = budget.get("maxReportedTokens")
+        if limit is not None and "observation" in result:
+            previous = [item for item in _load(storage, pid) if item["id"] != rid
+                        and (item["module_id"], item["task_id"]) == (current["module_id"], current["task_id"])]
+            totals = agent_budget.totals([*previous, {**current, "result": result}])
+            result["budget_observation"] = {**totals, "limit": limit,
+                "observed_excess": max(0, totals["reported_tokens"] - limit)}
         _update(storage, pid, rid, state=state, result=result, review=review, finished_at=godot_runs._now())
 
 
-def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, account=None, native_session=None):
+def _native_session_metadata(storage, agent, cfg_agent, account, session):
+    confirmed = agent_accounts.confirm_identity(storage, account["id"], {**account, "agent": agent},
+                                              cfg_agent["executable"])
+    return {"session_id": session if confirmed else None,
+            "session_origin": "assigned_by_studio", "identity_confirmed": confirmed}
+
+
+def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, started, account=None, native_session=None):
     result: dict = {}
     state = "failed"
     try:
         try:
             out = process.wait(cfg_agent["timeout_s"])
             code = out["exit_code"]
+            snapshot, tail = out, process.tail_text()
+            elapsed = round((monotonic() - started) * 1000)
             with storage.stage_lock:
                 cur = next(x for x in _load(storage, pid) if x["id"] == rid)
             cancelled = cur["state"] == "cancellation_pending" and code == engine_process.CANCEL_EXIT_CODE
             state = "cancelled" if cancelled else "completed" if code == 0 else "failed"
             if native_session:
-                identity_confirmed = agent_accounts.confirm_identity(storage, account["id"],
-                    {**account, "agent": cur["agent"]}, cfg_agent["executable"])
-                summary = {"session_id": native_session if identity_confirmed else None,
-                           "session_origin": "assigned_by_studio", "identity_confirmed": identity_confirmed}
+                summary = _native_session_metadata(storage, agent, cfg_agent, account, native_session)
             else:
-                summary = summarize_stream(agent, out["stdout"], process.tail_text())
+                summary = summarize_stream(agent, out["stdout"], tail)
             if summary.get("reported_error"):
                 state = "failed" if state == "completed" else state
             result = {"code": "cancelled" if cancelled else "exit_zero" if code == 0 else "exit_nonzero",
                       "exit_code": code, "stream_truncated": out["truncated"], **summary,
                       "stream_sha256": hashlib.sha256(
-                          (out["stdout"] + process.tail_text()).encode("utf-8", "replace")).hexdigest(),
+                          (out["stdout"] + tail).encode("utf-8", "replace")).hexdigest(),
                       "verified_result": False}
             if native_session and not cancelled:
                 result["code"] = "terminal_closed"
             with _lock:
                 if len(_handoff) >= 64:
                     _handoff.pop(next(iter(_handoff)), None)
-                _handoff[_key(storage, pid, rid)] = final_text(cur["agent"], out["stdout"], process.tail_text())
+                _handoff[_key(storage, pid, rid)] = final_text(cur["agent"], out["stdout"], tail)
             bill = billing_record(auth)
             bill["equivalent_cost_estimate_usd"] = summary.get("reported_cost_usd")
             result["billing"] = bill
@@ -675,16 +706,21 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, account=
                 process.wait(10)
             except Exception:
                 pass
+            elapsed = round((monotonic() - started) * 1000)
+            snapshot, tail = process.snapshot(), process.tail_text()
             bill = billing_record(auth)
             result = {"code": "timeout", "verified_result": False, "billing": bill}
-            if not native_session:
-                partial = process.snapshot()
-                tail = process.tail_text()
-                summary = summarize_stream(agent, partial["stdout"], tail)
+            if native_session:
+                result.update(_native_session_metadata(storage, agent, cfg_agent, account, native_session))
+            else:
+                summary = summarize_stream(agent, snapshot["stdout"], tail)
                 bill["equivalent_cost_estimate_usd"] = summary["reported_cost_usd"]
-                result.update(summary, stream_truncated=partial["truncated"],
+                result.update(summary, stream_truncated=snapshot["truncated"],
                               stream_sha256=hashlib.sha256(
-                                  (partial["stdout"] + tail).encode("utf-8", "replace")).hexdigest())
+                                  (snapshot["stdout"] + tail).encode("utf-8", "replace")).hexdigest())
+        result["observation"] = agent_observation.observe(
+            agent, snapshot["stdout"], tail, truncated=snapshot["truncated"],
+            native=bool(native_session), elapsed_ms=elapsed)
         _finish_run(storage, pid, rid, state, result, worktree=worktree)
     except Exception as exc:  # supervisão nunca deve deixar a execução 'running'
         try:
@@ -729,6 +765,11 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
     return result
 
 
+def _check_budget(budget, records, mid, tid, estimate):
+    task_runs = [item for item in records if (item["module_id"], item["task_id"]) == (mid, tid)]
+    agent_budget.check(budget, task_runs, estimate)
+
+
 def _run(storage, pid, data, account):
     from . import unreal_adapter
     agent, mode = data["agent"], data["mode"]
@@ -741,8 +782,12 @@ def _run(storage, pid, data, account):
     mid, tid = data["module_id"], data["task_id"]
     if not mid or not tid:
         raise StorageError("a delegação exige uma Task do projeto")
-    godot_runs._validate_target(storage, pid, mid, tid)
+    estimate = agent_budget.estimate(skills_text + data["prompt"])
     with storage.stage_lock:
+        task = task_of(storage, pid, mid, tid)
+        budget = agent_budget.validate(task.get("operational_request", {}).get("budget", {}))
+        if budget:
+            _check_budget(budget, _load(storage, pid), mid, tid, estimate)
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de delegar")
@@ -803,11 +848,20 @@ def _run(storage, pid, data, account):
         status = agent_accounts.check_execution(storage, data["account_id"], account, str(exe))
         model = data.get("model", prior["model"] if prior else agent_cfg["model"])
         effort = data.get("effort", prior["effort"] if prior else "")
-        if agent == "codex" and (model or effort):
-            selected = next((item for item in status.get("models") or [] if item["id"] == model), None)
-            if selected is None or effort and effort not in selected["efforts"]:
-                raise StorageError("o modelo ou esforço não consta no catálogo desta conta para o executável Codex do contrato. "
-                                   "Confira a versão no contrato e atualize o catálogo em Contas e agentes.")
+        if agent == "codex":
+            models = status.get("models") or []
+            if not prior and "tier" in data and "effort" not in data:
+                selected = next((item for item in models if item["id"] == model), None) if model else next(
+                    (item for item in models if item.get("is_default")), None)
+                if selected is not None:
+                    model = selected["id"]
+                    preferred = agent_brief.TIER_EFFORT[tier]
+                    effort = preferred if preferred in selected["efforts"] else selected.get("default_effort") or ""
+            if model or effort:
+                selected = next((item for item in models if item["id"] == model), None)
+                if selected is None or effort and effort not in selected["efforts"]:
+                    raise StorageError("o modelo ou esforço não consta no catálogo desta conta para o executável Codex do contrato. "
+                                       "Confira a versão no contrato e atualize o catálogo em Contas e agentes.")
         elif agent == "claude" and effort == "minimal":
             raise StorageError("esforço não suportado pelo Claude Code")
         auth = {"mode": "subscription", "plan": status.get("plan")}
@@ -852,6 +906,7 @@ def _run(storage, pid, data, account):
               "prompt_sha256": hashlib.sha256(data["prompt"].encode()).hexdigest(),
               "state": "running", "review": None, "started_at": godot_runs._now(),
               "finished_at": None, "result": None}
+    record["execution_policy"] = {"estimated_prompt_tokens": estimate, "tier": tier, "effort": effort, "budget": budget}
     if account:
         record.update(account={"id": data["account_id"], **{k: account[k] for k in ("profile", "name", "identity")}},
                       model=model, effort=effort, transport="native" if native_session else "managed_cli")
@@ -861,6 +916,8 @@ def _run(storage, pid, data, account):
         if has_active(storage, pid) or godot_runs.has_active(storage, pid) or unreal_adapter.has_active(storage, pid):
             raise StorageError("encerre a execução ativa do projeto antes de delegar")
         records = _load(storage, pid)
+        if budget:
+            _check_budget(budget, records, mid, tid, estimate)
         if mode == "edit" and resume:
             latest = next((item for item in reversed(records) if item["cwd"] == str(cwd)), None)
             if latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected"):
@@ -872,6 +929,7 @@ def _run(storage, pid, data, account):
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
+            started = monotonic()
             process = engine_process.start(argv, cwd, env, console=True) if native_session else engine_process.start(argv, cwd, env)
         except OSError:
             _update(storage, pid, rid, state="failed", result={"code": "start_error"},
@@ -885,7 +943,7 @@ def _run(storage, pid, data, account):
             agent_accounts.release(storage, data["account_id"])
         return get_run(storage, pid, rid)
     threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, agent,
-                                        cwd if mode == "edit" else None, auth, record.get("account"), native_session),
+                                        cwd if mode == "edit" else None, auth, started, record.get("account"), native_session),
                      daemon=True).start()
     return {**_public(record), **({"handoff": prompt} if native_session else {})}
 

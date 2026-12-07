@@ -181,6 +181,60 @@ class HeadlessTests(unittest.TestCase):
         modules = planning.get_modules(self.store, pid)
         self.assertEqual([task["status"] for task in modules[0]["tasks"]], ["pendente", "pendente"])
 
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_alethe_budget_preserves_overrun_and_blocks_next_turn_after_reopening(self):
+        self.coordinator()
+        git = ["git", "-C", str(self.game)]
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "fixture"], check=True)
+        _, linked = self.link(self.game)
+        pid = linked["project_id"]
+        base = f"/api/projects/{pid}"
+        exe = self.root / "codex.exe"
+        exe.touch()
+        agent_runtime.save_config(self.store, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(exe), "max_budget_usd": 0.05, "timeout_s": 25, "billing": "local_model", "model": ""}},
+            "edit_roots": [], "read_roots": [str(self.game)], "confirm": True})
+        stream = "\n".join(json.dumps(event) for event in (
+            {"type": "thread.started", "thread_id": "bounded-fixture"},
+            {"type": "turn.started"},
+            {"type": "turn.completed", "usage": {
+                "input_tokens": 1700, "cached_input_tokens": 400, "output_tokens": 200,
+                "reasoning_output_tokens": 70}},
+        ))
+        work = {"request_id": "budget-fixture", "title": "Analisar fixture", "agent": "codex",
+                "mode": "read_only", "instruction": "Confira o descritor", "tier": "T2",
+                "budget": {"maxCalls": 3, "maxReportedTokens": 1400, "maxEstimatedPromptTokens": 1000}}
+        with (patch.object(agent_runtime, "classify_auth", return_value={"mode": "local_model", "plan": None}),
+              patch.object(engine_process, "start", return_value=FakeProcess(stdout=stream)) as start):
+            rejected, blocked = self.request("POST", base + "/delegate",
+                                            {**work, "request_id": "prompt-too-small",
+                                             "budget": {"maxEstimatedPromptTokens": 1}})
+            self.assertEqual((rejected, blocked["blocker"]["code"]), (409, "agent_budget_prompt"))
+            status, delegated = self.request("POST", base + "/delegate", work)
+            self.assertEqual(status, 201, delegated)
+            url = base + "/agent-runs/" + delegated["run_id"]
+            for _ in range(100):
+                _, finished = self.request("GET", url)
+                if finished["finished_at"]:
+                    break
+                time.sleep(.05)
+            self.assertEqual(finished["status"], "completed")
+            policy = finished["execution_policy"]
+            self.assertEqual((policy["tier"], policy["effort"]), ("T2", "medium"))
+            self.assertGreater(policy["estimated_prompt_tokens"], 0)
+            result = finished["result"]
+            self.assertEqual(result["session_id"], "bounded-fixture")
+            self.assertEqual(result["observation"]["usage"]["cache_read_tokens"], 400)
+            self.assertEqual(result["observation"]["counted_tokens"], 1500)
+            self.assertEqual(result["budget_observation"]["observed_excess"], 100)
+            with patch.object(server, "storage", Storage(self.store.projects_dir)):
+                status, blocked = self.request("POST", url + "/continue", {"instruction": "Continue"})
+                self.assertEqual((status, blocked["blocker"]["code"]), (409, "agent_budget_reported"))
+                self.assertEqual(self.request("GET", url), (200, finished))
+            self.assertEqual(start.call_count, 1)
+
     @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_ROOT"),
                          "Unreal real opt-in via LIA_TEST_UNREAL_ROOT")
     def test_headless_with_real_ubt_and_pie(self):

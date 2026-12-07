@@ -58,6 +58,25 @@ O Agent Runtime permite uma execução ativa por projeto. O serviço do coordena
 
 Em um projeto existente ainda sem operação interna, partindo do mesmo contrato já autorizado, o fluxo anterior exigia sete chamadas ou operações para vincular o editor, ler contexto, consultar contas, criar módulo, criar Task, consultar a revisão do contrato e solicitar execução. Com o fluxo headless, após localizar o servidor são quatro chamadas para o caminho com contexto e capacidades, uma para vínculo, uma para contexto, uma para capacidades e uma para delegação. Cai de dois cadastros manuais de planejamento para zero. A confirmação do contrato permanece uma etapa do proprietário por escopo autorizado. A consulta de resultado, o aceite do diff e a confirmação da engine continuam etapas próprias quando aplicáveis.
 
+### Orçamento e acompanhamento
+
+Informe `tier` de `T0` a `T5` conforme a complexidade e inclua `tier_reason` com evidência para `T3` ou superior. Para uma nova execução Codex gerenciada, o Studio pode selecionar o esforço correspondente quando o catálogo da conta o oferece. Caso contrário usa o padrão informado para o modelo. Informe `model` ou `effort` para selecionar explicitamente uma opção oferecida pela conta. A retomada mantém o modelo, esforço, conta e perfil registrados.
+
+A delegação aceita um subconjunto do objeto `budget` da Alethe v19. Por exemplo:
+
+```json
+{"tier":"T2","budget":{"maxCalls":2,"maxEstimatedPromptTokens":2000,"maxReportedTokens":18000}}
+```
+
+- `maxCalls` conta processos iniciados para a Task, incluindo retomadas. Uma validação Unreal usa o adapter da engine e não inicia uma chamada de modelo.
+- `maxEstimatedPromptTokens` controla o total estimado do texto preparado localmente, incluindo Skills selecionadas. A estimativa usa caracteres divididos por quatro, arredondados para cima. O contexto carregado pelo provedor fica fora da estimativa.
+- `maxReportedTokens` considera entrada sem cache, escrita de cache e saída observadas. Leitura de cache fica separada e tokens de raciocínio da saída Codex permanecem uma discriminação da saída. Antes de outra chamada, o Studio exige dados completos dos processos anteriores e reserva o maior valor entre a estimativa do próximo prompt e 10% do limite. Ao observar excesso, registra o valor e bloqueia a próxima chamada. Um turno já iniciado pode ultrapassar o limite.
+- Os limites são opcionais e ficam ligados à mesma Task ao retomar. A franquia oficial é uma consulta separada, e a política financeira adicional permanece em zero. A assinatura nativa do Claude oferece a informação ao usuário no próprio cliente. A solicitação por `maxReportedTokens` nesse transporte retorna um impedimento antes de abrir o cliente.
+
+O resultado apresenta o tempo total local, eventos de turno e de ferramenta observados e consumo oficialmente reportado, quando disponível. A ação `build` da Unreal tem início, fim e logs próprios. O progresso informa quanto tempo passou desde os últimos bytes observados, quando existem. Períodos sem saída ficam sem classificação. O transporte `codex exec --json` não mede a ocupação instantânea da janela, latência isolada de inferência, espera legítima ou tempo exato de ferramenta. O Claude Code oferece `/context`, `/compact`, `/usage` e retomada no cliente oficial. O console de delegação supervisionada do Studio mantém os comandos slash desabilitados. Use a consulta oficial de conta ou uma sessão nativa autorizada para essas operações. O Studio preserva a sessão e o diff disponíveis após encerramento. O timeout do contrato fica como proteção operacional e o cancelamento continua supervisionado. O schema publicado pelo CLI Codex 0.174.0, gerado localmente com perfil vazio, expõe `ThreadTokenUsage.modelContextWindow`, `Turn.durationMs`, `turn/interrupt` e `thread/compact/start`. Falta usar esses eventos no transporte supervisionado antes de acionar os controles dentro do turno. `Turn.durationMs` descreve o turno, com tempo de ferramenta e outras esperas possíveis.
+
+[Alethe v19 no Lia Project](https://github.com/BloomRX/Lia-Project/blob/main/.agents/skills/alethe/references/operations.md) · [Codex não interativo](https://learn.chatgpt.com/docs/non-interactive-mode) · [Codex App Server](https://learn.chatgpt.com/docs/app-server) · [CLI Claude Code](https://code.claude.com/docs/en/cli-reference) · [Comandos Claude Code](https://code.claude.com/docs/en/commands)
+
 ### Validação no Windows
 
 `python run.py --ensure --port 18142` iniciou a API em um armazenamento temporário e a chamada seguinte reutilizou a mesma instância. Os testes locais cobrem o vínculo idempotente, a recuperação do vínculo de editor e seu planejamento, a seleção de contexto, os bloqueios de autorização, a retomada com o mesmo registro e a edição em worktree. As partes 8 e 10 de `verify_alpha.py` passaram nos incrementos da candidata. Os testes opt-in rodaram à parte.
@@ -71,3 +90,7 @@ python tests/test_headless.py HeadlessTests.test_headless_with_real_ubt_and_pie 
 ```
 
 Na UE 5.9.0 CL 60738873, o UBT `d401eddcf892` compilou com código zero e a Automation `aa0e9acebc80` passou no PIE. Após reabrir o armazenamento, a API devolveu a evidência íntegra de SHA-256 `32b30cd4ac0cddd793febefc4177161c308495ebf43c43a73716462475cf498b` e a revisão de fixture `cfb3a3927176`. O CLI da delegação foi um processo controlado, e o teste verificou que o checkout Git de origem permaneceu intacto. Nenhuma assinatura foi usada.
+
+A verificação do serviço restrito na revisão `943a741` repetiu o UBT e o PIE na Unreal instalada. A API do coordenador recusou a tentativa de aprovar diffs e revisões por HTTP. Após a aprovação da fixture pelo serviço local de revisão, o UBT `907f97c05795` terminou com código zero e o PIE `a08f610c7883` recuperou a evidência `3ddfc96fb509b4d14af02f8dc8ee95bec5cb80d53ddd265a838fab6160d600a6` e a revisão de teste `892cf57f25ff`. O processo do agente foi controlado pela fixture.
+
+O gate da parte 8 passou com 36 testes do Agent Runtime e nove casos headless, incluindo o opt-in já executado separadamente. Em uma fixture de orçamento, o CLI controlado reportou 1.500 tokens contabilizáveis ante 1.400 do limite. O histórico preservou o excesso observado de 100 e o ID de sessão. A próxima chamada foi recusada após reabrir o armazenamento. Nenhuma assinatura ou API paga foi usada na validação.
