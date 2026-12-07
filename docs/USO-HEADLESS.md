@@ -93,6 +93,20 @@ O canal autenticado atende aprovação e revogação de solicitações, aceite a
 
 `GET $api/health` retorna `revision` e `revision_dirty` capturados quando o servidor iniciou. Compare `revision` com `git rev-parse HEAD` para identificar um processo anterior ao checkout atual. `revision: null` indica que o servidor iniciou sem revisão Git verificável.
 
+### Configurar a política inicial de um projeto
+
+Com o Studio atualizado já em execução, conecte as contas em **Contas e agentes** e informe seus nomes no terminal privado do proprietário. Confirme cada conta para uso exclusivo da assinatura.
+
+```powershell
+python run.py --development-policy 'J:\Jogos\MeuJogo' --account 'Codex de edição' --account 'Claude de revisão' --write-root Source --engine-action build --engine-action test
+```
+
+O comando encontra o serviço ativo para o armazenamento local, solicita a credencial sem eco e mostra a raiz Git, as contas, os caminhos de escrita e as ações autorizadas. Digite `APLICAR` após conferir a prévia. Ela autoriza leitura da raiz Git pelas contas escolhidas e edição somente nos caminhos indicados. `--write-root` pode ser repetido. `--engine-action` é opcional para projetos na Unreal.
+
+Uma confirmação vincula a pasta, prepara o contrato inicial quando necessário e registra a autoridade revogável. Um contrato existente compatível conserva suas configurações. Uma prévia anterior a uma alteração do contrato ou revogação exige nova conferência. Se uma falha interromper o primeiro cadastro, refaça a prévia. O runtime só é habilitado depois da gravação da concessão correspondente.
+
+As delegações desse projeto, inclusive as de leitura, passam pela política do coordenador. O projeto, conta e caminhos são conferidos no início e nas retomadas. A aprovação anterior permanece no histórico depois da revogação. O coordenador usa as operações autorizadas com sua conta de trabalho. A credencial fica com o proprietário.
+
 ### Conceder autoridade de desenvolvimento por projeto
 
 No terminal do proprietário, envie `POST $project/approvals` com o mesmo cabeçalho `Authorization` usado para as decisões individuais. Use o `runtime_revision` de `GET $project/capabilities`.

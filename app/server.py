@@ -119,6 +119,11 @@ def _require_local_owner(handler):
                          "use o terminal privado do proprietário e a credencial configurada neste armazenamento", status=403)
 
 
+def _require_policy_owner(handler, pid):
+    if headless.coordinator_required(storage, pid):
+        _require_local_owner(handler)
+
+
 def _inspect_forge_source(handler) -> None:
     if not _local_engine_access(handler):
         _err(handler, 403, "inspeção de especificação exige Studio local em loopback")
@@ -334,6 +339,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "PUT" and len(sub) == 2 and sub[1] in editor_runs.ENGINES:
             return editor_runs.save_config(storage, pid, sub[1], body)
         if method == "POST" and len(sub) == 3 and sub[1] in editor_runs.ENGINES and sub[2] == "launch":
+            _require_policy_owner(handler, pid)
             return editor_runs.launch(storage, pid, sub[1], body), 201
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return editor_runs.cancel(storage, pid, sub[2], body)
@@ -396,6 +402,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "GET":
                 return agent_runtime.get_config(storage, pid)
             if method == "PUT":
+                _require_policy_owner(handler, pid)
                 return agent_runtime.save_config(storage, pid, body)
         if method == "PUT" and sub == ["agent-runtime", "parallel-edits"]:
             _require_local_owner(handler)
@@ -425,7 +432,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "POST" and sub[2:] == ["continue"]:
                 return headless.resume(storage, pid, sub[1], body), 201
             if method == "POST" and sub[2:] == ["unreal"]:
-                validate = headless.validate_edit if getattr(handler.server, "coordinator_only", False) else agent_runtime.verify_with_unreal
+                scoped = getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid)
+                validate = headless.validate_edit if scoped else agent_runtime.verify_with_unreal
                 return validate(storage, pid, sub[1], body), 201
             if method == "POST" and sub[2:] == ["reconcile"]:
                 return headless.reconcile_edit(storage, pid, sub[1], body)
@@ -438,7 +446,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "POST" and sub[2:] == ["cancel"]:
                 return agent_runtime.cancel(storage, pid, sub[1], body)
             if method == "POST" and sub[2:] == ["review"]:
-                if getattr(handler.server, "coordinator_only", False):
+                if getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid):
                     return headless.review_edit(storage, pid, sub[1], body)
                 return agent_runtime.review(storage, pid, sub[1], body)
         raise StorageError("rota do Agent Runtime desconhecida")
@@ -471,6 +479,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "POST" and sub == ["unreal", "plugins", "plan"]:
             return unreal_plugins.plan(storage, pid, body)
         if method == "POST" and sub == ["unreal", "plugins", "apply"]:
+            _require_policy_owner(handler, pid)
             return unreal_plugins.apply_plan(storage, pid, body)
         if method == "POST" and sub == ["unreal", "inspect"]:
             if set(body) != {"uproject"} or type(body["uproject"]) is not str:
@@ -483,6 +492,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "GET" and len(sub) == 3 and sub[1] == "runs":
             return unreal_adapter.get_run(storage, pid, sub[2])
         if method == "POST" and sub == ["unreal", "run"]:
+            _require_policy_owner(handler, pid)
             unreal_preflight.check(body.get("action") if type(body) is dict else "")
             return unreal_adapter.run(storage, pid, body), 201
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
@@ -498,6 +508,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "PUT" and sub == ["godot"]:
             return godot_runs.save_config(storage, pid, body)
         if method == "POST" and sub == ["godot", "runs"]:
+            _require_policy_owner(handler, pid)
             return godot_runs.launch(storage, pid, body), 201
         if method == "POST" and len(sub) == 4 and sub[1] == "runs" and sub[3] == "cancel":
             return godot_runs.cancel(storage, pid, sub[2], body)
@@ -676,6 +687,9 @@ class Handler(BaseHTTPRequestHandler):
                     return {"error": "o vínculo local requer o Studio em loopback"}, 403
                 linked = project_source.link(storage, body)
                 return linked, 201 if linked["created"] else 200
+            if parts == ["api", "headless", "development-policy"] and method == "POST":
+                _require_local_owner(self)
+                return headless.development_policy(storage, body)
             if parts[:2] == ["api", "agent-accounts"]:
                 if not _local_engine_access(self):
                     return {"error": "contas de agentes requerem o Studio local em loopback"}, 403

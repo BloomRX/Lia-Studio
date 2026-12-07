@@ -11,23 +11,26 @@ Uso:
     HOST=0.0.0.0 PORT=8080 python run.py  # somente para preview/rede confiável
 """
 import argparse
+import getpass
 import http.client
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.lia import engine_process
-from app.lia.local_server import active, enroll_owner, reset_owner
+from app.lia.local_server import OWNER_TOKEN, active, enroll_owner, reset_owner
 from app.lia.storage import StorageError, default_projects_dir, storage_id  # noqa: E402
 
 
-def _instance(port, expected_store):
+def _headless_status(port, expected_store):
     # On Windows, a connection to a vacant loopback port can time out.
     with socket.socket() as probe:
         if os.name == "nt":
@@ -37,13 +40,13 @@ def _instance(port, expected_store):
         except OSError:
             pass
         else:
-            return False
+            return None
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
     try:
-        connection.connect()
-    except ConnectionRefusedError:
-        return False
-    try:
+        try:
+            connection.connect()
+        except ConnectionRefusedError:
+            return None
         connection.request("GET", "/api/headless/status")
         response = connection.getresponse()
         payload = json.loads(response.read(4097))
@@ -54,14 +57,23 @@ def _instance(port, expected_store):
     identity = {"api": "lia-studio-headless", "version": 1, "store": expected_store}
     if response.status != 200 or not isinstance(payload, dict) or any(payload.get(key) != value for key, value in identity.items()):
         raise ValueError("a porta está em uso por outro serviço ou por outro armazenamento do Studio")
+    return payload
+
+
+def _instance(port, expected_store):
+    payload = _headless_status(port, expected_store)
+    if payload is None:
+        return False
     if payload.get("mode") != "coordinator":
         raise ValueError("o modo do proprietário está ativo nesta porta; encerre-o antes de iniciar o coordenador")
     return True
 
 
-def _service_port(root, fallback):
+def _service_port(root, fallback, *, require_claim=False):
     busy, info = active(root)
     if not busy:
+        if require_claim:
+            raise ValueError("a política exige que o serviço ativo detenha o armazenamento local")
         return fallback
     if info is None:
         raise TimeoutError("aguarde a descoberta da instância do Studio")
@@ -152,6 +164,97 @@ def _confirm_owner_reset(root):
         return False
 
 
+def _policy_port(root, fallback):
+    port = _service_port(root, fallback, require_claim=True)
+    status = _headless_status(port, storage_id(root))
+    if not status or status.get("mode") not in ("coordinator", "owner"):
+        raise ValueError("a política exige uma instância local ativa do Lia Studio neste armazenamento")
+    if status.get("owner_channel") != "available":
+        raise ValueError("a instância ativa não oferece o canal do proprietário")
+    return port
+
+
+def _submit_development_policy(port, token, body):
+    limit = 64 * 1024
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        connection.request("POST", "/api/headless/development-policy", json.dumps(body),
+                           {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status not in (200, 201):
+            action = {
+                400: "confira a pasta Git, os nomes exatos das contas e os caminhos do escopo",
+                403: "verifique a credencial local do proprietário",
+                404: "a instância ativa ainda não oferece a configuração por política",
+                409: "a configuração mudou ou entra em conflito com a política atual; revise a prévia",
+                503: "o serviço local está indisponível para configurar a política",
+            }.get(response.status, "a instância local recusou a política")
+            raise ValueError(f"HTTP {response.status}: {action}")
+        raw = response.read(limit + 1)
+        if len(raw) <= limit:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                return payload
+        raise ValueError("resposta inválida ao configurar a política")
+    except (OSError, http.client.HTTPException):
+        raise ValueError("não foi possível confirmar a resposta da instância local") from None
+    finally:
+        connection.close()
+
+
+def _policy_summary(policy, state):
+    workspace, accounts = policy.get("workspace"), policy.get("accounts")
+    roots, actions = policy.get("write_roots"), policy.get("engine_actions")
+    revision = policy.get("revision")
+    if (policy.get("state") != state
+            or not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)
+            or not isinstance(workspace, str) or not Path(workspace).is_absolute()
+            or not isinstance(accounts, list) or not accounts
+            or any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                   or item.get("agent") not in ("codex", "claude") for item in accounts)
+            or not isinstance(roots, list) or not roots or any(not isinstance(path, str) for path in roots)
+            or not isinstance(actions, list) or any(action not in ("build", "test") for action in actions)
+            or type(policy.get("additional_budget_usd")) is not int or policy["additional_budget_usd"] != 0):
+        raise ValueError("resposta inválida da política ou orçamento adicional diferente de zero")
+    return {"workspace": workspace, "accounts": [{"name": item["name"], "agent": item["agent"]} for item in accounts],
+            "write_roots": roots, "engine_actions": actions, "additional_budget_usd": 0}
+
+
+def development_policy(args):
+    root = default_projects_dir().resolve()
+    port = _policy_port(root, args.port)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            token = getpass.getpass("Credencial local do proprietário: ")
+    except getpass.GetPassWarning:
+        raise ValueError("a credencial exige um terminal que permita digitar sem eco") from None
+    if not OWNER_TOKEN.fullmatch(token):
+        raise ValueError("credencial local em formato inválido")
+    body = {"path": str(Path(args.development_policy).absolute()), "accounts": args.account,
+            "write_roots": args.write_root, "engine_actions": args.engine_action or []}
+    # Recheck the original store after waiting for private input.
+    if _policy_port(root, args.port) != port:
+        raise ValueError("a instância local mudou durante a configuração")
+    preview = _submit_development_policy(port, token, body)
+    summary = _policy_summary(preview, "preview")
+    print("Revise a política de desenvolvimento proposta.")
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    if input("Digite APLICAR para confirmar: ") != "APLICAR":
+        print("Configuração cancelada.")
+        return 1
+    if _policy_port(root, args.port) != port:
+        raise ValueError("a instância local mudou após a prévia")
+    applied = _submit_development_policy(port, token, {**body, "confirm": True, "revision": preview["revision"]})
+    if _policy_summary(applied, "configured") != summary:
+        raise ValueError("o serviço respondeu com uma política diferente da prévia")
+    print("Política de desenvolvimento configurada.")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Servidor local do Lia Studio")
     modes = parser.add_mutually_exclusive_group()
@@ -160,10 +263,28 @@ def main() -> int:
     modes.add_argument("--stop", action="store_true", help="encerra o serviço do coordenador quando ocioso")
     modes.add_argument("--init-owner", action="store_true", help="gera a credencial local do proprietário antes de iniciar o serviço")
     modes.add_argument("--reset-owner", action="store_true", help="redefine a credencial local com confirmação e Windows Hello")
+    modes.add_argument("--development-policy", metavar="PASTA", help="configura a política de desenvolvimento no serviço local ativo")
+    parser.add_argument("--account", action="append", metavar="NOME", help="nome exato de uma conta já cadastrada; pode ser repetido")
+    parser.add_argument("--write-root", action="append", metavar="CAMINHO", help="escopo de edição relativo à raiz Git; pode ser repetido")
+    parser.add_argument("--engine-action", action="append", choices=("build", "test"), help="operação Unreal autorizada; pode ser repetida")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8080"))
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("porta deve estar entre 1 e 65535")
+    if args.development_policy is not None:
+        if not args.development_policy or not args.account or not args.write_root:
+            parser.error("informe a pasta, ao menos um --account e um --write-root")
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.error("execute a operação no terminal privado do proprietário")
+        try:
+            return development_policy(args)
+        except (EOFError, KeyboardInterrupt):
+            print("Configuração cancelada.", file=sys.stderr)
+        except (OSError, StorageError, ValueError) as error:
+            print(str(error), file=sys.stderr)
+        return 1
+    if args.account or args.write_root or args.engine_action:
+        parser.error("use --account, --write-root e --engine-action com --development-policy")
     if args.init_owner or args.reset_owner:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             parser.error("execute a operação no terminal privado do proprietário")

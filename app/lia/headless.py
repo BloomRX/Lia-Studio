@@ -50,6 +50,8 @@ def coordinator_route(method, parts):
         return True
     if method == "POST" and parts in (["api", "headless", "projects"], ["api", "headless", "stop"]):
         return True
+    if method == "POST" and parts == ["api", "headless", "development-policy"]:
+        return True  # owner credential required.
     if len(parts) < 4 or parts[:2] != ["api", "projects"] or not validation_sessions.ID.fullmatch(parts[2]):
         return False
     sub = parts[3:]
@@ -266,7 +268,9 @@ def _delegate(storage, pid, entry, root, body):
     selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason", "transport", "write_paths", "specs")
                  if k in body}
     authority_id = body.get("authority_id")
-    if body["mode"] == "edit" and "authority_id" not in body and body.get("write_paths"):
+    mode = body["mode"]
+    scoped = mode == "edit" or coordinator_required(storage, pid)
+    if scoped and "authority_id" not in body and (mode == "read_only" or body.get("write_paths")):
         with storage.stage_lock:
             current = runtime._load_config(storage, pid)
             authority_id, account_id = _select_development(storage, pid, current, workspace, body, approved["billing"])
@@ -285,14 +289,14 @@ def _delegate(storage, pid, entry, root, body):
     if agent == "claude" and approved["billing"] == "subscription" and "maxReportedTokens" in body.get("budget", {}):
         raise Blocked("agent_budget_unavailable", "dependency", "o console Claude não informa tokens ao Studio",
                       "consulte /usage no cliente oficial ou use um orçamento de chamadas para esta Task")
-    if body["mode"] != "edit" and "authority_id" in body:
+    if not scoped and "authority_id" in body:
         raise StorageError("a autoridade de desenvolvimento exige uma edição com worktree")
     approval = None
     authorize = None
-    if body["mode"] == "edit":
+    if scoped:
         def authorize(current):
             return _check_development(storage, pid, authority_id, current, workspace, agent,
-                                      selection.get("account_id"), selection.get("write_paths", []), body["request_id"])
+                                      selection.get("account_id"), selection.get("write_paths", []), body["request_id"], mode=mode)
         with storage.stage_lock:
             approval = authorize(runtime._load_config(storage, pid))
     digest = hashlib.sha256(json.dumps({**body, **selection}, sort_keys=True).encode()).hexdigest()
@@ -364,7 +368,8 @@ def validate_approvals(records):
                                              or not local_server.OWNER_GENERATION.fullmatch(record["owner_generation"])):
             raise StorageError("geração do proprietário inválida na autorização")
         if record["action"] == DEVELOPMENT:
-            if (keys != common | {"scope", "workspace", "contract_revision"}
+            if (keys - {"policy_configured_at"} != common | {"scope", "workspace", "contract_revision"}
+                    or "policy_configured_at" in keys and type(record["policy_configured_at"]) is not str
                     or type(record["workspace"]) is not str or type(record["contract_revision"]) is not str
                     or not re.fullmatch(r"[a-f0-9]{16}", record["contract_revision"])
                     or record["state"] not in ("approved", "revoked")):
@@ -434,29 +439,120 @@ def grant_development(storage, pid, body):
             raise StorageError("o escopo exige agentes já aprovados no contrato do projeto")
         if scope["engine_actions"] and kind != "unreal":
             raise StorageError("build e Automation por esta autoridade exigem um projeto Unreal")
-        now = godot_runs._now()
-        grant = {"id": uuid.uuid4().hex[:12], "action": DEVELOPMENT, "scope": scope, "workspace": str(workspace),
-                 "contract_revision": _development_revision(current), "state": "approved", "requested_at": now,
-                 "decisions": [{"decision": "approve", "actor": "owner", "recorded_at": now}]}
-        if generation is not None:
-            grant["owner_generation"] = generation
-        records = _approvals(storage, pid)
-        existing = next((item for item in records.values() if item["action"] == DEVELOPMENT
-                         and _approval_view(item, generation)["state"] == "approved"
-                         and all(item[key] == grant[key] for key in ("scope", "workspace", "contract_revision"))), None)
-        if existing:
-            return existing, 200
-        records[grant["id"]] = grant
-        storage.write_history(pid, APPROVALS, records)
-        return grant, 201
+        return _write_development_grant(storage, pid, scope, workspace, current, generation)
 
 
-def _development_scope_covers(scope, agent, account_id, paths, request_id):
+def _write_development_grant(storage, pid, scope, workspace, config, generation, *, from_policy=False):
+    revision = _development_revision(config)
+    records = _approvals(storage, pid)
+    existing = next((item for item in records.values() if item["action"] == DEVELOPMENT
+                     and item["contract_revision"] == revision and item["workspace"] == str(workspace)
+                     and item["scope"] == scope and _approval_view(item, generation)["state"] == "approved"), None)
+    if existing:
+        if from_policy and "policy_configured_at" not in existing:
+            existing = {**existing, "policy_configured_at": godot_runs._now()}
+            records[existing["id"]] = existing
+            storage.write_history(pid, APPROVALS, records)
+        return existing, 200
+    now = godot_runs._now()
+    grant = {"id": uuid.uuid4().hex[:12], "action": DEVELOPMENT, "scope": scope, "workspace": str(workspace),
+             "contract_revision": revision, "state": "approved", "requested_at": now,
+             "decisions": [{"decision": "approve", "actor": "owner", "recorded_at": now}]}
+    if generation is not None:
+        grant["owner_generation"] = generation
+    if from_policy:
+        grant["policy_configured_at"] = now
+    records[grant["id"]] = grant
+    storage.write_history(pid, APPROVALS, records)
+    return grant, 201
+
+
+def _initial_contract(workspace, agents, current):
+    discovered = runtime.discover_clis()
+    executables = {agent: discovered.get(agent) for agent in agents}
+    if not all(executables.values()):
+        raise FieldError("accounts", "o executável oficial de um agente não foi localizado", "CLI instalado e descoberto pelo Studio",
+                         "confira a instalação nas configurações de Contas e agentes")
+    settings = {agent: {"executable": exe, "billing": "subscription", "timeout_s": runtime.TIMEOUT_CAP_S,
+                        "max_budget_usd": 0.05, "model": ""} for agent, exe in executables.items()}
+    parallel = {"parallel_edits": current["parallel_edits"]} if "parallel_edits" in current else {}
+    return runtime.prepare_config({"enabled": True, "agents": settings, "edit_roots": [workspace], "read_roots": [],
+                                   "confirm": True, **parallel})
+
+
+def development_policy(storage, body):
+    """Preview or apply a workspace policy using the existing runtime and grant records."""
+    required = {"path", "accounts", "write_roots", "engine_actions"}
+    if type(body) is not dict:
+        raise StorageError("informe os dados da política em um objeto")
+    apply = body.keys() == required | {"confirm", "revision"}
+    if (not apply and body.keys() != required) or (apply and body["confirm"] is not True):
+        raise StorageError("informe projeto, nomes das contas, pastas de escrita e operações autorizadas; confirme com a revisão da prévia")
+    names = body["accounts"]
+    if (type(names) is not list or not names or any(type(name) is not str or not name.strip() for name in names)
+            or len({name.strip().casefold() for name in names}) != len(names)):
+        raise StorageError("informe uma lista de nomes distintos de contas existentes")
+    descriptor, kind, root, descriptor_hash = project_source.inspect_link(storage, body["path"])
+    workspace = project_source.repository(root)
+    if not workspace or runtime.boundary_problem(workspace):
+        raise StorageError("o projeto precisa estar em um repositório Git local elegível")
+    git_root, store_root = Path(workspace), storage.projects_dir
+    if git_root.is_relative_to(store_root) or store_root.is_relative_to(git_root):
+        raise StorageError("a raiz Git e o armazenamento do Studio devem estar em pastas separadas")
+    if body["engine_actions"] and kind != "unreal":
+        raise StorageError("nesta política, as operações de engine exigem projeto Unreal")
+    with storage.stage_lock:
+        generation = _owner_generation(storage)
+        if generation is _NO_OWNER:
+            raise StorageError("configure a credencial do proprietário antes de definir a política")
+        accounts = agent_accounts.policy_accounts(storage, [name.strip() for name in names])
+        scope = _development_scope({"agents": sorted({row["agent"] for _, row in accounts}),
+                                    "account_ids": sorted(aid for aid, _ in accounts),
+                                    "write_roots": runtime.write_paths(body["write_roots"]), "engine_actions": body["engine_actions"]})
+        existing = project_source.find_link(storage, descriptor, kind)
+        if existing and existing.get("archived"):
+            raise StorageError("reabra o projeto antes de definir a política")
+        pid = existing["id"] if existing else None
+        current = runtime._load_config(storage, pid) if pid else runtime._default_config()
+        initial = _development_revision(current) == _development_revision(runtime._default_config())
+        if initial:
+            config = _initial_contract(workspace, scope["agents"], current)
+        else:
+            config = current
+            if (not config["enabled"] or Path(workspace) not in map(Path, config["edit_roots"])
+                    or any(config["agents"].get(agent, {}).get("billing") != "subscription" for agent in scope["agents"])):
+                raise Blocked("development_contract_conflict", "authorization", "o projeto já tem um contrato diferente desta política",
+                              "confira as contas, a raiz Git e o modo do contrato existente")
+        stamps = [agent_accounts._executable_stamp(config["agents"][agent]["executable"]) for agent in scope["agents"]]
+        if not all(stamps):
+            raise FieldError("accounts", "um executável autorizado está indisponível", "CLI presente no caminho autorizado",
+                             "confira a instalação nas configurações do Agent Runtime")
+        history = [item for item in _approvals(storage, pid).values() if item["action"] == DEVELOPMENT] if pid else []
+        identity = [pid, str(descriptor), descriptor_hash, scope, accounts, current, config, generation, stamps, history]
+        revision = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+        preview = {"state": "preview", "revision": revision, "workspace": workspace,
+                   "accounts": [{"name": row["name"], "agent": row["agent"]} for _, row in accounts],
+                   "write_roots": scope["write_roots"], "engine_actions": scope["engine_actions"], "additional_budget_usd": 0}
+        if not apply:
+            return preview
+        if body["revision"] != revision:
+            raise FieldError("revision", "a política ou o projeto mudou", "revisão SHA-256 da prévia vigente",
+                             "gere e confira outra prévia antes de confirmar", status=409)
+        linked = project_source.link(storage, {"path": str(descriptor)}, expected_digest=descriptor_hash)
+        pid = linked["project_id"]
+        # The grant is written before the initial contract. Until the matching contract exists it cannot authorize a run.
+        grant, _ = _write_development_grant(storage, pid, scope, git_root, config, generation, from_policy=True)
+        if initial:
+            storage.write_history(pid, runtime.CONFIG, config)
+        return {**preview, "state": "configured", "project_id": pid, "authority_id": grant["id"]}
+
+
+def _development_scope_covers(scope, agent, account_id, paths, request_id, mode):
     roots = [runtime._path_key(path) for path in scope["write_roots"]]
     return (agent in scope["agents"] and (account_id is None or account_id in scope["account_ids"])
-            and ("request_id" not in scope or scope["request_id"] == request_id) and bool(paths)
-            and all(any(path == root or path.startswith(root + "/") for root in roots)
-                    for path in map(runtime._path_key, paths)))
+            and ("request_id" not in scope or scope["request_id"] == request_id)
+            and (mode == "read_only" or bool(paths) and all(any(path == root or path.startswith(root + "/") for root in roots)
+                                                           for path in map(runtime._path_key, paths))))
 
 
 def _select_development(storage, pid, config, workspace, body, billing):
@@ -472,7 +568,7 @@ def _select_development(storage, pid, config, workspace, body, billing):
         scope = grant["scope"]
         accounts = [selected] if selected is not None or billing != "subscription" else scope["account_ids"]
         for account_id in accounts:
-            if not _development_scope_covers(scope, agent, account_id, body["write_paths"], body["request_id"]):
+            if not _development_scope_covers(scope, agent, account_id, body.get("write_paths", []), body["request_id"], body["mode"]):
                 continue
             if account_id is not None:
                 try:
@@ -491,7 +587,7 @@ def _select_development(storage, pid, config, workspace, body, billing):
     return matches[0] if matches else (None, selected)
 
 
-def _check_development(storage, pid, authority_id, config, workspace, agent, account_id, paths, request_id):
+def _check_development(storage, pid, authority_id, config, workspace, agent, account_id, paths, request_id, *, mode="edit"):
     records = _approvals(storage, pid)
     authorities = {key: item for key, item in records.items() if item["action"] == DEVELOPMENT}
     if authority_id is None and not authorities:
@@ -499,10 +595,10 @@ def _check_development(storage, pid, authority_id, config, workspace, agent, acc
     denial = "use uma autoridade vigente para o escopo ou peça autorização individual ao proprietário"
     grant = authorities.get(authority_id) if isinstance(authority_id, str) else None
     if not grant or _approval_view(grant, _owner_generation(storage))["state"] != "approved":
-        raise Blocked("development_authority_required", "authorization", "a edição exige autoridade de desenvolvimento vigente", denial)
+        raise Blocked("development_authority_required", "authorization", "a operação exige autoridade de desenvolvimento vigente", denial)
     if grant["contract_revision"] != _development_revision(config) or Path(grant["workspace"]) != workspace:
         raise Blocked("development_authority_stale", "authorization", "o contrato ou a raiz autorizada mudou", denial)
-    if not _development_scope_covers(grant["scope"], agent, account_id, paths, request_id):
+    if not _development_scope_covers(grant["scope"], agent, account_id, paths, request_id, mode):
         raise Blocked("development_scope_denied", "authorization", "agente, conta, solicitação ou arquivos fora do escopo", denial)
     return grant
 
@@ -511,6 +607,12 @@ def _approvals(storage, pid):
     records = storage.read_structured(pid, APPROVALS)
     validate_approvals(records)
     return records
+
+
+def coordinator_required(storage, pid):
+    if storage.get_entry(pid) is None:
+        return False
+    return any("policy_configured_at" in item for item in _approvals(storage, pid).values())
 
 
 def _owner_generation(storage):
@@ -533,12 +635,24 @@ def approval_status(storage, pid, approval_id=None):
     with storage.stage_lock:
         records = _approvals(storage, pid)
         generation = _owner_generation(storage)
+        try:
+            revision = (_development_revision(runtime._load_config(storage, pid))
+                        if any(item["action"] == DEVELOPMENT for item in records.values()) else None)
+        except (OSError, StorageError):
+            revision = None
+
+        def present(record):
+            view = _approval_view(record, generation)
+            if record["action"] == DEVELOPMENT:
+                return {**view, "contract_matches": record["contract_revision"] == revision if revision is not None else None}
+            return view
+
         if approval_id is None:
-            return {"requests": [_approval_view(record, generation) for record in reversed(list(records.values()))]}
+            return {"requests": [present(record) for record in reversed(list(records.values()))]}
         if approval_id not in records:
             raise FieldError("approval_id", "solicitação não encontrada", "ID de autorização deste projeto",
                              "consulte GET /api/projects/<id>/approvals", status=404)
-        return _approval_view(records[approval_id], generation)
+        return present(records[approval_id])
 
 
 def _technical_scope(storage, pid, rid, *, reconciliation=False, allow_partial=False):
@@ -623,9 +737,9 @@ def decide_approval(storage, pid, approval_id, body):
                 runtime.integration_proof(run, Path(run["cwd"]), digest, request["commit"])
             elif run["execution_policy"]["write_paths"] != request["write_paths"]:
                 raise StorageError("o escopo desta solicitação mudou")
-        record = {**request, "state": target[decision], "decisions": [*request["decisions"],
-                  {"decision": decision, "actor": "owner", "recorded_at": godot_runs._now()}]}
         records = _approvals(storage, pid)
+        record = {**records[approval_id], "state": target[decision], "decisions": [*request["decisions"],
+                  {"decision": decision, "actor": "owner", "recorded_at": godot_runs._now()}]}
         records[approval_id] = record
         storage.write_history(pid, APPROVALS, records)
         return record
@@ -637,7 +751,7 @@ def _run_authority(storage, pid, run, config=None):
     task = runtime.task_of(storage, pid, run["module_id"], run["task_id"])
     return _check_development(storage, pid, policy.get("authority_id"), config, Path(run["workspace"]), run["agent"],
                               (run.get("account") or {}).get("id"), policy.get("write_paths", []),
-                              task.get("operational_request", {}).get("id"))
+                              task.get("operational_request", {}).get("id"), mode=run["mode"])
 
 
 def _grant(storage, pid, rid, approval_id, *, integration_commit=None, partial_validation=False):
@@ -779,7 +893,7 @@ def resume(storage, pid, rid, body, *, require_authority=False):
             raise StorageError("informe ao menos um caminho adicional para ampliar o escopo")
         options["write_paths"] = runtime.write_paths([*previous_paths, *new_paths])
     approval = authorize = None
-    if mode == "edit":
+    if mode == "edit" or coordinator_required(storage, pid):
         def authorize(current):
             if extend_scope or new_session:
                 authority_id = body.get("authority_id", previous.get("execution_policy", {}).get("authority_id"))

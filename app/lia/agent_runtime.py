@@ -165,7 +165,7 @@ def get_config(storage, pid) -> dict:
             "warning": "Execução real usa conta/custos do CLI do Dev; não é sandbox."}
 
 
-def save_config(storage, pid, data) -> dict:
+def prepare_config(data) -> dict:
     required = {"enabled", "agents", "edit_roots", "read_roots", "confirm"}
     if type(data) is not dict or not required <= data.keys() or data.keys() - (required | {"parallel_edits"}):
         raise StorageError("confirme o contrato do Agent Runtime (executáveis, orçamento, tempo)")
@@ -174,6 +174,7 @@ def save_config(storage, pid, data) -> dict:
                          "revise o contrato e envie confirm=true no modo do proprietário")
     cfg = {k: v for k, v in data.items() if k != "confirm"}
     _config_valid(cfg)
+    cfg["agents"] = {agent: dict(item) for agent, item in cfg["agents"].items()}
     for agent, item in cfg["agents"].items():
         exe = godot._executable(item["executable"])
         if exe.name.casefold() != AGENTS[agent]:
@@ -186,6 +187,11 @@ def save_config(storage, pid, data) -> dict:
             why = boundary_problem(r)
             if why:
                 raise StorageError(f"raiz recusada ({Path(r).name or r}): {why}")
+    return cfg
+
+
+def save_config(storage, pid, data) -> dict:
+    cfg = prepare_config(data)
     with storage.stage_lock:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
@@ -632,7 +638,9 @@ def validate_entries(records) -> None:
                 raise StorageError("estratégia de sessão inválida para o checkpoint")
             if "authority_id" in policy or "engine_actions" in policy:
                 if (type(policy.get("authority_id")) is not str or not validation_sessions.ID.fullmatch(policy["authority_id"])
-                        or not policy.get("write_paths") or type(policy.get("engine_actions")) is not list
+                        or r["mode"] == "edit" and not policy.get("write_paths")
+                        or r["mode"] == "read_only" and policy.get("engine_actions") != []
+                        or type(policy.get("engine_actions")) is not list
                         or any(action not in ("build", "test") for action in policy["engine_actions"])):
                     raise StorageError("autoridade técnica da execução inválida")
             if "dynamic_tools" in policy:
@@ -1036,6 +1044,14 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, started,
             agent_accounts.release(storage, account["id"])
 
 
+def _require_coordinator(storage, pid, authority, authorize_start):
+    if authority is None or authorize_start is None:
+        from . import headless
+        if headless.coordinator_required(storage, pid):
+            raise headless.Blocked("development_policy_required", "authorization", "a execução precisa usar a política do projeto",
+                                  "solicite o trabalho por /delegate com uma conta e um escopo autorizados")
+
+
 def run(storage, pid, data: dict, *, expected_profile=None, authority=None, authorize_start=None,
         extend_scope=False, new_session=False) -> dict:
     if os.name != "nt":
@@ -1052,6 +1068,8 @@ def run(storage, pid, data: dict, *, expected_profile=None, authority=None, auth
             or "account_id" not in data and bool({"model", "effort", "transport"} & data.keys())
             or "transport" in data and (data["transport"] != "app_server" or data.get("agent") != "codex")):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
+    with storage.stage_lock:
+        _require_coordinator(storage, pid, authority, authorize_start)
     account_id = data.get("account_id")
     if "account_id" in data and not agent_accounts.valid_id(account_id):
         raise agent_accounts.account_error("identificador inválido")
@@ -1165,13 +1183,13 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         cwd = storage.project_path(pid) / "agent_worktrees" / rid
 
     base = None
-    if specs or authority:
+    if specs or authority and mode == "edit":
         if mode != "edit" or not paths:
             raise StorageError("o fluxo de desenvolvimento exige uma edição com arquivos declarados")
         base = prior["execution_policy"]["base_commit"] if prior else _git_out(workspace, "rev-parse", "HEAD")
         if specs:
             _check_specs(workspace, base, specs, paths, cwd=cwd if prior else None)
-    actions = authority["scope"]["engine_actions"] if authority else []
+    actions = authority["scope"]["engine_actions"] if authority and mode == "edit" else []
     app_server = data.get("transport") == "app_server" or bool(prior and prior.get("transport") == "app_server")
     dynamic_tools = []
     prior_tools = prior.get("execution_policy", {}).get("dynamic_tools", []) if resume and prior else []
@@ -1285,6 +1303,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                       model=model, effort=effort,
                       transport="app_server" if app_server else "native" if native_session else "managed_cli")
     with storage.stage_lock, resource_admission.reserve(mode) as reservation:
+        _require_coordinator(storage, pid, authority, authorize_start)
         latest_cfg = _load_config(storage, pid)
         check_revision(latest_cfg, data["revision"])
         if authorize_start:

@@ -51,30 +51,42 @@ def _root(descriptor, kind):
     return descriptor.parent.parent if kind == "unity" else descriptor.parent
 
 
-def link(storage, body):
-    if type(body) is not dict or body.keys() != {"path"}:
-        raise StorageError("informe somente o caminho da pasta ou do descritor")
-    descriptor, kind = _descriptor(body["path"])
+def inspect_link(storage, path):
+    descriptor, kind = _descriptor(path)
     root = _root(descriptor, kind)
     if agent_runtime.boundary_problem(root):
         raise StorageError("o projeto precisa estar em uma pasta local de desenvolvimento")
     if root == storage.projects_dir or root in storage.projects_dir.parents or storage.projects_dir in root.parents:
         raise StorageError("o projeto de jogo e o armazenamento do Studio devem estar em pastas separadas")
-    engine_inspection.inspect_external(None, "", kind, str(descriptor), True)
+    metadata = engine_inspection.inspect_external(None, "", kind, str(descriptor), True)
+    return descriptor, kind, root, metadata["sha256"]
+
+
+def find_link(storage, descriptor, kind):
+    source = {"engine": kind, "descriptor": str(descriptor)}
+    entries = storage.list_projects()
+    existing = next((entry for entry in entries if entry.get("source") == source), None)
+    if existing or kind not in editor_runs.ENGINES:
+        return existing
+    matches = [entry for entry in entries if not entry.get("source")
+               and _existing_editor_matches(storage, entry["id"], kind, descriptor)]
+    if len(matches) > 1:
+        raise StorageError("mais de um projeto do Studio já usa este editor; resolva o vínculo existente")
+    return matches[0] if matches else None
+
+
+def link(storage, body, *, expected_digest=None):
+    if type(body) is not dict or body.keys() != {"path"}:
+        raise StorageError("informe somente o caminho da pasta ou do descritor")
+    descriptor, kind, root, digest = inspect_link(storage, body["path"])
+    if expected_digest is not None and digest != expected_digest:
+        raise StorageError("o descritor mudou durante a confirmação; gere outra prévia")
     source = {"engine": kind, "descriptor": str(descriptor)}
     with storage.stage_lock:
-        entries = storage.list_projects()
-        existing = next((entry for entry in entries if entry.get("source") == source), None)
-        if existing:
+        if existing := find_link(storage, descriptor, kind):
+            if not existing.get("source"):
+                existing = storage.bind_project_source(existing["id"], source)
             return _result(existing, created=False)
-        if kind in editor_runs.ENGINES:
-            matches = [entry for entry in entries if not entry.get("source")
-                       and _existing_editor_matches(storage, entry["id"], kind, descriptor)]
-            if len(matches) > 1:
-                raise StorageError("mais de um projeto do Studio já usa este editor; resolva o vínculo existente")
-            if matches:
-                entry = storage.bind_project_source(matches[0]["id"], source)
-                return _result(entry, created=False)
         entry = storage.create_project(root.name if kind != "unreal" else descriptor.stem, source=source)
         return _result(entry, created=True)
 

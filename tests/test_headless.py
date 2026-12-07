@@ -1,6 +1,8 @@
 """Headless API and service discovery, using temporary stores and no providers."""
 import http.client
 from http.server import ThreadingHTTPServer
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import select
@@ -75,6 +77,188 @@ class HeadlessTests(unittest.TestCase):
         subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                         "commit", "-qm", message], check=True)
         return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    def policy_fixture(self, *, coordinator=True):
+        if coordinator:
+            self.coordinator()
+        credential = self.owner_credential()
+        agents = {agent: str(self.root / f"{agent}.exe") for agent in ("codex", "claude")}
+        names = ("Codex de edição", "Claude de revisão")
+        for (agent, exe), name in zip(agents.items(), names):
+            Path(exe).touch()
+            aid = agent_accounts.create(self.store, {"name": name, "agent": agent})["id"]
+            agent_accounts._remember_identity(self.store, aid, {"state": "connected", "_identity": "a" * 64})
+            agent_accounts.update(self.store, aid, {"name": name, "enabled": True, "default": False, "subscription_only": True})
+        self.enterContext(patch.object(agent_runtime, "discover_clis", return_value=agents))
+        return credential, {"path": str(self.game), "accounts": list(names), "write_roots": ["Source"], "engine_actions": ["build", "test"]}
+
+    def test_development_policy_installs_existing_contract_and_grant_with_one_confirmation(self):
+        owner, request = self.policy_fixture()
+        self.commit_fixture()
+        route = "/api/headless/development-policy"
+        code, _ = self.request("POST", route, request)
+        self.assertEqual(code, 403)
+        code, preview = self.request("POST", route, request, authorization=owner)
+        self.assertEqual(code, 200, preview)
+        self.assertEqual(preview["state"], "preview")
+        self.assertEqual(preview["additional_budget_usd"], 0)
+        self.assertEqual(self.store.list_projects(), [])
+        self.assertNotIn(".exe", json.dumps(preview))
+        code, result = self.request("POST", route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+        self.assertEqual(code, 200, result)
+        pid = result["project_id"]
+        authority = headless.approval_status(self.store, pid, result["authority_id"])
+        self.assertEqual(authority["state"], "approved")
+        self.assertEqual(authority["scope"]["write_roots"], ["Source"])
+        self.assertEqual(authority["scope"]["agents"], ["claude", "codex"])
+        self.assertEqual(authority["scope"]["engine_actions"], ["build", "test"])
+        contract = agent_runtime.get_contract(self.store, pid)
+        self.assertEqual({row["billing"] for row in contract["agents"].values()}, {"subscription"})
+        self.assertEqual(len(authority["decisions"]), 1)
+        delegate = f"/api/projects/{pid}/delegate"
+        intent = {"request_id": "setup-fixture", "title": "Consulta fixture", "agent": "codex", "mode": "edit",
+                  "instruction": "Faça a edição dentro da política."}
+        with patch.object(agent_runtime, "run", return_value={"id": "fixture"}) as run_agent:
+            code, blocked = self.request("POST", delegate, {**intent, "write_paths": ["Elsewhere.cpp"]})
+            self.assertEqual(code, 409, blocked)
+            code, result = self.request("POST", delegate, {**intent, "write_paths": ["Source/Game.cpp"]})
+            self.assertEqual(code, 201, result)
+            self.assertIn(run_agent.call_args.args[2]["account_id"], authority["scope"]["account_ids"])
+            self.assertEqual(run_agent.call_args.kwargs["authority"]["id"], authority["id"])
+
+    def test_development_policy_conflicts_on_stale_review_and_preserves_existing_contract(self):
+        owner, request = self.policy_fixture(coordinator=False)
+        route = "/api/headless/development-policy"
+        code, preview = self.request("POST", route, request, authorization=owner)
+        self.assertEqual(code, 200, preview)
+        self.descriptor.write_text('{"FileVersion":3,"Description":"fixture mudou"}', encoding="utf-8")
+        code, blocked = self.request("POST", route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+        self.assertEqual(code, 409, blocked)
+        self.assertEqual(self.store.list_projects(), [])
+        _, linked = self.link(self.game)
+        pid = linked["project_id"]
+        saved = agent_runtime.save_config(self.store, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(self.root / "codex.exe"), "max_budget_usd": .08, "timeout_s": 52, "billing": "subscription",
+            "model": "fixture-model"}}, "edit_roots": [str(self.game)], "read_roots": [], "parallel_edits": False, "confirm": True})
+        code, mismatch = self.request("POST", route, request, authorization=owner)
+        self.assertEqual(code, 409, mismatch)
+        request["accounts"].pop()
+        code, preview = self.request("POST", route, request, authorization=owner)
+        self.assertEqual(code, 200, preview)
+        code, result = self.request("POST", route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+        self.assertEqual(code, 200, result)
+        self.assertEqual(result["project_id"], pid)
+        self.assertEqual(agent_runtime.get_contract(self.store, pid), saved)
+
+    def test_development_policy_recovers_interrupted_bootstrap_without_enabling_partial_permissions(self):
+        owner, request = self.policy_fixture()
+        route = "/api/headless/development-policy"
+        _, preview = self.request("POST", route, request, authorization=owner)
+        persist = self.store.write_history
+
+        def interrupt(pid, name, data):
+            if name == agent_runtime.CONFIG:
+                raise OSError("fixture interrupted")
+            return persist(pid, name, data)
+
+        with patch.object(self.store, "write_history", side_effect=interrupt):
+            code, response = self.request("POST", route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+        self.assertEqual(code, 500, response)
+        entry, = self.store.list_projects()
+        pid = entry["id"]
+        self.assertFalse(agent_runtime.get_contract(self.store, pid)["enabled"])
+        history = headless.approval_status(self.store, pid)["requests"]
+        grant, = history
+        self.assertFalse(grant["contract_matches"])
+        _, preview = self.request("POST", route, request, authorization=owner)
+        code, result = self.request("POST", route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+        self.assertEqual(code, 200, result)
+        self.assertEqual((pid, grant["id"]), (result["project_id"], result["authority_id"]))
+        self.assertEqual(len(headless.approval_status(self.store, pid)["requests"]), 1)
+        self.assertTrue(headless.approval_status(self.store, pid, grant["id"])["contract_matches"])
+
+    def test_owner_cli_applies_policy_through_the_running_coordinator(self):
+        owner, request = self.policy_fixture()
+        self.http.owner_channel = "available"
+        self.enterContext(local_server.claim(self.store.projects_dir, self.http.server_address))
+
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        cmd = ["run.py", "--development-policy", str(self.game), "--port", str(self.http.server_port),
+               "--account", request["accounts"][0], "--write-root", "Source", "--engine-action", "build"]
+        token = owner.removeprefix("Bearer ")
+        with (patch.object(run, "default_projects_dir", return_value=self.store.projects_dir),
+              patch.object(sys, "argv", cmd), patch.object(sys, "stdin", Terminal()),
+              patch.object(run.getpass, "getpass", return_value=token), patch("builtins.input", return_value="APLICAR"),
+              redirect_stdout(Terminal()) as output, patch.object(run, "ensure") as launch):
+            self.assertEqual(run.main(), 0)
+        launch.assert_not_called()
+        self.assertNotIn(token, output.getvalue())
+        entry, = self.store.list_projects()
+        self.assertTrue(agent_runtime.get_contract(self.store, entry["id"])["enabled"])
+        grant, = headless.approval_status(self.store, entry["id"])["requests"]
+        self.assertTrue(grant["contract_matches"])
+        self.assertEqual(grant["scope"]["engine_actions"], ["build"])
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_development_policy_applies_to_reads_legacy_launches_and_revocation(self):
+        owner, request = self.policy_fixture(coordinator=False)
+        self.commit_fixture()
+        policy_route = "/api/headless/development-policy"
+        _, preview = self.request("POST", policy_route, request, authorization=owner)
+        code, applied = self.request("POST", policy_route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+        self.assertEqual(code, 200, applied)
+        pid = applied["project_id"]
+        base = f"/api/projects/{pid}"
+        outside = agent_accounts.create(self.store, {"name": "Outra conta", "agent": "codex"})["id"]
+        for method, route in (("POST", "/unreal/run"), ("POST", "/unreal/plugins/apply"), ("PUT", "/agent-runtime")):
+            code, denied = self.request(method, base + route, {"confirm": True})
+            self.assertEqual((code, denied["validation"]["field"]), (403, "Authorization"))
+        result = {"type": "thread.started", "thread_id": "fixture-readable-session"}
+        with (patch.object(agent_accounts, "probe", return_value={"state": "connected", "_identity": "a" * 64,
+                                                                   "limits": [{"used_percent": 15}]}),
+              patch.object(engine_process, "start", return_value=FakeProcess(stdout=json.dumps(result))) as start):
+            code, denied = self.request("POST", base + "/agent-runs", {"mode": "read_only", "agent": "codex",
+                "module_id": "a" * 12, "task_id": "b" * 12, "prompt": "legado", "workspace": str(self.game),
+                "confirm": True, "revision": agent_runtime.get_contract(self.store, pid)["revision"]})
+            self.assertEqual((code, denied["blocker"]["code"]), (409, "development_policy_required"))
+            task = {"request_id": "reading-fixture", "title": "Leitura autorizada", "agent": "codex", "mode": "read_only",
+                    "instruction": "Leia a especificação."}
+            code, blocked = self.request("POST", base + "/delegate", {**task, "account_id": outside})
+            self.assertEqual(code, 409, blocked)
+            code, admitted = self.request("POST", base + "/delegate", task)
+            self.assertEqual(code, 201, admitted)
+            for _ in range(100):
+                run_record = agent_runtime.get_run(self.store, pid, admitted["run_id"])
+                if run_record["finished_at"]:
+                    break
+                time.sleep(.05)
+            self.assertTrue(run_record["finished_at"])
+            self.assertEqual(run_record["execution_policy"]["authority_id"], applied["authority_id"])
+            self.assertEqual(run_record["execution_policy"]["engine_actions"], [])
+            _, preview = self.request("POST", policy_route, request, authorization=owner)
+            code, _ = self.request("PUT", f"{base}/approvals/{applied['authority_id']}", {"decision": "revoke"}, authorization=owner)
+            self.assertEqual(code, 200)
+            code, stale = self.request("POST", policy_route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+            self.assertEqual(code, 409, stale)
+            code, blocked = self.request("POST", base + "/delegate", {**task, "request_id": "revoked-fixture"})
+            self.assertEqual(code, 409, blocked)
+            code, blocked = self.request("POST", f"{base}/agent-runs/{run_record['id']}/continue", {"instruction": "Continue a leitura."})
+            self.assertEqual(code, 409, blocked)
+            start.assert_called_once()
+
+    def test_development_policy_rejects_a_git_root_containing_the_studio_store(self):
+        owner, request = self.policy_fixture()
+        subprocess.run(["git", "-C", str(self.root), "init", "-q"], check=True)
+        siblings = self.root / "another-game"
+        siblings.mkdir()
+        (siblings / "Fixture.uproject").write_bytes(self.descriptor.read_bytes())
+        code, response = self.request("POST", "/api/headless/development-policy", {**request, "path": str(siblings)}, authorization=owner)
+        self.assertEqual(code, 400, response)
+        self.assertIn("raiz Git e o armazenamento", response["error"])
+        self.assertEqual(self.store.list_projects(), [])
 
     def test_health_exposes_started_revision_in_coordinator_mode_after_checkout_changes(self):
         self.coordinator()

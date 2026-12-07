@@ -671,6 +671,25 @@ def default_account(storage, agent):
                      if row["agent"] == agent and row["enabled"] and row["default"]), None)
 
 
+def policy_accounts(storage, names):
+    """Resolve the owner's exact account labels without reading profiles or contacting providers."""
+    with _LOCK:
+        accounts = _load(storage)["accounts"]
+        selected = []
+        for name in names:
+            matches = [(aid, row) for aid, row in accounts.items() if row["name"].casefold() == name.casefold()]
+            if len(matches) != 1:
+                raise FieldError("accounts", "um nome não identifica uma conta única", "nomes cadastrados em Contas e agentes",
+                                 "confira os nomes e renomeie contas duplicadas")
+            aid, row = matches[0]
+            if not row["enabled"] or not row["subscription_only"] or not row["identity"]:
+                raise FieldError("accounts", "a conta precisa estar habilitada, autenticada e limitada à assinatura",
+                                 "perfil com identidade registrada e uso adicional desativado",
+                                 "verifique e confirme a conta em Contas e agentes")
+            selected.append((aid, dict(row)))
+        return selected
+
+
 def has_accounts(storage, agent):
     with _LOCK:
         return any(row["agent"] == agent for row in _load(storage)["accounts"].values())
