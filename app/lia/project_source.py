@@ -1,0 +1,138 @@
+"""Local project links and bounded, explicitly selected context."""
+from __future__ import annotations
+
+import hashlib
+import os
+from itertools import islice
+from pathlib import Path
+import stat
+
+from . import agent_runtime, engine_inspection, godot, unreal_adapter
+from .storage import StorageError
+
+DOCUMENTS = (
+    "PROJECT_INDEX.md", "README.md", "GDD.md", "docs/GDD.md",
+    "docs/README.md", "docs/INDEX.md", "DECISIONS.md", "docs/DECISIONS.md",
+    "PROJECT_BRIEF.md", "HANDOFF.md",
+)
+MAX_DOC_BYTES = 24 * 1024
+
+
+def _kind(path):
+    if path.suffix.casefold() == ".uproject" and path.stem:
+        return "unreal"
+    if path.name == "project.godot":
+        return "godot"
+    if path.parts[-2:] == ("ProjectSettings", "ProjectVersion.txt"):
+        return "unity"
+    raise StorageError("selecione o descritor Unreal, Godot ou Unity")
+
+
+def _descriptor(value):
+    if type(value) is not str or not 1 <= len(value) <= 4096:
+        raise StorageError("informe uma pasta ou descritor de engine local")
+    path = godot._local_path(Path(value))
+    if path.is_dir():
+        entries = list(islice(path.iterdir(), 4097))
+        if len(entries) > 4096:
+            raise StorageError("a pasta tem muitas entradas; informe o descritor diretamente")
+        matches = [item for item in entries if item.suffix.casefold() == ".uproject" or item.name == "project.godot"]
+        unity = path / "ProjectSettings" / "ProjectVersion.txt"
+        if os.path.lexists(unity):
+            matches.append(unity)
+        if len(matches) != 1:
+            raise StorageError("informe um descritor diretamente quando a pasta não identificar um jogo único")
+        path = godot._local_path(matches[0])
+    return path, _kind(path)
+
+
+def _root(descriptor, kind):
+    return descriptor.parent.parent if kind == "unity" else descriptor.parent
+
+
+def link(storage, body):
+    if type(body) is not dict or body.keys() != {"path"}:
+        raise StorageError("informe somente o caminho da pasta ou do descritor")
+    descriptor, kind = _descriptor(body["path"])
+    root = _root(descriptor, kind)
+    if agent_runtime.boundary_problem(root):
+        raise StorageError("o projeto precisa estar em uma pasta local de desenvolvimento")
+    if root == storage.projects_dir or root in storage.projects_dir.parents or storage.projects_dir in root.parents:
+        raise StorageError("o projeto de jogo e o armazenamento do Studio devem estar em pastas separadas")
+    engine_inspection.inspect_external(None, "", kind, str(descriptor), True)
+    source = {"engine": kind, "descriptor": str(descriptor)}
+    with storage.stage_lock:
+        for entry in storage.list_projects():
+            if entry.get("source") == source:
+                return {"project_id": entry["id"], "created": False, "archived": entry.get("archived", False)}
+        entry = storage.create_project(root.name if kind != "unreal" else descriptor.stem, source=source)
+        return {"project_id": entry["id"], "created": True, "archived": False}
+
+
+def source_of(storage, pid):
+    entry = storage.get_entry(pid)
+    source = entry.get("source") if entry else None
+    if not source:
+        raise StorageError("vincule a pasta ou o descritor do jogo primeiro")
+    if type(source) is not dict or source.keys() != {"engine", "descriptor"}:
+        raise StorageError("vínculo de projeto inválido")
+    descriptor, kind = _descriptor(source["descriptor"])
+    if kind != source["engine"]:
+        raise StorageError("a engine do vínculo mudou")
+    return entry, descriptor, kind, _root(descriptor, kind)
+
+
+def _files(root, selected):
+    documents, seen = [], set()
+    for relative in DOCUMENTS:
+        file = root / relative
+        try:
+            file = godot._local_path(file)
+            before = file.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                continue
+            doc = {"path": relative, "bytes": before.st_size, "selected": relative in selected}
+            if relative in selected:
+                if before.st_size > MAX_DOC_BYTES:
+                    raise StorageError("documento selecionado excede 24 KiB")
+                with file.open("rb") as stream:
+                    if godot._signature(os.fstat(stream.fileno())) != godot._signature(before):
+                        raise StorageError("documento mudou durante a leitura")
+                    raw = stream.read(MAX_DOC_BYTES + 1)
+                if len(raw) != before.st_size or godot._signature(godot._local_path(file).lstat()) != godot._signature(before):
+                    raise StorageError("documento mudou durante a leitura")
+                doc.update(sha256=hashlib.sha256(raw).hexdigest(), content=raw.decode("utf-8-sig"))
+            seen.add(relative)
+            documents.append(doc)
+        except (OSError, UnicodeError, StorageError):
+            if relative in selected:
+                raise StorageError(f"documento selecionado indisponível ou inválido: {relative}") from None
+    if set(selected) - seen:
+        raise StorageError("documento selecionado indisponível")
+    return documents
+
+
+def context(storage, pid, selected=()):
+    if len(selected) > 3 or len(set(selected)) != len(selected) or any(item not in DOCUMENTS for item in selected):
+        raise StorageError("selecione até três documentos da lista do projeto")
+    entry, descriptor, kind, root = source_of(storage, pid)
+    metadata = engine_inspection.inspect_external(None, "", kind, str(descriptor), True)
+    engine = {"id": kind, "descriptor": str(descriptor), "descriptor_sha256": metadata["sha256"]}
+    if kind == "unreal":
+        observation = unreal_adapter.inspect_project(str(descriptor))
+        install = observation["engine"]
+        engine.update(installation=install, targets=observation["targets"], disposable=observation["disposable"])
+    elif kind == "godot":
+        engine.update(candidates=godot.discover(), installation=None)
+    else:
+        from . import app_discovery
+        candidates = app_discovery.discover(True, [])["candidates"]
+        engine.update(declared_version=metadata["declared_editor_version"],
+                      candidates=[item for item in candidates if item["app"] == "unity"], installation=None)
+    repo = unreal_adapter._git(root, "rev-parse", "--show-toplevel")
+    git = None
+    if repo:
+        repository = godot._local_path(Path(repo))
+        git = {"root": str(repository), "head": unreal_adapter._git(repository, "rev-parse", "HEAD")}
+    return {"project_id": pid, "name": entry["name"], "root": str(root), "git": git,
+            "engine": engine, "documents": _files(root, selected), "context_authority": "reference"}

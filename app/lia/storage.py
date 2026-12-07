@@ -5,6 +5,7 @@ por padrão. O local dos projetos é configurável (env LIA_PROJECTS_DIR) e expo
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -78,6 +79,10 @@ def default_projects_dir() -> Path:
     if env:
         return Path(env).expanduser()
     return Path.home() / "LiaStudioProjects"
+
+
+def storage_id(path: Path) -> str:
+    return hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
 
 
 class StorageError(Exception):
@@ -172,7 +177,7 @@ class Storage:
 
     # ---- criação / atualização / exclusão ----
     def create_project(self, name: str, location: Optional[str] = None,
-                       start_route: str = "guided") -> Dict[str, Any]:
+                       start_route: str = "guided", *, source: dict | None = None) -> Dict[str, Any]:
         from .start_routes import validate_route
         validate_route(start_route)  # antes de criar diretório ou alterar índice
         if not isinstance(name, str) or not name.strip():
@@ -198,6 +203,8 @@ class Storage:
                 "stage": "preparation", "stage_history": [],
                 "next_step": "Completar a Etapa 0 (preparação do jogo).",
             }
+            if source is not None:
+                entry["source"] = source
             idx["projects"].append(entry)
             try:
                 self._write_index(idx)

@@ -17,8 +17,8 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import agent_accounts, animation_authoring, forge_animation, resource_catalog, unreal_plugins, unreal_preflight
-from .lia.storage import Storage, StorageError
+from .lia import agent_accounts, animation_authoring, forge_animation, project_source, resource_catalog, unreal_plugins, unreal_preflight
+from .lia.storage import Storage, StorageError, storage_id
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -309,6 +309,13 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if not _local_engine_access(handler):
             return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
         raise StorageError("use a descoberta Unreal MCP no editor vinculado; chamadas diretas aguardam autorização por ferramenta")
+    if sub == ["context"] and method == "GET":
+        if not _local_engine_access(handler):
+            return {"error": "o contexto do jogo requer o Studio local em loopback"}, 403
+        if query.keys() - {"doc"}:
+            raise StorageError("use apenas parâmetros doc para selecionar documentos")
+        return project_source.context(storage, pid, query.get("doc", []))
+
     if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
         if not _local_engine_access(handler):
             return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
@@ -551,6 +558,15 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if parts == ["api", "health"]:
                 return {"ok": True, "app": "Lia Studio", "offline": True}, 200
+            if parts == ["api", "headless", "status"] and method == "GET":
+                if not _local_engine_access(self):
+                    return {"error": "a descoberta exige o Studio local em loopback"}, 403
+                return {"api": "lia-studio-headless", "version": 1, "store": storage_id(storage.projects_dir)}, 200
+            if parts == ["api", "headless", "projects"] and method == "POST":
+                if not _local_engine_access(self):
+                    return {"error": "o vínculo local requer o Studio em loopback"}, 403
+                linked = project_source.link(storage, body)
+                return linked, 201 if linked["created"] else 200
             if parts[:2] == ["api", "agent-accounts"]:
                 if not _local_engine_access(self):
                     return {"error": "contas de agentes requerem o Studio local em loopback"}, 403
