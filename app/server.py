@@ -773,6 +773,9 @@ class Handler(BaseHTTPRequestHandler):
         except agent_budget.Blocked as e:
             return headless.Blocked(e.code, "dependency", str(e),
                                     "revise o histórico e o orçamento desta Task").payload(), 409
+        except agent_runtime.ProjectBusy as e:
+            return headless.Blocked("project_busy", "dependency", str(e),
+                                    "aguarde a execução ativa ou revise a divisão dos arquivos e das Tasks").payload(), 409
         except StorageError as e:
             return {"error": str(e)}, 400
         except (ValueError, KeyError):

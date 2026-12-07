@@ -22,6 +22,7 @@ import re
 import shutil
 import subprocess
 import threading
+import unicodedata
 import uuid
 from pathlib import Path
 from time import monotonic
@@ -55,6 +56,11 @@ MAX_HANDOFF = 1500
 MAX_REPLY = 8000
 _lock = threading.Lock()
 BRANCH = "lia/agent/{}"
+MAX_PARALLEL_EDITS = 2
+
+
+class ProjectBusy(StorageError):
+    pass
 
 
 # ---------------------------------------------------------------- configuração
@@ -64,7 +70,9 @@ def _default_config() -> dict:
 
 def _config_valid(cfg) -> None:
     keys = {"enabled", "agents", "edit_roots"}
-    if type(cfg) is not dict or set(cfg) not in (keys, keys | {"read_roots"}):
+    if (type(cfg) is not dict or not keys <= cfg.keys()
+            or cfg.keys() - (keys | {"read_roots", "parallel_edits"})
+            or type(cfg.get("parallel_edits", False)) is not bool):
         raise StorageError("configuração do Agent Runtime inválida")
     read_roots = cfg.get("read_roots", [])
     if (type(cfg["enabled"]) is not bool or type(cfg["agents"]) is not dict
@@ -134,10 +142,11 @@ def get_config(storage, pid) -> dict:
 
 
 def save_config(storage, pid, data) -> dict:
-    if (type(data) is not dict or set(data) != {"enabled", "agents", "edit_roots", "read_roots", "confirm"}
+    required = {"enabled", "agents", "edit_roots", "read_roots", "confirm"}
+    if (type(data) is not dict or not required <= data.keys() or data.keys() - (required | {"parallel_edits"})
             or data["confirm"] is not True):
         raise StorageError("confirme o contrato do Agent Runtime (executáveis, orçamento, tempo)")
-    cfg = {k: data[k] for k in ("enabled", "agents", "edit_roots", "read_roots")}
+    cfg = {k: v for k, v in data.items() if k != "confirm"}
     _config_valid(cfg)
     for agent, item in cfg["agents"].items():
         exe = godot._executable(item["executable"])
@@ -155,6 +164,8 @@ def save_config(storage, pid, data) -> dict:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de configurar o runtime")
+        if "parallel_edits" not in cfg and "parallel_edits" in (previous := _load_config(storage, pid)):
+            cfg["parallel_edits"] = previous["parallel_edits"]
         storage.write_history(pid, CONFIG, cfg)
     return {**cfg, "revision": _revision(cfg)}
 
@@ -465,6 +476,34 @@ _ACCOUNT_FIELDS = {"account", "model", "effort", "transport"}
 _POLICY_FIELDS = {"execution_policy"}
 
 
+def _path_key(path: str) -> str:
+    return unicodedata.normalize("NFC", path).casefold()
+
+
+def _paths_overlap(left: str, right: str) -> bool:
+    return left == right or left.startswith(right + "/") or right.startswith(left + "/")
+
+
+def write_paths(value) -> list:
+    if type(value) is not list or not 1 <= len(value) <= 24:
+        raise StorageError("informe de 1 a 24 arquivos para o escopo de edição")
+    keys = []
+    for path in value:
+        if type(path) is not str or not 1 <= len(path) <= 240 or path != path.strip():
+            raise StorageError("informe caminhos de arquivos relativos à raiz Git")
+        key = _path_key(path)
+        for part in key.split("/"):
+            if (not part or part.endswith((".", " ")) or re.search(r'[\x00-\x1f\x7f\\:<>"|?*]', part)
+                    or part == ".git" or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?", part)):
+                raise StorageError("caminho de edição inválido; use arquivos relativos à raiz Git")
+        if any(_paths_overlap(key, other) for other in keys):
+            raise StorageError("o escopo contém caminhos de edição sobrepostos")
+        keys.append(key)
+    if sum(map(len, value)) > 1600:
+        raise StorageError("os caminhos de edição excedem o tamanho do escopo")
+    return value
+
+
 def _managed_record(r):
     account = r["account"]
     return (isinstance(account, dict) and account.keys() == {"id", "profile", "name", "identity"}
@@ -490,12 +529,19 @@ def validate_entries(records) -> None:
             raise StorageError("registro do Agent Runtime inválido")
         if "execution_policy" in r:
             policy = r["execution_policy"]
-            if (not isinstance(policy, dict) or policy.keys() != {"estimated_prompt_tokens", "tier", "effort", "budget"}
+            if (not isinstance(policy, dict) or policy.keys() - {"write_paths", "base_commit"} != {"estimated_prompt_tokens", "tier", "effort", "budget"}
                     or type(policy["estimated_prompt_tokens"]) is not int or policy["estimated_prompt_tokens"] < 0
                     or policy["tier"] not in agent_brief.TIERS
                     or not agent_accounts.valid_effort(r["agent"], policy["effort"])):
                 raise StorageError("política de execução inválida")
             agent_budget.validate(policy["budget"])
+            if "write_paths" in policy:
+                base = policy.get("base_commit")
+                if r["mode"] != "edit" or type(base) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
+                    raise StorageError("escopo de edição incompatível com o modo")
+                write_paths(policy["write_paths"])
+            elif "base_commit" in policy:
+                raise StorageError("commit base sem escopo de edição")
         seen.add(r["id"])
 
 
@@ -512,6 +558,33 @@ def _key(storage, pid, rid):
 def has_active(storage, pid) -> bool:
     with _lock:
         return any(k[:2] == (storage.projects_dir, pid) for k in _active)
+
+
+def _check_admission(storage, pid, cfg, records, *, task, workspace, mode, paths, agent, account):
+    from . import editor_runs, unreal_adapter
+    if any(adapter.has_active(storage, pid) for adapter in (godot_runs, editor_runs, unreal_adapter)):
+        raise ProjectBusy("aguarde a engine antes de delegar neste projeto")
+    with _lock:
+        ids = {k[2] for k in _active if k[:2] == (storage.projects_dir, pid)}
+    if not ids:
+        return
+    if not cfg.get("parallel_edits") or mode != "edit" or not paths or account is None:
+        raise ProjectBusy("aguarde a execução ativa ou use edição paralela autorizada com arquivos e conta próprios")
+    if len(ids) >= MAX_PARALLEL_EDITS:
+        raise ProjectBusy("aguarde uma vaga de edição paralela neste projeto")
+    for item in records:
+        if item["id"] not in ids:
+            continue
+        previous = item.get("execution_policy", {}).get("write_paths", [])
+        if (item["mode"] != "edit" or "account" not in item or not previous
+                or _norm(item["workspace"]) != _norm(workspace)):
+            raise ProjectBusy("a execução ativa não tem escopo de edição paralelo nesta raiz")
+        if (item["module_id"], item["task_id"]) == task:
+            raise ProjectBusy("esta Task já tem uma execução ativa")
+        if item["agent"] == agent and item["account"]["identity"] == account["identity"]:
+            raise ProjectBusy("esta identidade do provedor já tem uma edição ativa no projeto")
+        if any(_paths_overlap(_path_key(a), _path_key(b)) for a in paths for b in previous):
+            raise ProjectBusy("os arquivos de edição se sobrepõem à execução ativa")
 
 
 def _process_for(storage, pid, record):
@@ -620,28 +693,52 @@ def _update(storage, pid, rid, **changes) -> dict:
         return current
 
 
-def _capture_diff(storage, pid, rid, cwd: Path) -> dict | None:
-    _git(cwd, "add", "-A")
-    stat = _git_out(cwd, "diff", "--cached", "--stat")
-    files = [f for f in _git_out(cwd, "diff", "--cached", "--name-only").splitlines() if f]
-    if not files:
-        return None
-    patch = _git(cwd, "diff", "--cached", "--binary").stdout[:MAX_DIFF]
+def _matching_worktree(cwd, base, branch):
+    head = _git(cwd, "rev-parse", "HEAD")
+    ref = _git(cwd, "symbolic-ref", "--short", "HEAD")
+    return head.returncode == ref.returncode == 0 and head.stdout.strip() == base.encode() and ref.stdout.strip() == branch.encode()
+
+
+def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | None]:
+    staged = _git(cwd, "add", "-A")
+    policy = record.get("execution_policy", {})
+    base = policy.get("base_commit")
+    args = ["diff", "--cached"] + (["--no-renames", base] if base else [])
+    names = _git(cwd, *args, "--name-only", "-z")
+    if staged.returncode or names.returncode:
+        raise StorageError("o Git não conseguiu registrar as alterações do worktree")
+    files = [f.decode("utf-8", errors="replace") for f in names.stdout.split(b"\0") if f]
+    violation = None
+    if base:
+        allowed = {_path_key(path) for path in policy["write_paths"]}
+        outside = [f for f in files if _path_key(f) not in allowed or "\ufffd" in f]
+        history_changed = not _matching_worktree(cwd, base, record["branch"])
+        if outside or history_changed:
+            violation = {"outside_scope": outside[:200], "outside_scope_count": len(outside),
+                         "worktree_history_changed": history_changed}
+    if not files and not violation:
+        return None, None
+    stat = _git_out(cwd, *args, "--stat")
+    diff = _git(cwd, *args, "--binary")
+    if diff.returncode:
+        raise StorageError("o Git não conseguiu registrar o diff do worktree")
+    patch = diff.stdout[:MAX_DIFF]
     folder = storage.project_path(pid) / "agent_diffs"
     folder.mkdir(exist_ok=True)
-    (folder / f"{rid}.diff").write_bytes(patch)
+    (folder / f"{record['id']}.diff").write_bytes(patch)
     return {"files": files[:200], "stat": stat[-2000:], "diff_sha256": hashlib.sha256(patch).hexdigest(),
-            "diff_truncated": len(patch) >= MAX_DIFF}
+            "diff_truncated": len(patch) >= MAX_DIFF}, violation
 
 
 def _finish_run(storage, pid, rid, state, result, *, worktree=None):
     diff = None
+    violation = None
     if worktree is not None:
         with storage.stage_lock:
             current = next((r for r in _load(storage, pid) if r["id"] == rid), None)
             if current is None or current["finished_at"] is not None:
                 return
-        diff = _capture_diff(storage, pid, rid, worktree)
+        diff, violation = _capture_diff(storage, pid, current, worktree)
     with storage.stage_lock:
         current = next((r for r in _load(storage, pid) if r["id"] == rid), None)
         if current is None or current["finished_at"] is not None:
@@ -650,6 +747,10 @@ def _finish_run(storage, pid, rid, state, result, *, worktree=None):
         if diff:
             result["diff"] = diff
             review = "pending"
+        if violation:
+            result.update(scope_violation=violation, verified_result=False)
+            if state == "completed":
+                state, result["code"] = "failed", "edit_scope_violation"
         budget = current.get("execution_policy", {}).get("budget", {})
         limit = budget.get("maxReportedTokens")
         if limit is not None and "observation" in result:
@@ -749,7 +850,7 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
                "resume_of", "skills", "tier", "tier_reason", "unreal_mcp_port", "mcp_toolsets", "confirm",
-               "account_id", "model", "effort", "transport"}
+               "account_id", "model", "effort", "transport", "write_paths"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace", "revision"))
@@ -782,8 +883,10 @@ def _check_budget(budget, records, mid, tid, estimate):
 
 
 def _run(storage, pid, data, account):
-    from . import unreal_adapter
     agent, mode = data["agent"], data["mode"]
+    paths = write_paths(data["write_paths"]) if "write_paths" in data else []
+    if paths and mode != "edit":
+        raise StorageError("escopo de edição exige modo edit")
     if data.get("unreal_mcp_port") is not None or data.get("mcp_toolsets"):
         raise StorageError("MCP direto para agentes aguarda autorização por ferramenta; consulte o painel Unreal")
     if len(data["prompt"]) > MAX_INSTRUCTION + 2500:
@@ -793,12 +896,9 @@ def _run(storage, pid, data, account):
     mid, tid = data["module_id"], data["task_id"]
     if not mid or not tid:
         raise StorageError("a delegação exige uma Task do projeto")
-    estimate = agent_budget.estimate(skills_text + data["prompt"])
     with storage.stage_lock:
         task = task_of(storage, pid, mid, tid)
         budget = agent_budget.validate(task.get("operational_request", {}).get("budget", {}))
-        if budget:
-            _check_budget(budget, _load(storage, pid), mid, tid, estimate)
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de delegar")
@@ -809,8 +909,6 @@ def _run(storage, pid, data, account):
             raise StorageError("contrato alterado; recarregue e confirme novamente")
         if agent not in cfg["agents"]:
             raise StorageError(f"{agent} não está configurado")
-        if has_active(storage, pid) or godot_runs.has_active(storage, pid) or unreal_adapter.has_active(storage, pid):
-            raise StorageError("encerre a execução ativa do projeto antes de delegar")
     agent_cfg = cfg["agents"][agent]
     if account is None and agent_cfg["billing"] == "subscription":
         raise StorageError("cadastre e selecione um perfil da assinatura em Contas e agentes")
@@ -848,9 +946,24 @@ def _run(storage, pid, data, account):
             cwd, branch = godot._local_path(Path(prior["cwd"])), prior["branch"]
             if not cwd.is_dir() or prior["review"] in ("accepted", "rejected"):
                 raise StorageError("worktree anterior já foi revisado ou não existe mais")
+            previous_paths = prior.get("execution_policy", {}).get("write_paths", [])
+            if paths and paths != previous_paths:
+                raise StorageError("a retomada mantém o escopo de edição original")
+            paths = previous_paths
 
     if mode == "edit" and not _edit_allowed(workspace, cfg):
         raise StorageError("edição só em fixture .lia-disposable ou raiz liberada pelo Dev (Relatos: R0)")
+
+    scope = ("\nArquivos autorizados para edição (relativos à raiz Git): " + ", ".join(paths)
+             + ". Use somente estes arquivos e preserve o histórico Git.\n") if paths else ""
+    prompt = skills_text + data["prompt"] + scope
+    estimate = agent_budget.estimate(prompt)
+    with storage.stage_lock:
+        records = _load(storage, pid)
+        _check_admission(storage, pid, cfg, records, task=(mid, tid), workspace=workspace, mode=mode,
+                         paths=paths, agent=agent, account=account)
+        if budget:
+            _check_budget(budget, records, mid, tid, estimate)
 
     env = engine_process.build_env()
     if account:
@@ -888,7 +1001,6 @@ def _run(storage, pid, data, account):
 
     native_session = None
     app_server = data.get("transport") == "app_server" or bool(prior and prior.get("transport") == "app_server")
-    prompt = skills_text + data["prompt"]
     if app_server:
         if len(prompt) > MAX_PROMPT:
             raise StorageError("prompt longo demais para o App Server")
@@ -921,7 +1033,7 @@ def _run(storage, pid, data, account):
     record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
               "workspace": str(workspace), "cwd": str(cwd), "branch": branch,
               "resume_of": data.get("resume_of", ""),
-              "prompt_sha256": hashlib.sha256(data["prompt"].encode()).hexdigest(),
+              "prompt_sha256": hashlib.sha256((data["prompt"] + scope).encode()).hexdigest(),
               "state": "running", "review": None, "started_at": godot_runs._now(),
               "finished_at": None, "result": None}
     record["execution_policy"] = {"estimated_prompt_tokens": estimate, "tier": tier, "effort": effort, "budget": budget}
@@ -932,9 +1044,9 @@ def _run(storage, pid, data, account):
     with storage.stage_lock:
         if _revision(_load_config(storage, pid)) != data["revision"] or (storage.get_entry(pid) or {}).get("archived"):
             raise StorageError("o contrato ou estado do projeto mudou durante a preparação")
-        if has_active(storage, pid) or godot_runs.has_active(storage, pid) or unreal_adapter.has_active(storage, pid):
-            raise StorageError("encerre a execução ativa do projeto antes de delegar")
         records = _load(storage, pid)
+        _check_admission(storage, pid, cfg, records, task=(mid, tid), workspace=workspace,
+                         mode=mode, paths=paths, agent=agent, account=account)
         remaining = None
         if budget:
             observed = _check_budget(budget, records, mid, tid, estimate)
@@ -947,6 +1059,9 @@ def _run(storage, pid, data, account):
         if mode == "edit" and not resume:
             cwd.parent.mkdir(exist_ok=True)
             _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
+        if paths:
+            base = prior["execution_policy"]["base_commit"] if prior else _git_out(cwd, "rev-parse", "HEAD")
+            record["execution_policy"].update(write_paths=paths, base_commit=base)
         records.append(record)
         validate_entries(records)
         storage.write_history(pid, NAME, records)
@@ -1025,8 +1140,13 @@ def review(storage, pid, rid, data) -> dict:
             raise StorageError("aguarde a execução Unreal do projeto antes de revisar o worktree")
         cwd, workspace = godot._local_path(Path(r["cwd"])), Path(r["workspace"])
         if data["decision"] == "accept":
+            _check_scope_result(r)
             evidence = (r["result"] or {}).get("diff") or {}
-            current = _git(cwd, "diff", "--cached", "--binary")
+            base = r.get("execution_policy", {}).get("base_commit")
+            options = ["--no-renames", base] if base else []
+            if base and not _matching_worktree(cwd, base, r["branch"]):
+                raise StorageError("o histórico do worktree mudou desde o início da edição")
+            current = _git(cwd, "diff", "--cached", *options, "--binary")
             if (current.returncode != 0 or evidence.get("diff_truncated")
                 or hashlib.sha256(current.stdout).hexdigest() != evidence.get("diff_sha256")):
                 raise StorageError("o diff preparado para commit mudou ou está incompleto")
@@ -1267,6 +1387,11 @@ def reconcile(storage, pid) -> list:
 
 
 # --------------------------------------- integração com o adapter Unreal (Codex)
+def _check_scope_result(run):
+    if (run["result"] or {}).get("scope_violation"):
+        raise StorageError("o resultado saiu do escopo de edição; revise o diff e registre uma nova execução")
+
+
 def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
     """Constrói/testa o resultado de uma edição de agente NO worktree dela, via API pública do
     ``unreal_adapter`` (mantido pelo Codex). As travas do adapter (fixture .lia-disposable,
@@ -1284,6 +1409,7 @@ def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
             raise StorageError("só execuções de edição finalizadas e não rejeitadas podem ser verificadas")
         if next(x for x in reversed(records) if x["cwd"] == r["cwd"])["id"] != rid:
             raise StorageError("verifique a execução mais recente do worktree de agente")
+        _check_scope_result(r)
         if has_active(storage, pid):
             raise StorageError("aguarde a execução de agente antes de verificar o worktree")
         projects = sorted(godot._local_path(Path(r["cwd"])).glob("*.uproject"))

@@ -223,6 +223,7 @@ def _wait(storage, pid, rid, process):
 
 
 def launch(storage, pid, engine, data):
+    from . import agent_runtime
     if not _platform():
         raise StorageError("abrir Unity/Unreal exige Studio em Windows com supervisão")
     if (engine not in ENGINES or type(engine) is not str or type(data) is not dict
@@ -237,12 +238,16 @@ def launch(storage, pid, engine, data):
         if config is None or data["revision"] != _revision(engine, config):
             raise StorageError("configuração alterada; recarregue e confirme novamente")
         godot_runs._validate_target(storage, pid, mid, tid)
+        if agent_runtime.has_active(storage, pid):
+            raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de abrir o editor")
         if has_active(storage, pid) or godot_runs.has_active(storage, pid):
             raise StorageError("encerre a engine ativa neste projeto antes de abrir outra")
     exe, descriptor, metadata, signature = _inspect(storage, pid, engine, config)
     with storage.stage_lock:
         _active_project(storage, pid)
         godot_runs._validate_target(storage, pid, mid, tid)
+        if agent_runtime.has_active(storage, pid):
+            raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de abrir o editor")
         if (_configs(storage, pid).get(engine) != config or has_active(storage, pid)
             or godot_runs.has_active(storage, pid)):
             raise StorageError("configuração ou execução mudou; confirme novamente")

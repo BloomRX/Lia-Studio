@@ -181,6 +181,31 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "-C", str(self.ws), "branch", "--show-current"],
                                         capture_output=True, text=True).stdout.strip() != done["branch"], True)
 
+    def test_scoped_edit_detects_unreviewed_git_commit(self):
+        cfg = self.contract(edit_roots=[str(self.ws)])
+
+        def fixture(_argv, cwd, _env):
+            def edit():
+                (cwd / "a.txt").write_text("mudança com commit", encoding="utf-8")
+                git(cwd, "add", "a.txt")
+                git(cwd, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "fora da revisão")
+            return FakeProcess(on_run=edit)
+
+        with patch.object(engine_process, "start", side_effect=fixture):
+            started = ar.run(self.store, self.pid, self.payload(cfg, mode="edit", write_paths=["a.txt"]))
+            run = self.finish(started["id"])
+        self.assertEqual(run["result"]["code"], "edit_scope_violation")
+        self.assertTrue(run["result"]["scope_violation"]["worktree_history_changed"])
+        self.assertIn("mudança com commit", ar.read_diff(self.store, self.pid, run["id"])["diff"])
+        self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "um\n")
+
+    def test_edit_scope_requires_portable_unambiguous_file_paths(self):
+        for paths in (["../a"], ["C:/a"], [".git/config"], ["Game/../a"], ["NUL.txt"], ["a/"],
+                      ["Á.txt", "A\u0301.txt"], ["Folder", "folder/Child.txt"], ["a\\b.txt"]):
+            with self.subTest(paths=paths), self.assertRaises(StorageError):
+                ar.write_paths(paths)
+        self.assertEqual(ar.write_paths(["Source/arquivo válido.cpp"]), ["Source/arquivo válido.cpp"])
+
     def test_reject_discards_worktree_and_branch(self):
         cfg = self.contract()
         (self.ws / ".lia-disposable").write_text("")

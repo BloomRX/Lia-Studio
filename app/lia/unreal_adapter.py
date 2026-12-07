@@ -706,6 +706,7 @@ def _is_game_target(info, target):
 
 
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None) -> dict:
+    from . import agent_runtime
     """Start a supervised Unreal operation or a playtest from a recorded package."""
     if os.name != "nt":
         raise StorageError("build, testes e pacotes Unreal exigem Studio em Windows")
@@ -750,6 +751,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de executar")
         _selected_project(storage, pid, data)  # revalida a revisão sob o lock de gravação
+        if agent_runtime.has_active(storage, pid):
+            raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de iniciar a Unreal")
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
         _require_disposable(info)

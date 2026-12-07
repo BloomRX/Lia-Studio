@@ -105,12 +105,13 @@ def capabilities(storage, pid):
                                "fixture": engine["disposable"], "confirmation_required": True})
     return {"agents": available, "accounts": accounts, "verified_skills": verified,
             "engine": engine["id"], "engine_operations": engine_ops,
-            "additional_budget_usd": 0, "parallelism_per_project": 1}
+            "additional_budget_usd": 0,
+            "parallelism_per_project": runtime.MAX_PARALLEL_EDITS if config.get("parallel_edits") else 1}
 
 
 def _fields(body):
     required = {"request_id", "title", "instruction", "agent", "mode"}
-    optional = {"verify", "account_id", "model", "effort", "skills", "tier", "tier_reason", "budget", "transport"}
+    optional = {"verify", "account_id", "model", "effort", "skills", "tier", "tier_reason", "budget", "transport", "write_paths"}
     if type(body) is not dict or not required <= body.keys() or body.keys() - (required | optional):
         raise StorageError("informe request_id, title, instruction, agent e mode da delegação")
     for key, limit in (("title", 120), ("instruction", 600), ("verify", 500)):
@@ -132,6 +133,10 @@ def _fields(body):
     agent_budget.validate(body.get("budget", {}))
     if "transport" in body and (body["agent"] != "codex" or body["transport"] != "app_server"):
         raise StorageError("o transporte App Server está disponível somente para Codex")
+    if "write_paths" in body:
+        if body["mode"] != "edit":
+            raise StorageError("escopo de edição exige modo edit")
+        runtime.write_paths(body["write_paths"])
     runtime.skill_context(body.get("skills", []))
 
 
@@ -168,7 +173,10 @@ def _delegate(storage, pid, entry, root, body):
         raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
     agent = body["agent"]
     config, approved, workspace = _approved_workspace(storage, pid, root, agent, body["mode"])
-    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason", "transport") if k in body}
+    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason", "transport", "write_paths")
+                 if k in body}
+    if config.get("parallel_edits") and "write_paths" in selection and "account_id" not in selection:
+        raise StorageError("informe a conta explicitamente para reservar um escopo de edição paralela")
     if approved["billing"] == "subscription" and "account_id" not in selection:
         chosen = agent_accounts.default_account(storage, agent)
         if chosen is None:

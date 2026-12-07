@@ -16,7 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
 from app.lia import agent_accounts, agent_runtime, codex_transport, editor_runs, engine_process, local_server, planning, run_history, unreal_adapter
-from app.lia.storage import Storage, storage_id
+from app.lia.storage import Storage, StorageError, storage_id
 import run
 from test_agent_runtime import FakeProcess
 
@@ -283,7 +283,8 @@ class HeadlessTests(unittest.TestCase):
               patch.object(codex_transport, "start", side_effect=launch)):
             try:
                 request = {"request_id": "codex-rpc-001", "title": "Editar pela fixture RPC", "instruction": "Teste",
-                           "agent": "codex", "mode": "edit", "transport": "app_server"}
+                           "agent": "codex", "mode": "edit", "transport": "app_server",
+                           "write_paths": ["turn-started.txt"]}
                 local_config = self.game / ".codex"
                 local_config.mkdir()
                 try:
@@ -308,11 +309,120 @@ class HeadlessTests(unittest.TestCase):
                     self.assertEqual(status_code, 201, resumed)
                     finished = wait_run(base + "/agent-runs/" + resumed["run_id"], lambda item: item["finished_at"] is not None)
                 self.assertEqual(finished["status"], "completed")
+                self.assertEqual(finished["execution_policy"]["write_paths"], ["turn-started.txt"])
                 self.assertEqual(launches[1], ("thread-fixture", *launches[0][1:]))
                 self.assertFalse((self.game / "turn-started.txt").exists())
             finally:
                 for session in transports:
                     session.cancel()
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_scoped_edits_share_project_without_sharing_worktree_or_account(self):
+        git = ["git", "-C", str(self.game)]
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "fixture"], check=True)
+        _, linked = self.link(self.game)
+        pid = linked["project_id"]
+        base = f"/api/projects/{pid}"
+        exe = self.root / "codex.exe"
+        exe.touch()
+        contract = {"enabled": True, "agents": {"codex": {"executable": str(exe), "max_budget_usd": .05,
+                    "timeout_s": 25, "billing": "subscription", "model": ""}},
+                    "edit_roots": [str(self.game)], "read_roots": [], "confirm": True}
+        self.assertEqual(self.request("PUT", base + "/agent-runtime", contract)[0], 200)
+        self.assertEqual(self.request("GET", base + "/capabilities")[1]["parallelism_per_project"], 1)
+        accounts = []
+        profiles = []
+        def probe(storage, account, executable):
+            return {"state": "connected", "_identity": account["identity"], "limits": [{"used_percent": 5}]}
+
+        for index in range(4):
+            name = f"Fixture {index}"
+            account = agent_accounts.create(self.store, {"agent": "codex", "name": name})["id"]
+            agent_accounts._remember_identity(self.store, account, {"state": "connected", "_identity": str(index % 3) * 64})
+            agent_accounts.update(self.store, account, {"name": name, "enabled": True,
+                                                       "default": False, "subscription_only": True})
+            accounts.append(account)
+
+        processes = []
+
+        def launch(argv, cwd, env):
+            profiles.append(env["CODEX_HOME"])
+            path = ["A.txt", "B.txt"][len(processes)]
+            self.assertIn(path, argv[-1])
+            (cwd / path).write_text("Edição controlada", encoding="utf-8")
+            if path == "B.txt":
+                (cwd / "outside.txt").write_text("Fora do escopo", encoding="utf-8")
+            process = FakeProcess(stdout='{"type":"thread.started","thread_id":"fixture-session"}', hold=True)
+            processes.append(process)
+            return process
+
+        def delegate(index, *paths):
+            suffix = "-".join(path.replace(".", "-") for path in paths)
+            return self.request("POST", base + "/delegate", {"request_id": f"parallel-{index}-{suffix}",
+                "title": "Editar fixture", "instruction": "Execute a mudança local", "agent": "codex", "mode": "edit",
+                "account_id": accounts[index], "write_paths": list(paths)})
+
+        def finish(run_id):
+            for _ in range(100):
+                _, record = self.request("GET", base + "/agent-runs/" + run_id)
+                if record["finished_at"]:
+                    return record
+                time.sleep(.05)
+            self.fail("a edição não concluiu")
+
+        with (patch.object(agent_accounts, "probe", side_effect=probe),
+              patch.object(engine_process, "start", side_effect=launch)):
+            try:
+                code, first = delegate(0, "A.txt")
+                self.assertEqual(code, 201, first)
+                blocked, detail = delegate(1, "B.txt")
+                self.assertEqual((blocked, detail["blocker"]["code"]), (409, "project_busy"))
+                code, config = self.request("PUT", base + "/agent-runtime", {**contract, "parallel_edits": True})
+                self.assertEqual(code, 200, config)
+                code, config = self.request("PUT", base + "/agent-runtime", contract)
+                self.assertEqual((code, config["parallel_edits"]), (200, True))
+                self.coordinator()
+                self.assertEqual(self.request("GET", base + "/capabilities")[1]["parallelism_per_project"], 2)
+                blocked, detail = delegate(1, "a.TXT")
+                self.assertEqual((blocked, detail["blocker"]["code"]), (409, "project_busy"))
+                self.assertIn("sobrepõem", detail["error"])
+                blocked, detail = delegate(3, "B.txt")
+                self.assertEqual((blocked, detail["blocker"]["code"]), (409, "project_busy"))
+                self.assertIn("identidade do provedor", detail["error"])
+                with self.assertRaisesRegex(agent_runtime.ProjectBusy, "Task já tem"):
+                    agent_runtime.run(self.store, pid, {"agent": "codex", "mode": "edit", "confirm": True,
+                        "prompt": "Outra edição", "module_id": first["module_id"], "task_id": first["task_id"],
+                        "workspace": str(self.game), "revision": config["revision"], "account_id": accounts[1],
+                        "write_paths": ["B.txt"]})
+                code, second = delegate(1, "B.txt")
+                self.assertEqual(code, 201, second)
+                blocked, detail = delegate(2, "C.txt")
+                self.assertEqual((blocked, detail["blocker"]["code"]), (409, "project_busy"))
+                self.assertEqual(len(set(profiles)), 2)
+                url = base + "/agent-runs/" + first["run_id"]
+                self.assertEqual(self.request("POST", url + "/cancel", {"confirm": True})[0], 200)
+                a = finish(first["run_id"])
+                self.assertFalse(processes[1].done.is_set())
+                processes[1].done.set()
+                b = finish(second["run_id"])
+            finally:
+                for process in processes:
+                    process.done.set()
+        self.assertEqual((a["status"], a["result"]["diff"]["files"]), ("cancelled", ["A.txt"]))
+        self.assertEqual((b["status"], b["review"]), ("failed", "pending"))
+        self.assertEqual(b["result"]["scope_violation"]["outside_scope"], ["outside.txt"])
+        self.assertNotEqual(a["cwd"], b["cwd"])
+        self.assertNotEqual(a["branch"], b["branch"])
+        self.assertFalse(any((self.game / name).exists() for name in ("A.txt", "B.txt", "outside.txt")))
+        reopened = Storage(self.store.projects_dir)
+        self.assertEqual(agent_runtime.get_run(reopened, pid, a["id"])["account"]["id"], accounts[0])
+        self.assertEqual(agent_runtime.get_run(reopened, pid, b["id"])["account"]["id"], accounts[1])
+        approve = {"decision": "accept", "confirm": True}
+        self.assertEqual(agent_runtime.review(reopened, pid, a["id"], approve)["review"], "accepted")
+        with self.assertRaisesRegex(StorageError, "saiu do escopo"):
+            agent_runtime.review(reopened, pid, b["id"], approve)
 
     @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_ROOT"),
                          "Unreal real opt-in via LIA_TEST_UNREAL_ROOT")
