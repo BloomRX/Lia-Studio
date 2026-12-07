@@ -14,9 +14,12 @@ from .storage import StorageError
 
 MAX_FRAME = 2 * 1024 * 1024
 GRACE_SECONDS = 7
+MAX_DYNAMIC_CALLS = 64
+MAX_DYNAMIC_PAYLOAD = 12 * 1024
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _TOOL_KINDS = {"commandExecution": "command_execution", "mcpToolCall": "mcp_tool_call",
-               "webSearch": "web_search"}
+               "webSearch": "web_search", "dynamicToolCall": "dynamic_tool_call"}
 _USAGE = {"input_tokens": "inputTokens", "cached_input_tokens": "cachedInputTokens",
           "output_tokens": "outputTokens", "reasoning_output_tokens": "reasoningOutputTokens",
           "cache_creation_input_tokens": "cacheWriteInputTokens"}
@@ -34,6 +37,41 @@ class LocalConfigBlocked(StorageError):
     pass
 
 
+def _dynamic_configuration(specs, handler, resume, prior):
+    def normalize(value):
+        if value is None:
+            return []
+        if not isinstance(value, (list, tuple)) or len(value) > 16:
+            raise StorageError("Registro de ferramentas Codex inválido.")
+        names = set()
+        for spec in value:
+            if (not isinstance(spec, dict)
+                    or set(spec) - {"type", "name", "description", "inputSchema", "deferLoading"}
+                    or spec.get("type") != "function"
+                    or not isinstance(spec.get("name"), str) or not _TOOL_NAME.fullmatch(spec["name"])
+                    or not isinstance(spec.get("description"), str) or not spec["description"].strip()
+                    or not isinstance(spec.get("inputSchema"), dict)
+                    or type(spec.get("deferLoading", False)) is not bool
+                    or spec["name"] in names):
+                raise StorageError("Descritor de ferramenta Codex inválido.")
+            names.add(spec["name"])
+        try:
+            payload = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise StorageError("Descritor de ferramenta Codex deve usar JSON válido.") from exc
+        if len(payload) > MAX_DYNAMIC_PAYLOAD:
+            raise StorageError("Registro de ferramentas Codex excede o tamanho suportado.")
+        return json.loads(payload)
+
+    current = normalize(specs)
+    previous = normalize(prior)
+    if (current and not callable(handler)) or (not current and handler is not None):
+        raise StorageError("Ferramentas Codex exigem um handler local com escopo autorizado.")
+    if (resume and json.dumps(current) != json.dumps(previous)) or (not resume and previous):
+        raise StorageError("A retomada requer o mesmo registro autorizado de ferramentas da sessão original.")
+    return current
+
+
 def check_local_config(workspace: Path, cwd: Path, profile: Path):
     """The app-server command cannot ignore unmanaged local settings like exec."""
     paths = {profile / name for name in ("config.toml", "hooks.json", "rules")}
@@ -43,9 +81,10 @@ def check_local_config(workspace: Path, cwd: Path, profile: Path):
 
 
 def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="", resume=None, remaining=None,
-          reserve_tokens=0):
+          reserve_tokens=0, dynamic_tools=None, tool_handler=None, resume_dynamic_tools=None):
     profile = Path(env["CODEX_HOME"])
     check_local_config(workspace, cwd, profile)
+    specs = _dynamic_configuration(dynamic_tools, tool_handler, resume, resume_dynamic_tools)
     sandbox = "workspace-write" if mode == "edit" else "read-only"
     argv = [executable, *agent_accounts.codex_config(), "app-server", "--listen", "stdio://",
             "-c", 'approval_policy="never"', "-c", f'sandbox_mode="{sandbox}"',
@@ -54,13 +93,18 @@ def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="",
             "-c", "features.plugins=false", "-c", "features.apps=false",
             "-c", "sandbox_workspace_write.network_access=false"]
     process = engine_process.start(argv, profile, env, stdin_pipe=True)
-    return Session(process, cwd, mode, prompt, model=model, effort=effort, resume=resume, remaining=remaining,
-                   reserve_tokens=reserve_tokens)
+    try:
+        return Session(process, cwd, mode, prompt, model=model, effort=effort, resume=resume, remaining=remaining,
+                       reserve_tokens=reserve_tokens, dynamic_tools=specs, tool_handler=tool_handler,
+                       resume_dynamic_tools=specs if resume else None)
+    except BaseException:
+        process.close()
+        raise
 
 
 class Session:
     def __init__(self, process, cwd, mode, prompt, *, model="", effort="", resume=None, remaining=None,
-                 reserve_tokens=0):
+                 reserve_tokens=0, dynamic_tools=None, tool_handler=None, resume_dynamic_tools=None):
         self.process, self.cwd, self.mode = process, str(cwd), mode
         self.prompt, self.model, self.effort = prompt, model, effort
         self.resume, self.remaining = resume, remaining
@@ -68,6 +112,13 @@ class Session:
         self._queue = queue.Queue(maxsize=16)
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
+        self._tool_stop = threading.Event()
+        self._dynamic_tools = _dynamic_configuration(dynamic_tools, tool_handler, resume, resume_dynamic_tools)
+        self._dynamic_names = {spec["name"] for spec in self._dynamic_tools}
+        self._tool_handler = tool_handler
+        self._tool_thread = None
+        self._active_call = None
+        self._served_calls = set()
         self._write_failed = threading.Event()
         self._input = bytearray()
         self._events = []
@@ -107,7 +158,10 @@ class Session:
         self._event_bytes += len(text)
 
     def _send(self, message):
-        self._queue.put_nowait(json.dumps(message).encode("ascii") + b"\n")
+        try:
+            self._queue.put_nowait(json.dumps(message).encode("ascii") + b"\n")
+        except queue.Full:
+            self._fail("app_server_write_failed")
 
     def _request(self, method, params, callback):
         self._sequence += 1
@@ -125,7 +179,15 @@ class Session:
     def _close(self):
         if not self._closed_input:
             self._closed_input = True
-            self._queue.put_nowait(None)
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                self._write_failed.set()
+                try:
+                    self._queue.get_nowait()
+                except queue.Empty:
+                    pass
+                self._queue.put_nowait(None)
 
     def _initialize(self, _):
         self._send({"method": "initialized", "params": {}})
@@ -152,6 +214,8 @@ class Session:
             params["model"] = self.model
         if self.resume:
             params.update(threadId=self.resume, excludeTurns=True)
+        elif self._dynamic_tools:
+            params["dynamicTools"] = self._dynamic_tools
         self._request("thread/resume" if self.resume else "thread/start", params, self._opened)
 
     def _opened(self, result):
@@ -194,8 +258,61 @@ class Session:
         self._turn = ident
 
     def _fail(self, code):
-        self._problem = code
+        self._problem = self._problem or code
+        self._tool_stop.set()
         self._close()
+
+    def _tool_cancelled(self):
+        return self._cancelled.is_set() or self._tool_stop.is_set()
+
+    def _tool_result(self, ident, result, *, success):
+        return {"id": ident, "result": {"success": success, "contentItems": [
+            {"type": "inputText", "text": result}]}}
+
+    def _call_tool(self, ident, params):
+        if not isinstance(params, dict) or not self._thread or not self._turn or not self._started_turn:
+            self._fail("app_server_tool_scope_unconfirmed")
+            return
+        name, call, args = params.get("tool"), _identifier(params.get("callId")), params.get("arguments")
+        valid_id = (type(ident) is int and -(2**63) <= ident < 2**63) or _identifier(ident) is not None
+        if (not valid_id or params.get("threadId") != self._thread or params.get("turnId") != self._turn
+                or params.get("namespace") is not None or not isinstance(name, str) or name not in self._dynamic_names
+                or call is None or not isinstance(args, dict) or call in self._served_calls):
+            self._fail("app_server_tool_scope_unconfirmed")
+            return
+        try:
+            payload_size = len(json.dumps(args, allow_nan=False))
+        except (TypeError, ValueError, RecursionError):
+            self._fail("app_server_tool_scope_unconfirmed")
+            return
+        if payload_size > MAX_DYNAMIC_PAYLOAD or len(self._served_calls) >= MAX_DYNAMIC_CALLS:
+            self._fail("app_server_tool_limit")
+            return
+        self._served_calls.add(call)
+        self._known_tools.add(call)
+        if self._active_call or self._tool_cancelled():
+            reason = "tool_cancelled" if self._tool_cancelled() else "tool_busy"
+            self._send(self._tool_result(ident, json.dumps({"ok": False, "error": reason}), success=False))
+            return
+        self._active_call = call
+        self._tool_thread = threading.Thread(target=self._execute_tool, args=(ident, name, args), daemon=True)
+        self._tool_thread.start()
+
+    def _execute_tool(self, ident, name, args):
+        try:
+            result = self._tool_handler(name, args, self._tool_cancelled) if not self._tool_cancelled() else None
+            if not isinstance(result, dict):
+                raise ValueError("invalid tool result")
+            text = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            if len(text.encode("utf-8")) > MAX_DYNAMIC_PAYLOAD:
+                raise ValueError("oversized tool result")
+            success = result.get("ok") is not False
+        except Exception:
+            text, success = '{"ok":false,"error":"tool_result_unavailable"}', False
+        with self._lock:
+            self._active_call = None
+            if not self._tool_cancelled() and not self._closed_input:
+                self._send(self._tool_result(ident, text, success=success))
 
     def _handle(self, message):
         if not isinstance(message, dict) or self._problem:
@@ -205,8 +322,10 @@ class Session:
             return
         if "id" in message:
             if method is not None:
-                # This transport cannot grant approvals or service arbitrary tool requests.
-                self._fail("app_server_approval_required")
+                if method == "item/tool/call":
+                    self._call_tool(message["id"], message.get("params"))
+                else:
+                    self._fail("app_server_approval_required")
                 return
             ident = message["id"]
             callback = self._replies.pop(ident, None) if type(ident) is int else None
@@ -303,7 +422,11 @@ class Session:
         if state not in ("completed", "interrupted", "failed"):
             self._fail("app_server_turn_unconfirmed")
             return
+        if self._active_call and state == "completed":
+            self._fail("app_server_tool_result_unconfirmed")
+            return
         self._terminal = state
+        self._tool_stop.set()
         self._turn_duration = _number(turn.get("durationMs"))
         if state == "completed":
             self._emit({"type": "turn.completed"})
@@ -328,7 +451,7 @@ class Session:
                 del self._input[:end + 1]
                 try:
                     message = json.loads(frame)
-                except (ValueError, UnicodeError):
+                except (ValueError, RecursionError):
                     self._fail("app_server_invalid_frame")
                     return
                 self._handle(message)
@@ -339,7 +462,8 @@ class Session:
     def _tick(self):
         with self._lock:
             if self._write_failed.is_set() and not self._terminal:
-                self._problem = self._problem or "app_server_write_failed"
+                if not self._cancelled.is_set():
+                    self._fail("app_server_write_failed")
                 self.process.cancel()
                 return
             if self._problem:
@@ -348,7 +472,7 @@ class Session:
             usage, _ = self._usage()
             spent = (usage["input_tokens"] - usage["cached_input_tokens"] + usage["output_tokens"]
                      + usage.get("cache_creation_input_tokens", 0)) if usage else None
-            if not self._terminal and not self._active_items:
+            if not self._terminal and not self._active_items and not self._active_call:
                 if self._quota_pause:
                     self._pause_reason = self._quota_pause
                 elif self._pause_at is not None and spent is not None and spent >= self._pause_at:
@@ -372,25 +496,46 @@ class Session:
             self._cancelled.set()
             return True
 
+    def close(self):
+        with self._lock:
+            self._tool_stop.set()
+            self._close()
+        self.process.close()
+
     def wait(self, timeout=None):
         with self._lock:
             if self._waited:
                 raise RuntimeError("a execução App Server já foi supervisionada")
             self._waited = True
-            self._request("initialize", {"clientInfo": {"name": "lia_studio", "version": "1"}}, self._initialize)
-        writer = threading.Thread(target=self._writer, daemon=True)
-        writer.start()
+        writer = None
         try:
+            with self._lock:
+                params = {"clientInfo": {"name": "lia_studio", "version": "1"}}
+                if self._dynamic_tools:
+                    params["capabilities"] = {"experimentalApi": True}
+                self._request("initialize", params, self._initialize)
+            writer = threading.Thread(target=self._writer, daemon=True)
+            writer.start()
             output = self.process.wait(timeout, on_stdout=self._feed, on_tick=self._tick)
-            code = output["exit_code"]
-            if self._terminal == "interrupted":
-                code = engine_process.CANCEL_EXIT_CODE
-            elif self._terminal != "completed" or self._problem:
-                code = code or 1
-            return {"exit_code": code, **self.snapshot()}
         finally:
-            self._close()
-            writer.join(1)
+            try:
+                self.close()
+            finally:
+                if writer is not None and writer.ident is not None:
+                    writer.join(1)
+                if self._tool_thread is not None and self._tool_thread.ident is not None:
+                    self._tool_thread.join(GRACE_SECONDS)
+                    if self._tool_thread.is_alive():
+                        with self._lock:
+                            self._fail("app_server_tool_shutdown_unconfirmed")
+        code = output["exit_code"]
+        if self._problem:
+            code = code if code not in (0, engine_process.CANCEL_EXIT_CODE) else 1
+        elif self._terminal == "interrupted":
+            code = engine_process.CANCEL_EXIT_CODE
+        elif self._terminal != "completed":
+            code = code or 1
+        return {"exit_code": code, **self.snapshot()}
 
     def snapshot(self):
         with self._lock:
@@ -414,7 +559,8 @@ class Session:
             raw, complete = self._usage()
             usage = agent_observation.normalize_usage(raw, "codex")
             counted = None if usage is None else usage["fresh_input_tokens"] + (usage["cache_write_tokens"] or 0) + usage["output_tokens"]
-            phase = self._terminal or ("tool_active" if self._active_tools else "turn_active" if self._turn else "starting")
+            phase = self._terminal or ("tool_active" if self._active_tools or self._active_call
+                                       else "turn_active" if self._turn else "starting")
             return {"elapsed_ms": elapsed_ms, "source": "codex_app_server", "phase": phase,
                     "turns_started": int(self._turn is not None), "turns_completed": int(self._terminal == "completed"),
                     "tool_calls_observed": len(self._known_tools), "usage": usage, "counted_tokens": counted,

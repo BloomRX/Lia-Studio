@@ -82,25 +82,33 @@ def ensure(port):
         creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0,
         start_new_session=os.name != "nt",
     )
-    deadline = time.monotonic() + 12
+    handed_off = False
     try:
+        deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
             try:
                 listening_port = _service_port(root, port)
                 if _instance(listening_port, expected_store):
+                    handed_off = True
                     return {"url": f"http://127.0.0.1:{listening_port}", "state": "ready"}
             except TimeoutError:
                 pass  # A competing startup can own the port before it answers.
             time.sleep(0.15)
-    except (OSError, StorageError, ValueError):
-        if launcher.poll() is None:
-            launcher.terminate()
-            launcher.wait(timeout=4)
-        raise
-    if launcher.poll() is None:
-        launcher.terminate()
-        launcher.wait(timeout=4)
-    raise ValueError("o Studio não respondeu dentro do prazo")
+        raise ValueError("o Studio não respondeu dentro do prazo")
+    finally:
+        if not handed_off and launcher.poll() is None:
+            try:
+                launcher.terminate()
+            except ProcessLookupError:
+                pass
+            try:
+                launcher.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                try:
+                    launcher.kill()
+                except ProcessLookupError:
+                    pass
+                launcher.wait(timeout=4)
 
 
 def stop(port):

@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
+from pathlib import Path
 
+from . import engine_process
 from .storage import StorageError
 
 GUARDED_ACTIONS = ("build", "test", "package")
@@ -22,12 +23,15 @@ def _editors() -> list[dict]:
     exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
                        "WindowsPowerShell", "v1.0", "powershell.exe")
     script = ("Get-CimInstance Win32_Process -Filter \"Name='UnrealEditor.exe'\" | "
-              "ForEach-Object { [pscustomobject]@{pid=$_.ProcessId; cmd=$_.CommandLine} } | ConvertTo-Json -Compress")
+              "Select-Object @{n='pid';e={$_.ProcessId}} | ConvertTo-Json -Compress")
     try:
-        out = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-Command", script],
-                             capture_output=True, text=True, timeout=15, check=False).stdout.strip()
-        rows = json.loads(out) if out else []
-    except (OSError, subprocess.SubprocessError, ValueError):
+        process = engine_process.start([exe, "-NoProfile", "-NonInteractive", "-Command", script], Path(exe).parent)
+        try:
+            result = process.wait(15)
+        finally:
+            process.close()
+        rows = json.loads(result["stdout"]) if result["exit_code"] == 0 and result["stdout"].strip() else []
+    except (OSError, ValueError):
         return []
     return [rows] if isinstance(rows, dict) else [r for r in rows if isinstance(r, dict)]
 

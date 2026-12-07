@@ -1,0 +1,17 @@
+# Supervisão de processos no Windows
+
+## Incidente de 7 de dezembro de 2026
+
+A aba deixada aberta pelo Windows Terminal exibia `0x800700e8` e o comando Python que imprimia `terminal fixture`. O comando pertencia ao teste de console interativo em `tests/test_engine_process.py`. O teste passava `console=True` e acionava `CREATE_NEW_CONSOLE` dentro de uma suíte headless. O Windows Terminal foi iniciado como host delegado de console, fora da árvore da fixture. `0x800700e8` corresponde a `ERROR_NO_DATA` na API Win32, que indica um pipe em fechamento. O texto na aba e a chamada no teste identificam a origem da janela. A ordem interna em que o host fechou o pipe permanece desconhecida. [Códigos Win32](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-) · [Criação de processos](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags)
+
+A equipe encerrou apenas a janela, depois de verificar que ela tinha uma única aba com o comando e o erro da fixture. A auditoria verificou processos de Python, Node, Codex, Claude, Unreal, compiladores e hosts de console. Não havia editor Unreal ou compilador ativo na amostra. Um Python sem pai visível correspondia a um coordenador do Studio ouvindo no loopback e respondendo na API. Os processos de desenvolvimento e os hosts sem vínculo comprovado permaneceram em execução. Essa amostra registra o estado observado naquele momento.
+
+## Prática para agentes e testes
+
+- Use `EngineProcess` com pipes para operações headless no Windows. O supervisor cria o filho suspenso, associa-o a um Job Object e só então libera a execução. Use `close()` se uma falha impedir a entrega do processo à thread de supervisão.
+- Teste a seleção de `CREATE_NEW_CONSOLE` interceptando a chamada de criação. Reserve a janela real para fluxos explicitamente interativos, como autenticação no cliente oficial. A opção `-NonInteractive` do PowerShell controla interação com o shell. A criação da janela depende das flags Win32.
+- Registre o resultado do processo e verifique o término dos descendentes da fixture por handles. Cubra saída com erro, timeout, cancelamento, falha após iniciar o filho e queda do supervisor. Um pipe fechado em modo headless pode retornar 109, 232 ou 233 no lado de leitura. Modele o final do stream separadamente do código de saída.
+- Trate servidores persistentes como transferência explícita de responsabilidade. Após o serviço sinalizar prontidão, sua vida útil é controlada pelo próprio serviço. Antes disso, recolha apenas o processo criado pela tentativa local se o bootstrap falhar.
+- Para investigar órfãos em uma máquina compartilhada, confira comando, pai, horário de criação e estado de execução ou escuta. Exija vínculo inequívoco com a execução antes de encerrar um processo. Um host compartilhado, um PID sem pai disponível ou um processo antigo exige mais evidência.
+
+O Job Object controla a vida útil do processo. Acesso a disco, rede e credenciais tem controles próprios. Outros produtos Lia que criam subprocessos no Windows podem aproveitar o padrão de lançamento suspenso, Job com encerramento por handle e fixtures sem console, especialmente em CLIs supervisionados e validadores. Servidores persistentes e integrações explicitamente interativas precisam manter seus próprios fluxos de prontidão e encerramento. [Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)

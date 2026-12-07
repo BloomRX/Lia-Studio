@@ -56,8 +56,11 @@ if os.name == "nt":
 _CREATE_SUSPENDED = 0x00000004
 _JOB_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_KILL_ON_CLOSE = 0x00002000
+_JOB_MEMORY_LIMIT = 0x00000200
 CANCEL_EXIT_CODE = 1223  # ERROR_CANCELLED
 _ERROR_BROKEN_PIPE = 109
+_ERROR_NO_DATA = 232  # a pipe endpoint is closing
+_ERROR_PIPE_NOT_CONNECTED = 233
 _OUTPUT_LIMIT = 256 * 1024  # bytes per stream, including output from descendants
 _READ_SIZE = 64 * 1024
 _TAIL_LIMIT = 64 * 1024
@@ -92,11 +95,14 @@ def _check_win32(success):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _new_job():
+def _new_job(memory_limit_bytes=None):
     handle = _kernel.CreateJobObjectW(None, None)
     _check_win32(handle)
     limits = _ExtendedLimits()
     limits.basic.flags = _JOB_KILL_ON_CLOSE
+    if memory_limit_bytes is not None:
+        limits.basic.flags |= _JOB_MEMORY_LIMIT
+        limits.job_memory = memory_limit_bytes
     try:
         _check_win32(_kernel.SetInformationJobObject(
             handle, _JOB_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits),
@@ -141,7 +147,7 @@ class _Capture:
             if error:
                 raise ctypes.WinError(error)
         except OSError as exc:
-            if exc.winerror != _ERROR_BROKEN_PIPE:
+            if exc.winerror not in (_ERROR_BROKEN_PIPE, _ERROR_NO_DATA, _ERROR_PIPE_NOT_CONNECTED):
                 raise
             self.eof = True
             return False
@@ -189,6 +195,29 @@ class EngineProcess:
                 _winapi.CloseHandle(self._job)
                 self._job = None
 
+    def _dispose(self):
+        if self._process is None:
+            return
+        try:
+            _winapi.WaitForSingleObject(self._process, 5000)
+        finally:
+            _winapi.CloseHandle(self._process)
+            self._process = None
+            self.close_stdin()
+            for capture in (self._stdout, self._stderr):
+                if capture.pipe is not None:
+                    _winapi.CloseHandle(capture.pipe)
+                    capture.pipe = None
+
+    def close(self):
+        """Reap this job even if its caller never started a waiting thread."""
+        try:
+            self.cancel()
+        finally:
+            self._close_job()
+            with self._wait_lock:
+                self._dispose()
+
     def tail_text(self) -> str:
         """Final do stdout (até 64 KB), útil quando o início foi truncado."""
         with self._capture_lock:
@@ -221,7 +250,7 @@ class EngineProcess:
                 _winapi.CloseHandle(self._stdin)
                 self._stdin = None
 
-    def _drain(self, on_stdout=None):
+    def _drain(self, on_stdout=None, on_stderr=None):
         with self._capture_lock:
             stdout = self._stdout.read()
             stderr = self._stderr.read()
@@ -229,9 +258,11 @@ class EngineProcess:
                 self._last_output = time.monotonic()
         if stdout and on_stdout is not None:
             on_stdout(stdout)
+        if stderr and on_stderr is not None:
+            on_stderr(stderr)
         return bool(stdout or stderr)
 
-    def _drain_after_exit(self, on_stdout=None):
+    def _drain_after_exit(self, on_stdout=None, on_stderr=None):
         deadline = time.monotonic() + 2
         while not (self._stdout.eof and self._stderr.eof):
             if time.monotonic() >= deadline:
@@ -239,10 +270,10 @@ class EngineProcess:
                     self._stdout.truncated |= not self._stdout.eof
                     self._stderr.truncated |= not self._stderr.eof
                 return
-            if not self._drain(on_stdout):
+            if not self._drain(on_stdout, on_stderr):
                 time.sleep(0.01)
 
-    def wait(self, timeout: float | None = None, *, on_stdout=None, on_tick=None) -> dict:
+    def wait(self, timeout: float | None = None, *, on_stdout=None, on_stderr=None, on_tick=None) -> dict:
         """Wait once, reaping the job and returning bounded stdout/stderr text."""
         with self._wait_lock:
             if self._result is not None:
@@ -256,28 +287,23 @@ class EngineProcess:
                         raise TimeoutError("tempo limite do processo da engine excedido")
                     if on_tick is not None:
                         on_tick()
-                    if not self._drain(on_stdout):
+                    if not self._drain(on_stdout, on_stderr):
                         time.sleep(0.02)
                 exit_code = _winapi.GetExitCodeProcess(self._process)
                 # A successful launcher can leave descendants alive and hold pipes open.
                 self._close_job()
-                self._drain_after_exit(on_stdout)
+                self._drain_after_exit(on_stdout, on_stderr)
                 self._result = {"exit_code": exit_code, **self.snapshot()}
                 return self._result.copy()
             finally:
                 try:
                     self._close_job()
-                    _winapi.WaitForSingleObject(self._process, 5000)
                 finally:
-                    _winapi.CloseHandle(self._process)
-                    self._process = None
-                    self.close_stdin()
-                    for capture in (self._stdout, self._stderr):
-                        if capture.pipe is not None:
-                            _winapi.CloseHandle(capture.pipe)
+                    self._dispose()
 
 
-def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False) -> EngineProcess:
+def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False,
+          memory_limit_bytes: int | None = None) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -287,9 +313,12 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
 
     if console and stdin_pipe:
         raise ValueError("console interativo e entrada por pipe são exclusivos")
+    if memory_limit_bytes is not None and (type(memory_limit_bytes) is not int
+                                           or not 0 < memory_limit_bytes <= ctypes.c_size_t(-1).value):
+        raise ValueError("limite de memória do Job inválido")
     stdin_writer = None
     with ExitStack() as failure, ExitStack() as temporary:
-        job = _new_job()
+        job = _new_job(memory_limit_bytes)
         failure.callback(_winapi.CloseHandle, job)
         with _LAUNCH_LOCK, ExitStack() as child_handles:
             if console:

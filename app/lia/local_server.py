@@ -128,12 +128,13 @@ def source_revision(root):
     prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]
     from .engine_process import build_env
     try:
+        hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         head = subprocess.run([*prefix, "rev-parse", "HEAD"], capture_output=True, check=True,
-                              timeout=3, env=build_env()).stdout.strip()
+                              timeout=3, env=build_env(), creationflags=hidden).stdout.strip()
         if re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", head):
             identity["revision"] = head.decode("ascii")
         status = subprocess.run([*prefix, "status", "--porcelain", "--untracked-files=no"], capture_output=True,
-                                check=True, timeout=3, env=build_env()).stdout
+                                check=True, timeout=3, env=build_env(), creationflags=hidden).stdout
         identity["revision_dirty"] = bool(status.strip())
     except (OSError, subprocess.SubprocessError):
         pass

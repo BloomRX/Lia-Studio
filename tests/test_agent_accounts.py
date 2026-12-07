@@ -6,12 +6,67 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import agent_accounts as accounts, agent_runtime
 from app.lia.storage import Storage, StorageError
+
+
+CODEX_METADATA_FIXTURE = """
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+mode = sys.argv[1]
+child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", "import time; time.sleep(60)"],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+if mode == "closed_input":
+    os.close(sys.stdin.fileno())
+Path("child-pid").write_text(str(child.pid), encoding="ascii")
+if mode in ("closed_input", "no_response"):
+    time.sleep(60)
+    sys.exit()
+
+def respond(request, result):
+    frame = json.dumps({"id": request["id"], "result": result}) + "\\n"
+    sys.stdout.write(frame[:5])
+    sys.stdout.flush()
+    time.sleep(.03)
+    sys.stdout.write(frame[5:])
+    sys.stdout.flush()
+
+assert Path(os.environ["CODEX_HOME"]) == Path.cwd()
+with Path("rpc-methods").open("w", encoding="ascii") as log:
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        log.write(method + "\\n")
+        log.flush()
+        if method == "initialize":
+            if mode == "bad_bootstrap":
+                print("invalid JSON", flush=True)
+                time.sleep(60)
+            respond(request, {"userAgent": "local metadata fixture"})
+        elif method == "initialized":
+            continue
+        elif method == "account/read":
+            assert request["params"] == {"refreshToken": False}
+            respond(request, {"account": {"type": "chatgpt", "email": "local-fixture@example.invalid",
+                                          "planType": "pro"}, "requiresOpenaiAuth": True})
+        elif method == "model/list":
+            if mode == "broken_catalog":
+                print("invalid catalog response", flush=True)
+            else:
+                respond(request, {"data": [{"model": "fixture-provider-model",
+                                            "supportedReasoningEfforts": [{"reasoningEffort": "xhigh"}]}]})
+        elif method == "account/rateLimits/read":
+            respond(request, {"rateLimits": {"primary": {"usedPercent": 24}}})
+        else:
+            raise AssertionError(method)
+"""
 
 
 class TestAgentAccounts(unittest.TestCase):
@@ -221,6 +276,111 @@ class TestAgentAccounts(unittest.TestCase):
                                      "efforts": ["ultra", "medium"], "default_effort": "ultra"})
         self.assertEqual(catalog.calls[1], ("model/list", {"limit": 100, "includeHidden": False, "cursor": "next"}))
 
+    def supervised_codex_fixture(self, mode):
+        import _winapi
+
+        account_id = self.add("codex", mode)
+        row = self.row(account_id)
+        cwd = accounts.profile_path(self.store, row["profile"], create=True)
+        env = accounts.profile_env(self.store, row)
+        process = accounts.engine_process.start([sys.executable, "-I", "-S", "-B", "-c", CODEX_METADATA_FIXTURE, mode],
+                                                 cwd, env, stdin_pipe=True)
+        self.addCleanup(process.close)
+        marker = cwd / "child-pid"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if marker.exists() and (child_pid := marker.read_text(encoding="ascii")).isdecimal():
+                break
+            time.sleep(.02)
+        else:
+            self.fail("o descendente da sonda não informou seu PID")
+        handles = []
+        for pid in (process.pid, int(child_pid)):
+            handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            self.addCleanup(_winapi.CloseHandle, handle)
+            self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_TIMEOUT)
+            handles.append(handle)
+        return row, cwd, process, handles
+
+    def assert_probe_stopped(self, process, handles):
+        import _winapi
+
+        for handle in handles:
+            self.assertEqual(_winapi.WaitForSingleObject(handle, 5000), _winapi.WAIT_OBJECT_0)
+        self.assertIsNone(process._process)
+        self.assertIsNone(process._job)
+        self.assertIsNone(process._stdin)
+        self.assertIsNone(process._stdout.pipe)
+        self.assertIsNone(process._stderr.pipe)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object")
+    def test_codex_probe_supervises_metadata_without_starting_a_turn(self):
+        row, cwd, process, handles = self.supervised_codex_fixture("normal")
+        with patch.object(accounts.engine_process, "start", return_value=process) as launch:
+            observed = accounts.probe(self.store, row, "codex.exe")
+        argv, launched_from, env = launch.call_args.args
+        self.assertEqual(argv[-3:], ["app-server", "--listen", "stdio://"])
+        self.assertEqual(launch.call_args.kwargs, {"stdin_pipe": True})
+        self.assertEqual(launched_from, cwd)
+        self.assertEqual(env["CODEX_HOME"], str(cwd))
+        self.assertEqual(observed["state"], "connected")
+        self.assertEqual(observed["plan"], "pro")
+        self.assertEqual(observed["models"][0]["efforts"], ["xhigh"])
+        self.assertEqual(observed["limits"][0]["used_percent"], 24)
+        self.assertEqual(len(observed["_identity"]), 64)
+        self.assertNotIn("local-fixture@example.invalid", json.dumps(observed))
+        self.assertEqual((cwd / "rpc-methods").read_text(encoding="ascii").splitlines(),
+                         ["initialize", "initialized", "account/read", "model/list", "account/rateLimits/read"])
+        self.assert_probe_stopped(process, handles)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object")
+    def test_codex_probe_closes_job_after_bootstrap_failure_pipe_failure_or_timeout(self):
+        for mode in ("bad_bootstrap", "closed_input", "no_response"):
+            with self.subTest(mode=mode):
+                row, _, process, handles = self.supervised_codex_fixture(mode)
+                write_stdin = process.write_stdin
+                broken_pipe = threading.Event()
+
+                def observe_write(frame):
+                    try:
+                        write_stdin(frame)
+                    except OSError:
+                        broken_pipe.set()
+                        raise
+
+                with (patch.object(accounts.engine_process, "start", return_value=process),
+                      patch.object(process, "write_stdin", side_effect=observe_write),
+                      patch.object(accounts, "_CODEX_METADATA_TIMEOUT", .4)):
+                    self.assertEqual(accounts.probe(self.store, row, "codex.exe")["state"], "unavailable")
+                if mode == "closed_input":
+                    self.assertTrue(broken_pipe.is_set())
+                self.assert_probe_stopped(process, handles)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object")
+    def test_codex_probe_closes_job_if_reader_cannot_start(self):
+        row, _, process, handles = self.supervised_codex_fixture("no_reader")
+        with (patch.object(accounts.engine_process, "start", return_value=process),
+              patch.object(threading.Thread, "start", side_effect=RuntimeError("fixture reader unavailable"))):
+            self.assertEqual(accounts.probe(self.store, row, "codex.exe")["state"], "unavailable")
+        self.assert_probe_stopped(process, handles)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object")
+    def test_codex_probe_keeps_authenticated_state_if_catalog_response_is_invalid(self):
+        row, _, process, handles = self.supervised_codex_fixture("broken_catalog")
+        with patch.object(accounts.engine_process, "start", return_value=process):
+            observed = accounts.probe(self.store, row, "codex.exe")
+        self.assertEqual(observed["state"], "connected")
+        self.assertNotIn("models", observed)
+        self.assertEqual(observed["limits"][0]["used_percent"], 24)
+        self.assert_probe_stopped(process, handles)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object")
+    def test_version_capture_uses_the_windows_supervisor(self):
+        with patch.object(accounts.engine_process, "start", wraps=accounts.engine_process.start) as launch:
+            version = accounts._cli_version(sys.executable, accounts._executable_stamp(sys.executable))
+        self.assertEqual(version, ".".join(str(part) for part in sys.version_info[:3]))
+        self.assertEqual(launch.call_args.args[0], [sys.executable, "--version"])
+
     def test_terminal_npm_install_precedes_roaming_and_catalog_expires_on_binary_change(self):
         def package_exe(prefix):
             exe = prefix / "node_modules/@openai/codex/node_modules/@openai/codex-win32-x64/vendor/fixture/bin/codex.exe"
@@ -230,11 +390,11 @@ class TestAgentAccounts(unittest.TestCase):
             return str(exe)
         appdata, terminal = self.root / "roaming", self.root / "terminal"
         old, new = package_exe(appdata / "npm"), package_exe(terminal)
-        def version(argv, **_kwargs):
+        def version(argv, _cwd, _env, **_kwargs):
             return subprocess.CompletedProcess(argv, 0, b"codex-cli 0.164.0" if argv[0] == old else b"codex-cli 0.174.0")
         with (patch.dict(os.environ, {"APPDATA": str(appdata)}), patch.object(accounts.shutil, "which",
                 side_effect=lambda command: str(terminal / "codex.cmd") if command == "codex.cmd" else None),
-              patch.object(accounts.subprocess, "run", side_effect=version)):
+              patch.object(accounts, "_capture", side_effect=version)):
             discovered = agent_runtime.discover_clis()
             self.assertEqual(discovered["codex"], new)
             self.assertTrue(accounts.cli_info("codex", old)["outdated"])

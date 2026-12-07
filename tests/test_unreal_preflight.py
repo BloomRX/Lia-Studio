@@ -40,7 +40,7 @@ class PreflightTests(unittest.TestCase):
             unreal_preflight.check("playtest")
 
     def test_listing_failure_fails_open(self):
-        with mock.patch("subprocess.run", side_effect=OSError("sem powershell")):
+        with mock.patch.object(unreal_preflight.engine_process, "start", side_effect=OSError("sem powershell")):
             self.assertEqual(unreal_preflight._editors() if __import__("os").name == "nt" else [], [])
 
 

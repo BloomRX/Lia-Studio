@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -12,12 +13,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import codex_transport, engine_process
 from app.lia.storage import StorageError
 
+TOOLS = [{"type": "function", "name": "lia_engine_check", "description": "Run a scoped engine check",
+          "inputSchema": {"type": "object", "properties": {"target": {"type": "string"}},
+                          "additionalProperties": False}}]
+
 SERVER = """
 import json, sys, time
 from pathlib import Path
 
 root, mode = sys.argv[1:]
 thread_id, turn_id = "thread-fixture", "turn-fixture"
+dynamic = mode.startswith("dynamic") and mode != "dynamic-unscoped"
+tool_item = {"type":"dynamicToolCall", "id":"call-fixture"}
 def emit(obj):
     print(json.dumps(obj), flush=True)
 def notify(method, params):
@@ -25,12 +32,35 @@ def notify(method, params):
 def usage():
     parts={"inputTokens":40,"cachedInputTokens":10,"outputTokens":5,"reasoningOutputTokens":2,"totalTokens":45}
     notify("thread/tokenUsage/updated", {"turnId":turn_id,"tokenUsage":{"last":parts,"total":parts,"modelContextWindow":128}})
+def tool_call():
+    emit({"id":400,"method":"item/tool/call","params":{
+        "threadId":"wrong" if mode == "dynamic-wrong-thread" else thread_id,
+        "turnId":"wrong" if mode == "dynamic-wrong-turn" else turn_id,
+        "callId":"call-fixture","tool":"arbitrary_command" if mode == "dynamic-other-tool" else "lia_engine_check",
+        "namespace":"unrelated" if mode == "dynamic-namespace" else None,
+        "arguments":{"target":"private-fixture-target"}}})
 for line in sys.stdin:
     request = json.loads(line)
-    method, ident = request["method"], request.get("id")
+    method, ident = request.get("method"), request.get("id")
+    if method is None:
+        assert mode in ("dynamic", "dynamic-resume", "dynamic-failure", "dynamic-replayed", "dynamic-budget"), mode
+        assert ident == 400
+        reply = request["result"]
+        assert reply["success"] == (mode != "dynamic-failure")
+        assert reply["contentItems"][0]["type"] == "inputText"
+        assert json.loads(reply["contentItems"][0]["text"]) == (
+            {"ok":False,"error":"tool_result_unavailable"} if mode == "dynamic-failure"
+            else {"ok":True,"evidence":"private-fixture-evidence"})
+        notify("item/completed", {"turnId":turn_id,"item":tool_item})
+        if mode == "dynamic-replayed":
+            tool_call()
+        elif mode != "dynamic-budget":
+            notify("turn/completed", {"turn":{"id":turn_id,"status":"completed","durationMs":50}})
+        continue
     if ident is None:
         continue
     if method == "initialize":
+        assert request["params"].get("capabilities") == ({"experimentalApi":True} if dynamic else None)
         data = {}
     elif method == "config/read":
         data = {"config":{"features":{"hooks":False,"plugins":False,"apps":False},
@@ -39,6 +69,15 @@ for line in sys.stdin:
         if mode == "unsafe":
             data["config"]["mcp_servers"] = {"unapproved":{"enabled":True}}
     elif method in ("thread/start", "thread/resume"):
+        if dynamic and mode != "dynamic-resume":
+            assert method == "thread/start"
+            spec, = request["params"]["dynamicTools"]
+            assert spec["type"] == "function" and spec["name"] == "lia_engine_check"
+            assert spec["inputSchema"]["additionalProperties"] is False
+        else:
+            assert "dynamicTools" not in request["params"]
+        if mode == "dynamic-resume":
+            assert method == "thread/resume" and request["params"]["threadId"] == thread_id
         if method == "thread/resume" and mode == "resume-baseline":
             previous={"inputTokens":30,"cachedInputTokens":10,"outputTokens":3,"reasoningOutputTokens":0}
             notify("thread/tokenUsage/updated", {"turnId":"previous-turn",
@@ -61,6 +100,15 @@ for line in sys.stdin:
             notify("turn/completed", {"turn":{"id":turn_id,"status":"completed","durationMs":50}})
         elif mode == "approval":
             emit({"id":"approval","method":"item/commandExecution/requestApproval","params":{}})
+        elif mode.startswith("dynamic"):
+            if mode not in ("dynamic-cancel", "dynamic-budget"):
+                notify("item/started", {"turnId":turn_id,"item":tool_item})
+            tool_call()
+            if mode == "dynamic-budget":
+                usage()
+            if mode == "dynamic-crash":
+                time.sleep(.2)
+                sys.exit(19)
         else:
             item={"type":"commandExecution","id":"command-fixture"}
             notify("item/started", {"turnId":turn_id,"item":item})
@@ -82,6 +130,16 @@ for line in sys.stdin:
     emit({"id":ident,"result":data})
 """
 
+SUPERVISED_TREE = """
+from pathlib import Path
+import subprocess, sys, time
+
+child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", "import time; time.sleep(60)"],
+                         creationflags=subprocess.CREATE_NO_WINDOW)
+Path("child-pid.txt").write_text(str(child.pid), encoding="ascii")
+time.sleep(60)
+"""
+
 
 @unittest.skipUnless(os.name == "nt", "Windows Job Object")
 class CodexTransportTest(unittest.TestCase):
@@ -92,6 +150,76 @@ class CodexTransportTest(unittest.TestCase):
         proc = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", SERVER, str(self.cwd), mode],
                                     self.cwd, stdin_pipe=True)
         return codex_transport.Session(proc, self.cwd, "edit", "fixture prompt", **options)
+
+    def supervised_tree(self):
+        import _winapi
+
+        process = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", SUPERVISED_TREE],
+                                       self.cwd, stdin_pipe=True)
+        self.addCleanup(process.close)
+        marker = self.cwd / "child-pid.txt"
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if marker.exists() and (child_pid := marker.read_text(encoding="ascii")).isdecimal():
+                break
+            time.sleep(.02)
+        else:
+            self.fail("o descendente da fixture não informou seu PID")
+
+        handles = []
+        for pid in (process.pid, int(child_pid)):
+            handle = _winapi.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+            self.addCleanup(_winapi.CloseHandle, handle)
+            self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_TIMEOUT)
+            handles.append(handle)
+        return process, handles
+
+    def assert_tree_stopped(self, process, handles):
+        import _winapi
+
+        for handle in handles:
+            self.assertEqual(_winapi.WaitForSingleObject(handle, 5000), _winapi.WAIT_OBJECT_0)
+        self.assertFalse(process.is_running())
+        self.assertIsNone(process._process)
+        self.assertIsNone(process._job)
+        self.assertIsNone(process._stdin)
+        self.assertIsNone(process._stdout.pipe)
+        self.assertIsNone(process._stderr.pipe)
+
+    def test_session_construction_failure_closes_running_job(self):
+        process, handles = self.supervised_tree()
+        with (patch.object(engine_process, "start", return_value=process),
+              patch.object(codex_transport, "Session", side_effect=RuntimeError("fixture post-launch failure"))):
+            with self.assertRaisesRegex(RuntimeError, "fixture post-launch failure"):
+                codex_transport.start("fixture", self.cwd, self.cwd, {"CODEX_HOME": str(self.cwd)},
+                                      "edit", "fixture prompt")
+        self.assert_tree_stopped(process, handles)
+
+    def test_writer_start_failure_closes_running_job(self):
+        process, handles = self.supervised_tree()
+        run = codex_transport.Session(process, self.cwd, "edit", "fixture prompt")
+        with patch.object(threading.Thread, "start", side_effect=RuntimeError("fixture writer start failure")):
+            with self.assertRaisesRegex(RuntimeError, "fixture writer start failure"):
+                run.wait(10)
+        self.assert_tree_stopped(process, handles)
+
+    def test_cancel_with_closed_input_stops_job_without_protocol_error(self):
+        process, handles = self.supervised_tree()
+        run = codex_transport.Session(process, self.cwd, "edit", "fixture prompt")
+        process.close_stdin()
+        self.assertTrue(run.cancel())
+        tick = run._tick
+
+        def tick_after_writer_observes_pipe():
+            self.assertTrue(run._write_failed.wait(5))
+            tick()
+
+        with patch.object(run, "_tick", side_effect=tick_after_writer_observes_pipe):
+            result = run.wait(10)
+        self.assertEqual(result["exit_code"], engine_process.CANCEL_EXIT_CODE)
+        self.assertIsNone(run.observation()["protocol_problem"])
+        self.assertFalse(run.observation()["interrupt_confirmed"])
+        self.assert_tree_stopped(process, handles)
 
     def test_completed_turn_reports_window_and_usage_without_counting_cache_twice(self):
         run = self.session("complete")
@@ -185,6 +313,129 @@ class CodexTransportTest(unittest.TestCase):
         self.assertEqual(run.observation()["counted_tokens"], 12)
         self.assertTrue(run.observation()["tokens_complete"])
 
+    def test_dynamic_call_works_for_new_thread_and_authorized_resume(self):
+        for mode in ("dynamic", "dynamic-resume"):
+            with self.subTest(mode=mode):
+                calls = []
+
+                def call(name, arguments, is_cancelled):
+                    calls.append((name, arguments, is_cancelled()))
+                    return {"ok": True, "evidence": "private-fixture-evidence"}
+
+                resume = {"resume": "thread-fixture", "resume_dynamic_tools": TOOLS} if mode == "dynamic-resume" else {}
+                run = self.session(mode, dynamic_tools=TOOLS, tool_handler=call, **resume)
+                result = run.wait(10)
+                self.assertEqual(result["exit_code"], 0, run.observation())
+                self.assertEqual(calls, [("lia_engine_check", {"target": "private-fixture-target"}, False)])
+                self.assertIn("dynamic_tool_call", result["stdout"])
+                self.assertNotIn("private-fixture", result["stdout"])
+                self.assertEqual(run.observation()["tool_calls_observed"], 1)
+
+    def test_unscoped_registered_lookalike_and_mismatched_calls_stop(self):
+        for mode in ("dynamic-unscoped", "dynamic-wrong-thread", "dynamic-wrong-turn", "dynamic-other-tool",
+                     "dynamic-namespace", "dynamic-replayed"):
+            with self.subTest(mode=mode):
+                calls = []
+
+                def call(name, _arguments, _is_cancelled):
+                    calls.append(name)
+                    return {"ok": True, "evidence": "private-fixture-evidence"}
+
+                options = {} if mode == "dynamic-unscoped" else {"dynamic_tools": TOOLS, "tool_handler": call}
+                run = self.session(mode, **options)
+                self.assertNotEqual(run.wait(10)["exit_code"], 0)
+                self.assertEqual(run.observation()["protocol_problem"], "app_server_tool_scope_unconfirmed")
+                self.assertEqual(calls, ["lia_engine_check"] if mode == "dynamic-replayed" else [])
+
+    def test_dynamic_cancellation_reaches_callback_and_live_turn(self):
+        started, stopped = threading.Event(), threading.Event()
+
+        def call(_name, _arguments, is_cancelled):
+            started.set()
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if is_cancelled():
+                    stopped.set()
+                    break
+                time.sleep(.01)
+            return {"ok": False}
+
+        run = self.session("dynamic-cancel", dynamic_tools=TOOLS, tool_handler=call)
+        with ThreadPoolExecutor(1) as executor:
+            future = executor.submit(run.wait, 10)
+            self.assertTrue(started.wait(5))
+            self.assertEqual(run.observation()["phase"], "tool_active")
+            self.assertTrue(run.cancel())
+            result = future.result(6)
+        self.assertTrue(stopped.is_set())
+        self.assertEqual(result["exit_code"], engine_process.CANCEL_EXIT_CODE)
+        self.assertTrue(run.observation()["interrupt_confirmed"])
+
+    def test_reported_budget_waits_while_callback_is_running(self):
+        release = threading.Event()
+
+        def call(_name, _arguments, is_cancelled):
+            release.wait(3)
+            return {"ok": not is_cancelled(), "evidence": "private-fixture-evidence"}
+
+        run = self.session("dynamic-budget", remaining=30, dynamic_tools=TOOLS, tool_handler=call)
+        with ThreadPoolExecutor(1) as executor:
+            future = executor.submit(run.wait, 10)
+            try:
+                for _ in range(100):
+                    observed = run.observation()
+                    if observed["phase"] == "tool_active" and observed["counted_tokens"] == 35:
+                        break
+                    time.sleep(.01)
+                self.assertEqual((observed["phase"], observed["counted_tokens"]), ("tool_active", 35))
+                self.assertIsNone(observed["pause_reason"])
+            finally:
+                release.set()
+            result = future.result(6)
+        self.assertEqual(result["exit_code"], engine_process.CANCEL_EXIT_CODE)
+        self.assertEqual(run.observation()["pause_reason"], "reported_budget_reached")
+        self.assertTrue(run.observation()["interrupt_confirmed"])
+
+    def test_app_server_exit_propagates_cancellation_to_active_callback(self):
+        stopped = threading.Event()
+
+        def call(_name, _arguments, is_cancelled):
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if is_cancelled():
+                    stopped.set()
+                    break
+                time.sleep(.01)
+            return {"ok": False}
+
+        run = self.session("dynamic-crash", dynamic_tools=TOOLS, tool_handler=call)
+        self.assertEqual(run.wait(10)["exit_code"], 19)
+        self.assertTrue(stopped.is_set())
+        self.assertFalse(run.observation()["interrupt_confirmed"])
+
+    def test_callback_error_is_reduced_to_a_generic_tool_failure(self):
+        def call(_name, _arguments, _is_cancelled):
+            raise RuntimeError("private-fixture-exception")
+
+        run = self.session("dynamic-failure", dynamic_tools=TOOLS, tool_handler=call)
+        result = run.wait(10)
+        self.assertEqual(result["exit_code"], 0, run.observation())
+        self.assertNotIn("private-fixture-exception", result["stdout"])
+
+    def test_resume_cannot_change_tools_or_inherit_them_without_a_handler(self):
+        profile = self.cwd / "profile"
+        profile.mkdir()
+        changed = [{**TOOLS[0], "description": "Different scope"}]
+        for options in ({"resume_dynamic_tools": TOOLS},
+                        {"dynamic_tools": TOOLS, "resume_dynamic_tools": TOOLS},
+                        {"dynamic_tools": TOOLS, "tool_handler": lambda *_: {}},
+                        {"dynamic_tools": changed, "resume_dynamic_tools": TOOLS, "tool_handler": lambda *_: {}}):
+            with self.subTest(options=options), patch.object(engine_process, "start") as spawn:
+                with self.assertRaises(StorageError):
+                    codex_transport.start("codex", self.cwd, self.cwd, {"CODEX_HOME": str(profile)}, "edit",
+                                          "fixture", resume="thread-fixture", **options)
+                spawn.assert_not_called()
+
     @unittest.skipUnless(os.environ.get("LIA_TEST_CODEX_APP_SERVER") == "1",
                          "CLI oficial sem inferência opt-in via LIA_TEST_CODEX_APP_SERVER")
     def test_official_app_server_initializes_with_empty_profile_and_never_sends_a_turn(self):
@@ -196,7 +447,8 @@ class CodexTransportTest(unittest.TestCase):
         for mode in ("read_only", "edit"):
             with self.subTest(mode=mode):
                 env = {**engine_process.build_env(), "CODEX_HOME": str(profile)}
-                session = codex_transport.start(exe, self.cwd, self.cwd, env, mode, "never sent")
+                session = codex_transport.start(exe, self.cwd, self.cwd, env, mode, "never sent",
+                                                dynamic_tools=TOOLS, tool_handler=lambda *_: self.fail("no turn"))
                 opened = session._opened
 
                 def stop_before_turn(reply):

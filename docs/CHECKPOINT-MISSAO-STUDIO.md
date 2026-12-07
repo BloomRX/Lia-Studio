@@ -16,6 +16,7 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 | Recursos | Reutilizar o Resource Catalog e materializar itens selecionados de ZIP, RAR e 7Z | Oito testes com arquivos compactados passaram. O catálogo distingue aquisição declarada de licença documentada. A preparação usa armazenamento administrativo separado. A descoberta de templates e componentes oficiais da Unreal segue delegada. |
 | Conhecimento técnico | Recuperar seletivamente lições versionadas e evidências do R1 | Cinco testes do seletor passaram. Cinco referências Git foram conferidas. O teste comparativo de reincidência em sessão nova segue delegado. |
 | Concorrência e worker durante a execução | Integrar pressão de recursos e conflitos ao runtime e disponibilizar Unreal durante o turno | Fixture controlada admitiu 1, 4 e 10 leituras durante um build, recusou a próxima sob pressão de memória injetada e retomou a admissão após recuperação. Duas fixtures do worker passaram, incluindo erro C4458, correção, reteste e recusa de evidência de uma versão anterior. |
+| Processos Windows | Investigar a janela de fixture e a vida útil de Python, Node, Codex, Unreal, compiladores e serviços auxiliares | Origem da janela comprovada pelo comando visível. A janela com a única aba da fixture foi fechada. Os serviços e hosts sem prova de abandono foram preservados. Supervisão e regressões em integração. [Registro para agentes](SUPERVISAO-PROCESSOS-WINDOWS.md) |
 
 ## Resultados e métricas disponíveis
 
@@ -24,6 +25,7 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 - **Unreal real em projeto descartável** UBT `3af06051d6f8` e PIE `0fe654fa7442` passaram na UE 5.9 instalada. A evidência do PIE tem SHA-256 `423cd0368d41f16184e78fd901c657a50261c18ffafcc4569656f9beb6ff3660`. A revisão de teste `b613b6553d75` foi recuperada após reabrir o armazenamento. O teste completo levou 201,550 segundos. A inferência do agente nessa verificação foi controlada pela fixture.
 - **Codex CLI oficial** A versão 0.174.0 aceitou o registro das ferramentas em uma sessão de perfil vazio. A verificação oficial ocorreu sem `turn/start`. Compilar, corrigir e testar dentro do turno foi exercitado em transporte controlado, sem consumo de assinatura.
 - **Telemetria** A recuperação em fixture registrou duas chamadas e 22 tokens reportados e bloqueou a terceira chamada. A amostra gráfica nativa identificou a RX 580 e nove motores. A folga global da VRAM permanece indisponível. A comparação de intervenções e retrabalho no fluxo completo ainda está em construção.
+- **Processos Windows** As regressões focadas confirmaram limpeza após falha, timeout, cancelamento, falha ao criar a thread supervisora, fechamento de pipe e queda do supervisor. A parte 7 do gate passou usando o novo executor headless.
 
 ## Impedimentos e limites de validação
 

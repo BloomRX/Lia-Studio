@@ -29,6 +29,8 @@ EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "max")
 _CODEX_EFFORT = re.compile(r"[a-z][a-z0-9_-]{0,31}\Z")
 CODEX_GPT62_MIN_VERSION = (0, 166, 0)
 _CLI_VERSION = re.compile(r"\b(\d+)\.(\d+)\.(\d+)(-[A-Za-z0-9.-]+)?\b")
+_CODEX_METADATA_TIMEOUT = 15
+_CODEX_METADATA_FRAME = 512 * 1024
 _OPTIONS = {"name", "enabled", "default", "subscription_only"}
 _LOCK = threading.RLock()
 _LIVE = {}
@@ -175,9 +177,7 @@ def _cli_version(executable, stamp):
     if stamp is None:
         return None
     try:
-        done = subprocess.run([executable, "--version"], cwd=Path(executable).parent, env=engine_process.build_env(),
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              timeout=3, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        done = _capture([executable, "--version"], Path(executable).parent, engine_process.build_env(), timeout=3)
     except (OSError, subprocess.SubprocessError):
         return None
     match = _CLI_VERSION.search(done.stdout[:512].decode("utf-8", errors="replace")) if done.returncode == 0 else None
@@ -278,9 +278,17 @@ def _command(agent, exe, action):
     return [exe, "auth", action]
 
 
-def _capture(exe_and_args, cwd, env):
+def _capture(exe_and_args, cwd, env, *, timeout=15):
+    if os.name == "nt":
+        process = engine_process.start(exe_and_args, cwd, env)
+        try:
+            result = process.wait(timeout)
+        finally:
+            process.close()
+        return subprocess.CompletedProcess(exe_and_args, result["exit_code"],
+                                           result["stdout"].encode("utf-8"), result["stderr"].encode("utf-8"))
     return subprocess.run(exe_and_args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
-                          timeout=15, check=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+                          timeout=timeout, check=False)
 
 
 def _native(argv, cwd, env):
@@ -318,20 +326,38 @@ def _launch_console(key, agent, action, argv, cwd, env):
 
 class _Rpc:
     """Only metadata RPCs, over a private stdio channel with a bounded response."""
-    def __init__(self, process):
+    def __init__(self, process, *, supervised=False):
         self.process = process
+        self.supervised = supervised
         self.lines = queue.Queue(maxsize=32)
         self.sequence = 0
-        self.deadline = time.monotonic() + 15
-        threading.Thread(target=self._read, daemon=True).start()
+        self.deadline = time.monotonic() + _CODEX_METADATA_TIMEOUT
+        self._buffer = bytearray()
+        try:
+            threading.Thread(target=self._read, daemon=True).start()
+        except RuntimeError as exc:
+            raise OSError("não foi possível iniciar a leitura do CLI oficial") from exc
+
+    def _feed(self, data):
+        self._buffer.extend(data)
+        while (newline := self._buffer.find(b"\n")) >= 0:
+            if newline > _CODEX_METADATA_FRAME:
+                raise ValueError("resposta do Codex excede o tamanho suportado")
+            self.lines.put_nowait(bytes(self._buffer[:newline]))
+            del self._buffer[:newline + 1]
+        if len(self._buffer) > _CODEX_METADATA_FRAME:
+            raise ValueError("resposta do Codex excede o tamanho suportado")
 
     def _read(self):
         try:
-            while raw := self.process.stdout.readline(512 * 1024 + 1):
-                if not raw.endswith(b"\n"):
-                    break
-                self.lines.put_nowait(raw)
-        except (OSError, queue.Full, ValueError):
+            if self.supervised:
+                self.process.wait(max(0, self.deadline - time.monotonic()), on_stdout=self._feed)
+            else:
+                while raw := self.process.stdout.readline(_CODEX_METADATA_FRAME + 1):
+                    if not raw.endswith(b"\n"):
+                        break
+                    self.lines.put_nowait(raw)
+        except (OSError, queue.Full, RuntimeError, ValueError):
             pass
         finally:
             try:
@@ -340,8 +366,12 @@ class _Rpc:
                 pass
 
     def send(self, msg):
-        self.process.stdin.write(json.dumps(msg).encode("ascii") + b"\n")
-        self.process.stdin.flush()
+        frame = json.dumps(msg).encode("ascii") + b"\n"
+        if self.supervised:
+            self.process.write_stdin(frame)
+        else:
+            self.process.stdin.write(frame)
+            self.process.stdin.flush()
 
     def request(self, method, params=None):
         self.sequence += 1
@@ -351,7 +381,10 @@ class _Rpc:
             raw = self.lines.get(timeout=max(0, self.deadline - time.monotonic()))
             if raw is None:
                 break
-            message = json.loads(raw)
+            try:
+                message = json.loads(raw)
+            except RecursionError as exc:
+                raise ValueError("resposta do Codex contém JSON inválido") from exc
             if isinstance(message, dict) and message.get("id") == request_id and "method" not in message:
                 result = message.get("result")
                 return result if isinstance(result, dict) else {}
@@ -423,37 +456,46 @@ def _public_plan(value):
     return value if isinstance(value, str) and MODEL.fullmatch(value) else None
 
 
+def _read_codex_status(rpc):
+    if not rpc.request("initialize", {"clientInfo": {"name": "lia_studio", "version": "0.1.0"}}):
+        return {"state": "unavailable"}
+    rpc.send({"method": "initialized", "params": {}})
+    answer = rpc.request("account/read", {"refreshToken": False})
+    account = answer.get("account")
+    if "account" not in answer:
+        return {"state": "unavailable"}
+    if not isinstance(account, dict):
+        return {"state": "disconnected"}
+    if account.get("type") != "chatgpt" or answer.get("requiresOpenaiAuth") is not True:
+        return {"state": "unsupported_auth"}
+    status = {"state": "connected", "plan": _public_plan(account.get("planType")),
+              "_subject": account.get("email")}
+    try:
+        status["models"] = _model_list(rpc)
+    except (OSError, ValueError, queue.Empty):
+        pass
+    try:
+        limits, reached, extra = parse_codex_limits(rpc.request("account/rateLimits/read"))
+        status.update(limits=limits, extra_credits_reported=extra)
+        if reached:
+            status["state"] = "limited"
+    except (OSError, ValueError, queue.Empty):
+        pass  # the login remains known if optional metadata is unavailable
+    return status
+
+
 def _codex_status(exe, cwd, env):
     argv = [exe, *codex_config(), "app-server", "--listen", "stdio://"]
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) as process:
+    if os.name == "nt":
+        process = engine_process.start(argv, cwd, env, stdin_pipe=True)
         try:
-            rpc = _Rpc(process)
-            if not rpc.request("initialize", {"clientInfo": {"name": "lia_studio", "version": "0.1.0"}}):
-                return {"state": "unavailable"}
-            rpc.send({"method": "initialized", "params": {}})
-            answer = rpc.request("account/read", {"refreshToken": False})
-            account = answer.get("account")
-            if "account" not in answer:
-                return {"state": "unavailable"}
-            if not isinstance(account, dict):
-                return {"state": "disconnected"}
-            if account.get("type") != "chatgpt" or answer.get("requiresOpenaiAuth") is not True:
-                return {"state": "unsupported_auth"}
-            status = {"state": "connected", "plan": _public_plan(account.get("planType")),
-                      "_subject": account.get("email")}
-            try:
-                status["models"] = _model_list(rpc)
-            except (OSError, ValueError, TimeoutError, queue.Empty):
-                pass
-            try:
-                limits, reached, extra = parse_codex_limits(rpc.request("account/rateLimits/read"))
-                status.update(limits=limits, extra_credits_reported=extra)
-                if reached:
-                    status["state"] = "limited"
-            except (OSError, ValueError, TimeoutError, queue.Empty):
-                pass  # the login remains known if optional metadata is unavailable
-            return status
+            return _read_codex_status(_Rpc(process, supervised=True))
+        finally:
+            process.close()
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            return _read_codex_status(_Rpc(process))
         finally:
             if process.poll() is None:
                 process.terminate()
