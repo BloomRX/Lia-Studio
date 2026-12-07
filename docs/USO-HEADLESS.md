@@ -52,10 +52,12 @@ Um impedimento operacional traz `blocker.code`, `blocker.category` e `blocker.ac
 | Conferir alterações | `GET $run/diff` |
 | Solicitar aceite técnico | `POST $project/approvals` com `{"action":"technical_review","run_id":"<id>"}` |
 | Consultar autorização | `GET $project/approvals/<id>` |
-| Registrar aceite técnico | `POST $run/review` com `{"decision":"accept","confirm":true,"approval_id":"<id>"}` |
+| Registrar aceite técnico | `POST $run/review` com `{"decision":"accept","confirm":true}` sob autoridade vigente. Use `approval_id` para uma autorização individual. |
+| Pedir correções | `POST $run/review` com `{"decision":"changes_requested","confirm":true,"instruction":"..."}` sob a autoridade da execução. A operação retoma a sessão no worktree. |
 | Registrar aceite administrativo | `PUT $run/owner-review` com a credencial do proprietário e `{"decision":"accept","confirm":true}` após o aceite técnico |
-| Validar a edição Unreal | `POST $run/unreal` com ação `build` e target Editor, ou ação `test` com o filtro e o `build_run_id` associado. Use `confirm: true` e `approval_id` para validar no worktree explicitamente aprovado. |
+| Validar a edição Unreal | `POST $run/unreal` com `confirm: true` e ação `build` ou `test`, ou com `worker_request` para uma solicitação registrada pelo worker. Um `approval_id` representa a autorização individual. |
 | Consultar evidência | `GET $project/runs/<id-da-execução-Unreal>` |
+| Reconciliar integração externa | `POST $run/reconcile` com `{"commit":"<sha-completo>"}` sob a autoridade da execução ou com `approval_id` individual. |
 
 ### Autorizar pelo terminal do proprietário
 
@@ -80,6 +82,33 @@ O proprietário também pode usar `deny` na solicitação pendente ou `revoke` p
 O canal autenticado atende aprovação e revogação de solicitações, aceite administrativo de entregas já revisadas tecnicamente e configuração de concorrência. Contas, cobrança, permissões gerais, revisões de QA e integração permanecem nas operações administrativas existentes. A separação é aplicada na API local. Processos com privilégios do mesmo usuário no Windows compartilham permissões sobre a máquina e o armazenamento.
 
 `GET $api/health` retorna `revision` e `revision_dirty` capturados quando o servidor iniciou. Compare `revision` com `git rev-parse HEAD` para identificar um processo anterior ao checkout atual. `revision: null` indica que o servidor iniciou sem revisão Git verificável.
+
+### Conceder autoridade de desenvolvimento por projeto
+
+No terminal do proprietário, envie `POST $project/approvals` com o mesmo cabeçalho `Authorization` usado para as decisões individuais. Use o `runtime_revision` de `GET $project/capabilities`.
+
+```json
+{
+  "action": "development_scope",
+  "revision": "<runtime_revision>",
+  "scope": {
+    "agents": ["codex"],
+    "account_ids": ["<id-da-conta-autorizada>"],
+    "write_roots": ["Source/Combat", "Tests/Combat"],
+    "engine_actions": ["build", "test"]
+  }
+}
+```
+
+Passe ao coordenador somente o `id` retornado. Em `POST $project/delegate`, o coordenador informa `authority_id`, `account_id` quando houver conta gerenciada e `write_paths` com arquivos dentro das raízes concedidas. O projeto, a raiz Git e o contrato vigente delimitam a autorização. `account_ids: []` atende agentes já contratados para execução local sem perfil gerenciado. O contrato continua controlando autenticação, franquia e cobrança. A autoridade pode ser reutilizada para tarefas independentes e suas correções. Para uma exceção individual, o proprietário pode criar um escopo estreito com `scope.request_id` igual ao pedido específico do coordenador. Projetos que ainda usam o fluxo anterior mantêm a autorização individual por diff.
+
+Revogue em `PUT $project/approvals/<id>` com `{"decision":"revoke"}` e a credencial do proprietário. A revogação bloqueia novas delegações, retomadas, validações e aceites por aquela autoridade. O histórico e os processos já iniciados ficam disponíveis, inclusive para acompanhamento e cancelamento. Mudanças na raiz ou no contrato exigem uma nova concessão. O ajuste de concorrência permanece independente.
+
+Em uma delegação com `write_paths`, `specs` pode listar até oito objetos `{"path":"docs/Specs/Combate.md","revision":"<sha-completo>"}`. Use o SHA da revisão de origem em `GET $project/context`. O Studio fixa a revisão base do worktree, confere que a referência é um arquivo regular fora do escopo de edição e informa ao worker o caminho e a revisão. O worker lê o arquivo inteiro conforme necessário. O campo `instruction` pode ser omitido quando há referências. As correções na mesma sessão mantêm as referências originais.
+
+Quando a autoridade inclui operações da Unreal, o brief permite que o worker deixe `.lia-engine-requests.json` na raiz do worktree, com até quatro objetos como `{"action":"build","target":"MeuJogoEditor"}` ou `{"action":"test","test_filter":"Projeto.Combate"}`. O Studio registra os pedidos válidos no resultado da edição e exclui esse arquivo do diff. Depois do término da edição, o coordenador envia `POST $run/unreal` com `{"worker_request":1,"confirm":true}`. Para vincular a Automation ao build, inclua também o `build_run_id` da mesma edição. O adapter supervisiona UBT e Automation no worktree e registra a evidência. O acesso dos workers ocorre pelo arquivo de solicitação e pela API do coordenador entre execuções. A autorização cobre builds de desenvolvimento e os testes concedidos.
+
+Se uma entrega entrar pelo fluxo Git externo, informe o SHA observado em `POST $run/reconcile`. O Studio verifica a ancestralidade no checkout vinculado e compara os arquivos do diff com o commit indicado e com o `HEAD` atual. O registro separado `integration` identifica a correspondência observada. Repetir a mesma reconciliação devolve o registro existente. O Studio preserva as decisões técnica e administrativa registradas e evita um novo aceite técnico ou uma retomada daquela entrega reconciliada.
 
 ### Editar em paralelo
 

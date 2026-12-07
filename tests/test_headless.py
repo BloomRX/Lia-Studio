@@ -3,6 +3,7 @@ import http.client
 from http.server import ThreadingHTTPServer
 import json
 import os
+import select
 import socket
 from pathlib import Path
 import subprocess
@@ -133,6 +134,144 @@ class HeadlessTests(unittest.TestCase):
         check("POST", "/delegate", {**req, "account_id": secret}, "account_id")
         blocked, error = self.request("PUT", base + "/agent-runtime", cfg)
         self.assertEqual((blocked, error["validation"]["field"]), (403, "permissions"))
+
+    def test_coordinator_delivers_403_after_draining_a_denied_request(self):
+        self.coordinator()
+        with socket.create_connection(self.http.server_address, timeout=10) as conn:
+            payload = b'{"unused":"' + b'x' * 512 * 1024 + b'"}'
+            path = "/api/projects/" + "a" * 12 + "/agent-runtime"
+            headers = (f"PUT {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
+                       f"Content-Length: {len(payload)}\r\n\r\n").encode("ascii")
+            conn.sendall(headers + payload[:128])
+            self.assertFalse(select.select([conn], [], [], .3)[0], "o servidor respondeu antes do corpo completo")
+            conn.sendall(payload[128:])
+            with http.client.HTTPResponse(conn) as response:
+                response.begin()
+                self.assertEqual(response.status, 403)
+                self.assertEqual(json.load(response)["blocker"]["code"], "owner_action_required")
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_development_authority_covers_two_edits_validation_correction_and_reconciliation(self):
+        owner = self.owner_credential()
+        self.coordinator()
+        (self.game / ".gitignore").write_text("/Saved/\n", encoding="utf-8")
+        (self.game / "Source").mkdir()
+        (self.game / "Source" / "FixtureEditor.Target.cs").write_text("// fixture", encoding="utf-8")
+        spec = "Requisito versionado\n" * 1000 + "Último requisito da fixture.\n"
+        (self.game / "Spec.md").write_text(spec, encoding="utf-8")
+        original = self.commit_fixture()
+        _, linked = self.link(self.game)
+        pid = linked["project_id"]
+        base = f"/api/projects/{pid}"
+        fake = self.root / "codex.exe"
+        fake.touch()
+        config = agent_runtime.save_config(self.store, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(fake), "max_budget_usd": .05, "timeout_s": 20, "billing": "local_model", "model": ""}},
+            "edit_roots": [str(self.game)], "read_roots": [], "confirm": True})
+
+        def ok(method, route, body=None, status=200, *, auth=None):
+            code, response = self.request(method, base + route, body, authorization=auth)
+            self.assertEqual(code, status, response)
+            return response
+
+        grant = {"action": "development_scope", "revision": config["revision"], "scope": {
+            "agents": ["codex"], "account_ids": [], "write_roots": ["Source"], "engine_actions": ["build", "test"]}}
+        ok("POST", "/approvals", grant, 403)
+        authority = ok("POST", "/approvals", grant, 201, auth=owner)
+        self.assertEqual(len(authority["decisions"]), 1)
+        aid = authority["id"]
+        delegate = {"title": "Edição autorizada", "agent": "codex", "mode": "edit", "authority_id": aid,
+                    "specs": [{"path": "Spec.md", "revision": original}]}
+        denied = ok("POST", "/delegate", {**delegate, "request_id": "outside-scope", "write_paths": ["Spec.md"]}, 409)
+        self.assertEqual(denied["blocker"]["code"], "development_scope_denied")
+        self.assertEqual(planning.get_modules(self.store, pid), [])
+        self.assertEqual(ok("POST", "/delegate", {**delegate, "request_id": "missing-scope", "authority_id": None,
+                                                   "write_paths": ["Source/A.cpp"]}, 409)["blocker"]["code"],
+                         "development_authority_required")
+
+        engine = {"root": str(self.root / "UE"), "label": "5.9", "version": "5.9.0", "changelist": 1, "verified": True}
+        launches = []
+
+        def start(argv, cwd, env):
+            if argv[0] == str(fake):
+                prompt = argv[-1]
+                self.assertIn(f"Spec.md @ {original}", prompt)
+                self.assertNotIn("Último requisito", prompt)
+                self.assertNotIn(owner, prompt)
+                self.assertNotIn(owner, env.values())
+                self.assertEqual((cwd / "Spec.md").read_text(encoding="utf-8"), spec)
+                name = "A" if "Source/A.cpp" in prompt else "B"
+                content = "// corrigido\n" if "correção" in prompt else "// entrega\n"
+                (cwd / "Source" / f"{name}.cpp").write_text(content, encoding="utf-8")
+                requests = [{"action": "build", "target": "FixtureEditor"}, {"action": "test", "test_filter": "Fixture.PIE"}]
+                (cwd / agent_runtime.ENGINE_REQUEST_FILE).write_text(json.dumps(requests), encoding="utf-8")
+                return FakeProcess(stdout=json.dumps({"type": "thread.started", "thread_id": f"fixture-{name}"}))
+            launches.append((argv[0], cwd))
+            report = next((value.split("=", 1)[1] for value in argv if value.startswith("-ReportExportPath=")), None)
+            if report:
+                path = Path(report)
+                path.mkdir(parents=True)
+                (path / "index.json").write_text('{"succeeded":1,"tests":[{"state":"Success"}]}', encoding="utf-8")
+            return FakeProcess(stdout="fixture engine")
+
+        def finish(route):
+            for _ in range(120):
+                result = ok("GET", route)
+                if result["finished_at"]:
+                    return result
+                time.sleep(.05)
+            self.fail("a fixture não concluiu")
+
+        with (patch.object(agent_runtime, "classify_auth", return_value={"mode": "local_model", "plan": None}),
+              patch.object(unreal_adapter, "discover_installs", return_value=[engine]),
+              patch("app.lia.unreal_preflight.check"), patch.object(engine_process, "start", side_effect=start)):
+            runs = []
+            for name in ("A", "B"):
+                task = ok("POST", "/delegate", {**delegate, "request_id": f"task-{name}-scope", "write_paths": [f"Source/{name}.cpp"]}, 201)
+                route = "/agent-runs/" + task["run_id"]
+                initial = finish(route)
+                self.assertEqual(initial["execution_policy"]["authority_id"], aid)
+                if name == "A":
+                    correction = ok("POST", route + "/review", {"decision": "changes_requested", "confirm": True,
+                                                               "instruction": "Aplique a correção pedida."})
+                    route = "/agent-runs/" + correction["run_id"]
+                    self.assertEqual(finish(route)["resume_of"], initial["id"])
+                runs.append((name, route))
+            with patch.object(server, "storage", Storage(self.store.projects_dir)):
+                accepted = []
+                for name, route in runs:
+                    run = ok("GET", route)
+                    cwd = Path(run["cwd"])
+                    self.assertEqual(run["result"]["diff"]["files"], [f"Source/{name}.cpp"])
+                    self.assertEqual(len(run["result"]["worker_engine_requests"]), 2)
+                    outside_engine = ok("POST", route + "/unreal", {"action": "package", "confirm": True}, 409)
+                    self.assertEqual(outside_engine["blocker"]["code"], "engine_scope_denied")
+                    build = ok("POST", route + "/unreal", {"worker_request": 1, "confirm": True}, 201)
+                    self.assertEqual(finish("/unreal/runs/" + build["unreal_run_id"])["result"]["exit_code"], 0)
+                    automation = ok("POST", route + "/unreal", {"worker_request": 2, "confirm": True,
+                                                               "build_run_id": build["unreal_run_id"]}, 201)
+                    evidence = finish("/unreal/runs/" + automation["unreal_run_id"])["result"]
+                    self.assertEqual((evidence["validation_status"], evidence["technical_approval"]), ("passed", aid))
+                    result = ok("POST", route + "/review", {"decision": "accept", "confirm": True})
+                    self.assertEqual((result["review"], result["technical_review"]["grant_id"]), ("pending", aid))
+                    self.assertFalse((self.game / "Source" / f"{name}.cpp").exists())
+                    self.assertTrue(all(item[1] == cwd for item in launches[-2:]))
+                    accepted.append(result["technical_review"]["commit"])
+                route = runs[0][1]
+                ok("POST", route + "/reconcile", {"commit": original}, 400)
+                git = ["git", "-C", str(self.game)]
+                subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                "cherry-pick", "--no-commit", accepted[0]], check=True)
+                external = self.commit_fixture("integração externa")
+                integrated = ok("POST", route + "/reconcile", {"commit": external})
+                self.assertEqual((integrated["commit"], integrated["source_head"]), (external, external))
+                self.assertEqual(ok("POST", route + "/reconcile", {"commit": external}), integrated)
+                self.assertEqual(ok("GET", route)["review"], "pending")
+                ok("POST", route + "/review", {"decision": "accept", "confirm": True}, 400)
+                self.assertEqual(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip(), external)
+                ok("PUT", "/approvals/" + aid, {"decision": "revoke"}, auth=owner)
+                blocked = ok("POST", runs[1][1] + "/unreal", {"worker_request": 1, "confirm": True}, 409)
+                self.assertEqual(blocked["blocker"]["code"], "development_authority_required")
 
     @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
     def test_owner_approves_exact_diff_while_coordinator_stays_up_and_records_technical_commit(self):

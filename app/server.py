@@ -31,7 +31,7 @@ storage = Storage()
 # ---------- helpers ----------
 
 
-def _read_body(handler) -> Dict[str, Any]:
+def _body_length(handler):
     try:
         length = int(handler.headers.get("Content-Length", 0) or 0)
     except ValueError as exc:
@@ -40,6 +40,28 @@ def _read_body(handler) -> Dict[str, Any]:
         raise StorageError("Content-Length inválido")
     if length > 4 * 1024 * 1024:
         raise StorageError("requisição excede o limite de 4 MB")
+    return length
+
+
+def _drain_denied_body(handler):
+    """Consume a bounded body before closing, so TCP does not replace the 403 with a reset."""
+    timeout = handler.connection.gettimeout()
+    try:
+        remaining = _body_length(handler)
+        handler.connection.settimeout(3)
+        while remaining:
+            chunk = handler.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+    except (OSError, StorageError):
+        pass
+    finally:
+        handler.connection.settimeout(timeout)
+
+
+def _read_body(handler) -> Dict[str, Any]:
+    length = _body_length(handler)
     if length == 0:
         return {}
     raw = handler.rfile.read(length)
@@ -331,6 +353,9 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if not _local_engine_access(handler):
             return {"error": "autorizações exigem o Studio local em loopback"}, 403
         if sub == ["approvals"] and method == "POST":
+            if body.get("action") == headless.DEVELOPMENT:
+                _require_local_owner(handler)
+                return headless.grant_development(storage, pid, body)
             return headless.request_approval(storage, pid, body)
         if method == "GET" and len(sub) <= 2:
             return headless.approval_status(storage, pid, sub[1] if len(sub) == 2 else None)
@@ -390,6 +415,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "POST" and sub[2:] == ["unreal"]:
                 validate = headless.validate_edit if getattr(handler.server, "coordinator_only", False) else agent_runtime.verify_with_unreal
                 return validate(storage, pid, sub[1], body), 201
+            if method == "POST" and sub[2:] == ["reconcile"]:
+                return headless.reconcile_edit(storage, pid, sub[1], body)
             if method == "GET" and len(sub) == 2:
                 return agent_runtime.get_run(storage, pid, sub[1])
             if method == "GET" and sub[2:] == ["diff"]:
@@ -822,6 +849,7 @@ class Handler(BaseHTTPRequestHandler):
         # HOST=0.0.0.0 é opt-in para preview/rede confiável.
         host = self.headers.get("Host", "").split(":")[0].lower()
         if self.server.server_address[0] == "127.0.0.1" and host not in ("localhost", "127.0.0.1"):
+            _drain_denied_body(self)
             _err(self, 403, "host não autorizado")
             return
         # Mutations must originate from this app. Plain CLI requests (no Origin)
@@ -830,12 +858,14 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             host = self.headers.get("Host", "")
             if (origin and origin not in (f"http://{host}", f"https://{host}")) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                _drain_denied_body(self)
                 _err(self, 403, "origem não autorizada")
                 return
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
         coordinator_only = getattr(self.server, "coordinator_only", False)
         if coordinator_only and not headless.coordinator_route(self.command, parts):
+            _drain_denied_body(self)
             _send_json(self, {"error": "operação indisponível no serviço do coordenador",
                               "validation": {"field": "permissions", "reason": "rota administrativa",
                                              "expected": "uma operação autorizada ao coordenador",

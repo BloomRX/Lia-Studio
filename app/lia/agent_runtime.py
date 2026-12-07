@@ -57,6 +57,8 @@ MAX_REPLY = 8000
 _lock = threading.Lock()
 BRANCH = "lia/agent/{}"
 MAX_PARALLEL_EDITS = 2
+ENGINE_REQUEST_FILE = ".lia-engine-requests.json"
+GIT_REVISION = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 
 
 class ProjectBusy(StorageError):
@@ -509,7 +511,7 @@ _FIELDS = {"id", "agent", "mode", "module_id", "task_id", "workspace", "cwd", "b
            "resume_of", "prompt_sha256", "state", "review", "started_at", "finished_at", "result"}
 _ACCOUNT_FIELDS = {"account", "model", "effort", "transport"}
 _POLICY_FIELDS = {"execution_policy"}
-_TECHNICAL_FIELDS = {"technical_review"}
+_TECHNICAL_FIELDS = {"technical_review", "integration"}
 
 
 def _path_key(path: str) -> str:
@@ -540,6 +542,44 @@ def write_paths(value) -> list:
     return value
 
 
+def spec_references(value):
+    if type(value) is not list or not 1 <= len(value) <= 8:
+        raise StorageError("informe de 1 a 8 referências de especificação")
+    for spec in value:
+        if (type(spec) is not dict or spec.keys() != {"path", "revision"} or type(spec["revision"]) is not str
+                or not GIT_REVISION.fullmatch(spec["revision"])):
+            raise StorageError("cada especificação exige path e revision com o SHA Git completo")
+    write_paths([spec["path"] for spec in value])
+    return value
+
+
+def _git_entries(cwd, tree, paths):
+    output = _git(cwd, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", *paths)
+    if output.returncode:
+        raise StorageError("não foi possível conferir os arquivos na revisão Git")
+    entries = {}
+    for raw in output.stdout.split(b"\0"):
+        if raw:
+            entry, path = raw.split(b"\t", 1)
+            entries[path.decode("utf-8")] = entry
+    return entries
+
+
+def _check_specs(workspace, base, specs, paths, *, cwd=None):
+    names = [spec["path"] for spec in specs]
+    expected = _git_entries(workspace, base, names)
+    for spec in specs:
+        path, version = spec["path"], spec["revision"]
+        if any(_paths_overlap(_path_key(path), _path_key(edit)) for edit in paths):
+            raise StorageError("a especificação versionada deve ficar fora dos arquivos de edição")
+        if version != base or not expected.get(path, b"").startswith((b"100644 blob ", b"100755 blob ")):
+            raise StorageError("a especificação deve ser um arquivo regular da revisão base do worktree")
+    if cwd is not None:
+        status = _git(cwd, "--literal-pathspecs", "status", "--porcelain", "--", *names)
+        if status.returncode or status.stdout:
+            raise StorageError("a especificação no worktree mudou desde a revisão registrada")
+
+
 def _managed_record(r):
     account = r["account"]
     return (isinstance(account, dict) and account.keys() == {"id", "profile", "name", "identity"}
@@ -565,7 +605,8 @@ def validate_entries(records) -> None:
             raise StorageError("registro do Agent Runtime inválido")
         if "execution_policy" in r:
             policy = r["execution_policy"]
-            if (not isinstance(policy, dict) or policy.keys() - {"write_paths", "base_commit"} != {"estimated_prompt_tokens", "tier", "effort", "budget"}
+            optional = {"write_paths", "base_commit", "authority_id", "engine_actions", "specs"}
+            if (not isinstance(policy, dict) or policy.keys() - optional != {"estimated_prompt_tokens", "tier", "effort", "budget"}
                     or type(policy["estimated_prompt_tokens"]) is not int or policy["estimated_prompt_tokens"] < 0
                     or policy["tier"] not in agent_brief.TIERS
                     or not agent_accounts.valid_effort(r["agent"], policy["effort"])):
@@ -578,6 +619,13 @@ def validate_entries(records) -> None:
                 write_paths(policy["write_paths"])
             elif "base_commit" in policy:
                 raise StorageError("commit base sem escopo de edição")
+            if "specs" in policy:
+                spec_references(policy["specs"])
+            if "authority_id" in policy or "engine_actions" in policy:
+                if (type(policy.get("authority_id")) is not str or not validation_sessions.ID.fullmatch(policy["authority_id"])
+                        or not policy.get("write_paths") or type(policy.get("engine_actions")) is not list
+                        or any(action not in ("build", "test") for action in policy["engine_actions"])):
+                    raise StorageError("autoridade técnica da execução inválida")
         if "technical_review" in r:
             review = r["technical_review"]
             if (type(review) is not dict or review.keys() != {"grant_id", "commit", "state", "recorded_at", "actor"}
@@ -587,6 +635,14 @@ def validate_entries(records) -> None:
                     or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", review["commit"])
                     or type(review["recorded_at"]) is not str):
                 raise StorageError("revisão técnica inválida")
+        if "integration" in r:
+            integration = r["integration"]
+            if (type(integration) is not dict or integration.keys() != {"commit", "source_head", "diff_sha256", "recorded_at"}
+                    or any(type(integration[field]) is not str or not GIT_REVISION.fullmatch(integration[field])
+                           for field in ("commit", "source_head"))
+                    or type(integration["recorded_at"]) is not str
+                    or not re.fullmatch(r"[a-f0-9]{64}", str(integration["diff_sha256"]))):
+                raise StorageError("registro de integração externa inválido")
         seen.add(r["id"])
 
 
@@ -648,6 +704,8 @@ def _public(r, process=None, *, unreal_runs=()) -> dict:
         item["execution_policy"] = r["execution_policy"]
     if "technical_review" in r:
         item["technical_review"] = r["technical_review"]
+    if "integration" in r:
+        item["integration"] = r["integration"]
     item["status"] = r["state"]
     item["result"] = r["result"]
     links = _unreal_links(r, unreal_runs)
@@ -747,8 +805,9 @@ def _matching_worktree(cwd, base, branch):
 
 
 def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | None]:
-    staged = _git(cwd, "add", "-A")
     policy = record.get("execution_policy", {})
+    exclude = ["--", ".", f":(exclude,top,literal){ENGINE_REQUEST_FILE}"] if policy.get("engine_actions") else []
+    staged = _git(cwd, "add", "-A", *exclude)
     base = policy.get("base_commit")
     args = ["diff", "--cached"] + (["--no-renames", base] if base else [])
     names = _git(cwd, *args, "--name-only", "-z")
@@ -777,6 +836,34 @@ def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | 
             "diff_truncated": len(patch) >= MAX_DIFF}, violation
 
 
+def _worker_engine_requests(record, cwd):
+    actions = record.get("execution_policy", {}).get("engine_actions", [])
+    path = cwd / ENGINE_REQUEST_FILE
+    if not actions or not os.path.lexists(path):
+        return {}
+    from . import unreal_adapter
+    try:
+        path = godot._local_path(path)
+        if not path.is_file():
+            raise StorageError("solicitação da engine inválida")
+        with path.open("rb") as stream:
+            raw = stream.read(16385)
+        if len(raw) > 16384:
+            raise StorageError("solicitação da engine grande demais")
+        requests = json.loads(raw)
+        if type(requests) is not list or not 1 <= len(requests) <= 4:
+            raise StorageError("informe até quatro solicitações da engine")
+        for request in requests:
+            if type(request) is not dict or request.get("action") not in actions:
+                raise StorageError("ação da engine fora da autoridade concedida")
+            field, pattern = ("target", unreal_adapter.SAFE) if request["action"] == "build" else ("test_filter", unreal_adapter.FILTER)
+            if request.keys() != {"action", field} or type(request[field]) is not str or not pattern.fullmatch(request[field]):
+                raise StorageError("campos da solicitação da engine inválidos")
+        return {"worker_engine_requests": requests}
+    except (OSError, ValueError, RecursionError, StorageError):
+        return {"worker_engine_request_error": "manifesto inválido ou fora da autoridade da execução"}
+
+
 def _finish_run(storage, pid, rid, state, result, *, worktree=None):
     diff = None
     violation = None
@@ -786,6 +873,7 @@ def _finish_run(storage, pid, rid, state, result, *, worktree=None):
             if current is None or current["finished_at"] is not None:
                 return
         diff, violation = _capture_diff(storage, pid, current, worktree)
+        result.update(_worker_engine_requests(current, worktree))
     with storage.stage_lock:
         current = next((r for r in _load(storage, pid) if r["id"] == rid), None)
         if current is None or current["finished_at"] is not None:
@@ -892,12 +980,12 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, started,
             agent_accounts.release(storage, account["id"])
 
 
-def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
+def run(storage, pid, data: dict, *, expected_profile=None, authority=None, authorize_start=None) -> dict:
     if os.name != "nt":
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
                "resume_of", "skills", "tier", "tier_reason", "unreal_mcp_port", "mcp_toolsets", "confirm",
-               "account_id", "model", "effort", "transport", "write_paths"}
+               "account_id", "model", "effort", "transport", "write_paths", "specs"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace"))
@@ -913,12 +1001,12 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
     if account_id is None:
         if agent_accounts.has_accounts(storage, data["agent"]):
             raise agent_accounts.account_error("a seleção é obrigatória para este agente")
-        return _run(storage, pid, data, None)
+        return _run(storage, pid, data, None, authority=authority, authorize_start=authorize_start)
     account = agent_accounts.acquire(storage, account_id, data["agent"])
     try:
         if expected_profile is not None and expected_profile != account["profile"]:
             raise StorageError("o perfil da conta mudou desde a criação da coordenação")
-        result = _run(storage, pid, data, account)
+        result = _run(storage, pid, data, account, authority=authority, authorize_start=authorize_start)
     except Exception:
         agent_accounts.release(storage, account_id)
         raise
@@ -930,9 +1018,10 @@ def _check_budget(budget, records, mid, tid, estimate):
     return agent_budget.check(budget, task_runs, estimate)
 
 
-def _run(storage, pid, data, account):
+def _run(storage, pid, data, account, *, authority=None, authorize_start=None):
     agent, mode = data["agent"], data["mode"]
     paths = write_paths(data["write_paths"]) if "write_paths" in data else []
+    specs = spec_references(data["specs"]) if "specs" in data else []
     if paths and mode != "edit":
         raise StorageError("escopo de edição exige modo edit")
     if data.get("unreal_mcp_port") is not None or data.get("mcp_toolsets"):
@@ -991,18 +1080,43 @@ def _run(storage, pid, data, account):
             raise StorageError("a execução anterior não registrou sessão para retomar")
         if mode == "edit":
             cwd, branch = godot._local_path(Path(prior["cwd"])), prior["branch"]
-            if not cwd.is_dir() or prior["review"] in ("accepted", "rejected") or prior.get("technical_review"):
+            if (not cwd.is_dir() or prior["review"] in ("accepted", "rejected") or prior.get("technical_review")
+                    or prior.get("integration")):
                 raise StorageError("worktree anterior já foi revisado ou não existe mais")
             previous_paths = prior.get("execution_policy", {}).get("write_paths", [])
             if paths and paths != previous_paths:
                 raise StorageError("a retomada mantém o escopo de edição original")
             paths = previous_paths
+            previous_specs = prior.get("execution_policy", {}).get("specs", [])
+            if specs and specs != previous_specs:
+                raise StorageError("a retomada mantém as referências de especificação originais")
+            specs = previous_specs
 
     if mode == "edit" and not _edit_allowed(workspace, cfg):
         raise StorageError("edição só em fixture .lia-disposable ou raiz liberada pelo Dev (Relatos: R0)")
 
+    base = None
+    if specs or authority:
+        if mode != "edit" or not paths:
+            raise StorageError("o fluxo de desenvolvimento exige uma edição com arquivos declarados")
+        base = prior["execution_policy"]["base_commit"] if prior else _git_out(workspace, "rev-parse", "HEAD")
+        if specs:
+            _check_specs(workspace, base, specs, paths, cwd=cwd if prior else None)
+    actions = authority["scope"]["engine_actions"] if authority else []
+    if actions and (_git_entries(workspace, base, [ENGINE_REQUEST_FILE])
+                    or any(_path_key(path) == ENGINE_REQUEST_FILE for path in paths)):
+        raise StorageError("o caminho reservado para solicitações da engine já está em uso")
+
     scope = ("\nArquivos autorizados para edição (relativos à raiz Git): " + ", ".join(paths)
              + ". Use somente estes arquivos e preserve o histórico Git.\n") if paths else ""
+    if specs:
+        scope += "\nLeia as especificações no worktree antes de editar:\n" + "\n".join(
+            f"- {spec['path']} @ {spec['revision']}" for spec in specs) + "\n"
+    if actions:
+        scope += (f"\nPara solicitar {', '.join(actions)} ao adapter Unreal, deixe na raiz {ENGINE_REQUEST_FILE} "
+                  "com uma lista JSON de até quatro pedidos. Para build use {\"action\":\"build\",\"target\":\"NomeEditor\"}; "
+                  "para Automation use {\"action\":\"test\",\"test_filter\":\"Grupo.Teste\"}. "
+                  "O coordenador executa os pedidos pela API e recebe a evidência. Não inclua o arquivo no Git.\n")
     prompt = skills_text + data["prompt"] + scope
     estimate = agent_budget.estimate(prompt)
     with storage.stage_lock:
@@ -1089,7 +1203,10 @@ def _run(storage, pid, data, account):
                       model=model, effort=effort,
                       transport="app_server" if app_server else "native" if native_session else "managed_cli")
     with storage.stage_lock:
-        check_revision(_load_config(storage, pid), data["revision"])
+        latest_cfg = _load_config(storage, pid)
+        check_revision(latest_cfg, data["revision"])
+        if authorize_start:
+            authorize_start(latest_cfg)
         if (storage.get_entry(pid) or {}).get("archived"):
             raise StorageError("o projeto foi arquivado durante a preparação")
         records = _load(storage, pid)
@@ -1104,14 +1221,19 @@ def _run(storage, pid, data, account):
                 reserve_tokens = agent_budget.reserve(budget["maxReportedTokens"], estimate)
         if mode == "edit" and resume:
             latest = next((item for item in reversed(records) if item["cwd"] == str(cwd)), None)
-            if latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected") or latest.get("technical_review"):
+            if (latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected")
+                    or latest.get("technical_review") or latest.get("integration")):
                 raise StorageError("retome a execução mais recente no worktree de edição ainda aberto")
         if mode == "edit" and not resume:
             cwd.parent.mkdir(exist_ok=True)
-            _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), "HEAD")
+            _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), base or "HEAD")
         if paths:
             base = prior["execution_policy"]["base_commit"] if prior else _git_out(cwd, "rev-parse", "HEAD")
             record["execution_policy"].update(write_paths=paths, base_commit=base)
+        if specs:
+            record["execution_policy"]["specs"] = specs
+        if authority:
+            record["execution_policy"].update(authority_id=authority["id"], engine_actions=actions)
         records.append(record)
         validate_entries(records)
         storage.write_history(pid, NAME, records)
@@ -1174,10 +1296,11 @@ def read_diff(storage, pid, rid) -> dict:
             "diff": content.decode("utf-8", errors="replace")}
 
 
-def technical_candidate(storage, pid, rid):
+def technical_candidate(storage, pid, rid, *, reconciliation=False):
     records = _load(storage, pid)
     run = next((item for item in records if item["id"] == rid), None)
-    if (not run or run["mode"] != "edit" or run["state"] != "completed" or run["review"] != "pending"
+    reviews = ("pending", "accepted") if reconciliation else ("pending",)
+    if (not run or run["mode"] != "edit" or not reconciliation and run["state"] != "completed" or run["review"] not in reviews
             or not run["finished_at"] or not run.get("execution_policy", {}).get("base_commit")):
         raise StorageError("a revisão técnica exige edição concluída com diff e escopo de arquivos registrados")
     if next(item for item in reversed(records) if item["cwd"] == run["cwd"])["id"] != rid:
@@ -1208,7 +1331,8 @@ def _check_technical_checkout(run, cwd, digest):
         raise StorageError("a branch ou o commit do worktree mudou desde a revisão")
     dirty = _git(cwd, "-c", "core.fsmonitor=false", "status", "--porcelain", "-z", "--no-renames",
                  "--untracked-files=all", "--ignore-submodules=none")
-    if dirty.returncode or any(entry[1:2] != b" " for entry in dirty.stdout.split(b"\0") if entry):
+    manifest = b"?? " + ENGINE_REQUEST_FILE.encode("ascii") if run["execution_policy"].get("engine_actions") else None
+    if dirty.returncode or any(entry[1:2] != b" " for entry in dirty.stdout.split(b"\0") if entry and entry != manifest):
         raise StorageError("o worktree contém alterações fora do diff preparado")
     current = _git(cwd, "diff", "--cached", "--no-renames", base, "--binary", "--no-ext-diff", "--no-textconv")
     if current.returncode or hashlib.sha256(current.stdout).hexdigest() != digest:
@@ -1228,6 +1352,8 @@ def accept_technically(storage, pid, rid, grant):
     from . import unreal_adapter
     with storage.stage_lock:
         run, cwd, digest = technical_candidate(storage, pid, rid)
+        if run.get("integration"):
+            raise StorageError("a entrega já foi reconciliada com a integração externa")
         if digest != grant["diff_sha256"]:
             raise StorageError("a autorização corresponde a outro diff")
         if unreal_adapter.has_active(storage, pid):
@@ -1255,6 +1381,32 @@ def accept_technically(storage, pid, rid, grant):
         return {"id": rid, "technical_review": prior, "review": run["review"], "branch": run["branch"]}
 
 
+def reconcile_integration(storage, pid, rid, commit):
+    with storage.stage_lock:
+        run, cwd, digest = technical_candidate(storage, pid, rid, reconciliation=True)
+        if existing := run.get("integration"):
+            if existing["commit"] == commit:
+                return existing
+            raise StorageError("a execução já tem integração externa registrada")
+        _check_technical_checkout(run, cwd, digest)
+        workspace = Path(run["workspace"])
+        base = run["execution_policy"]["base_commit"]
+        files = run["result"]["diff"]["files"]  # The scoped diff covers at most 24 files.
+        source_head = _git_out(workspace, "rev-parse", "HEAD")
+        if not all(_git(workspace, "merge-base", "--is-ancestor", left, right).returncode == 0
+                   for left, right in ((base, commit), (commit, source_head))):
+            raise StorageError("o commit de integração deve estar entre a base e o HEAD do projeto vinculado")
+        expected = _git_entries(cwd, _git_out(cwd, "write-tree"), files)
+        if (expected == _git_entries(workspace, base, files) or expected != _git_entries(workspace, commit, files)
+                or expected != _git_entries(workspace, source_head, files)):
+            raise StorageError("o conteúdo da entrega diverge do commit indicado ou do HEAD atual")
+        if _git_out(workspace, "rev-parse", "HEAD") != source_head:
+            raise StorageError("a revisão de origem mudou durante a reconciliação; consulte o HEAD e repita")
+        record = {"commit": commit, "source_head": source_head, "diff_sha256": digest, "recorded_at": godot_runs._now()}
+        _update(storage, pid, rid, integration=record)
+        return record
+
+
 def review(storage, pid, rid, data) -> dict:
     """accept = commit na branch do worktree (SEM merge); reject = descarta worktree e branch."""
     if (type(data) is not dict or set(data) != {"decision", "confirm"} or data["confirm"] is not True
@@ -1273,6 +1425,8 @@ def review(storage, pid, rid, data) -> dict:
         cwd, workspace = godot._local_path(Path(r["cwd"])), Path(r["workspace"])
         if data["decision"] == "accept":
             _check_scope_result(r)
+            if r.get("integration") and not r.get("technical_review"):
+                raise StorageError("a entrega já foi integrada externamente; consulte a reconciliação registrada")
             evidence = (r["result"] or {}).get("diff") or {}
             if technical := r.get("technical_review"):
                 if technical["state"] != "accepted":
