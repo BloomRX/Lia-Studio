@@ -28,7 +28,7 @@ from pathlib import Path
 from time import monotonic
 
 from . import agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
-from .storage import StorageError
+from .storage import FieldError, StorageError
 
 NAME = "agent_runs.json"
 CONFIG = "agent_runtime_config.json"
@@ -63,6 +63,15 @@ class ProjectBusy(StorageError):
     pass
 
 
+def check_revision(config, value):
+    expected = "16 caracteres hexadecimais, da revisão vigente do contrato"
+    action = "consulte GET /api/projects/<id>/capabilities e use runtime_revision"
+    if type(value) is not str or not re.fullmatch(r"[0-9a-f]{16}", value):
+        raise FieldError("revision", "formato inválido", expected, action)
+    if _revision(config) != value:
+        raise FieldError("revision", "o contrato mudou", expected, action, status=409)
+
+
 # ---------------------------------------------------------------- configuração
 def _default_config() -> dict:
     return {"enabled": False, "agents": {}, "edit_roots": [], "read_roots": []}
@@ -82,16 +91,25 @@ def _config_valid(cfg) -> None:
             or any(type(r) is not str or not 0 < len(r) <= 4096
                    for r in cfg["edit_roots"] + read_roots)):
         raise StorageError("configuração do Agent Runtime inválida")
-    for item in cfg["agents"].values():
+    for agent, item in cfg["agents"].items():
+        action = "corrija o campo no contrato do Agent Runtime"
         if (type(item) is not dict
-                or set(item) != {"executable", "max_budget_usd", "timeout_s", "billing", "model"}
-                or item["billing"] not in BILLING_ALLOWED
-                or type(item["model"]) is not str or not MODEL.fullmatch(item["model"])
-                or type(item["executable"]) is not str or not 0 < len(item["executable"]) <= 4096
-                or type(item["max_budget_usd"]) not in (int, float)
-                or not 0 < item["max_budget_usd"] <= BUDGET_CAP_USD
-                or type(item["timeout_s"]) is not int or not 10 <= item["timeout_s"] <= TIMEOUT_CAP_S):
-            raise StorageError("contrato de agente inválido (orçamento/tempo fora dos limites)")
+                or set(item) != {"executable", "max_budget_usd", "timeout_s", "billing", "model"}):
+            raise FieldError(f"agents.{agent}", "contrato incompleto ou com campos desconhecidos",
+                             "objeto com executable, max_budget_usd, timeout_s, billing e model", action)
+        for field, valid, expected in (
+            ("billing", item["billing"] in BILLING_ALLOWED, "subscription, local_model ou api_free"),
+            ("model", type(item["model"]) is str and bool(MODEL.fullmatch(item["model"])),
+             "identificador de modelo com até 64 caracteres ou texto vazio"),
+            ("executable", type(item["executable"]) is str and 0 < len(item["executable"]) <= 4096,
+             "caminho local absoluto do executável"),
+            ("max_budget_usd", type(item["max_budget_usd"]) in (int, float) and 0 < item["max_budget_usd"] <= BUDGET_CAP_USD,
+             f"número acima de zero e até {BUDGET_CAP_USD:g}"),
+            ("timeout_s", type(item["timeout_s"]) is int and 10 <= item["timeout_s"] <= TIMEOUT_CAP_S,
+             f"inteiro entre 10 e {TIMEOUT_CAP_S} segundos"),
+        ):
+            if not valid:
+                raise FieldError(f"agents.{agent}.{field}", "valor fora do contrato permitido", expected, action)
 
 
 def _load_config(storage, pid) -> dict:
@@ -143,9 +161,11 @@ def get_config(storage, pid) -> dict:
 
 def save_config(storage, pid, data) -> dict:
     required = {"enabled", "agents", "edit_roots", "read_roots", "confirm"}
-    if (type(data) is not dict or not required <= data.keys() or data.keys() - (required | {"parallel_edits"})
-            or data["confirm"] is not True):
+    if type(data) is not dict or not required <= data.keys() or data.keys() - (required | {"parallel_edits"}):
         raise StorageError("confirme o contrato do Agent Runtime (executáveis, orçamento, tempo)")
+    if data["confirm"] is not True:
+        raise FieldError("confirm", "a alteração exige autorização do proprietário", "booleano true",
+                         "revise o contrato e envie confirm=true no modo do proprietário")
     cfg = {k: v for k, v in data.items() if k != "confirm"}
     _config_valid(cfg)
     for agent, item in cfg["agents"].items():
@@ -168,6 +188,21 @@ def save_config(storage, pid, data) -> dict:
             cfg["parallel_edits"] = previous["parallel_edits"]
         storage.write_history(pid, CONFIG, cfg)
     return {**cfg, "revision": _revision(cfg)}
+
+
+def set_parallel_edits(storage, pid, data):
+    if set(data) - {"parallel_edits", "revision"} or type(data.get("parallel_edits")) is not bool:
+        raise FieldError("parallel_edits", "configuração incompleta ou tipo inválido",
+                         "booleano e revision vigente", "envie apenas parallel_edits e revision")
+    with storage.stage_lock:
+        if not (entry := storage.get_entry(pid)) or entry.get("archived"):
+            raise StorageError("reabra o projeto antes de configurar o runtime")
+        config = _load_config(storage, pid)
+        check_revision(config, data.get("revision"))
+        if config.get("parallel_edits", False) != data["parallel_edits"]:
+            config["parallel_edits"] = data["parallel_edits"]
+            storage.write_history(pid, CONFIG, config)
+        return {"parallel_edits": config.get("parallel_edits", False), "revision": _revision(config)}
 
 
 # ------------------------------------------------- autenticação e cobrança
@@ -474,6 +509,7 @@ _FIELDS = {"id", "agent", "mode", "module_id", "task_id", "workspace", "cwd", "b
            "resume_of", "prompt_sha256", "state", "review", "started_at", "finished_at", "result"}
 _ACCOUNT_FIELDS = {"account", "model", "effort", "transport"}
 _POLICY_FIELDS = {"execution_policy"}
+_TECHNICAL_FIELDS = {"technical_review"}
 
 
 def _path_key(path: str) -> str:
@@ -520,7 +556,7 @@ def validate_entries(records) -> None:
         raise StorageError("histórico do Agent Runtime inválido")
     seen = set()
     for r in records:
-        if (type(r) is not dict or r.keys() - _POLICY_FIELDS not in (_FIELDS, _FIELDS | _ACCOUNT_FIELDS) or r["agent"] not in AGENTS
+        if (type(r) is not dict or r.keys() - (_POLICY_FIELDS | _TECHNICAL_FIELDS) not in (_FIELDS, _FIELDS | _ACCOUNT_FIELDS) or r["agent"] not in AGENTS
                 or r["mode"] not in MODES or type(r["id"]) is not str
                 or not validation_sessions.ID.fullmatch(r["id"]) or r["id"] in seen
                 or r["state"] not in STATES or r["review"] not in REVIEWS
@@ -542,6 +578,15 @@ def validate_entries(records) -> None:
                 write_paths(policy["write_paths"])
             elif "base_commit" in policy:
                 raise StorageError("commit base sem escopo de edição")
+        if "technical_review" in r:
+            review = r["technical_review"]
+            if (type(review) is not dict or review.keys() != {"grant_id", "commit", "state", "recorded_at", "actor"}
+                    or review["state"] not in ("prepared", "accepted") or review["actor"] != "coordinator"
+                    or type(review["grant_id"]) is not str or type(review["commit"]) is not str
+                    or not validation_sessions.ID.fullmatch(review["grant_id"])
+                    or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", review["commit"])
+                    or type(review["recorded_at"]) is not str):
+                raise StorageError("revisão técnica inválida")
         seen.add(r["id"])
 
 
@@ -601,6 +646,8 @@ def _public(r, process=None, *, unreal_runs=()) -> dict:
                     account={k: r["account"][k] for k in ("id", "name")})
     if "execution_policy" in r:
         item["execution_policy"] = r["execution_policy"]
+    if "technical_review" in r:
+        item["technical_review"] = r["technical_review"]
     item["status"] = r["state"]
     item["result"] = r["result"]
     links = _unreal_links(r, unreal_runs)
@@ -853,18 +900,19 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
                "account_id", "model", "effort", "transport", "write_paths"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
-            or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace", "revision"))
+            or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace"))
             or type(data.get("resume_of", "")) is not str
-            or "account_id" in data and not agent_accounts.valid_id(data["account_id"])
             or type(data.get("model", "")) is not str or not MODEL.fullmatch(data.get("model", ""))
             or not agent_accounts.valid_effort(data["agent"], data.get("effort", ""))
             or "account_id" not in data and bool({"model", "effort", "transport"} & data.keys())
             or "transport" in data and (data["transport"] != "app_server" or data.get("agent") != "codex")):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
     account_id = data.get("account_id")
+    if "account_id" in data and not agent_accounts.valid_id(account_id):
+        raise agent_accounts.account_error("identificador inválido")
     if account_id is None:
         if agent_accounts.has_accounts(storage, data["agent"]):
-            raise StorageError("selecione explicitamente uma conta deste agente")
+            raise agent_accounts.account_error("a seleção é obrigatória para este agente")
         return _run(storage, pid, data, None)
     account = agent_accounts.acquire(storage, account_id, data["agent"])
     try:
@@ -905,8 +953,7 @@ def _run(storage, pid, data, account):
         cfg = _load_config(storage, pid)
         if not cfg["enabled"]:
             raise StorageError("Agent Runtime desligado; o Dev precisa aprovar o contrato primeiro")
-        if data["revision"] != _revision(cfg):
-            raise StorageError("contrato alterado; recarregue e confirme novamente")
+        check_revision(cfg, data.get("revision"))
         if agent not in cfg["agents"]:
             raise StorageError(f"{agent} não está configurado")
     agent_cfg = cfg["agents"][agent]
@@ -944,7 +991,7 @@ def _run(storage, pid, data, account):
             raise StorageError("a execução anterior não registrou sessão para retomar")
         if mode == "edit":
             cwd, branch = godot._local_path(Path(prior["cwd"])), prior["branch"]
-            if not cwd.is_dir() or prior["review"] in ("accepted", "rejected"):
+            if not cwd.is_dir() or prior["review"] in ("accepted", "rejected") or prior.get("technical_review"):
                 raise StorageError("worktree anterior já foi revisado ou não existe mais")
             previous_paths = prior.get("execution_policy", {}).get("write_paths", [])
             if paths and paths != previous_paths:
@@ -1042,8 +1089,9 @@ def _run(storage, pid, data, account):
                       model=model, effort=effort,
                       transport="app_server" if app_server else "native" if native_session else "managed_cli")
     with storage.stage_lock:
-        if _revision(_load_config(storage, pid)) != data["revision"] or (storage.get_entry(pid) or {}).get("archived"):
-            raise StorageError("o contrato ou estado do projeto mudou durante a preparação")
+        check_revision(_load_config(storage, pid), data["revision"])
+        if (storage.get_entry(pid) or {}).get("archived"):
+            raise StorageError("o projeto foi arquivado durante a preparação")
         records = _load(storage, pid)
         _check_admission(storage, pid, cfg, records, task=(mid, tid), workspace=workspace,
                          mode=mode, paths=paths, agent=agent, account=account)
@@ -1056,7 +1104,7 @@ def _run(storage, pid, data, account):
                 reserve_tokens = agent_budget.reserve(budget["maxReportedTokens"], estimate)
         if mode == "edit" and resume:
             latest = next((item for item in reversed(records) if item["cwd"] == str(cwd)), None)
-            if latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected"):
+            if latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected") or latest.get("technical_review"):
                 raise StorageError("retome a execução mais recente no worktree de edição ainda aberto")
         if mode == "edit" and not resume:
             cwd.parent.mkdir(exist_ok=True)
@@ -1126,6 +1174,87 @@ def read_diff(storage, pid, rid) -> dict:
             "diff": content.decode("utf-8", errors="replace")}
 
 
+def technical_candidate(storage, pid, rid):
+    records = _load(storage, pid)
+    run = next((item for item in records if item["id"] == rid), None)
+    if (not run or run["mode"] != "edit" or run["state"] != "completed" or run["review"] != "pending"
+            or not run["finished_at"] or not run.get("execution_policy", {}).get("base_commit")):
+        raise StorageError("a revisão técnica exige edição concluída com diff e escopo de arquivos registrados")
+    if next(item for item in reversed(records) if item["cwd"] == run["cwd"])["id"] != rid:
+        raise StorageError("use a execução mais recente deste worktree")
+    _check_scope_result(run)
+    worktree_id = run["branch"].removeprefix("lia/agent/")
+    cwd = godot._local_path(Path(run["cwd"]))
+    if (not validation_sessions.ID.fullmatch(worktree_id) or run["branch"] != BRANCH.format(worktree_id)
+            or cwd != godot._local_path(storage.project_path(pid) / "agent_worktrees" / worktree_id)
+            or _norm(_git_out(cwd, "rev-parse", "--show-toplevel")) != _norm(cwd)):
+        raise StorageError("o caminho registrado não corresponde a um worktree do Agent Runtime")
+    common = ("rev-parse", "--path-format=absolute", "--git-common-dir")
+    if _norm(_git_out(cwd, *common)) != _norm(_git_out(Path(run["workspace"]), *common)):
+        raise StorageError("o worktree não pertence ao repositório autorizado")
+    diff = (run["result"] or {}).get("diff", {})
+    if not re.fullmatch(r"[a-f0-9]{64}", diff.get("diff_sha256", "")) or diff.get("diff_truncated"):
+        raise StorageError("a revisão técnica exige um diff íntegro e completo")
+    read_diff(storage, pid, rid)
+    return run, cwd, diff["diff_sha256"]
+
+
+def _check_technical_checkout(run, cwd, digest):
+    base = run["execution_policy"]["base_commit"]
+    prepared = run.get("technical_review") or {}
+    commit = prepared.get("commit")
+    moved = commit is not None and _matching_worktree(cwd, commit, run["branch"])
+    if not moved and (prepared.get("state") == "accepted" or not _matching_worktree(cwd, base, run["branch"])):
+        raise StorageError("a branch ou o commit do worktree mudou desde a revisão")
+    dirty = _git(cwd, "-c", "core.fsmonitor=false", "status", "--porcelain", "-z", "--no-renames",
+                 "--untracked-files=all", "--ignore-submodules=none")
+    if dirty.returncode or any(entry[1:2] != b" " for entry in dirty.stdout.split(b"\0") if entry):
+        raise StorageError("o worktree contém alterações fora do diff preparado")
+    current = _git(cwd, "diff", "--cached", "--no-renames", base, "--binary", "--no-ext-diff", "--no-textconv")
+    if current.returncode or hashlib.sha256(current.stdout).hexdigest() != digest:
+        raise StorageError("o conteúdo do worktree mudou desde a revisão do diff")
+    if commit is not None:
+        _check_technical_commit(cwd, base, commit, digest)
+    return moved
+
+
+def _check_technical_commit(cwd, base, commit, digest):
+    patch = _git(cwd, "diff", "--no-renames", "--binary", "--no-ext-diff", "--no-textconv", base, commit)
+    if patch.returncode or hashlib.sha256(patch.stdout).hexdigest() != digest:
+        raise StorageError("o commit técnico não corresponde ao diff autorizado")
+
+
+def accept_technically(storage, pid, rid, grant):
+    from . import unreal_adapter
+    with storage.stage_lock:
+        run, cwd, digest = technical_candidate(storage, pid, rid)
+        if digest != grant["diff_sha256"]:
+            raise StorageError("a autorização corresponde a outro diff")
+        if unreal_adapter.has_active(storage, pid):
+            raise ProjectBusy("aguarde a validação Unreal antes de registrar a revisão técnica")
+        prior = run.get("technical_review")
+        if prior and prior["grant_id"] != grant["id"]:
+            raise StorageError("já existe uma revisão técnica vinculada a este diff")
+        moved = _check_technical_checkout(run, cwd, digest)
+        base = run["execution_policy"]["base_commit"]
+        if prior is None:
+            tree = _git_out(cwd, "write-tree")
+            commit = _git_out(cwd, "-c", "commit.gpgSign=false", "-c", "user.name=Lia Studio",
+                              "-c", "user.email=studio@lia.local", "commit-tree", tree, "-p", base,
+                              "-m", f"agent({run['agent']}): aceite técnico [{rid}]", "-m", f"Lia-Grant: {grant['id']}")
+            _check_technical_commit(cwd, base, commit, digest)
+            prior = {"grant_id": grant["id"], "commit": commit, "state": "prepared",
+                     "recorded_at": godot_runs._now(), "actor": "coordinator"}
+            _update(storage, pid, rid, technical_review=prior)
+        if not moved:
+            _git_out(cwd, "-c", f"core.hooksPath={os.devnull}", "update-ref", f"refs/heads/{run['branch']}",
+                     prior["commit"], base)
+        if prior["state"] == "prepared":
+            prior = {**prior, "state": "accepted"}
+            _update(storage, pid, rid, technical_review=prior)
+        return {"id": rid, "technical_review": prior, "review": run["review"], "branch": run["branch"]}
+
+
 def review(storage, pid, rid, data) -> dict:
     """accept = commit na branch do worktree (SEM merge); reject = descarta worktree e branch."""
     if (type(data) is not dict or set(data) != {"decision", "confirm"} or data["confirm"] is not True
@@ -1145,6 +1274,12 @@ def review(storage, pid, rid, data) -> dict:
         if data["decision"] == "accept":
             _check_scope_result(r)
             evidence = (r["result"] or {}).get("diff") or {}
+            if technical := r.get("technical_review"):
+                if technical["state"] != "accepted":
+                    raise StorageError("conclua a revisão técnica pendente antes do aceite do proprietário")
+                _check_technical_checkout(r, cwd, evidence["diff_sha256"])
+                _update(storage, pid, rid, review="accepted")
+                return {"id": rid, "review": "accepted", "branch": r["branch"], "commit": technical["commit"]}
             base = r.get("execution_policy", {}).get("base_commit")
             options = ["--no-renames", base] if base else []
             if base and not _matching_worktree(cwd, base, r["branch"]):
@@ -1395,7 +1530,7 @@ def _check_scope_result(run):
         raise StorageError("o resultado saiu do escopo de edição; revise o diff e registre uma nova execução")
 
 
-def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
+def verify_with_unreal(storage, pid, rid, data: dict, *, technical_approval=None) -> dict:
     """Constrói/testa o resultado de uma edição de agente NO worktree dela, via API pública do
     ``unreal_adapter`` (mantido pelo Codex). As travas do adapter (fixture .lia-disposable,
     engine verificada) continuam valendo; aqui só se vincula o resultado à execução do agente."""
@@ -1426,7 +1561,8 @@ def verify_with_unreal(storage, pid, rid, data: dict) -> dict:
         body.update(action=data["action"], uproject=str(projects[0]), module_id=r["module_id"],
                     task_id=r["task_id"], confirm=True)
         unreal_preflight.check(body["action"])
-        started = unreal_adapter.run(storage, pid, body, agent_run_id=rid)
+        scope = {"approved_worktree": projects[0].parent, "technical_approval": technical_approval} if technical_approval else {}
+        started = unreal_adapter.run(storage, pid, body, agent_run_id=rid, **scope)
     link = {"unreal_run_id": started["id"], "action": data["action"]}
     return {**link, "agent_run_id": rid, "note": "O veredito vem do adapter Unreal, não do agente."}
 

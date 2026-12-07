@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app.lia.local_server import active
+from app.lia.local_server import active, enroll_owner
 from app.lia.storage import StorageError, default_projects_dir, storage_id  # noqa: E402
 
 
@@ -133,10 +133,22 @@ def main() -> int:
     modes.add_argument("--ensure", action="store_true", help="reutiliza ou inicia o serviço do coordenador")
     modes.add_argument("--coordinator", action="store_true", help="roda somente a API do coordenador em primeiro plano")
     modes.add_argument("--stop", action="store_true", help="encerra o serviço do coordenador quando ocioso")
+    modes.add_argument("--init-owner", action="store_true", help="gera a credencial local do proprietário antes de iniciar o serviço")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8080"))
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("porta deve estar entre 1 e 65535")
+    if args.init_owner:
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.error("execute --init-owner no terminal privado do proprietário")
+        try:
+            token = enroll_owner(default_projects_dir().resolve())
+        except (OSError, StorageError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
+        print("Guarde a credencial do proprietário em local privado. Ela é exibida uma única vez.")
+        print(token)
+        return 0
     if args.ensure or args.stop:
         try:
             result, code = stop(args.port) if args.stop else (ensure(args.port), 0)

@@ -1,7 +1,7 @@
 """Apply the Alethe v19 budget fields supported by the existing Agent Runtime."""
 from __future__ import annotations
 
-from .storage import StorageError
+from .storage import FieldError, StorageError
 
 FIELDS = {"maxCalls", "maxEstimatedPromptTokens", "maxReportedTokens"}
 
@@ -13,9 +13,14 @@ class Blocked(StorageError):
 
 
 def validate(value):
-    if (type(value) is not dict or value.keys() - FIELDS
-            or any(type(limit) is not int or not 1 <= limit <= 10**9 for limit in value.values())):
-        raise StorageError("informe limites Alethe inteiros positivos de chamadas, prompt estimado ou tokens reportados")
+    if type(value) is not dict or value.keys() - FIELDS:
+        raise FieldError("budget", "objeto inválido ou com campos desconhecidos",
+                         "objeto com maxCalls, maxEstimatedPromptTokens e maxReportedTokens opcionais",
+                         "envie somente os limites Alethe suportados")
+    for field, limit in value.items():
+        if type(limit) is not int or not 1 <= limit <= 10**9:
+            raise FieldError(f"budget.{field}", "limite inválido", "inteiro entre 1 e 1000000000",
+                             "corrija ou omita este limite opcional")
     return value
 
 

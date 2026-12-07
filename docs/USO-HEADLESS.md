@@ -42,7 +42,7 @@ Use `account_id` para uma conta explícita ou a preferência de conta padrão do
 
 `authorized_modes` informa quais modos o contrato autoriza para a raiz Git vinculada. Em `engine_operations`, `available` indica presença da ferramenta na instalação associada. `access` informa onde a operação pode ser solicitada. UBT e Automation operam no worktree descartável da execução. Empacotamento UAT e descoberta do MCP ao vivo ficam no modo do proprietário. Para consultar plugins específicos pelo coordenador, use `GET $project/unreal/plugins?plugin=PythonScriptPlugin&plugin=EnhancedInput` com o editor vinculado ao mesmo descritor. O resultado vem do inventário de descritores, incluindo os estados estimados para Editor e Shipping. `not_listed` informa os IDs ausentes da consulta. `issue_count` indica problemas encontrados na leitura do inventário. A disponibilidade efetiva de ferramentas Python ou MCP depende do editor e dos plugins ativos.
 
-Um HTTP 409 traz `blocker.code`, `blocker.category` e `blocker.action`. Depois de resolver, repita a mesma solicitação com o mesmo `request_id`. O registro original permanece consultável. O Studio cria a Task e reutiliza seu módulo operacional. Se já houve execução inicial para esse pedido, devolve o ID em vez de reiniciar o processo. Reutilize o ID de pedido apenas com o mesmo corpo. `title`, o critério opcional `verify` e o hash dos parâmetros ficam no registro administrativo. A instrução bruta segue a política de retenção do runtime.
+Um impedimento operacional traz `blocker.code`, `blocker.category` e `blocker.action`. Erros de campos como `revision`, `budget.maxCalls`, `agents.codex.timeout_s` e `account_id` trazem `validation.field`, `reason`, `expected` e `action`. Em conflitos de revisão do contrato, consulte `runtime_revision` em `GET $project/capabilities`. Depois de resolver um impedimento, repita a mesma solicitação com o mesmo `request_id` e corpo. Se já houve execução inicial, o Studio devolve o ID e mantém seu histórico. `title`, o critério opcional `verify` e o hash dos parâmetros ficam no registro administrativo. A instrução bruta segue a política de retenção do runtime.
 
 | Operação | Rota existente |
 | --- | --- |
@@ -50,15 +50,40 @@ Um HTTP 409 traz `blocker.code`, `blocker.category` e `blocker.action`. Depois d
 | Cancelar | `POST $run/cancel` com `{"confirm":true}` |
 | Retomar | `POST $run/continue` com `{"instruction":"Continue a tarefa"}`. O Studio recupera a Task, o modo e a conta originais. |
 | Conferir alterações | `GET $run/diff` |
-| Revisão do proprietário | `POST $run/review`, com decisão e confirmação explícita |
-| Validar a edição Unreal em fixture | `POST $run/unreal`, com ação `build` e target Editor, ou ação `test` com o filtro e o `build_run_id` associado. Cada operação pede confirmação. |
+| Solicitar aceite técnico | `POST $project/approvals` com `{"action":"technical_review","run_id":"<id>"}` |
+| Consultar autorização | `GET $project/approvals/<id>` |
+| Registrar aceite técnico | `POST $run/review` com `{"decision":"accept","confirm":true,"approval_id":"<id>"}` |
+| Registrar aceite administrativo | `PUT $run/owner-review` com a credencial do proprietário e `{"decision":"accept","confirm":true}` após o aceite técnico |
+| Validar a edição Unreal | `POST $run/unreal` com ação `build` e target Editor, ou ação `test` com o filtro e o `build_run_id` associado. Use `confirm: true` e `approval_id` para validar no worktree explicitamente aprovado. |
 | Consultar evidência | `GET $project/runs/<id-da-execução-Unreal>` |
 
-O serviço do coordenador aceita apenas as operações documentadas de vínculo, delegação, consulta, cancelamento, retomada e validação no worktree. Alterações de conta, contratos, aceite de diffs e revisões de QA exigem o modo do proprietário. O coordenador recebe HTTP 403 com `owner_action_required`. Para aprovar, o proprietário espera as execuções terminarem, roda `python run.py --stop` e abre o Studio normalmente. Ao sair do modo do proprietário, o coordenador pode reiniciar com `--ensure` e usar o mesmo histórico. A separação vale para as rotas do serviço. Processos com acesso concedido pelo Windows ao armazenamento ou ao terminal do proprietário compartilham essa autoridade no sistema operacional.
+### Autorizar pelo terminal do proprietário
+
+Antes do primeiro início compatível com este fluxo, use `python run.py --init-owner` no terminal privado, com o mesmo `LIA_PROJECTS_DIR` e o serviço ocioso e encerrado. O comando gera uma credencial aleatória, exibe-a uma vez e guarda somente o verificador local. O `GET /api/headless/status` informa se o canal está disponível em `owner_channel`. Em um processo iniciado com a versão anterior, aguarde o término do trabalho antes da transição normal para a candidata atualizada.
+
+Quando o coordenador enviar um ID de solicitação, consulte `GET $project/approvals/<id>` e confira a execução, o hash do diff e os arquivos autorizados. Para decidir com o serviço ativo, use PowerShell no terminal privado do proprietário, com `$project` apontando para o projeto em `http://127.0.0.1`.
+
+```powershell
+$approvalId = '<id-da-solicitacao>'
+$credential = [System.Net.NetworkCredential]::new('', (Read-Host 'Credencial do proprietário' -AsSecureString)).Password
+try {
+    $owner = @{ Authorization = "Bearer $credential" }
+    Invoke-RestMethod -Method Put "$project/approvals/$approvalId" -Headers $owner `
+        -ContentType 'application/json' -Body '{"decision":"approve"}'
+} finally {
+    Remove-Variable credential,owner -ErrorAction SilentlyContinue
+}
+```
+
+O proprietário também pode usar `deny` na solicitação pendente ou `revoke` para revogar uma autorização aprovada. O coordenador consulta o estado e envia o `approval_id` na operação aprovada. A autorização cobre aquele diff e os arquivos declarados de uma edição concluída. O aceite técnico registra `technical_review` e grava o commit na branch do worktree. A decisão administrativa `review` permanece pendente para o proprietário. A validação vinculada à autorização permite build e Automation no worktree gerenciado, mesmo quando o checkout original permanece em R0. O adapter continua exigindo a instalação identificada, rejeita caminhos adicionais externos do descritor e mantém as restrições de publicação, empacotamento e alteração do checkout de origem.
+
+O canal autenticado atende aprovação e revogação de solicitações, aceite administrativo de entregas já revisadas tecnicamente e configuração de concorrência. Contas, cobrança, permissões gerais, revisões de QA e integração permanecem nas operações administrativas existentes. A separação é aplicada na API local. Processos com privilégios do mesmo usuário no Windows compartilham permissões sobre a máquina e o armazenamento.
+
+`GET $api/health` retorna `revision` e `revision_dirty` capturados quando o servidor iniciou. Compare `revision` com `git rev-parse HEAD` para identificar um processo anterior ao checkout atual. `revision: null` indica que o servidor iniciou sem revisão Git verificável.
 
 ### Editar em paralelo
 
-O padrão é uma execução ativa por projeto. O proprietário pode habilitar até duas edições simultâneas com `parallel_edits: true` no `PUT /api/projects/<id>/agent-runtime`, junto dos demais campos do contrato e `confirm: true`. `GET $project/capabilities` informa o teto configurado. Cada pedido `edit` deve indicar `account_id` e `write_paths`, por exemplo `['Source/Combat/Hit.cpp', 'Tests/CombatTest.cpp']`. Use caminhos de arquivos relativos à raiz Git, com `/`. Cada edição exige uma Task, uma identidade de conta, um escopo de arquivos e um worktree próprios, todos na mesma raiz autorizada. Use o modo sequencial para trabalhos que precisam modificar os mesmos arquivos. Um conflito de admissão retorna `project_busy`. Execuções supervisionadas de engine aguardam as Tasks em andamento no mesmo projeto.
+O padrão é uma execução ativa por projeto. Para habilitar até duas edições simultâneas, o proprietário usa `PUT $project/agent-runtime/parallel-edits` com a mesma autenticação e apenas `{"parallel_edits":true,"revision":"<runtime_revision>"}`. `GET $project/capabilities` informa a revisão e a configuração vigentes. A mudança persiste no contrato e regula as próximas admissões. Cada pedido `edit` deve indicar `account_id` e `write_paths`, por exemplo `['Source/Combat/Hit.cpp', 'Tests/CombatTest.cpp']`. Use caminhos de arquivos relativos à raiz Git, com `/`. Cada edição exige uma Task, uma identidade de conta, um escopo de arquivos e um worktree próprios, todos na mesma raiz autorizada. Use o modo sequencial para trabalhos que precisam modificar os mesmos arquivos. Um conflito de admissão retorna `project_busy`. Execuções supervisionadas de engine aguardam as Tasks em andamento no mesmo projeto.
 
 No fim de cada edição com `write_paths`, o Studio compara o diff Git com os arquivos declarados e registra o commit de origem. Se encontrar alterações fora do escopo ou mudança no histórico do worktree, preserva a evidência e bloqueia aceite e validação pela engine para aquele resultado. A retomada mantém os mesmos arquivos e worktree. A regra vale para o diff registrado pelo Git. O worktree e a revisão separam alterações, enquanto as permissões de execução continuam sendo as do usuário e do CLI.
 

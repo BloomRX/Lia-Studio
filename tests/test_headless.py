@@ -44,11 +44,14 @@ class HeadlessTests(unittest.TestCase):
         self.http.coordinator_mutation = threading.Lock()
         self.http.coordinator_stopping = False
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, *, authorization=None):
         conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
         try:
+            headers = {"Content-Type": "application/json"}
+            if authorization is not None:
+                headers["Authorization"] = authorization
             conn.request(method, path, json.dumps(body).encode() if body is not None else None,
-                         {"Content-Type": "application/json"})
+                         headers)
             response = conn.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -56,6 +59,175 @@ class HeadlessTests(unittest.TestCase):
 
     def link(self, path):
         return self.request("POST", "/api/headless/projects", {"path": str(path)})
+
+    def owner_credential(self):
+        token = local_server.enroll_owner(self.store.projects_dir)
+        self.http.owner_verifier = local_server.owner_verifier(self.store.projects_dir)
+        self.assertNotIn(token.encode(), (self.store.projects_dir / local_server.OWNER_VERIFIER).read_bytes())
+        return f"Bearer {token}"
+
+    def commit_fixture(self, message="fixture"):
+        git = ["git", "-C", str(self.game)]
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", message], check=True)
+        return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    def test_health_exposes_started_revision_in_coordinator_mode_after_checkout_changes(self):
+        self.coordinator()
+        at_start = self.commit_fixture()
+        self.http.running_revision = local_server.source_revision(self.game)
+        self.descriptor.write_text('{"FileVersion":3,"EngineAssociation":"5.8"}', encoding="utf-8")
+        updated = self.commit_fixture("update")
+        self.assertNotEqual(updated, at_start)
+        self.assertEqual(local_server.source_revision(self.game)["revision"], updated)
+        status, health = self.request("GET", "/api/health")
+        self.assertEqual((status, health["revision"], health["revision_dirty"]), (200, at_start, False))
+
+    def test_owner_can_set_parallel_edits_with_stale_revision_protection_and_validation(self):
+        auth = self.owner_credential()
+        _, linked = self.link(self.game)
+        base = f"/api/projects/{linked['project_id']}"
+        old = self.request("GET", base + "/capabilities")[1]["runtime_revision"]
+        endpoint = base + "/agent-runtime/parallel-edits"
+        self.coordinator()
+        update = {"parallel_edits": True, "revision": old}
+        for credential in (None, "Bearer " + "z" * 43):
+            status, error = self.request("PUT", endpoint, update, authorization=credential)
+            self.assertEqual((status, error["validation"]["field"]), (403, "Authorization"))
+        invalid, error = self.request("PUT", endpoint, {**update, "revision": "private-string"}, authorization=auth)
+        self.assertEqual((invalid, error["validation"]["field"]), (400, "revision"))
+        self.assertNotIn("private-string", json.dumps(error))
+        status, enabled = self.request("PUT", endpoint, update, authorization=auth)
+        self.assertEqual((status, enabled["parallel_edits"]), (200, True))
+        invalid, stale = self.request("PUT", endpoint, {**update, "parallel_edits": False}, authorization=auth)
+        self.assertEqual((invalid, stale["validation"]["field"]), (409, "revision"))
+        self.assertEqual(self.request("PUT", base + "/agent-runtime", {}, authorization=auth)[0], 403)
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            code, caps = self.request("GET", base + "/capabilities")
+            self.assertEqual((code, caps["parallel_edits"], caps["parallelism_per_project"]), (200, True, 2))
+            self.assertEqual(caps["runtime_revision"], enabled["revision"])
+
+    def test_api_validation_identifies_fields_without_echoing_values(self):
+        _, linked = self.link(self.game)
+        base = f"/api/projects/{linked['project_id']}"
+        secret = "private-fixture-value"
+
+        def check(method, route, body, field):
+            status, error = self.request(method, base + route, body)
+            self.assertEqual(status, 400, error)
+            self.assertEqual(error["validation"]["field"], field)
+            self.assertTrue(all(error["validation"][key] for key in ("reason", "expected", "action")))
+            self.assertNotIn(secret, json.dumps(error))
+
+        cfg = {"enabled": True, "agents": {"codex": {"executable": "codex.exe", "max_budget_usd": 0.5,
+               "timeout_s": secret, "billing": "subscription", "model": ""}},
+               "read_roots": [], "edit_roots": [], "confirm": True}
+        check("PUT", "/agent-runtime", cfg, "agents.codex.timeout_s")
+        cfg["agents"]["codex"].update(timeout_s=30, max_budget_usd=secret)
+        check("PUT", "/agent-runtime", cfg, "agents.codex.max_budget_usd")
+        req = {"request_id": "fixture-invalid", "title": "Validação de payload", "instruction": "validar",
+               "agent": "codex", "mode": "read_only"}
+        self.coordinator()
+        check("POST", "/delegate", {**req, "budget": {"maxCalls": secret}}, "budget.maxCalls")
+        check("POST", "/delegate", {**req, "account_id": secret}, "account_id")
+        blocked, error = self.request("PUT", base + "/agent-runtime", cfg)
+        self.assertEqual((blocked, error["validation"]["field"]), (403, "permissions"))
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_owner_approves_exact_diff_while_coordinator_stays_up_and_records_technical_commit(self):
+        auth = self.owner_credential()
+        (self.game / "Source").mkdir()
+        (self.game / "Source" / "FixtureEditor.Target.cs").write_text("// fixture", encoding="utf-8")
+        head = self.commit_fixture()
+        self.coordinator()
+        _, linked = self.link(self.game)
+        pid = linked["project_id"]
+        base = f"/api/projects/{pid}"
+        fake = self.root / "codex.exe"
+        fake.touch()
+        agent_runtime.save_config(self.store, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(fake), "max_budget_usd": 0.05, "timeout_s": 20, "billing": "local_model", "model": ""}},
+            "edit_roots": [str(self.game)], "read_roots": [], "confirm": True})
+        billing = {"mode": "local_model", "plan": None}
+        def launch(argv, cwd, env):
+            (cwd / "Handoff.md").write_text("Edição revisável", encoding="utf-8")
+            return FakeProcess(stdout="")
+
+        delegate = {"request_id": "approval-fixture", "title": "Editar fixture", "instruction": "Editar Handoff.md",
+                    "agent": "codex", "mode": "edit", "write_paths": ["Handoff.md"]}
+        with (patch.object(agent_runtime, "classify_auth", return_value=billing),
+              patch.object(engine_process, "start", side_effect=launch)):
+            status, started = self.request("POST", base + "/delegate", delegate)
+            self.assertEqual(status, 201, started)
+            url = base + "/agent-runs/" + started["run_id"]
+            for _ in range(100):
+                _, run = self.request("GET", url)
+                if run["finished_at"]:
+                    break
+                time.sleep(.05)
+        self.assertEqual(run["review"], "pending")
+        request = {"action": "technical_review", "run_id": run["id"]}
+        status, pending = self.request("POST", base + "/approvals", request)
+        self.assertEqual((status, pending["state"], pending["diff_sha256"]),
+                         (201, "pending", run["result"]["diff"]["diff_sha256"]))
+        self.assertEqual(self.request("POST", base + "/approvals", request), (200, pending))
+        route = base + "/approvals/" + pending["id"]
+        review = {"decision": "accept", "confirm": True, "approval_id": pending["id"]}
+        self.assertEqual(self.request("PUT", route, {"decision": "approve"})[0], 403)
+        self.assertEqual(self.request("POST", url + "/review", review)[0], 409)
+        worktree = Path(run["cwd"])
+        (worktree / "extra.txt").write_text("fora do escopo", encoding="utf-8")
+        self.assertEqual(self.request("PUT", route, {"decision": "approve"}, authorization=auth)[0], 400)
+        (worktree / "extra.txt").unlink()
+        status, approved = self.request("PUT", route, {"decision": "approve"}, authorization=auth)
+        self.assertEqual((status, approved["state"]), (200, "approved"))
+        self.assertNotIn(auth, json.dumps(approved))
+        engine = {"root": str(self.root / "UE"), "label": "5.9", "version": "5.9.0", "changelist": 1, "verified": True}
+        build = {"action": "build", "target": "FixtureEditor", "confirm": True}
+        with (patch.object(unreal_adapter, "discover_installs", return_value=[engine]),
+              patch("app.lia.unreal_preflight.check"),
+              patch.object(engine_process, "start", return_value=FakeProcess(stdout="fixture build")) as build_start):
+            self.assertEqual(self.request("POST", url + "/unreal", build)[0], 400)
+            build_start.assert_not_called()
+            status, reply = self.request("POST", url + "/unreal", {**build, "approval_id": pending["id"]})
+            self.assertEqual(status, 201, reply)
+            self.assertEqual(build_start.call_args.args[1], worktree)
+            for _ in range(100):
+                _, result = self.request("GET", base + "/unreal/runs/" + reply["unreal_run_id"])
+                if result["finished_at"]:
+                    break
+                time.sleep(.05)
+            self.assertEqual((result["status"], result["result"]["technical_approval"]), ("completed", pending["id"]))
+        original_update = agent_runtime._update
+
+        def fail_on_accept(*args, **changes):
+            if changes.get("technical_review", {}).get("state") == "accepted":
+                raise OSError("fixture falha ao gravar após atualizar a referência Git")
+            return original_update(*args, **changes)
+
+        with patch.object(agent_runtime, "_update", side_effect=fail_on_accept):
+            self.assertEqual(self.request("POST", url + "/review", review)[0], 500)
+        self.assertEqual(self.request("GET", url)[1]["technical_review"]["state"], "prepared")
+        status, technical = self.request("POST", url + "/review", review)
+        self.assertEqual(status, 200, technical)
+        self.assertEqual((technical["review"], technical["technical_review"]["state"]), ("pending", "accepted"))
+        self.assertEqual(self.request("POST", url + "/review", review), (200, technical))
+        commit = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(commit, technical["technical_review"]["commit"])
+        self.assertEqual(subprocess.check_output(["git", "-C", str(self.game), "rev-parse", "HEAD"], text=True).strip(), head)
+        self.assertFalse((self.game / "Handoff.md").exists())
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            self.assertEqual(self.request("GET", url)[1]["technical_review"], technical["technical_review"])
+            self.assertEqual(self.request("PUT", route, {"decision": "revoke"}, authorization=auth)[1]["state"], "revoked")
+            self.assertEqual([event["decision"] for event in self.request("GET", route)[1]["decisions"]], ["approve", "revoke"])
+            self.assertEqual(self.request("POST", url + "/review", review)[0], 409)
+        administrative = {"decision": "accept", "confirm": True}
+        owner_url = url + "/owner-review"
+        self.assertEqual(self.request("PUT", owner_url, administrative)[0], 403)
+        status, owner_review = self.request("PUT", owner_url, administrative, authorization=auth)
+        self.assertEqual(status, 200, owner_review)
+        self.assertEqual((owner_review["commit"], owner_review["review"]), (commit, "accepted"))
 
     def test_folder_or_descriptor_reuses_same_project_and_preserves_external_files(self):
         status, first = self.link(self.game)
@@ -597,6 +769,7 @@ class HeadlessTests(unittest.TestCase):
             port, alternate = first.getsockname()[1], second.getsockname()[1]
         env = dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir), HOST="127.0.0.1")
         launcher = str(Path(run.__file__).resolve())
+        local_server.enroll_owner(self.store.projects_dir)
 
         def cli(*args):
             return subprocess.run([sys.executable, launcher, *args], env=env, capture_output=True,
@@ -607,6 +780,15 @@ class HeadlessTests(unittest.TestCase):
         try:
             status = json.loads(started.stdout)
             self.assertEqual(status, {"state": "ready", "url": f"http://127.0.0.1:{port}"})
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
+            try:
+                connection.request("GET", "/api/health")
+                self.assertEqual(json.loads(connection.getresponse().read())["revision"],
+                                 local_server.source_revision(Path(launcher).parent)["revision"])
+                connection.request("GET", "/api/headless/status")
+                self.assertEqual(json.loads(connection.getresponse().read())["owner_channel"], "available")
+            finally:
+                connection.close()
             reused = cli("--ensure", "--port", str(alternate))
             self.assertEqual(json.loads(reused.stdout), {**status, "state": "reused"})
             second_service = cli("--port", str(alternate))

@@ -53,6 +53,7 @@ STRUCTURED_FILES = [
     "agent_runs.json",
     "agent_chains.json",
     "agent_runtime_config.json",
+    "coordinator_requests.json",
     "run_history.json",  # evidências e revisões de execuções
     "validation_sessions.json",  # processos de análise sintática, separados da simulação
     "code_changes.json",  # alterações assistidas após diff e confirmação
@@ -87,6 +88,14 @@ def storage_id(path: Path) -> str:
 
 class StorageError(Exception):
     pass
+
+
+class FieldError(StorageError):
+    def __init__(self, field, reason, expected, action, *, status=400):
+        super().__init__(f"{field}: {reason}")
+        self.status = status
+        self.payload = {"error": str(self), "validation": {
+            "field": field, "reason": reason, "expected": expected, "action": action}}
 
 
 def _decode_json(text: str, name: str) -> Any:
@@ -446,6 +455,9 @@ class Storage:
 
     @staticmethod
     def _validate_project_file(path: Path, data: Any, project_id: Optional[str] = None) -> None:
+        if path.name in ("coordinator_requests.json", "coordinator_requests.json.bak"):
+            from . import headless
+            headless.validate_approvals(data)
         if path.name in ("decisions.json", "decisions.json.bak"):
             from . import decisions
             decisions.validate_entries(data)

@@ -272,8 +272,31 @@ def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
     raise StorageError("ação Unreal desconhecida")
 
 
-def _require_disposable(info: dict) -> None:
-    if not editor_runs.is_unreal_fixture(Path(info["root"])):
+def _require_disposable(info: dict, approved_worktree=None) -> None:
+    root = Path(info["root"])
+    if approved_worktree is not None:
+        if godot._local_path(root) != approved_worktree:
+            raise StorageError("o descritor Unreal está fora do worktree aprovado")
+        descriptor = Path(info["uproject"])
+        try:
+            data = json.loads(descriptor.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise StorageError("descritor Unreal inválido no worktree aprovado") from exc
+        if type(data) is not dict:
+            raise StorageError("descritor Unreal inválido no worktree aprovado")
+        for key in ("AdditionalPluginDirectories", "AdditionalRootDirectories"):
+            entries = data.get(key, [])
+            if type(entries) is not list or any(type(path) is not str or not path.strip() for path in entries):
+                raise StorageError(f"{key} inválido no descritor Unreal")
+            for path in entries:
+                folder = godot._local_path(root / path) if not Path(path).anchor else None
+                if folder is None or not folder.is_relative_to(root) or not folder.is_dir():
+                    raise StorageError(f"{key} deve apontar para diretórios internos ao worktree aprovado")
+        for leaf in ("Binaries", "Intermediate", "Saved", "Saved/LiaAutomation", "DerivedDataCache"):
+            output = root / leaf
+            if os.path.lexists(output) and not godot._local_path(output).is_dir():
+                raise StorageError("diretório de saída Unreal inválido no worktree aprovado")
+    elif not editor_runs.is_unreal_fixture(root):
         raise StorageError(
             "operações Unreal modificam Intermediate/Binaries/Saved; só em fixture descartável "
             f"(arquivo {DISPOSABLE_MARKER} na raiz). Projeto real permanece em R0 sem autorização de R1")
@@ -660,7 +683,7 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None):
             if log:
                 result["log"] = {"sha256": hashlib.sha256(log).hexdigest(), "bytes": len(log)}
         initial = current["result"] or {}
-        for key in ("descriptor", "build_prerequisite", "agent_run_id"):
+        for key in ("descriptor", "build_prerequisite", "agent_run_id", "technical_approval"):
             if key in initial:
                 result[key] = initial[key]
         if (source := initial.get("source_provenance")) is not None:
@@ -705,7 +728,8 @@ def _is_game_target(info, target):
         rb"(?m)^\s*Type\s*=\s*TargetType\.Game\s*;", source) is not None
 
 
-def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None) -> dict:
+def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None,
+        approved_worktree: Path | None = None, technical_approval: str | None = None) -> dict:
     """Start a supervised Unreal operation or a playtest from a recorded package."""
     from . import agent_runtime
     if os.name != "nt":
@@ -719,6 +743,9 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     action = data["action"]
     if agent_run_id is not None and (action not in ("build", "test") or not validation_sessions.ID.fullmatch(agent_run_id)):
         raise StorageError("origem da execução de agente inválida")
+    if approved_worktree is not None and (not agent_run_id or not technical_approval
+                                         or not validation_sessions.ID.fullmatch(technical_approval)):
+        raise StorageError("a validação do worktree exige uma aprovação técnica vinculada")
     playtest = action == "playtest"
     if playtest:
         if (set(data) != {"action", "revision", "package_run_id", "confirm"}
@@ -730,7 +757,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     godot_runs._validate_target(storage, pid, mid, tid)
     project_path = _selected_project(storage, pid, data)
     info = inspect_project(project_path, installs)
-    _require_disposable(info)
+    _require_disposable(info, approved_worktree)
     build_run_id = data.get("build_run_id")
     if build_run_id is not None and (action != "test" or not validation_sessions.ID.fullmatch(build_run_id)):
         raise StorageError("build_run_id deve identificar um build anterior para a Automation")
@@ -755,7 +782,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             raise agent_runtime.ProjectBusy("aguarde a execução de agente antes de iniciar a Unreal")
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
-        _require_disposable(info)
+        _require_disposable(info, approved_worktree)
         if action == "package":
             output = package_dir(uproject, rid)
             for parent in (output.parent.parent, output.parent):
@@ -796,6 +823,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                                                                             descriptor, checkpoint)
             if agent_run_id:
                 initial_result["agent_run_id"] = agent_run_id
+            if technical_approval:
+                initial_result["technical_approval"] = technical_approval
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": str(uproject), "target": target,
                   "configuration": configuration,

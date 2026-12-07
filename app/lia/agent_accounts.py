@@ -15,7 +15,7 @@ import time
 import uuid
 
 from . import engine_process, godot
-from .storage import StorageError
+from .storage import FieldError, StorageError
 
 NAME = "agent_accounts.json"
 AGENTS = {
@@ -100,8 +100,13 @@ def _save(storage, data):
 def _row(data, account_id):
     row = data["accounts"].get(account_id) if valid_id(account_id) else None
     if row is None:
-        raise StorageError("conta de agente não cadastrada")
+        raise account_error("conta de agente não cadastrada")
     return row
+
+
+def account_error(reason):
+    return FieldError("account_id", reason, "ID de uma conta habilitada do agente selecionado",
+                      "consulte capabilities e escolha uma conta do agente solicitado")
 
 
 def _key(storage, account_id):
@@ -600,7 +605,7 @@ def acquire(storage, account_id, agent):
     with _LOCK:
         row = _row(_load(storage), account_id)
         if row["agent"] != agent or not row["enabled"]:
-            raise StorageError("escolha uma conta habilitada do agente selecionado")
+            raise account_error("a conta está desabilitada ou pertence a outro agente")
         if not row["subscription_only"]:
             raise ExecutionBlocked("subscription_confirmation_required", "confirme na conta que o uso adicional está desativado no provedor")
         if _busy(key):
