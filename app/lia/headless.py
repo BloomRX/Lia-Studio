@@ -8,7 +8,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, codex_transport, hub_skills, planning, project_source, skills, unreal_adapter, validation_sessions
+from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, codex_transport, editor_runs, hub_skills, planning, project_source, skills, unreal_adapter, unreal_plugins, validation_sessions
 from .storage import StorageError
 
 _LOCK = threading.Lock()
@@ -42,7 +42,7 @@ def coordinator_route(method, parts):
         return False
     sub = parts[3:]
     if method == "GET":
-        if sub in (["context"], ["capabilities"], ["agent-runs"], ["runs"], ["unreal", "runs"]):
+        if sub in (["context"], ["capabilities"], ["agent-runs"], ["runs"], ["unreal", "runs"], ["unreal", "plugins"]):
             return True
         if len(sub) == 2 and sub[0] in ("runs", "agent-runs"):
             return bool(validation_sessions.ID.fullmatch(sub[1]))
@@ -82,31 +82,73 @@ def _submission(key):
 def capabilities(storage, pid):
     context = project_source.context(storage, pid)
     config = runtime.get_config(storage, pid)
-    agent_info = agent_accounts.list_accounts(storage, runtime.discover_clis())
+    agent_info = agent_accounts.list_accounts(storage, config["candidates"])
     available = []
+    repo = (context["git"] or {}).get("root")
+    modes = []
+    if repo and config["enabled"] and not (storage.get_entry(pid) or {}).get("archived"):
+        if Path(repo) in map(Path, config["read_roots"] + config["edit_roots"]):
+            modes.append("read_only")
+        if Path(repo) in map(Path, config["edit_roots"]):
+            modes.append("edit")
     for row in agent_info["agents"]:
         allowed = config["agents"].get(row["id"])
         available.append({"id": row["id"], "cli_detected": row["available"],
                           "transport": "interactive" if row["native"] else "supervised",
                           "token_observation": "official_client" if row["native"] else "cli_stream",
                           "billing": allowed["billing"] if allowed else None,
+                          "authorized_modes": modes if allowed else [],
                           "contract_enabled": config["enabled"] and allowed is not None})
     accounts = [{key: row[key] for key in ("id", "agent", "name", "default", "enabled", "state", "subscription_only", "limits")}
                 for row in agent_info["accounts"]]
     verified = [item["id"] for item in skills.list_skills(storage) if item.get("origin") == "hub"
                 and hub_skills.verified_paths(item["id"])]
     engine = context["engine"]
-    engine_ops = []
+    engine_ops, engine_tools = [], []
     if engine["id"] == "unreal":
         install = engine["installation"] or {}
         for operation, tool in (("build", "ubt"), ("test", "editor_cmd"), ("package", "uat")):
             tool_found = install.get("tools", {}).get(tool, False) if tool != "uat" else install.get("package_available", False)
-            engine_ops.append({"action": operation, "available": tool_found, "fixture_required": True,
+            engine_ops.append({"action": operation, "tool": tool, "available": tool_found,
+                               "access": "owner" if operation == "package" else "coordinator_worktree",
+                               "fixture_required": True,
                                "fixture": engine["disposable"], "confirmation_required": True})
+        binding = editor_runs.get_config(storage, pid).get("unreal")
+        bound = bool(binding and Path(binding["project_path"]) == Path(engine["descriptor"]))
+        engine_tools = [
+            {"tool": "plugin_inventory", "access": "coordinator_read", "binding_matches": bound,
+             "route": "unreal/plugins", "verification": "descriptor_inventory"},
+            {"tool": "unreal_mcp", "access": "owner", "binding_matches": bound,
+             "route": "unreal/mcp/discover", "verification": "requires_live_editor_query"},
+            {"tool": "unreal_python", "access": "official_editor", "binding_matches": bound,
+             "plugin": "PythonScriptPlugin", "verification": "requires_editor_plugin"},
+        ]
     return {"agents": available, "accounts": accounts, "verified_skills": verified,
-            "engine": engine["id"], "engine_operations": engine_ops,
+            "engine": engine["id"], "engine_operations": engine_ops, "engine_tools": engine_tools,
             "additional_budget_usd": 0,
             "parallelism_per_project": runtime.MAX_PARALLEL_EDITS if config.get("parallel_edits") else 1}
+
+
+def unreal_plugin_status(storage, pid, query):
+    wanted = query.get("plugin", [])
+    if (query.keys() != {"plugin"} or not 1 <= len(wanted) <= 12
+            or any(not unreal_plugins.ID.fullmatch(value) for value in wanted)):
+        raise StorageError("selecione até 12 plugins com parâmetros plugin")
+    _, descriptor, kind, _ = project_source.source_of(storage, pid)
+    binding = editor_runs.get_config(storage, pid).get("unreal")
+    if kind != "unreal" or not binding or Path(binding["project_path"]) != descriptor:
+        raise Blocked("unreal_editor_binding_required", "dependency", "o editor Unreal não está vinculado a este descritor",
+                      "confirme o executável e o descritor nas configurações do projeto")
+    observed = unreal_plugins.inventory(storage, pid)
+    if observed.get("binding_revision") != binding["revision"]:
+        raise Blocked("unreal_editor_binding_changed", "dependency", "o vínculo Unreal mudou durante a leitura",
+                      "consulte as capacidades e repita a consulta para o projeto vinculado")
+    asked = {value.casefold(): value for value in wanted}
+    plugins = [item for item in observed["plugins"] if item["id"].casefold() in asked]
+    listed = {item["id"].casefold() for item in plugins}
+    return {"status": observed["status"], "inventory_revision": observed["inventory_revision"],
+            "plugins": plugins, "not_listed": [name for key, name in asked.items() if key not in listed],
+            "issue_count": len(observed["issues"]), "verification": "descriptor_inventory"}
 
 
 def _fields(body):

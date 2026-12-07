@@ -388,6 +388,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "GET" and sub == ["unreal", "installs"]:
             return {"installs": unreal_adapter.discover_installs()}
         if method == "GET" and sub == ["unreal", "plugins"]:
+            if getattr(handler.server, "coordinator_only", False):
+                return headless.unreal_plugin_status(storage, pid, query)
             return unreal_plugins.inventory(storage, pid)
         if method == "POST" and sub == ["unreal", "plugins", "plan"]:
             return unreal_plugins.plan(storage, pid, body)

@@ -706,8 +706,8 @@ def _is_game_target(info, target):
 
 
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None) -> dict:
-    from . import agent_runtime
     """Start a supervised Unreal operation or a playtest from a recorded package."""
+    from . import agent_runtime
     if os.name != "nt":
         raise StorageError("build, testes e pacotes Unreal exigem Studio em Windows")
     allowed = {"action", "uproject", "module_id", "task_id", "target", "configuration",

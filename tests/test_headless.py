@@ -104,6 +104,49 @@ class HeadlessTests(unittest.TestCase):
         self.assertEqual(self.store.list_projects(), [])
         self.assertEqual(self.link(self.descriptor)[0], 201)
 
+    def test_tool_capability_access_and_selective_plugin_inventory(self):
+        self.coordinator()
+        _, link = self.link(self.game)
+        pid = link["project_id"]
+        project = f"/api/projects/{pid}"
+        root = self.root / "UE"
+        for name in (unreal_adapter.EDITOR_REL, unreal_adapter.CMD_REL, unreal_adapter.UBT_REL, unreal_adapter.UAT_REL):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        version = root / unreal_adapter.VERSION_REL
+        version.parent.mkdir(parents=True, exist_ok=True)
+        version.write_text('{"MajorVersion":5,"MinorVersion":9,"PatchVersion":0}', encoding="utf-8")
+        engine = unreal_adapter.read_install(root, "5.9")
+        snapshot = self.descriptor.read_bytes()
+        inventory = project + "/unreal/plugins"
+        missing, detail = self.request("GET", inventory + "?plugin=Acquired")
+        self.assertEqual((missing, detail["blocker"]["code"]), (409, "unreal_editor_binding_required"))
+        editor_runs.save_config(self.store, pid, "unreal", {
+            "executable": str(root / unreal_adapter.EDITOR_REL), "project_path": str(self.descriptor), "confirm": True})
+        plugin_root = root / "Engine" / "Plugins" / "Marketplace"
+        for name in ("Acquired", "Other"):
+            path = plugin_root / name / (name + ".uplugin")
+            path.parent.mkdir(parents=True)
+            path.write_text('{"FileVersion":3,"Installed":true}', encoding="utf-8")
+        with patch.object(unreal_adapter, "discover_installs", return_value=[engine]):
+            status, caps = self.request("GET", project + "/capabilities")
+        self.assertEqual(status, 200, caps)
+        operations = {item["action"]: item for item in caps["engine_operations"]}
+        self.assertEqual((operations["build"]["tool"], operations["build"]["access"]), ("ubt", "coordinator_worktree"))
+        self.assertEqual((operations["package"]["available"], operations["package"]["access"]), (True, "owner"))
+        mcp = next(item for item in caps["engine_tools"] if item["tool"] == "unreal_mcp")
+        self.assertEqual((mcp["access"], mcp["verification"]), ("owner", "requires_live_editor_query"))
+        self.assertEqual(self.request("GET", inventory)[0], 400)
+        code, selected = self.request("GET", inventory + "?plugin=acquired&plugin=Missing")
+        self.assertEqual(code, 200, selected)
+        self.assertEqual([(row["id"], row["source"]) for row in selected["plugins"]], [("Acquired", "marketplace")])
+        self.assertEqual(selected["not_listed"], ["Missing"])
+        for route in ("unreal/run", "unreal/plugins/apply", "unreal/mcp/discover"):
+            code, denied = self.request("POST", project + "/" + route, {})
+            self.assertEqual((code, denied["blocker"]["code"]), (403, "owner_action_required"))
+        self.assertEqual(self.descriptor.read_bytes(), snapshot)
+
     @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
     def test_delegate_recovers_after_grant_and_needs_no_manual_module_or_task(self):
         self.coordinator()
@@ -457,7 +500,7 @@ class HeadlessTests(unittest.TestCase):
                     "edit_roots": [str(fixture)], "read_roots": [], "confirm": True}
         work = {"request_id": "pie-edit-001", "title": "Preparar prova em fixture", "agent": "codex",
                 "mode": "edit", "instruction": "Registre a execução em HANDOFF.md",
-                "verify": "Confirmar BeginPlay com PlayerController"}
+                "verify": "Confirmar BeginPlay com PlayerController", "write_paths": ["HANDOFF.md"]}
         refused, blocker = self.request("POST", base + "/delegate", work)
         self.assertEqual((refused, blocker["blocker"]["code"]), (409, "contract_required"))
         agent_runtime.save_config(self.store, pid, contract)
