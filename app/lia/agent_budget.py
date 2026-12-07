@@ -24,6 +24,11 @@ def estimate(prompt):
     return (len(prompt) + 3) // 4
 
 
+def reserve(limit, estimated_prompt):
+    """Studio safety margin for observed usage; the provider does not enforce it."""
+    return max(estimated_prompt, (limit + 9) // 10)
+
+
 def _started(records):
     return [item for item in records if (item.get("result") or {}).get("code") != "start_error"]
 
@@ -59,7 +64,6 @@ def check(budget, records, upcoming):
         if not observed["reported_complete"]:
             raise Blocked("agent_budget_unknown", "uma chamada anterior não informou consumo completo")
         limit = budget["maxReportedTokens"]
-        reserve = max(upcoming, (limit + 9) // 10)
-        if limit - observed["reported_tokens"] < reserve:
+        if limit - observed["reported_tokens"] < reserve(limit, upcoming):
             raise Blocked("agent_budget_reported", "o orçamento restante ficou abaixo da margem para outra chamada")
     return observed

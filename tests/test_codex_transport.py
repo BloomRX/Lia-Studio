@@ -102,6 +102,7 @@ class CodexTransportTest(unittest.TestCase):
         self.assertEqual((seen["counted_tokens"], seen["tokens_complete"]), (35, True))
         self.assertEqual(seen["usage"]["cache_read_tokens"], 10)
         self.assertEqual((seen["compactions_observed"], seen["provider_turn_duration_ms"]), (1, 50))
+        self.assertTrue(seen["context_sample_precedes_compaction"])
         self.assertIn("fixture answer", result["stdout"])
         self.assertNotIn("fixture prompt", result["stdout"])
 
@@ -143,6 +144,15 @@ class CodexTransportTest(unittest.TestCase):
         observed = run.observation()
         self.assertEqual(observed["pause_reason"], "provider_quota_reached")
         self.assertEqual(observed["quota_windows"][0]["used_percent"], 100)
+        self.assertTrue(observed["interrupt_confirmed"])
+
+    def test_budget_margin_requests_pause_before_observed_limit(self):
+        run = self.session("budget", remaining=40, reserve_tokens=6)
+        result = run.wait(10)
+        observed = run.observation()
+        self.assertEqual(result["exit_code"], engine_process.CANCEL_EXIT_CODE)
+        self.assertEqual((observed["reported_token_pause_at"], observed["counted_tokens"]), (34, 35))
+        self.assertEqual(observed["pause_reason"], "reported_budget_reserve")
         self.assertTrue(observed["interrupt_confirmed"])
 
     def test_missing_interrupt_confirmation_falls_back_to_supervised_cancellation(self):

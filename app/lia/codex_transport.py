@@ -42,7 +42,8 @@ def check_local_config(workspace: Path, cwd: Path, profile: Path):
         raise LocalConfigBlocked("App Server exige um workspace e perfil sem camadas Codex locais. Use a execução CLI existente neste projeto.")
 
 
-def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="", resume=None, remaining=None):
+def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="", resume=None, remaining=None,
+          reserve_tokens=0):
     profile = Path(env["CODEX_HOME"])
     check_local_config(workspace, cwd, profile)
     sandbox = "workspace-write" if mode == "edit" else "read-only"
@@ -53,14 +54,17 @@ def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="",
             "-c", "features.plugins=false", "-c", "features.apps=false",
             "-c", "sandbox_workspace_write.network_access=false"]
     process = engine_process.start(argv, profile, env, stdin_pipe=True)
-    return Session(process, cwd, mode, prompt, model=model, effort=effort, resume=resume, remaining=remaining)
+    return Session(process, cwd, mode, prompt, model=model, effort=effort, resume=resume, remaining=remaining,
+                   reserve_tokens=reserve_tokens)
 
 
 class Session:
-    def __init__(self, process, cwd, mode, prompt, *, model="", effort="", resume=None, remaining=None):
+    def __init__(self, process, cwd, mode, prompt, *, model="", effort="", resume=None, remaining=None,
+                 reserve_tokens=0):
         self.process, self.cwd, self.mode = process, str(cwd), mode
         self.prompt, self.model, self.effort = prompt, model, effort
         self.resume, self.remaining = resume, remaining
+        self._pause_at = None if remaining is None else max(1, remaining - reserve_tokens)
         self._queue = queue.Queue(maxsize=16)
         self._lock = threading.Lock()
         self._cancelled = threading.Event()
@@ -83,6 +87,7 @@ class Session:
         self._active_tools = set()
         self._active_items = set()
         self._context_limit = self._context_used = self._turn_duration = None
+        self._context_sample_precedes_compaction = False
         self._last_usage = self._total_usage = None
         self._baseline = None if resume else dict.fromkeys(_USAGE, 0)
         self._compactions = 0
@@ -265,6 +270,7 @@ class Session:
         self._last_usage = _token_usage(raw)
         self._context_used = _number(raw.get("totalTokens")) if isinstance(raw, dict) else None
         self._context_limit = _number(obj.get("modelContextWindow"))
+        self._context_sample_precedes_compaction = False
 
     def _observe_item(self, method, item):
         if not isinstance(item, dict):
@@ -288,6 +294,7 @@ class Session:
             self._emit({"type": method.replace("/", "."), "item": {"type": _TOOL_KINDS[kind], "id": ident}})
         elif kind == "contextCompaction" and method == "item/completed":
             self._compactions += 1
+            self._context_sample_precedes_compaction = self._context_used is not None
         elif kind == "agentMessage" and method == "item/completed" and isinstance(item.get("text"), str):
             self._emit({"type": "item.completed", "item": {"type": "agent_message", "text": item["text"][:8000]}})
 
@@ -344,8 +351,8 @@ class Session:
             if not self._terminal and not self._active_items:
                 if self._quota_pause:
                     self._pause_reason = self._quota_pause
-                elif self.remaining is not None and spent is not None and spent >= self.remaining:
-                    self._pause_reason = "reported_budget_reached"
+                elif self._pause_at is not None and spent is not None and spent >= self._pause_at:
+                    self._pause_reason = "reported_budget_reached" if spent >= self.remaining else "reported_budget_reserve"
                 if self._pause_reason:
                     self._cancelled.set()
             if self._terminal or not self._cancelled.is_set():
@@ -413,10 +420,12 @@ class Session:
                     "tool_calls_observed": len(self._known_tools), "usage": usage, "counted_tokens": counted,
                     "tokens_complete": bool(usage is not None and complete and self._terminal == "completed"),
                     "context_window_used_tokens": self._context_used, "context_window_limit_tokens": self._context_limit,
+                    "context_sample_precedes_compaction": self._context_sample_precedes_compaction,
                     "provider_turn_duration_ms": self._turn_duration, "provider_api_duration_ms": None,
                     "reported_command_duration_ms": sum(self._command_durations.values()) if self._command_durations else None,
                     "idle_duration_ms": None, "compactions_observed": self._compactions,
                     "quota_windows": self._quota_windows, "pause_reason": self._pause_reason,
+                    "reported_token_pause_at": self._pause_at,
                     "interrupt_confirmed": self._terminal == "interrupted",
                     "protocol_problem": self._problem}
 

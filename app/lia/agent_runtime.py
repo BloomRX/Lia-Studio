@@ -1048,10 +1048,12 @@ def _run(storage, pid, data, account):
         _check_admission(storage, pid, cfg, records, task=(mid, tid), workspace=workspace,
                          mode=mode, paths=paths, agent=agent, account=account)
         remaining = None
+        reserve_tokens = 0
         if budget:
             observed = _check_budget(budget, records, mid, tid, estimate)
             if "maxReportedTokens" in budget:
                 remaining = budget["maxReportedTokens"] - observed["reported_tokens"]
+                reserve_tokens = agent_budget.reserve(budget["maxReportedTokens"], estimate)
         if mode == "edit" and resume:
             latest = next((item for item in reversed(records) if item["cwd"] == str(cwd)), None)
             if latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected"):
@@ -1069,7 +1071,8 @@ def _run(storage, pid, data, account):
             started = monotonic()
             if app_server:
                 process = codex_transport.start(str(exe), workspace, cwd, env, mode, prompt,
-                                                model=model, effort=effort, resume=resume, remaining=remaining)
+                                                model=model, effort=effort, resume=resume, remaining=remaining,
+                                                reserve_tokens=reserve_tokens)
             else:
                 process = engine_process.start(argv, cwd, env, console=True) if native_session else engine_process.start(argv, cwd, env)
         except (OSError, StorageError):
