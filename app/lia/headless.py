@@ -786,22 +786,29 @@ def review_edit(storage, pid, rid, body):
         if (body.keys() != {"decision", "confirm", "instruction"} or body.get("confirm") is not True):
             raise StorageError("confirme o pedido de correção e informe a instrução")
         return resume(storage, pid, rid, {"instruction": body["instruction"]}, require_authority=True)
-    previous = runtime.get_run(storage, pid, rid)
-    if "approval_id" not in body and not previous.get("execution_policy", {}).get("authority_id"):
-        error = FieldError("approval_id", "o aceite técnico exige autorização do proprietário",
-                           "ID de uma autorização aprovada para este run",
-                           "solicite technical_review em POST /api/projects/<id>/approvals", status=403)
-        error.payload["blocker"] = OWNER_ACTION
-        raise error
-    if body.get("decision") != "accept" or body.get("confirm") is not True or body.keys() - {"decision", "confirm", "approval_id"}:
-        raise FieldError("decision", "o coordenador registra somente aceite técnico com aprovação delimitada",
-                         "decision=accept, confirm=true e approval_id", "consulte a autorização desta execução")
     with storage.stage_lock:
+        previous = runtime.get_run(storage, pid, rid)
+        policy = previous.get("execution_policy", {})
+        if "approval_id" not in body and not policy.get("authority_id"):
+            error = FieldError("approval_id", "o aceite técnico exige autorização do proprietário",
+                               "ID de uma autorização aprovada para este run",
+                               "solicite technical_review em POST /api/projects/<id>/approvals", status=403)
+            error.payload["blocker"] = OWNER_ACTION
+            raise error
+        if body.get("decision") != "accept" or body.get("confirm") is not True or body.keys() - {"decision", "confirm", "approval_id"}:
+            raise FieldError("decision", "o coordenador registra somente aceite técnico com aprovação delimitada",
+                             "decision=accept, confirm=true e approval_id", "consulte a autorização desta execução")
         grant = _grant(storage, pid, rid, body.get("approval_id"))
-        validation = (previous.get("result") or {}).get("worker_engine_validation")
-        if body.get("approval_id") is None and validation and validation["status"] != "verified":
-            raise Blocked("engine_validation_pending", "dependency", "o diff final ainda não tem as evidências Unreal exigidas",
-                          "retome a edição para compilar e testar o conteúdo final ou solicite uma exceção individual")
+        requires_engine = any(tool.get("name") == "lia_unreal_build" for tool in policy.get("dynamic_tools", []))
+        if body.get("approval_id") is None and requires_engine:
+            from . import worker_engine
+            try:
+                verified = worker_engine.final_evidence(storage, pid, previous, Path(previous["cwd"]))["status"] == "verified"
+            except StorageError:
+                verified = False
+            if not verified:
+                raise Blocked("engine_validation_pending", "dependency", "o diff final ainda não tem as evidências Unreal exigidas",
+                              "retome a edição para compilar e testar o conteúdo final ou solicite uma exceção individual")
         return runtime.accept_technically(storage, pid, rid, grant)
 
 

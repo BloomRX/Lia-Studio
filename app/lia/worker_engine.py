@@ -89,15 +89,32 @@ def _clean_snapshot(path, commit):
         raise StorageError("o snapshot de validação Unreal foi alterado")
 
 
+def _same_attempt(run, record, descriptor, commit):
+    result = run.get("result") or {}
+    source = result.get("source_provenance") or {}
+    start = (source.get("start") or {}).get("git") or {}
+    return (result.get("agent_run_id") == record["id"]
+            and result.get("technical_approval") == record["execution_policy"].get("authority_id")
+            and (run["module_id"], run["task_id"]) == (record["module_id"], record["task_id"])
+            and Path(run["uproject"]) == descriptor and start.get("commit") == commit)
+
+
+def _latest_attempts(runs):
+    latest = {}
+    for run in runs:
+        name = run["test_filter"] if run["action"] == "test" else run["target"]
+        key = (run["action"], run["configuration"], name)
+        latest.pop(key, None)
+        latest[key] = run
+    return latest.values()
+
+
 def _verified_run(run, record, storage_path, descriptor, commit):
     result = run.get("result") or {}
     source = result.get("source_provenance") or {}
     checkpoints = [(source.get(point) or {}).get("git") or {} for point in ("start", "finish")]
     return (run.get("finished_at") is not None and run.get("status") == "completed" and result.get("exit_code") == 0
-            and result.get("agent_run_id") == record["id"]
-            and result.get("technical_approval") == record["execution_policy"].get("authority_id")
-            and (run["module_id"], run["task_id"]) == (record["module_id"], record["task_id"])
-            and Path(run["uproject"]) == descriptor and source.get("comparison") == "matching_clean_checkpoints"
+            and _same_attempt(run, record, descriptor, commit) and source.get("comparison") == "matching_clean_checkpoints"
             and all(git.get("commit") == commit and git.get("branch") is None and git.get("dirty") is False
                     for git in checkpoints)
             and (run["action"] != "test" or result.get("validation_status") == "passed")
@@ -111,15 +128,16 @@ def final_evidence(storage, pid, record, cwd):
     storage_path = storage.project_path(pid)
     snapshot = storage_path / "agent_validation_worktrees" / record["id"] / tree
     verified_snapshot = {}
-    builds, tests = {}, []
+    attempts = []
     for run in unreal_adapter.list_runs(storage, pid):
         result = run.get("result") or {}
         provenance = result.get("source_provenance") or {}
         commit = ((provenance.get("start") or {}).get("git") or {}).get("commit")
         action = run["action"]
-        if (result.get("agent_run_id") != record["id"] or action not in required or run["status"] != "completed"
+        if (result.get("agent_run_id") != record["id"] or action not in required
                 or not isinstance(commit, str) or not unreal_adapter.GIT_COMMIT.fullmatch(commit)
-                or Path(run["uproject"]).parent != snapshot):
+                or Path(run["uproject"]).parent != snapshot
+                or not _same_attempt(run, record, Path(run["uproject"]), commit)):
             continue
         if commit not in verified_snapshot:
             try:
@@ -127,22 +145,30 @@ def final_evidence(storage, pid, record, cwd):
                 verified_snapshot[commit] = runtime._git_out(snapshot, "rev-parse", "HEAD^{tree}") == tree
             except StorageError:
                 verified_snapshot[commit] = False
-        if not verified_snapshot[commit] or not _verified_run(run, record, storage_path, Path(run["uproject"]), commit):
-            continue
-        if action == "build":
+        if verified_snapshot[commit]:
+            attempts.append(run)
+    builds, tests, blocked = {}, [], set()
+    for run in _latest_attempts(attempts):
+        commit = run["result"]["source_provenance"]["start"]["git"]["commit"]
+        if not _verified_run(run, record, storage_path, Path(run["uproject"]), commit):
+            blocked.add(run["action"])
+        elif run["action"] == "build":
             builds[run["id"]] = run
-        elif action == "test":
+        else:
             tests.append(run)
-    found = {"build": next(reversed(builds))} if builds else {}
-    for test in reversed(tests):
+    found = {"build": next(reversed(builds))} if builds and "build" not in blocked else {}
+    valid_tests = []
+    for test in tests:
         result = test["result"]
         build_id = (result.get("build_prerequisite") or {}).get("id")
         build = builds.get(build_id)
         if (build and test["engine_version"] == build["engine_version"]
                 and result["source_provenance"].get("engine_changelist")
                 == build["result"]["source_provenance"].get("engine_changelist")):
-            found.update(build=build_id, test=test["id"])
-            break
+            valid_tests.append((build_id, test["id"]))
+    if found and valid_tests and len(valid_tests) == len(tests) and "test" not in blocked:
+        build_id, test_id = valid_tests[-1]
+        found.update(build=build_id, test=test_id)
     missing = [action for action in required if action not in found]
     return {"status": "pending" if missing else "verified", "git_tree": tree, "evidence": found, "missing": missing}
 
@@ -205,13 +231,15 @@ class WorkerEngine:
         return path, commit
 
     def _runs(self, commit, installation, descriptor):
+        eligible = []
         for run in unreal_adapter.list_runs(self.storage, self.pid):
             result = run.get("result") or {}
             source = result.get("source_provenance") or {}
             if (run["action"] in self.actions and run["engine_version"] == installation["version"]
                     and source.get("engine_changelist") == installation.get("changelist")
-                    and _verified_run(run, self.record, self.dir, descriptor, commit)):
-                yield run
+                    and _same_attempt(run, self.record, descriptor, commit)):
+                eligible.append(run)
+        return [run for run in _latest_attempts(eligible) if _verified_run(run, self.record, self.dir, descriptor, commit)]
 
     def _check_active(self, is_cancelled):
         if is_cancelled() or runtime._process_for(self.storage, self.pid, self.record) is None:
@@ -244,7 +272,7 @@ class WorkerEngine:
                 raise StorageError("instalação Unreal indisponível para o snapshot")
             extra = {}
             if action == "test":
-                runs = list(self._runs(commit, install, descriptor))
+                runs = self._runs(commit, install, descriptor)
                 build = next((item for item in reversed(runs) if item["action"] == "build"), None)
                 if build is None:
                     raise StorageError("compile primeiro o snapshot atual com o target Editor e evidência íntegra")

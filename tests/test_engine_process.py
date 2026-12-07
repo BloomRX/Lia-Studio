@@ -35,6 +35,12 @@ class TestEngineProcess(unittest.TestCase):
         self.assertEqual(process.wait(), result)
         self.assertFalse(process.cancel())
 
+    def test_contained_launch_rejects_interactive_handoff_and_implicit_environment(self):
+        argv = [sys.executable, "-I", "-S", "-B", "-c", "pass"]
+        for options in ({"env": None}, {"env": {}, "console": True}, {"env": {}, "handoff": True}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, "AppContainer"):
+                engine_process.start(argv, self.folder, appcontainer=object(), **options)
+
     def test_console_flag_is_explicit_and_headless_failure_creates_no_window(self):
         create = engine_process._winapi.CreateProcess
 

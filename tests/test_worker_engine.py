@@ -87,6 +87,9 @@ class WorkerEngineTest(unittest.TestCase):
     def test_changed_report_is_reverified_by_new_automation(self):
         self.exercise_worker(changed=False, damage_report=True)
 
+    def test_a_later_automation_failure_invalidates_acceptance_but_preserves_the_pass(self):
+        self.exercise_worker(changed=False, later_failure=True)
+
     def test_current_supervisor_leaves_read_only_status_and_refuses_direct_execution(self):
         worker = self.fixture_worker()
         self.assertFalse(worker_engine.supervisor_supports_worker_code())
@@ -160,7 +163,7 @@ class WorkerEngineTest(unittest.TestCase):
         grant = {"id": "fixture-grant", "scope": {"engine_actions": ["build", "test"]}}
         return worker_engine.WorkerEngine(store, pid, record, grant, lambda _: None)
 
-    def exercise_worker(self, *, changed, damage_report=False):
+    def exercise_worker(self, *, changed, damage_report=False, later_failure=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         game = root / "game"
         (game / "Source").mkdir(parents=True)
@@ -259,6 +262,17 @@ class WorkerEngineTest(unittest.TestCase):
         else:
             self.assertEqual(validation["status"], "verified")
             self.assertEqual(validation["evidence"], {"build": engine_runs[1]["id"], "test": engine_runs[-1]["id"]})
+            if later_failure:
+                descriptor = Path(engine_runs[-1]["uproject"])
+                with patch.object(engine_process, "start", return_value=FakeProcess(code=6)):
+                    retry = unreal_adapter.run(store, pid, {"action": "test", "test_filter": "Fixture.Traversal",
+                        "confirm": True, "uproject": str(descriptor), "module_id": run["module_id"],
+                        "task_id": run["task_id"], "build_run_id": engine_runs[1]["id"]}, installs=[engine],
+                        agent_run_id=run["id"], approved_worktree=descriptor.parent, technical_approval=authority["id"])
+                    self.assertEqual(unreal_adapter.wait_for(store, pid, retry["id"], 10)["status"], "failed")
+                self.assertEqual(unreal_adapter.run_evidence(engine_runs[-1], store.project_path(pid))["integrity"], "intact")
+                with self.assertRaisesRegex(headless.Blocked, "diff final"):
+                    headless.review_edit(store, pid, run["id"], {"decision": "accept", "confirm": True})
             report_file = unreal_adapter.report_dir(Path(engine_runs[-1]["uproject"]), engine_runs[-1]["id"]) / "index.json"
             report_file.write_bytes(b"changed after the test completed")
             after = worker_engine.final_evidence(store, pid, run, Path(run["cwd"]))

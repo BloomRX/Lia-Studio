@@ -32,3 +32,27 @@ O conteúdo do canário externo permaneceu intacto. Os processos terminaram no e
 ## Aplicação ao adapter
 
 A fronteira pode ser avaliada no supervisor existente, com token conferido enquanto o filho ainda está suspenso e atribuição ao Job antes de iniciar. O próximo ensaio precisa descobrir quais ACLs, registro, DLLs, SDK, .NET e compiladores o UBT realmente exige. Separe engine e ferramentas imutáveis dos diretórios descartáveis para `Intermediate`, `Binaries`, `Saved` e cache. Teste a composição em uma cópia preparada ou ambiente de homologação, preservando as ACLs da instalação do usuário. Depois, rode UBT e Automation reais com os canários ativos e vincule a evidência ao mesmo snapshot. O worker deve continuar com as operações de build e teste indisponíveis até a homologação dessa fronteira.
+
+## Ensaios integrados ao supervisor
+
+O launcher usa a lista de Jobs de `CreateProcessW` para associar o filho suspenso durante a criação. O supervisor confere a associação antes de liberar a execução e consulta a contagem de processos ativos do Job antes de fechar o handle. O perfil é descartado depois do encerramento confirmado na fixture. A suíte do Windows cobre LPAC e AppContainer ordinário, incluindo canários de arquivos, exclusão de `ALL APPLICATION PACKAGES` no LPAC, cancelamento, timeout e falha de verificação do token. O teste de loopback usa o AppContainer ordinário. [Atributos de criação](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute)
+
+O UBT real da UE 5.9 chegou a `QueryTargets` no controle e no AppContainer ordinário, com .NET 10.0.7 de uma cópia privada de cerca de 128 MiB. O JSON confirmou o alvo `LiaPieSmokeEditor`, o tipo `Editor` e o caminho exato do `.Target.cs` descartável. A sondagem LPAC iniciou o .NET e falhou na consulta ao registro de fusos horários feita pelo UBT, antes de produzir o JSON. [Referência do UBT](https://dev.epicgames.com/documentation/unreal-engine/unreal-build-tool-in-unreal-engine) · [Runtime .NET privado](https://learn.microsoft.com/en-us/dotnet/core/runtime-discovery/troubleshoot-app-launch)
+
+Com o MSVC 14.44.35207 copiado para outra fixture, o AppContainer ordinário produziu C4458 no código de controle. A correção da variável local produziu um objeto COFF AMD64. O compilador recusou a leitura de um cabeçalho externo e a gravação de um objeto fora da área concedida. Em LPAC, o MSVC retornou D8037 antes da compilação, com o mesmo erro em diretórios temporários limpos em dois volumes. Os ensaios mantiveram os originais e suas ACLs. [C4458](https://learn.microsoft.com/en-us/cpp/error-messages/compiler-warnings/compiler-warning-level-4-c4458) · [D8037](https://learn.microsoft.com/en-us/cpp/error-messages/tool-errors/command-line-error-d8037)
+
+```powershell
+$env:LIA_TEST_UNREAL_CONTAINMENT_ROOT = 'F:\UE_5.9'
+$env:LIA_TEST_UNREAL_TEMP = 'J:\Lia\Lia-Studio-fixtures'
+python -B tests/test_unreal_toolchain_containment.py -v
+$env:LIA_TEST_MSVC_CONTAINMENT_ROOT = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207'
+python -B tests/test_windows_msvc_containment.py -v
+```
+
+Use `LIA_TEST_UNREAL_TOOLCHAIN_LPAC=1` ou `LIA_TEST_MSVC_CONTAINMENT_MODE=lpac` para sondar os bloqueios LPAC explicitamente. As cópias são locais e descartáveis. Os componentes devem permanecer na máquina coberta pela licença correspondente. Os ensaios não executam o editor, não vinculam o objeto COFF a um build do UBT e não liberam os controles de engine no turno do worker. [Licença Unreal Engine](https://www.unrealengine.com/eula/unreal) · [Licenciamento Visual Studio](https://visualstudio.microsoft.com/wp-content/uploads/2025/04/Visual-Studio-Licensing-Whitepaper-April2025.pdf)
+
+## Dependências para o próximo build
+
+A medição de arquivos regulares da instalação local contou 3,31 GiB em `Engine/Source`, 2,16 GiB em `Engine/Intermediate/Build/Win64`, 3,77 GiB em `Engine/Binaries/Win64`, 22,00 GiB em `Engine/Plugins` e 1,57 GiB em `Engine/Content`. São tamanhos de árvores completas, sem links ou junctions. A próxima fixture deve derivar o conjunto do alvo e de seus plugins, verificar a seleção efetiva do toolchain e manter escrita em diretórios privados.
+
+O conjunto x64 medido para MSVC e SDK de Windows ficou em cerca de 970 MiB, antes das dependências Unreal. A instalação fornece o MSVC da família 14.44 com produto 14.44.35228 e o Windows SDK 10.0.22621.0. A fonte instalada do UBT consulta `UE_SDKS_ROOT/HostWin64/Win64/VS2022` e `UE_SDKS_ROOT/HostWin64/Win64/Windows Kits`. O ensaio completo precisa confirmar os caminhos escolhidos antes de compilar e conferir o hash dos binários carregados pela Automation. [AutoSDK da Unreal](https://dev.epicgames.com/documentation/unreal-engine/using-the-autosdk-system-in-unreal-engine)

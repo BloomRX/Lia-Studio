@@ -1,7 +1,7 @@
 """Windows process supervision for a trusted engine binary/workspace.
 
-A Job Object controls lifetime and descendants. The child runs as the signed-in
-user, with the same filesystem and network access outside this layer.
+A Job Object controls lifetime and descendants. Callers that need filesystem
+and network restrictions must supply a verified AppContainer profile and ACLs.
 """
 from __future__ import annotations
 
@@ -39,6 +39,11 @@ if os.name == "nt":
             ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t),
         ]
 
+    class _JobAccounting(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_longlong) for name in ("user_time", "kernel_time", "period_user", "period_kernel")] + [
+            (name, wintypes.DWORD) for name in ("page_faults", "total_processes", "active_processes", "terminated_processes")
+        ]
+
     _kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     _kernel.CreateJobObjectW.argtypes = (wintypes.LPVOID, wintypes.LPCWSTR)
     _kernel.CreateJobObjectW.restype = wintypes.HANDLE
@@ -46,14 +51,20 @@ if os.name == "nt":
         wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
     )
     _kernel.SetInformationJobObject.restype = wintypes.BOOL
+    _kernel.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+                                                  ctypes.POINTER(wintypes.DWORD))
+    _kernel.QueryInformationJobObject.restype = wintypes.BOOL
     _kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
     _kernel.AssignProcessToJobObject.restype = wintypes.BOOL
+    _kernel.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
+    _kernel.IsProcessInJob.restype = wintypes.BOOL
     _kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
     _kernel.TerminateJobObject.restype = wintypes.BOOL
     _kernel.ResumeThread.argtypes = (wintypes.HANDLE,)
     _kernel.ResumeThread.restype = wintypes.DWORD
 
 _CREATE_SUSPENDED = 0x00000004
+_JOB_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_KILL_ON_CLOSE = 0x00002000
 _JOB_MEMORY_LIMIT = 0x00000200
@@ -128,6 +139,24 @@ def _terminate_startup(process):
         _winapi.WaitForSingleObject(process, 5000)
 
 
+def _reap_job(job):
+    accounting = _JobAccounting()
+
+    def active():
+        _check_win32(_kernel.QueryInformationJobObject(job, _JOB_BASIC_ACCOUNTING_INFORMATION,
+                                                       ctypes.byref(accounting), ctypes.sizeof(accounting), None))
+        return accounting.active_processes
+
+    if not active():
+        return
+    _check_win32(_kernel.TerminateJobObject(job, CANCEL_EXIT_CODE))
+    deadline = time.monotonic() + 5
+    while active():
+        if time.monotonic() >= deadline:
+            raise OSError("o encerramento dos descendentes supervisionados não foi confirmado")
+        time.sleep(.02)
+
+
 class _Capture:
     def __init__(self, pipe):
         self.pipe = pipe
@@ -193,8 +222,11 @@ class EngineProcess:
     def _close_job(self):
         with self._job_lock:
             if self._job is not None:
-                _winapi.CloseHandle(self._job)
-                self._job = None
+                try:
+                    _reap_job(self._job)
+                finally:
+                    _winapi.CloseHandle(self._job)
+                    self._job = None
 
     def _dispose(self):
         if self._process is None:
@@ -216,9 +248,11 @@ class EngineProcess:
         try:
             self.cancel()
         finally:
-            self._close_job()
-            with self._wait_lock:
-                self._dispose()
+            try:
+                self._close_job()
+            finally:
+                with self._wait_lock:
+                    self._dispose()
 
     def handoff(self):
         """Release a persistent service after its caller verifies readiness."""
@@ -321,7 +355,7 @@ class EngineProcess:
 
 
 def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False,
-          memory_limit_bytes: int | None = None, handoff=False) -> EngineProcess:
+          memory_limit_bytes: int | None = None, handoff=False, appcontainer=None) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -333,6 +367,8 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
         raise ValueError("console interativo e entrada por pipe são exclusivos")
     if handoff and (console or stdin_pipe or memory_limit_bytes is not None):
         raise ValueError("o bootstrap persistente usa execução headless sem pipes ou limite de Job")
+    if appcontainer is not None and (console or handoff or env is None):
+        raise ValueError("o AppContainer exige processo headless supervisionado e ambiente explícito")
     if memory_limit_bytes is not None and (type(memory_limit_bytes) is not int
                                            or not 0 < memory_limit_bytes <= ctypes.c_size_t(-1).value):
         raise ValueError("limite de memória do Job inválido")
@@ -380,14 +416,24 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
                     lpAttributeList={"handle_list": list(dict.fromkeys((stdin, child_stdout, child_stderr)))},
                 )
                 window = subprocess.CREATE_NO_WINDOW
-            process, thread, pid, _ = _winapi.CreateProcess(
-                argv[0], subprocess.list2cmdline(argv), None, None, not console,
-                _CREATE_SUSPENDED | window, minimal_env() if env is None else env, str(cwd), startup,
-            )
+            if appcontainer is not None:
+                process, thread, pid, _ = appcontainer.create_suspended(argv, cwd, env, stdin=stdin,
+                                                                         stdout=child_stdout, stderr=child_stderr, job=job)
+            else:
+                process, thread, pid, _ = _winapi.CreateProcess(
+                    argv[0], subprocess.list2cmdline(argv), None, None, not console,
+                    _CREATE_SUSPENDED | window, minimal_env() if env is None else env, str(cwd), startup,
+                )
             temporary.callback(_winapi.CloseHandle, thread)
             failure.callback(_winapi.CloseHandle, process)
             failure.callback(_terminate_startup, process)
-        _check_win32(_kernel.AssignProcessToJobObject(job, process))
+        if appcontainer is not None:
+            member = wintypes.BOOL()
+            _check_win32(_kernel.IsProcessInJob(process, job, ctypes.byref(member)))
+            if not member.value:
+                raise OSError("o AppContainer não foi associado ao Job antes da execução")
+        else:
+            _check_win32(_kernel.AssignProcessToJobObject(job, process))
         result = EngineProcess(process, pid, job, stdout, stderr, stdin_writer, handoff=handoff)
         resume_count = _kernel.ResumeThread(thread)
         _check_win32(resume_count != 0xFFFFFFFF)
