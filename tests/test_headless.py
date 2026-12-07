@@ -3,6 +3,7 @@ import http.client
 from http.server import ThreadingHTTPServer
 import json
 import os
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
-from app.lia import agent_runtime, editor_runs, engine_process, planning, unreal_adapter
+from app.lia import agent_runtime, editor_runs, engine_process, local_server, planning, run_history, unreal_adapter
 from app.lia.storage import Storage, storage_id
 import run
 from test_agent_runtime import FakeProcess
@@ -37,6 +38,11 @@ class HeadlessTests(unittest.TestCase):
         self.addCleanup(thread.join, 3)
         self.addCleanup(self.http.shutdown)
         self.store_patch = self.enterContext(patch.object(server, "storage", self.store))
+
+    def coordinator(self):
+        self.http.coordinator_only = True
+        self.http.coordinator_mutation = threading.Lock()
+        self.http.coordinator_stopping = False
 
     def request(self, method, path, body=None):
         conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
@@ -100,6 +106,7 @@ class HeadlessTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
     def test_delegate_recovers_after_grant_and_needs_no_manual_module_or_task(self):
+        self.coordinator()
         subprocess.run(["git", "-C", str(self.game), "add", "."], check=True)
         subprocess.run(["git", "-C", str(self.game), "-c", "user.name=Fixture", "-c",
                         "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
@@ -117,6 +124,9 @@ class HeadlessTests(unittest.TestCase):
         cfg = {"enabled": True, "agents": {"codex": {"executable": str(exe), "max_budget_usd": 0.05,
             "timeout_s": 25, "billing": "local_model", "model": ""}}, "edit_roots": [],
             "read_roots": [str(self.game)], "confirm": True}
+        status, excluded = self.request("PUT", base + "/agent-runtime", cfg)
+        self.assertEqual((status, excluded["blocker"]["code"]), (403, "owner_action_required"))
+        self.assertFalse(agent_runtime.get_config(self.store, pid)["enabled"])
         agent_runtime.save_config(self.store, pid, cfg)
         stream = '\n'.join((json.dumps({"type": "thread.started", "thread_id": "fixture-session"}),
                              json.dumps({"type": "turn.completed"})))
@@ -163,6 +173,10 @@ class HeadlessTests(unittest.TestCase):
             self.assertEqual(status, 200, diff)
             self.assertIn("Alteração na fixture", diff["diff"])
             self.assertEqual(start.call_count, 3)
+        status, excluded = self.request("POST", f"{base}/agent-runs/{edit['id']}/review",
+                                        {"decision": "accept", "confirm": True})
+        self.assertEqual((status, excluded["blocker"]["code"]), (403, "owner_action_required"))
+        self.assertEqual(agent_runtime.get_run(self.store, pid, edit["id"])["review"], "pending")
         self.assertFalse((self.game / "HANDOFF.md").exists())
         modules = planning.get_modules(self.store, pid)
         self.assertEqual([task["status"] for task in modules[0]["tasks"]], ["pendente", "pendente"])
@@ -171,6 +185,7 @@ class HeadlessTests(unittest.TestCase):
                          "Unreal real opt-in via LIA_TEST_UNREAL_ROOT")
     def test_headless_with_real_ubt_and_pie(self):
         from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
+        self.coordinator()
 
         engine = unreal_adapter.read_install(os.environ["LIA_TEST_UNREAL_ROOT"], label="5.9")
         self.assertTrue(engine["verified"], engine)
@@ -240,8 +255,10 @@ class HeadlessTests(unittest.TestCase):
             completed = finish(edit_url, edit_url + "/cancel", 55)
             self.assertEqual((completed["status"], completed["review"]), ("completed", "pending"))
         self.assertIn("+PIE fixture", get(edit_url + "/diff")["diff"])
-        status, approved = self.request("POST", base + edit_url + "/review", {"decision": "accept", "confirm": True})
-        self.assertEqual((status, approved["review"]), (200, "accepted"))
+        status, _ = self.request("POST", base + edit_url + "/review", {"decision": "accept", "confirm": True})
+        self.assertEqual(status, 403)
+        approved = agent_runtime.review(self.store, pid, edit["run_id"], {"decision": "accept", "confirm": True})
+        self.assertEqual(approved["review"], "accepted")
 
         def engine_run(action, timeout, **options):
             rid = post(edit_url + "/unreal", {"action": action, "confirm": True, **options})["unreal_run_id"]
@@ -259,9 +276,11 @@ class HeadlessTests(unittest.TestCase):
         detail = get(path)
         evidence, = detail["evidence"]
         self.assertEqual(evidence["integrity"], "intact")
-        review = post(path + "/reviews", {"decision": "needs_review", "reviewer": "Fixture de homologação",
+        assessment = {"decision": "needs_review", "reviewer": "Fixture de homologação",
                       "comment": "Evidência olhada na fixture",
-                      "criterion": {"id": "task-verify", "revision": detail["review_context"]["revision"]}})
+                      "criterion": {"id": "task-verify", "revision": detail["review_context"]["revision"]}}
+        self.assertEqual(self.request("POST", base + path + "/reviews", assessment)[0], 403)
+        review = run_history.add_review(self.store, pid, pie["id"], assessment)
         with patch.object(server, "storage", Storage(self.store.projects_dir)):
             self.assertEqual(get(path)["reviews"], [review])
             self.assertEqual(get(edit_url)["result"]["unreal_runs"][-1]["unreal_run_id"], pie["id"])
@@ -271,8 +290,53 @@ class HeadlessTests(unittest.TestCase):
         self.assertFalse((descriptor.parent / "HANDOFF.md").exists())
         print(f"PIE {pie['id']} · evidência {evidence['sha256']} · revisão {review['id']} recuperada", flush=True)
 
+    def test_coordinator_rejects_legacy_mutations_and_shutdown_with_active_job(self):
+        self.coordinator()
+        base = "/api/projects/" + "a" * 12
+        for path in ("/api/agent-accounts", base + "/agent-runs", base + "/unreal/run",
+                     base + "/runs/" + "b" * 12 + "/reviews", "/api/animation/forge-v1/inspect"):
+            status, blocked = self.request("POST", path, {"confirm": True})
+            self.assertEqual((status, blocked["blocker"]["code"]), (403, "owner_action_required"), path)
+        with patch.object(server.headless, "has_jobs", return_value=True):
+            status, blocked = self.request("POST", "/api/headless/stop", {"confirm": True})
+        self.assertEqual((status, blocked["blocker"]["code"]), (409, "jobs_active"))
+        self.assertFalse(self.http.coordinator_stopping)
+        status, state = self.request("POST", "/api/headless/stop", {"confirm": True})
+        self.assertEqual((status, state), (202, {"state": "stopping"}))
+
+    def test_launcher_reuses_store_on_a_different_port_and_stops_only_its_role(self):
+        with socket.socket() as first, socket.socket() as second:
+            first.bind(("127.0.0.1", 0))
+            second.bind(("127.0.0.1", 0))
+            port, alternate = first.getsockname()[1], second.getsockname()[1]
+        env = dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir), HOST="127.0.0.1")
+        launcher = str(Path(run.__file__).resolve())
+
+        def cli(*args):
+            return subprocess.run([sys.executable, launcher, *args], env=env, capture_output=True,
+                                  text=True, timeout=25)
+
+        started = cli("--ensure", "--port", str(port))
+        self.assertEqual(started.returncode, 0, started)
+        try:
+            status = json.loads(started.stdout)
+            self.assertEqual(status, {"state": "ready", "url": f"http://127.0.0.1:{port}"})
+            reused = cli("--ensure", "--port", str(alternate))
+            self.assertEqual(json.loads(reused.stdout), {**status, "state": "reused"})
+            second_service = cli("--port", str(alternate))
+            self.assertEqual(second_service.returncode, 1, second_service)
+            self.assertIn("armazenamento", json.loads(second_service.stderr)["error"])
+        finally:
+            stopped = cli("--stop", "--port", str(alternate))
+            self.assertEqual(stopped.returncode, 0, stopped)
+            self.assertEqual(json.loads(stopped.stdout), {"state": "stopped"})
+        self.assertEqual(local_server.active(self.store.projects_dir), (False, None))
+
     def test_server_discovery_reuses_only_matching_storage(self):
         port = self.http.server_address[1]
+        with self.assertRaisesRegex(ValueError, "modo do proprietário"):
+            run._instance(port, storage_id(self.store.projects_dir))
+        self.coordinator()
         self.assertTrue(run._instance(port, storage_id(self.store.projects_dir)))
         with patch.object(run, "default_projects_dir", return_value=self.store.projects_dir):
             self.assertEqual(run.ensure(port), {"url": f"http://127.0.0.1:{port}", "state": "reused"})

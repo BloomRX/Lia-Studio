@@ -22,7 +22,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app.lia.storage import default_projects_dir, storage_id  # noqa: E402
+from app.lia.local_server import active
+from app.lia.storage import StorageError, default_projects_dir, storage_id  # noqa: E402
 
 
 def _instance(port, expected_store):
@@ -45,23 +46,38 @@ def _instance(port, expected_store):
         connection.request("GET", "/api/headless/status")
         response = connection.getresponse()
         payload = json.loads(response.read(4097))
-        if response.status == 200 and payload == {"api": "lia-studio-headless", "version": 1, "store": expected_store}:
-            return True
     except (OSError, ValueError, http.client.HTTPException):
-        pass
+        raise ValueError("a porta está em uso por um serviço incompatível") from None
     finally:
         connection.close()
-    raise ValueError("a porta está em uso por outro serviço ou por outro armazenamento do Studio")
+    identity = {"api": "lia-studio-headless", "version": 1, "store": expected_store}
+    if response.status != 200 or not isinstance(payload, dict) or any(payload.get(key) != value for key, value in identity.items()):
+        raise ValueError("a porta está em uso por outro serviço ou por outro armazenamento do Studio")
+    if payload.get("mode") != "coordinator":
+        raise ValueError("o modo do proprietário está ativo nesta porta; encerre-o antes de iniciar o coordenador")
+    return True
+
+
+def _service_port(root, fallback):
+    busy, info = active(root)
+    if not busy:
+        return fallback
+    if info is None:
+        raise TimeoutError("aguarde a descoberta da instância do Studio")
+    if info["host"] != "127.0.0.1" or not 1 <= info["port"] <= 65535:
+        raise ValueError("o armazenamento já está em uso por um Studio fora de loopback")
+    return info["port"]
 
 
 def ensure(port):
-    expected_store = storage_id(default_projects_dir())
-    url = f"http://127.0.0.1:{port}"
+    root = default_projects_dir().resolve()
+    expected_store = storage_id(root)
+    port = _service_port(root, port)
     if _instance(port, expected_store):
-        return {"url": url, "state": "reused"}
+        return {"url": f"http://127.0.0.1:{port}", "state": "reused"}
     env = dict(os.environ, HOST="127.0.0.1", PORT=str(port))
     launcher = subprocess.Popen(
-        [sys.executable, str(Path(__file__).resolve())], env=env, stdin=subprocess.DEVNULL,
+        [sys.executable, str(Path(__file__).resolve()), "--coordinator"], env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW) if os.name == "nt" else 0,
         start_new_session=os.name != "nt",
@@ -70,12 +86,13 @@ def ensure(port):
     try:
         while time.monotonic() < deadline:
             try:
-                if _instance(port, expected_store):
-                    return {"url": url, "state": "ready"}
+                listening_port = _service_port(root, port)
+                if _instance(listening_port, expected_store):
+                    return {"url": f"http://127.0.0.1:{listening_port}", "state": "ready"}
             except TimeoutError:
                 pass  # A competing startup can own the port before it answers.
             time.sleep(0.15)
-    except (OSError, ValueError):
+    except (OSError, StorageError, ValueError):
         if launcher.poll() is None:
             launcher.terminate()
             launcher.wait(timeout=4)
@@ -86,23 +103,55 @@ def ensure(port):
     raise ValueError("o Studio não respondeu dentro do prazo")
 
 
+def stop(port):
+    root = default_projects_dir().resolve()
+    expected_store = storage_id(root)
+    port = _service_port(root, port)
+    if not _instance(port, expected_store):
+        return {"state": "stopped"}, 0
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        connection.request("POST", "/api/headless/stop", '{"confirm":true}', {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        payload = json.loads(response.read(8192))
+        if response.status != 202:
+            return payload, 1
+    finally:
+        connection.close()
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        busy, _ = active(root)
+        if not busy:
+            return {"state": "stopped"}, 0
+        time.sleep(0.15)
+    return {"error": "o serviço ainda está encerrando"}, 1
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Servidor local do Lia Studio")
-    parser.add_argument("--ensure", action="store_true", help="reutiliza ou inicia o Studio em loopback")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--ensure", action="store_true", help="reutiliza ou inicia o serviço do coordenador")
+    modes.add_argument("--coordinator", action="store_true", help="roda somente a API do coordenador em primeiro plano")
+    modes.add_argument("--stop", action="store_true", help="encerra o serviço do coordenador quando ocioso")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8080"))
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("porta deve estar entre 1 e 65535")
-    if args.ensure:
+    if args.ensure or args.stop:
         try:
-            print(json.dumps(ensure(args.port)))
-        except (OSError, ValueError) as error:
+            result, code = stop(args.port) if args.stop else (ensure(args.port), 0)
+            print(json.dumps(result))
+        except (OSError, StorageError, ValueError) as error:
             print(json.dumps({"error": str(error)}, ensure_ascii=True))
             return 1
-        return 0
+        return code
 
     from app import server
-    server.run(host=os.environ.get("HOST", "127.0.0.1"), port=args.port)
+    try:
+        server.run(host=os.environ.get("HOST", "127.0.0.1"), port=args.port, coordinator_only=args.coordinator)
+    except (OSError, StorageError, ValueError) as error:
+        print(json.dumps({"error": str(error)}), file=sys.stderr)
+        return 1
     return 0
 
 

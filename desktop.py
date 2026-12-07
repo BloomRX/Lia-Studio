@@ -20,22 +20,26 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     httpd.daemon_threads = True
     worker = Thread(target=httpd.serve_forever, name="lia-studio-local-api", daemon=True)
     try:
-        worker.start()
-        port = httpd.server_address[1]
-        # Nunca incluir dados do Dev na URL ou abrir endereço público.
-        webview.settings["ALLOW_FILE_URLS"] = False
-        webview.settings["ALLOW_DOWNLOADS"] = False
-        webview.settings["SHOW_DEFAULT_MENUS"] = False
-        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-        webview.create_window("Lia Studio", f"http://127.0.0.1:{port}/",
-                              width=1280, height=850, min_size=(760, 560),
-                              zoomable=True)  # pywebview desabilita zoom por padrão
-        # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
-        webview.start(gui="edgechromium")
+        with server.local_server.claim(server.storage.projects_dir, httpd.server_address):
+            try:
+                worker.start()
+                port = httpd.server_address[1]
+                # Nunca incluir dados do Dev na URL ou abrir endereço público.
+                webview.settings["ALLOW_FILE_URLS"] = False
+                webview.settings["ALLOW_DOWNLOADS"] = False
+                webview.settings["SHOW_DEFAULT_MENUS"] = False
+                webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+                webview.create_window("Lia Studio", f"http://127.0.0.1:{port}/",
+                                      width=1280, height=850, min_size=(760, 560),
+                                      zoomable=True)  # pywebview desabilita zoom por padrão
+                # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
+                webview.start(gui="edgechromium")
+            finally:
+                if worker.is_alive():
+                    httpd.shutdown()
+                    worker.join(timeout=10)
+                httpd.server_close()
     finally:
-        if worker.is_alive():
-            httpd.shutdown()
-            worker.join(timeout=10)
         httpd.server_close()
 
 

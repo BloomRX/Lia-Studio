@@ -12,13 +12,15 @@ from datetime import datetime, timezone
 import os
 import re
 import socket
+from contextlib import nullcontext
+from threading import Lock, Thread
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import agent_accounts, animation_authoring, forge_animation, headless, project_source, resource_catalog, unreal_plugins, unreal_preflight
+from .lia import agent_accounts, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_plugins, unreal_preflight
 from .lia.storage import Storage, StorageError, storage_id
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -361,7 +363,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "POST" and sub[2:] == ["continue"]:
                 return headless.resume(storage, pid, sub[1], body), 201
             if method == "POST" and sub[2:] == ["unreal"]:
-                return agent_runtime.verify_with_unreal(storage, pid, sub[1], body), 201
+                validate = headless.validate_edit if getattr(handler.server, "coordinator_only", False) else agent_runtime.verify_with_unreal
+                return validate(storage, pid, sub[1], body), 201
             if method == "GET" and len(sub) == 2:
                 return agent_runtime.get_run(storage, pid, sub[1])
             if method == "GET" and sub[2:] == ["diff"]:
@@ -572,7 +575,18 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "headless", "status"] and method == "GET":
                 if not _local_engine_access(self):
                     return {"error": "a descoberta exige o Studio local em loopback"}, 403
-                return {"api": "lia-studio-headless", "version": 1, "store": storage_id(storage.projects_dir)}, 200
+                mode = "coordinator" if getattr(self.server, "coordinator_only", False) else "owner"
+                return {"api": "lia-studio-headless", "version": 1, "store": storage_id(storage.projects_dir), "mode": mode}, 200
+            if parts == ["api", "headless", "stop"] and method == "POST":
+                if not _local_engine_access(self) or not getattr(self.server, "coordinator_only", False):
+                    return {"error": "somente o serviço do coordenador pode ser encerrado por esta rota"}, 403
+                if body != {"confirm": True} or body["confirm"] is not True:
+                    raise StorageError("confirme o encerramento do serviço headless")
+                if headless.has_jobs(storage):
+                    raise headless.Blocked("jobs_active", "dependency", "há execuções em andamento",
+                                           "aguarde o término ou cancele pelo histórico")
+                self.server.coordinator_stopping = True
+                return {"state": "stopping"}, 202
             if parts == ["api", "headless", "projects"] and method == "POST":
                 if not _local_engine_access(self):
                     return {"error": "o vínculo local requer o Studio em loopback"}, 403
@@ -780,6 +794,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
+        coordinator_only = getattr(self.server, "coordinator_only", False)
+        if coordinator_only and not headless.coordinator_route(self.command, parts):
+            _send_json(self, {"error": "operação indisponível no serviço do coordenador",
+                              "blocker": headless.OWNER_ACTION}, 403)
+            return
         if parts == ["api", "animation", "forge-v1", "inspect"] and self.command == "POST":
             _inspect_forge_source(self)
             return
@@ -789,12 +808,23 @@ class Handler(BaseHTTPRequestHandler):
             _err(self, 400, str(exc))
             return
         if parts and parts[0] == "api":
-            result = self._dispatch_api()
-            if result is None:
-                _err(self, 404, "rota não encontrada")
-                return
-            payload, status = result if isinstance(result, tuple) else (result, 200)
-            _send_json(self, payload, status)
+            guard = self.server.coordinator_mutation if coordinator_only and self.command == "POST" else nullcontext()
+            with guard:
+                if (coordinator_only and getattr(self.server, "coordinator_stopping", False)
+                        and parts != ["api", "headless", "status"]):
+                    _err(self, 503, "serviço headless em encerramento")
+                    return
+                result = self._dispatch_api()
+                if result is None:
+                    _err(self, 404, "rota não encontrada")
+                    return
+                payload, status = result if isinstance(result, tuple) else (result, 200)
+                stopping = parts == ["api", "headless", "stop"] and status == 202
+                try:
+                    _send_json(self, payload, status)
+                finally:
+                    if stopping:
+                        Thread(target=self.server.shutdown, daemon=True).start()
             return
 
         # arquivos estáticos
@@ -826,16 +856,22 @@ class Handler(BaseHTTPRequestHandler):
         self._route()
 
 
-def run(host: str = "127.0.0.1", port: int = 8080) -> None:
+def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False) -> None:
+    if coordinator_only and host != "127.0.0.1":
+        raise ValueError("o serviço do coordenador aceita apenas loopback")
     with ThreadingHTTPServer((host, port), Handler, bind_and_activate=False) as server:
+        server.coordinator_only = coordinator_only
+        server.coordinator_mutation = Lock()
+        server.coordinator_stopping = False
         if os.name == "nt":
             server.allow_reuse_address = False
             server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         server.server_bind()
-        server.server_activate()
-        print(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)")
-        print(f"Projetos locais em: {storage.projects_dir}")
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+        with local_server.claim(storage.projects_dir, server.server_address):
+            server.server_activate()
+            print(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)")
+            print(f"Projetos locais em: {storage.projects_dir}")
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass

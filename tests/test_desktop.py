@@ -2,6 +2,7 @@
 import contextlib
 import io
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from urllib.request import urlopen
@@ -37,6 +38,13 @@ class FakeWebView:
 
 
 class TestDesktopShell(unittest.TestCase):
+    def setUp(self):
+        from app import server
+        from app.lia.storage import Storage
+        sandbox = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(server, "storage", Storage(Path(sandbox))))
+
+
     def test_window_uses_existing_api_on_random_loopback_port_then_closes_it(self):
         view = FakeWebView()
         desktop.run_window(view)

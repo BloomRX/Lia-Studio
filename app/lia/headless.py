@@ -8,7 +8,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import agent_accounts, agent_runtime as runtime, hub_skills, planning, project_source, skills
+from . import agent_accounts, agent_runtime as runtime, hub_skills, planning, project_source, skills, unreal_adapter, validation_sessions
 from .storage import StorageError
 
 _LOCK = threading.Lock()
@@ -23,6 +23,46 @@ class Blocked(StorageError):
     def payload(self):
         return {"error": str(self), "blocker": {
             "code": self.code, "category": self.category, "action": self.action}}
+
+
+OWNER_ACTION = {
+    "code": "owner_action_required",
+    "category": "authorization",
+    "action": "o proprietário deve usar o Studio no modo de operação local para autorizar a ação",
+}
+
+
+def coordinator_route(method, parts):
+    """A closed set of operations exposed by the coordinator listener."""
+    if method == "GET" and parts == ["api", "headless", "status"]:
+        return True
+    if method == "POST" and parts in (["api", "headless", "projects"], ["api", "headless", "stop"]):
+        return True
+    if len(parts) < 4 or parts[:2] != ["api", "projects"] or not validation_sessions.ID.fullmatch(parts[2]):
+        return False
+    sub = parts[3:]
+    if method == "GET":
+        if sub in (["context"], ["capabilities"], ["agent-runs"], ["runs"], ["unreal", "runs"]):
+            return True
+        if len(sub) == 2 and sub[0] in ("runs", "agent-runs"):
+            return bool(validation_sessions.ID.fullmatch(sub[1]))
+        if len(sub) == 3 and sub[0] == "agent-runs" and sub[2] in ("diff", "reply"):
+            return bool(validation_sessions.ID.fullmatch(sub[1]))
+        return (len(sub) == 3 and sub[:2] == ["unreal", "runs"]
+                and bool(validation_sessions.ID.fullmatch(sub[2])))
+    if method == "POST":
+        if sub == ["delegate"]:
+            return True
+        if len(sub) == 3 and sub[0] == "agent-runs" and sub[2] in ("continue", "cancel", "unreal"):
+            return bool(validation_sessions.ID.fullmatch(sub[1]))
+        return (len(sub) == 3 and sub[:2] == ["unreal", "cancel"]
+                and bool(validation_sessions.ID.fullmatch(sub[2])))
+    return False
+
+
+def has_jobs(storage):
+    return any(runtime.has_active(storage, row["id"]) or unreal_adapter.has_active(storage, row["id"])
+               for row in storage.list_projects())
 
 
 @contextmanager
@@ -168,6 +208,19 @@ def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, 
         raise Blocked(exc.code, "authorization" if owner_approval else "dependency", str(exc),
                       "verifique a conta no cliente oficial e use o mesmo request_id após resolver") from exc
 
+
+def validate_edit(storage, pid, rid, body):
+    entry, _, kind, root = project_source.source_of(storage, pid)
+    if entry.get("archived") or kind != "unreal":
+        raise Blocked("unreal_workspace_required", "dependency", "o projeto ativo precisa estar vinculado à Unreal",
+                      "reabra ou vincule o projeto Unreal antes de validar")
+    previous = runtime.get_run(storage, pid, rid)
+    if previous["mode"] != "edit":
+        raise StorageError("a validação do worktree exige uma edição registrada")
+    _, _, workspace = _approved_workspace(storage, pid, root, previous["agent"], "edit")
+    if Path(previous["workspace"]) != workspace:
+        raise StorageError("a edição não pertence à raiz Git vinculada")
+    return runtime.verify_with_unreal(storage, pid, rid, body)
 
 
 def resume(storage, pid, rid, body):
