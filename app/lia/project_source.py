@@ -112,6 +112,11 @@ def _files(root, selected):
     return documents
 
 
+def repository(root):
+    path = unreal_adapter._git(root, "rev-parse", "--show-toplevel")
+    return str(godot._local_path(Path(path))) if path else None
+
+
 def context(storage, pid, selected=()):
     if len(selected) > 3 or len(set(selected)) != len(selected) or any(item not in DOCUMENTS for item in selected):
         raise StorageError("selecione até três documentos da lista do projeto")
@@ -129,10 +134,9 @@ def context(storage, pid, selected=()):
         candidates = app_discovery.discover(True, [])["candidates"]
         engine.update(declared_version=metadata["declared_editor_version"],
                       candidates=[item for item in candidates if item["app"] == "unity"], installation=None)
-    repo = unreal_adapter._git(root, "rev-parse", "--show-toplevel")
+    repo = repository(root)
     git = None
     if repo:
-        repository = godot._local_path(Path(repo))
-        git = {"root": str(repository), "head": unreal_adapter._git(repository, "rev-parse", "HEAD")}
+        git = {"root": repo, "head": unreal_adapter._git(Path(repo), "rev-parse", "HEAD")}
     return {"project_id": pid, "name": entry["name"], "root": str(root), "git": git,
             "engine": engine, "documents": _files(root, selected), "context_authority": "reference"}

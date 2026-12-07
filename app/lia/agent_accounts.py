@@ -37,6 +37,12 @@ _IN_USE = set()
 _SIGN_INS = set()
 
 
+class ExecutionBlocked(StorageError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def valid_id(value):
     return isinstance(value, str) and bool(ID.fullmatch(value))
 
@@ -595,9 +601,9 @@ def acquire(storage, account_id, agent):
         if row["agent"] != agent or not row["enabled"]:
             raise StorageError("escolha uma conta habilitada do agente selecionado")
         if not row["subscription_only"]:
-            raise StorageError("confirme na conta que o uso adicional está desativado no provedor")
+            raise ExecutionBlocked("subscription_confirmation_required", "confirme na conta que o uso adicional está desativado no provedor")
         if _busy(key):
-            raise StorageError("esta conta tem uma autenticação ou execução ativa")
+            raise ExecutionBlocked("account_busy", "esta conta tem uma autenticação ou execução ativa")
         _IN_USE.add(key)
         return row
 
@@ -608,6 +614,12 @@ def get_selection(storage, account_id, agent):
         if row["agent"] != agent or not row["enabled"]:
             raise StorageError("escolha uma conta habilitada do agente selecionado")
         return dict(row)
+
+
+def default_account(storage, agent):
+    with _LOCK:
+        return next((aid for aid, row in _load(storage)["accounts"].items()
+                     if row["agent"] == agent and row["enabled"] and row["default"]), None)
 
 
 def has_accounts(storage, agent):
@@ -624,13 +636,13 @@ def check_execution(storage, account_id, row, exe):
     status = probe(storage, row, exe)
     _remember_identity(storage, account_id, status, enroll=False)
     if status["state"] == "limited":
-        raise StorageError("a franquia da conta selecionada atingiu o limite")
+        raise ExecutionBlocked("quota_reached", "a franquia da conta selecionada atingiu o limite")
     if status["state"] != "connected":
-        raise StorageError("verifique a assinatura e a autenticação da conta selecionada")
+        raise ExecutionBlocked("account_authentication", "verifique a assinatura e a autenticação da conta selecionada")
     if not row["identity"] or status.get("_identity") != row["identity"]:
-        raise StorageError("o CLI não confirmou a identidade vinculada. Verifique ou reconecte a conta.")
+        raise ExecutionBlocked("identity_unverified", "o CLI não confirmou a identidade vinculada. Verifique ou reconecte a conta.")
     if row["agent"] == "codex" and (not status.get("limits") or status.get("extra_credits_reported")):
-        raise StorageError("franquia incluída indisponível ou créditos adicionais detectados nesta conta")
+        raise ExecutionBlocked("included_quota_unconfirmed", "franquia incluída indisponível ou créditos adicionais detectados nesta conta")
     return status
 
 

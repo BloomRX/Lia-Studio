@@ -539,6 +539,12 @@ def _unreal_links(record, unreal_runs):
     return list(links.values())
 
 
+def initial_task_run(storage, pid, mid, tid):
+    with storage.stage_lock:
+        return next((r["id"] for r in _load(storage, pid)
+                     if (r["module_id"], r["task_id"]) == (mid, tid) and not r["resume_of"]), None)
+
+
 def list_runs(storage, pid) -> list[dict]:
     from . import unreal_adapter
     with storage.stage_lock:

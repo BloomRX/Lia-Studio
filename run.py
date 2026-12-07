@@ -14,6 +14,7 @@ import argparse
 import http.client
 import json
 import os
+import socket
 import subprocess
 import sys
 import time
@@ -25,7 +26,17 @@ from app.lia.storage import default_projects_dir, storage_id  # noqa: E402
 
 
 def _instance(port, expected_store):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=0.8)
+    # On Windows, a connection to a vacant loopback port can time out.
+    with socket.socket() as probe:
+        if os.name == "nt":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            probe.bind(("127.0.0.1", port))
+        except OSError:
+            pass
+        else:
+            return False
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)
     try:
         connection.connect()
     except ConnectionRefusedError:
@@ -58,9 +69,11 @@ def ensure(port):
     deadline = time.monotonic() + 12
     try:
         while time.monotonic() < deadline:
-            if _instance(port, expected_store):
-                # Concurrent callers may race for the port. Only the port owner serves requests.
-                return {"url": url, "state": "ready"}
+            try:
+                if _instance(port, expected_store):
+                    return {"url": url, "state": "ready"}
+            except TimeoutError:
+                pass  # A competing startup can own the port before it answers.
             time.sleep(0.15)
     except (OSError, ValueError):
         if launcher.poll() is None:

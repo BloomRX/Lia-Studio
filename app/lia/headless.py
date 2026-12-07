@@ -1,0 +1,160 @@
+"""Compose existing operational services for a trusted local coordinator."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+
+from . import agent_accounts, agent_runtime as runtime, hub_skills, planning, project_source, skills
+from .storage import StorageError
+
+_LOCK = threading.Lock()
+_PENDING = set()
+
+
+class Blocked(StorageError):
+    def __init__(self, code, category, message, action):
+        super().__init__(message)
+        self.code, self.category, self.action = code, category, action
+
+    def payload(self):
+        return {"error": str(self), "blocker": {
+            "code": self.code, "category": self.category, "action": self.action}}
+
+
+@contextmanager
+def _submission(key):
+    with _LOCK:
+        if key in _PENDING:
+            raise Blocked("submission_in_progress", "dependency", "a solicitação já está em processamento",
+                          "consulte novamente com o mesmo request_id")
+        _PENDING.add(key)
+    try:
+        yield
+    finally:
+        with _LOCK:
+            _PENDING.discard(key)
+
+
+def capabilities(storage, pid):
+    context = project_source.context(storage, pid)
+    config = runtime.get_config(storage, pid)
+    agent_info = agent_accounts.list_accounts(storage, runtime.discover_clis())
+    available = []
+    for row in agent_info["agents"]:
+        allowed = config["agents"].get(row["id"])
+        available.append({"id": row["id"], "cli_detected": row["available"],
+                          "transport": "interactive" if row["native"] else "supervised",
+                          "billing": allowed["billing"] if allowed else None,
+                          "contract_enabled": config["enabled"] and allowed is not None})
+    accounts = [{key: row[key] for key in ("id", "agent", "name", "default", "enabled", "state", "subscription_only")}
+                for row in agent_info["accounts"]]
+    verified = [item["id"] for item in skills.list_skills(storage) if item.get("origin") == "hub"
+                and hub_skills.verified_paths(item["id"])]
+    engine = context["engine"]
+    engine_ops = []
+    if engine["id"] == "unreal":
+        install = engine["installation"] or {}
+        for operation, tool in (("build", "ubt"), ("test", "editor_cmd"), ("package", "uat")):
+            tool_found = install.get("tools", {}).get(tool, False) if tool != "uat" else install.get("package_available", False)
+            engine_ops.append({"action": operation, "available": tool_found, "fixture_required": True,
+                               "fixture": engine["disposable"], "confirmation_required": True})
+    return {"agents": available, "accounts": accounts, "verified_skills": verified,
+            "engine": engine["id"], "engine_operations": engine_ops,
+            "additional_budget_usd": 0, "parallelism_per_project": 1}
+
+
+def _fields(body):
+    required = {"request_id", "title", "instruction", "agent", "mode"}
+    optional = {"verify", "account_id", "model", "effort", "skills"}
+    if type(body) is not dict or not required <= body.keys() or body.keys() - (required | optional):
+        raise StorageError("informe request_id, title, instruction, agent e mode da delegação")
+    for key, limit in (("title", 120), ("instruction", 600), ("verify", 500)):
+        value = body.get(key, "")
+        if type(value) is not str or len(value) > limit or (key in required and not value.strip()) or "\x00" in value:
+            raise StorageError(f"campo inválido na delegação: {key}")
+    if (type(body["request_id"]) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", body["request_id"])
+            or body["agent"] not in tuple(runtime.AGENTS) or body["mode"] not in runtime.MODES):
+        raise StorageError("identificador, agente ou modo inválido")
+    if "account_id" in body and not agent_accounts.valid_id(body["account_id"]):
+        raise StorageError("conta da delegação inválida")
+    if ("model" in body and (type(body["model"]) is not str or not runtime.MODEL.fullmatch(body["model"]))
+            or not agent_accounts.valid_effort(body["agent"], body.get("effort", ""))):
+        raise StorageError("modelo ou esforço inválido")
+    runtime.skill_context(body.get("skills", []))
+
+
+def _task(storage, pid, body, digest):
+    with storage.stage_lock:
+        modules = planning.get_modules(storage, pid)
+        module = next((item for item in modules
+                       if item.get("purpose") == "headless" and item["status"] != "concluído"), None)
+        for item in modules:
+            for task in item["tasks"]:
+                request = task.get("operational_request")
+                if request and request["id"] == body["request_id"]:
+                    if request["sha256"] != digest:
+                        raise StorageError("request_id já usado com parâmetros diferentes")
+                    return item["id"], task["id"]
+        if module is None:
+            module = planning.create_module(storage, pid, {"name": "Solicitações operacionais"}, purpose="headless")
+        task = planning.create_task(storage, pid, module["id"],
+                                    {"name": body["title"], "verify": body.get("verify", "")},
+                                    request={"id": body["request_id"], "sha256": digest})
+        return module["id"], task["id"]
+
+
+def delegate(storage, pid, body):
+    _fields(body)
+    entry, _, _, root = project_source.source_of(storage, pid)
+    request_id = body["request_id"]
+    with _submission((storage.projects_dir, pid, request_id)):
+        return _delegate(storage, pid, entry, root, body)
+
+
+def _delegate(storage, pid, entry, root, body):
+    if entry.get("archived"):
+        raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
+    config = runtime.get_config(storage, pid)
+    agent = body["agent"]
+    approved = config["agents"].get(agent)
+    if not config["enabled"] or not approved:
+        raise Blocked("contract_required", "authorization", "o agente escolhido exige contrato aprovado",
+                      "o proprietário pode aprovar o contrato existente em Conversas e agentes")
+    repo = project_source.repository(root)
+    if not repo:
+        raise Blocked("git_required", "dependency", "o Agent Runtime exige um repositório Git",
+                      "use um vínculo dentro de um repositório Git autorizado")
+    roots = config["edit_roots"] if body["mode"] == "edit" else config["read_roots"] + config["edit_roots"]
+    workspace = Path(repo)
+    if workspace not in [Path(item) for item in roots]:
+        raise Blocked("workspace_not_approved", "authorization", "a raiz Git não consta no contrato para este modo",
+                      "peça ao proprietário para aprovar a raiz e o modo no contrato existente")
+    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills") if k in body}
+    if approved["billing"] == "subscription" and "account_id" not in selection:
+        chosen = agent_accounts.default_account(storage, agent)
+        if chosen is None:
+            raise Blocked("account_required", "dependency", "indique uma conta para a assinatura aprovada",
+                          "consulte capabilities e selecione a conta autorizada")
+        selection["account_id"] = chosen
+    if "account_id" not in selection and ({"model", "effort"} & selection.keys()):
+        raise StorageError("modelo e esforço exigem uma conta gerenciada")
+    digest = hashlib.sha256(json.dumps({**body, **selection}, sort_keys=True).encode()).hexdigest()
+    mid, tid = _task(storage, pid, body, digest)
+    previous = runtime.initial_task_run(storage, pid, mid, tid)
+    if previous:
+        return {"module_id": mid, "task_id": tid, "run_id": previous, "reused": True}
+    prompt = runtime.compose_brief(storage, pid, mid, tid, body["instruction"], mode=body["mode"])
+    try:
+        execution = runtime.run(storage, pid, {**selection, "agent": agent, "mode": body["mode"],
+            "revision": config["revision"], "workspace": str(workspace), "module_id": mid, "task_id": tid,
+            "prompt": prompt, "confirm": True})
+    except agent_accounts.ExecutionBlocked as exc:
+        owner_approval = exc.code in {"subscription_confirmation_required", "included_quota_unconfirmed"}
+        raise Blocked(exc.code, "authorization" if owner_approval else "dependency", str(exc),
+                      "verifique a conta no cliente oficial e use o mesmo request_id após resolver") from exc
+    return {"module_id": mid, "task_id": tid, "run_id": execution["id"], "reused": False,
+            **({"handoff": execution["handoff"]} if "handoff" in execution else {})}

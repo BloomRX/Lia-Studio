@@ -11,13 +11,14 @@ import json
 from datetime import datetime, timezone
 import os
 import re
+import socket
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import agent_accounts, animation_authoring, forge_animation, project_source, resource_catalog, unreal_plugins, unreal_preflight
+from .lia import agent_accounts, animation_authoring, forge_animation, headless, project_source, resource_catalog, unreal_plugins, unreal_preflight
 from .lia.storage import Storage, StorageError, storage_id
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -309,6 +310,14 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if not _local_engine_access(handler):
             return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
         raise StorageError("use a descoberta Unreal MCP no editor vinculado; chamadas diretas aguardam autorização por ferramenta")
+    if (sub, method) in ((["capabilities"], "GET"), (["delegate"], "POST")):
+        if not _local_engine_access(handler):
+            return {"error": "as operações headless exigem o Studio em loopback"}, 403
+        if method == "GET":
+            return headless.capabilities(storage, pid)
+        result = headless.delegate(storage, pid, body)
+        return result, 200 if result["reused"] else 201
+
     if sub == ["context"] and method == "GET":
         if not _local_engine_access(handler):
             return {"error": "o contexto do jogo requer o Studio local em loopback"}, 403
@@ -743,6 +752,8 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "example"] and method == "POST":
                 return create_example_project(), 201
             return None
+        except headless.Blocked as e:
+            return e.payload(), 409
         except StorageError as e:
             return {"error": str(e)}, 400
         except (ValueError, KeyError):
@@ -814,14 +825,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def run(host: str = "127.0.0.1", port: int = 8080) -> None:
-    server = ThreadingHTTPServer((host, port), Handler)
-    print(f"Lia Studio em http://{host}:{port}  (Ctrl+C para parar)")
-    print(f"Projetos locais em: {storage.projects_dir}")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        server.shutdown()
-
-
-if __name__ == "__main__":
-    run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8080")))
+    with ThreadingHTTPServer((host, port), Handler, bind_and_activate=False) as server:
+        if os.name == "nt":
+            server.allow_reuse_address = False
+            server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        server.server_bind()
+        server.server_activate()
+        print(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)")
+        print(f"Projetos locais em: {storage.projects_dir}")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
