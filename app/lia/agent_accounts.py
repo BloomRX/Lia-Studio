@@ -385,7 +385,7 @@ def _model_list(rpc):
         cursor = next_cursor
 
 
-def _limits(result):
+def parse_codex_limits(result):
     buckets = result.get("rateLimitsByLimitId")
     windows = list(buckets.items()) if isinstance(buckets, dict) else []
     primary = result.get("rateLimits")
@@ -442,7 +442,7 @@ def _codex_status(exe, cwd, env):
             except (OSError, ValueError, TimeoutError, queue.Empty):
                 pass
             try:
-                limits, reached, extra = _limits(rpc.request("account/rateLimits/read"))
+                limits, reached, extra = parse_codex_limits(rpc.request("account/rateLimits/read"))
                 status.update(limits=limits, extra_credits_reported=extra)
                 if reached:
                     status["state"] = "limited"

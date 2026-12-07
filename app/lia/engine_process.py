@@ -150,19 +150,21 @@ class _Capture:
         self.tail.extend(block)
         del self.tail[:-_TAIL_LIMIT]
         self.truncated |= len(block) > remaining
-        return bool(block)
+        return block
 
     def text(self):
         return self.data.decode("utf-8", errors="replace")
 
 
 class EngineProcess:
-    def __init__(self, process, pid, job, stdout, stderr):
+    def __init__(self, process, pid, job, stdout, stderr, stdin=None):
         self._process = process
         self.pid = pid
         self._job = job
         self._stdout = _Capture(stdout)
         self._stderr = _Capture(stderr)
+        self._stdin = stdin
+        self._stdin_lock = threading.Lock()
         self._job_lock = threading.Lock()
         self._wait_lock = threading.Lock()
         self._capture_lock = threading.Lock()
@@ -205,15 +207,31 @@ class EngineProcess:
                 return None
             return round((time.monotonic() - self._last_output) * 1000)
 
-    def _drain(self):
+    def write_stdin(self, data: bytes) -> None:
+        with self._stdin_lock:
+            if self._stdin is None:
+                raise OSError("entrada de processo indisponível")
+            size, error = _winapi.WriteFile(self._stdin, data)
+            if error or size != len(data):
+                raise OSError("escrita incompleta na entrada do processo")
+
+    def close_stdin(self) -> None:
+        with self._stdin_lock:
+            if self._stdin is not None:
+                _winapi.CloseHandle(self._stdin)
+                self._stdin = None
+
+    def _drain(self, on_stdout=None):
         with self._capture_lock:
             stdout = self._stdout.read()
             stderr = self._stderr.read()
             if stdout or stderr:
                 self._last_output = time.monotonic()
-            return stdout or stderr
+        if stdout and on_stdout is not None:
+            on_stdout(stdout)
+        return bool(stdout or stderr)
 
-    def _drain_after_exit(self):
+    def _drain_after_exit(self, on_stdout=None):
         deadline = time.monotonic() + 2
         while not (self._stdout.eof and self._stderr.eof):
             if time.monotonic() >= deadline:
@@ -221,10 +239,10 @@ class EngineProcess:
                     self._stdout.truncated |= not self._stdout.eof
                     self._stderr.truncated |= not self._stderr.eof
                 return
-            if not self._drain():
+            if not self._drain(on_stdout):
                 time.sleep(0.01)
 
-    def wait(self, timeout: float | None = None) -> dict:
+    def wait(self, timeout: float | None = None, *, on_stdout=None, on_tick=None) -> dict:
         """Wait once, reaping the job and returning bounded stdout/stderr text."""
         with self._wait_lock:
             if self._result is not None:
@@ -236,12 +254,14 @@ class EngineProcess:
                 while _winapi.WaitForSingleObject(self._process, 0) == _winapi.WAIT_TIMEOUT:
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("tempo limite do processo da engine excedido")
-                    if not self._drain():
+                    if on_tick is not None:
+                        on_tick()
+                    if not self._drain(on_stdout):
                         time.sleep(0.02)
                 exit_code = _winapi.GetExitCodeProcess(self._process)
                 # A successful launcher can leave descendants alive and hold pipes open.
                 self._close_job()
-                self._drain_after_exit()
+                self._drain_after_exit(on_stdout)
                 self._result = {"exit_code": exit_code, **self.snapshot()}
                 return self._result.copy()
             finally:
@@ -251,12 +271,13 @@ class EngineProcess:
                 finally:
                     _winapi.CloseHandle(self._process)
                     self._process = None
+                    self.close_stdin()
                     for capture in (self._stdout, self._stderr):
                         if capture.pipe is not None:
                             _winapi.CloseHandle(capture.pipe)
 
 
-def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False) -> EngineProcess:
+def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -264,6 +285,9 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
         or Path(argv[0]).suffix.casefold() != ".exe" or not cwd.is_absolute()):
         raise ValueError("executável .exe e pasta de trabalho devem ser caminhos absolutos")
 
+    if console and stdin_pipe:
+        raise ValueError("console interativo e entrada por pipe são exclusivos")
+    stdin_writer = None
     with ExitStack() as failure, ExitStack() as temporary:
         job = _new_job()
         failure.callback(_winapi.CloseHandle, job)
@@ -273,9 +297,15 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
                 startup = subprocess.STARTUPINFO()
                 window = subprocess.CREATE_NEW_CONSOLE
             else:
-                stdin_fd = os.open(os.devnull, os.O_RDONLY | os.O_BINARY)
-                child_handles.callback(os.close, stdin_fd)
-                stdin = _inheritable(msvcrt.get_osfhandle(stdin_fd))
+                if stdin_pipe:
+                    reader, stdin_writer = _winapi.CreatePipe(None, 0)
+                    child_handles.callback(_winapi.CloseHandle, reader)
+                    failure.callback(_winapi.CloseHandle, stdin_writer)
+                    stdin = _inheritable(reader)
+                else:
+                    stdin_fd = os.open(os.devnull, os.O_RDONLY | os.O_BINARY)
+                    child_handles.callback(os.close, stdin_fd)
+                    stdin = _inheritable(msvcrt.get_osfhandle(stdin_fd))
                 child_handles.callback(_winapi.CloseHandle, stdin)
 
                 def output_pipe():
@@ -302,7 +332,7 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
             failure.callback(_winapi.CloseHandle, process)
             failure.callback(_terminate_startup, process)
         _check_win32(_kernel.AssignProcessToJobObject(job, process))
-        result = EngineProcess(process, pid, job, stdout, stderr)
+        result = EngineProcess(process, pid, job, stdout, stderr, stdin_writer)
         resume_count = _kernel.ResumeThread(thread)
         _check_win32(resume_count != 0xFFFFFFFF)
         if resume_count != 1:

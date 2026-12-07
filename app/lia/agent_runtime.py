@@ -26,7 +26,7 @@ import uuid
 from pathlib import Path
 from time import monotonic
 
-from . import agent_accounts, agent_brief, agent_budget, agent_observation, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
+from . import agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
 from .storage import StorageError
 
 NAME = "agent_runs.json"
@@ -473,7 +473,7 @@ def _managed_record(r):
             and isinstance(account["name"], str) and 1 <= len(account["name"]) <= 80
             and isinstance(r["model"], str) and bool(MODEL.fullmatch(r["model"]))
             and agent_accounts.valid_effort(r["agent"], r["effort"])
-            and r["transport"] == ("native" if r["agent"] == "claude" else "managed_cli"))
+            and r["transport"] in (("native",) if r["agent"] == "claude" else ("managed_cli", "app_server")))
 
 
 def validate_entries(records) -> None:
@@ -536,7 +536,8 @@ def _public(r, process=None, *, unreal_runs=()) -> dict:
     if process is not None and r.get("transport") != "native":
         snapshot, tail = process.snapshot(), process.tail_text()
         item["progress"] = summarize_stream(r["agent"], snapshot["stdout"], tail)
-        item["progress"]["observation"] = agent_observation.observe(
+        observe = getattr(process, "observation", None)
+        item["progress"]["observation"] = observe() if observe else agent_observation.observe(
             r["agent"], snapshot["stdout"], tail, truncated=snapshot["truncated"])
         silence = getattr(process, "output_silence_ms", None)
         item["progress"]["observation"]["output_silence_ms"] = silence() if silence else None
@@ -718,9 +719,18 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, started,
                 result.update(summary, stream_truncated=snapshot["truncated"],
                               stream_sha256=hashlib.sha256(
                                   (snapshot["stdout"] + tail).encode("utf-8", "replace")).hexdigest())
-        result["observation"] = agent_observation.observe(
+        observe = getattr(process, "observation", None)
+        result["observation"] = observe(elapsed) if observe else agent_observation.observe(
             agent, snapshot["stdout"], tail, truncated=snapshot["truncated"],
             native=bool(native_session), elapsed_ms=elapsed)
+        if observe:
+            observation = result["observation"]
+            if observation.get("protocol_problem") and result["code"] != "timeout":
+                state, result["code"] = "failed", observation["protocol_problem"]
+            elif (observation.get("interrupt_confirmed") or
+                    (result.get("exit_code") == engine_process.CANCEL_EXIT_CODE and observation.get("pause_reason"))):
+                state = "cancelled"
+                result["code"] = observation.get("pause_reason") or "cancelled"
         _finish_run(storage, pid, rid, state, result, worktree=worktree)
     except Exception as exc:  # supervisão nunca deve deixar a execução 'running'
         try:
@@ -739,7 +749,7 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
                "resume_of", "skills", "tier", "tier_reason", "unreal_mcp_port", "mcp_toolsets", "confirm",
-               "account_id", "model", "effort"}
+               "account_id", "model", "effort", "transport"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace", "revision"))
@@ -747,7 +757,8 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
             or "account_id" in data and not agent_accounts.valid_id(data["account_id"])
             or type(data.get("model", "")) is not str or not MODEL.fullmatch(data.get("model", ""))
             or not agent_accounts.valid_effort(data["agent"], data.get("effort", ""))
-            or "account_id" not in data and bool({"model", "effort"} & data.keys())):
+            or "account_id" not in data and bool({"model", "effort", "transport"} & data.keys())
+            or "transport" in data and (data["transport"] != "app_server" or data.get("agent") != "codex")):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
     account_id = data.get("account_id")
     if account_id is None:
@@ -767,7 +778,7 @@ def run(storage, pid, data: dict, *, expected_profile=None) -> dict:
 
 def _check_budget(budget, records, mid, tid, estimate):
     task_runs = [item for item in records if (item["module_id"], item["task_id"]) == (mid, tid)]
-    agent_budget.check(budget, task_runs, estimate)
+    return agent_budget.check(budget, task_runs, estimate)
 
 
 def _run(storage, pid, data, account):
@@ -876,8 +887,13 @@ def _run(storage, pid, data, account):
                 "API paga e modo desconhecido são recusados (orçamento adicional zero)")
 
     native_session = None
+    app_server = data.get("transport") == "app_server" or bool(prior and prior.get("transport") == "app_server")
     prompt = skills_text + data["prompt"]
-    if account and agent == "claude":
+    if app_server:
+        if len(prompt) > MAX_PROMPT:
+            raise StorageError("prompt longo demais para o App Server")
+        argv = None
+    elif account and agent == "claude":
         native_session = resume or str(uuid.uuid4())
         tools = "Read,Grep,Glob" + (",Edit,Write" if mode == "edit" else "")
         argv = [str(exe), "--resume" if resume else "--session-id", native_session,
@@ -897,7 +913,9 @@ def _run(storage, pid, data, account):
     if mode == "edit" and not resume:
         branch = BRANCH.format(rid)
         cwd = storage.project_path(pid) / "agent_worktrees" / rid
-    if argv is None:
+    if app_server:
+        codex_transport.check_local_config(workspace, cwd, Path(env["CODEX_HOME"]))
+    elif argv is None:
         argv = build_argv(agent, str(exe), prompt, mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
                           resume=resume, effort=effort, model=model, managed=account is not None)
     record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
@@ -909,15 +927,19 @@ def _run(storage, pid, data, account):
     record["execution_policy"] = {"estimated_prompt_tokens": estimate, "tier": tier, "effort": effort, "budget": budget}
     if account:
         record.update(account={"id": data["account_id"], **{k: account[k] for k in ("profile", "name", "identity")}},
-                      model=model, effort=effort, transport="native" if native_session else "managed_cli")
+                      model=model, effort=effort,
+                      transport="app_server" if app_server else "native" if native_session else "managed_cli")
     with storage.stage_lock:
         if _revision(_load_config(storage, pid)) != data["revision"] or (storage.get_entry(pid) or {}).get("archived"):
             raise StorageError("o contrato ou estado do projeto mudou durante a preparação")
         if has_active(storage, pid) or godot_runs.has_active(storage, pid) or unreal_adapter.has_active(storage, pid):
             raise StorageError("encerre a execução ativa do projeto antes de delegar")
         records = _load(storage, pid)
+        remaining = None
         if budget:
-            _check_budget(budget, records, mid, tid, estimate)
+            observed = _check_budget(budget, records, mid, tid, estimate)
+            if "maxReportedTokens" in budget:
+                remaining = budget["maxReportedTokens"] - observed["reported_tokens"]
         if mode == "edit" and resume:
             latest = next((item for item in reversed(records) if item["cwd"] == str(cwd)), None)
             if latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected"):
@@ -930,8 +952,12 @@ def _run(storage, pid, data, account):
         storage.write_history(pid, NAME, records)
         try:
             started = monotonic()
-            process = engine_process.start(argv, cwd, env, console=True) if native_session else engine_process.start(argv, cwd, env)
-        except OSError:
+            if app_server:
+                process = codex_transport.start(str(exe), workspace, cwd, env, mode, prompt,
+                                                model=model, effort=effort, resume=resume, remaining=remaining)
+            else:
+                process = engine_process.start(argv, cwd, env, console=True) if native_session else engine_process.start(argv, cwd, env)
+        except (OSError, StorageError):
             _update(storage, pid, rid, state="failed", result={"code": "start_error"},
                     finished_at=godot_runs._now())
             process = None

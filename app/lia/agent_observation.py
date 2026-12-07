@@ -9,7 +9,7 @@ def _number(mapping, key):
     return value if type(value) is int and value >= 0 else None
 
 
-def _usage(value, agent):
+def normalize_usage(value, agent):
     if not isinstance(value, dict):
         return None
     sent, output = _number(value, "input_tokens"), _number(value, "output_tokens")
@@ -52,7 +52,7 @@ def observe(agent, stdout, tail, *, truncated, native=False, elapsed_ms=None):
         return base
     if agent == "claude":
         final = next((event for event in reversed(events) if event.get("type") == "result"), {})
-        usage = _usage(final.get("usage"), agent)
+        usage = normalize_usage(final.get("usage"), agent)
         reported = _number(final, "num_turns")
         return _complete({**base, "turns_completed": reported, "phase": "report_received" if final else "unknown",
                           "provider_api_duration_ms": _number(final, "duration_api_ms")}, [usage], truncated)
@@ -67,7 +67,7 @@ def observe(agent, stdout, tail, *, truncated, native=False, elapsed_ms=None):
             phase = "turn_active"
         elif kind == "turn.completed":
             completed += 1
-            reports.append(_usage(event.get("usage"), agent))
+            reports.append(normalize_usage(event.get("usage"), agent))
             phase = "report_received"
         elif kind == "turn.failed":
             phase = "turn_failed"

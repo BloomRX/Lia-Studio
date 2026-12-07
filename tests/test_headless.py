@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
-from app.lia import agent_runtime, editor_runs, engine_process, local_server, planning, run_history, unreal_adapter
+from app.lia import agent_accounts, agent_runtime, codex_transport, editor_runs, engine_process, local_server, planning, run_history, unreal_adapter
 from app.lia.storage import Storage, storage_id
 import run
 from test_agent_runtime import FakeProcess
@@ -234,6 +234,85 @@ class HeadlessTests(unittest.TestCase):
                 self.assertEqual((status, blocked["blocker"]["code"]), (409, "agent_budget_reported"))
                 self.assertEqual(self.request("GET", url), (200, finished))
             self.assertEqual(start.call_count, 1)
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_app_server_cancel_preserves_edit_and_resume_uses_same_session_in_api(self):
+        from test_codex_transport import SERVER
+
+        self.coordinator()
+        git = ["git", "-C", str(self.game)]
+        subprocess.run([*git, "add", "."], check=True)
+        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "fixture"], check=True)
+        _, linked = self.link(self.game)
+        pid = linked["project_id"]
+        base = f"/api/projects/{pid}"
+        exe = self.root / "codex.exe"
+        exe.touch()
+        agent_runtime.save_config(self.store, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(exe), "max_budget_usd": 0.05, "timeout_s": 20, "billing": "subscription", "model": ""}},
+            "edit_roots": [str(self.game)], "read_roots": [], "confirm": True})
+        created = agent_accounts.create(self.store, {"agent": "codex", "name": "Fixture"})
+        aid = created["id"]
+        status = {"state": "connected", "_identity": "a" * 64, "limits": [{"used_percent": 5}]}
+        agent_accounts._remember_identity(self.store, aid, dict(status))
+        agent_accounts.update(self.store, aid, {"name": "Fixture", "enabled": True,
+                                              "default": True, "subscription_only": True})
+        launches = []
+        transports = []
+
+        def launch(executable, workspace, cwd, env, mode, prompt, **options):
+            protocol = "manual" if not launches else "complete"
+            launches.append((options["resume"], env["CODEX_HOME"], cwd))
+            process = engine_process.start([sys.executable, "-I", "-S", "-B", "-c",
+                                            SERVER, str(cwd), protocol], cwd, stdin_pipe=True)
+            session = codex_transport.Session(process, cwd, mode, prompt, **options)
+            transports.append(session)
+            return session
+
+        def wait_run(url, predicate):
+            for _ in range(180):
+                status, active = self.request("GET", url)
+                self.assertEqual(status, 200, active)
+                if predicate(active):
+                    return active
+                time.sleep(.025)
+            self.fail("API da fixture não alcançou o estado esperado")
+
+        with (patch.object(agent_accounts, "probe", return_value=status),
+              patch.object(codex_transport, "start", side_effect=launch)):
+            try:
+                request = {"request_id": "codex-rpc-001", "title": "Editar pela fixture RPC", "instruction": "Teste",
+                           "agent": "codex", "mode": "edit", "transport": "app_server"}
+                local_config = self.game / ".codex"
+                local_config.mkdir()
+                try:
+                    rejected, detail = self.request("POST", base + "/delegate", request)
+                    self.assertEqual((rejected, detail["blocker"]["code"]), (409, "app_server_local_config"))
+                    self.assertEqual(launches, [])
+                finally:
+                    local_config.rmdir()
+                status_code, started = self.request("POST", base + "/delegate", request)
+                self.assertEqual(status_code, 201, started)
+                url = base + "/agent-runs/" + started["run_id"]
+                working = wait_run(url, lambda item: item.get("progress", {}).get("observation", {}).get("context_window_limit_tokens") == 128)
+                self.assertEqual(working["transport"], "app_server")
+                self.assertEqual(self.request("POST", url + "/cancel", {"confirm": True})[0], 200)
+                stopped = wait_run(url, lambda item: item["finished_at"] is not None)
+                self.assertEqual((stopped["status"], stopped["review"]), ("cancelled", "pending"))
+                self.assertTrue(stopped["result"]["observation"]["interrupt_confirmed"])
+                self.assertEqual(stopped["result"]["session_id"], "thread-fixture")
+                self.assertIn("turn-started.txt", self.request("GET", url + "/diff")[1]["diff"])
+                with patch.object(server, "storage", Storage(self.store.projects_dir)):
+                    status_code, resumed = self.request("POST", url + "/continue", {"instruction": "Retome a fixture"})
+                    self.assertEqual(status_code, 201, resumed)
+                    finished = wait_run(base + "/agent-runs/" + resumed["run_id"], lambda item: item["finished_at"] is not None)
+                self.assertEqual(finished["status"], "completed")
+                self.assertEqual(launches[1], ("thread-fixture", *launches[0][1:]))
+                self.assertFalse((self.game / "turn-started.txt").exists())
+            finally:
+                for session in transports:
+                    session.cancel()
 
     @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_ROOT"),
                          "Unreal real opt-in via LIA_TEST_UNREAL_ROOT")

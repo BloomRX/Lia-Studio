@@ -191,15 +191,15 @@ class TestAgentAccounts(unittest.TestCase):
             "codex": {"primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": 1000},
                       "secondary": {"usedPercent": 40}, "credits": {"hasCredits": True},
                       "limitName": "unknown private value"}}}
-        windows, reached, credits = accounts._limits(result)
+        windows, reached, credits = accounts.parse_codex_limits(result)
         self.assertTrue(reached)
         self.assertTrue(credits)
         self.assertEqual(windows, [{"label": "codex", "used_percent": 100, "window_minutes": 300, "resets_at": 1000},
                                    {"label": "codex", "used_percent": 40, "window_minutes": None, "resets_at": None}])
-        self.assertEqual(accounts._limits({}), (None, False, False))
+        self.assertEqual(accounts.parse_codex_limits({}), (None, False, False))
         summary = {"rateLimits": {"credits": {"hasCredits": True}, "rateLimitReachedType": "planLimit"},
                    "rateLimitsByLimitId": {"codex": {"primary": {"usedPercent": 70}}}}
-        self.assertEqual(accounts._limits(summary)[1:], (True, True))
+        self.assertEqual(accounts.parse_codex_limits(summary)[1:], (True, True))
 
     def test_codex_catalog_keeps_picker_order_and_provider_efforts_across_pages(self):
         class Catalog:

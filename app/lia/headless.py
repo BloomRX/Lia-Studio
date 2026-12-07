@@ -8,7 +8,7 @@ import threading
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, hub_skills, planning, project_source, skills, unreal_adapter, validation_sessions
+from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, codex_transport, hub_skills, planning, project_source, skills, unreal_adapter, validation_sessions
 from .storage import StorageError
 
 _LOCK = threading.Lock()
@@ -110,7 +110,7 @@ def capabilities(storage, pid):
 
 def _fields(body):
     required = {"request_id", "title", "instruction", "agent", "mode"}
-    optional = {"verify", "account_id", "model", "effort", "skills", "tier", "tier_reason", "budget"}
+    optional = {"verify", "account_id", "model", "effort", "skills", "tier", "tier_reason", "budget", "transport"}
     if type(body) is not dict or not required <= body.keys() or body.keys() - (required | optional):
         raise StorageError("informe request_id, title, instruction, agent e mode da delegação")
     for key, limit in (("title", 120), ("instruction", 600), ("verify", 500)):
@@ -130,6 +130,8 @@ def _fields(body):
         raise StorageError("informe um motivo curto para a faixa de capacidade")
     agent_brief.validate_tier(body.get("tier", "T1"), reason)
     agent_budget.validate(body.get("budget", {}))
+    if "transport" in body and (body["agent"] != "codex" or body["transport"] != "app_server"):
+        raise StorageError("o transporte App Server está disponível somente para Codex")
     runtime.skill_context(body.get("skills", []))
 
 
@@ -166,14 +168,16 @@ def _delegate(storage, pid, entry, root, body):
         raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
     agent = body["agent"]
     config, approved, workspace = _approved_workspace(storage, pid, root, agent, body["mode"])
-    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason") if k in body}
+    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason", "transport") if k in body}
     if approved["billing"] == "subscription" and "account_id" not in selection:
         chosen = agent_accounts.default_account(storage, agent)
         if chosen is None:
             raise Blocked("account_required", "dependency", "indique uma conta para a assinatura aprovada",
                           "consulte capabilities e selecione a conta autorizada")
         selection["account_id"] = chosen
-    if "account_id" not in selection and ({"model", "effort"} & selection.keys()):
+    if "transport" in selection and approved["billing"] != "subscription":
+        raise StorageError("o App Server exige perfil Codex de assinatura aprovado no contrato")
+    if "account_id" not in selection and ({"model", "effort", "transport"} & selection.keys()):
         raise StorageError("modelo e esforço exigem uma conta gerenciada")
     if agent == "claude" and approved["billing"] == "subscription" and "maxReportedTokens" in body.get("budget", {}):
         raise Blocked("agent_budget_unavailable", "dependency", "o console Claude não informa tokens ao Studio",
@@ -212,6 +216,9 @@ def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, 
         return runtime.run(storage, pid, {**options, "agent": agent, "mode": mode,
             "revision": config["revision"], "workspace": str(workspace), "module_id": mid, "task_id": tid,
             "prompt": prompt, "confirm": True})
+    except codex_transport.LocalConfigBlocked as exc:
+        raise Blocked("app_server_local_config", "authorization", str(exc),
+                      "preserve a configuração local e solicite uma execução CLI com outro request_id") from exc
     except agent_budget.Blocked as exc:
         raise Blocked(exc.code, "dependency", str(exc),
                       "revise o histórico desta Task e o orçamento antes de solicitar outra chamada") from exc
