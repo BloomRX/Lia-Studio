@@ -11,6 +11,7 @@ import re
 import secrets
 import stat
 import subprocess
+import tempfile
 
 from .storage import StorageError
 
@@ -18,6 +19,8 @@ LOCK_NAME = ".lia-server"
 MAX_INFO = 512
 OWNER_VERIFIER = ".lia-owner-verifier"
 OWNER_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+OWNER_GENERATION = re.compile(r"[0-9a-f]{32}\Z")
+_OWNER_DIGEST = re.compile(rb"[0-9a-f]{64}\Z")
 
 
 def enroll_owner(root):
@@ -27,7 +30,7 @@ def enroll_owner(root):
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
-            raise StorageError("este armazenamento já tem uma credencial do proprietário") from None
+            raise StorageError("este armazenamento já tem uma credencial do proprietário; use --reset-owner se a perdeu") from None
         with os.fdopen(fd, "wb") as stream:
             stream.write(hashlib.sha256(token.encode("ascii")).hexdigest().encode("ascii"))
             stream.flush()
@@ -35,20 +38,80 @@ def enroll_owner(root):
     return token
 
 
-def owner_verifier(root):
+def _owner_file(root):
     path = root / OWNER_VERIFIER
     try:
         info = path.lstat()
     except FileNotFoundError:
         return None
-    if (not stat.S_ISREG(info.st_mode) or info.st_size != 64
+    if (not stat.S_ISREG(info.st_mode)
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise StorageError("verificador local do proprietário inválido")
-    with path.open("rb") as stream:
-        value = stream.read(65)
-    if not re.fullmatch(rb"[0-9a-f]{64}", value):
+    return path, info
+
+
+def owner_credential(root):
+    """Read the legacy digest or the atomically rotated digest and grant generation."""
+    found = _owner_file(root)
+    if found is None:
+        return None
+    path, info = found
+    if not 0 < info.st_size <= MAX_INFO:
         raise StorageError("verificador local do proprietário inválido")
-    return value
+    with path.open("rb") as stream:
+        value = stream.read(MAX_INFO + 1)
+    if _OWNER_DIGEST.fullmatch(value):
+        return value, None
+    try:
+        record = json.loads(value)
+    except (ValueError, RecursionError):
+        raise StorageError("verificador local do proprietário inválido") from None
+    if (len(value) > MAX_INFO or type(record) is not dict or record.keys() != {"version", "verifier", "generation"}
+            or record["version"] != 2 or not isinstance(record["verifier"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", record["verifier"])
+            or not isinstance(record["generation"], str) or not OWNER_GENERATION.fullmatch(record["generation"])):
+        raise StorageError("verificador local do proprietário inválido")
+    return record["verifier"].encode("ascii"), record["generation"]
+
+
+def owner_verifier(root):
+    credential = owner_credential(root)
+    return credential[0] if credential else None
+
+
+def reset_owner(root, *, confirm):
+    """Rotate offline under the existing storage lock, only after Windows verifies its owner."""
+    if os.name != "nt":
+        raise StorageError("a redefinição local exige Windows 11 com Windows Hello")
+    from . import windows_consent
+    with claim(root, ("127.0.0.1", 0)):
+        found = _owner_file(root)
+        if found is None:
+            raise StorageError("este armazenamento ainda não tem credencial; use --init-owner")
+        path, original = found
+        windows_consent.require_current_file_owner(path)
+        if not confirm():
+            raise StorageError("redefinição cancelada")
+        windows_consent.verify_at_desktop("Lia Studio: redefinir a credencial do proprietário e suspender autorizações anteriores.")
+        current = _owner_file(root)
+        if current is None or current[1] != original or current[1].st_mtime_ns != original.st_mtime_ns:
+            raise StorageError("o verificador mudou durante a confirmação; revise o armazenamento e repita")
+        windows_consent.require_current_file_owner(path)
+        token = secrets.token_urlsafe(32)
+        replacement = {"version": 2, "verifier": hashlib.sha256(token.encode("ascii")).hexdigest(),
+                       "generation": secrets.token_hex(16)}
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=root, prefix=".lia-owner-", delete=False) as stream:
+                temporary = stream.name
+                json.dump(replacement, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+        return token
 
 
 def owner_authorized(header, verifier):

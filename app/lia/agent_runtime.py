@@ -628,13 +628,16 @@ def validate_entries(records) -> None:
                     raise StorageError("autoridade técnica da execução inválida")
         if "technical_review" in r:
             review = r["technical_review"]
-            if (type(review) is not dict or review.keys() != {"grant_id", "commit", "state", "recorded_at", "actor"}
+            if (type(review) is not dict or review.keys() - {"completion_grant_id"} != {"grant_id", "commit", "state", "recorded_at", "actor"}
                     or review["state"] not in ("prepared", "accepted") or review["actor"] != "coordinator"
                     or type(review["grant_id"]) is not str or type(review["commit"]) is not str
                     or not validation_sessions.ID.fullmatch(review["grant_id"])
                     or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", review["commit"])
                     or type(review["recorded_at"]) is not str):
                 raise StorageError("revisão técnica inválida")
+            if "completion_grant_id" in review and (type(review["completion_grant_id"]) is not str
+                                                     or not validation_sessions.ID.fullmatch(review["completion_grant_id"])):
+                raise StorageError("autorização de conclusão da revisão técnica inválida")
         if "integration" in r:
             integration = r["integration"]
             if (type(integration) is not dict or integration.keys() != {"commit", "source_head", "diff_sha256", "recorded_at"}
@@ -1359,9 +1362,13 @@ def accept_technically(storage, pid, rid, grant):
         if unreal_adapter.has_active(storage, pid):
             raise ProjectBusy("aguarde a validação Unreal antes de registrar a revisão técnica")
         prior = run.get("technical_review")
-        if prior and prior["grant_id"] != grant["id"]:
-            raise StorageError("já existe uma revisão técnica vinculada a este diff")
         moved = _check_technical_checkout(run, cwd, digest)
+        if prior and prior.get("completion_grant_id", prior["grant_id"]) != grant["id"]:
+            if prior["state"] != "prepared" or grant.get("action") != "technical_review":
+                raise StorageError("já existe uma revisão técnica vinculada a este diff")
+            # A new individual approval may complete a prepared commit after credential recovery.
+            prior = {**prior, "completion_grant_id": grant["id"]}
+            _update(storage, pid, rid, technical_review=prior)
         base = run["execution_policy"]["base_commit"]
         if prior is None:
             tree = _git_out(cwd, "write-tree")

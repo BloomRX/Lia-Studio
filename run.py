@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from app.lia.local_server import active, enroll_owner
+from app.lia.local_server import active, enroll_owner, reset_owner
 from app.lia.storage import StorageError, default_projects_dir, storage_id  # noqa: E402
 
 
@@ -127,6 +127,15 @@ def stop(port):
     return {"error": "o serviço ainda está encerrando"}, 1
 
 
+def _confirm_owner_reset(root):
+    print(f"Armazenamento: {root}")
+    print("A credencial anterior será invalidada e as autorizações emitidas antes da redefinição serão suspensas.")
+    try:
+        return input("Digite REDEFINIR CREDENCIAL para continuar com o Windows Hello: ") == "REDEFINIR CREDENCIAL"
+    except (EOFError, KeyboardInterrupt):
+        return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Servidor local do Lia Studio")
     modes = parser.add_mutually_exclusive_group()
@@ -134,15 +143,17 @@ def main() -> int:
     modes.add_argument("--coordinator", action="store_true", help="roda somente a API do coordenador em primeiro plano")
     modes.add_argument("--stop", action="store_true", help="encerra o serviço do coordenador quando ocioso")
     modes.add_argument("--init-owner", action="store_true", help="gera a credencial local do proprietário antes de iniciar o serviço")
+    modes.add_argument("--reset-owner", action="store_true", help="redefine a credencial local com confirmação e Windows Hello")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8080"))
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("porta deve estar entre 1 e 65535")
-    if args.init_owner:
+    if args.init_owner or args.reset_owner:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
-            parser.error("execute --init-owner no terminal privado do proprietário")
+            parser.error("execute a operação no terminal privado do proprietário")
         try:
-            token = enroll_owner(default_projects_dir().resolve())
+            root = default_projects_dir().resolve()
+            token = reset_owner(root, confirm=lambda: _confirm_owner_reset(root)) if args.reset_owner else enroll_owner(root)
         except (OSError, StorageError) as error:
             print(str(error), file=sys.stderr)
             return 1

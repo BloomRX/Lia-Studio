@@ -9,7 +9,7 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, codex_transport, editor_runs, godot_runs, hub_skills, planning, project_source, skills, unreal_adapter, unreal_plugins, validation_sessions
+from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, codex_transport, editor_runs, godot_runs, hub_skills, local_server, planning, project_source, skills, unreal_adapter, unreal_plugins, validation_sessions
 from .storage import FieldError, StorageError
 
 _LOCK = threading.Lock()
@@ -18,6 +18,7 @@ APPROVALS = "coordinator_requests.json"
 APPROVAL_STATES = {(): "pending", ("approve",): "approved", ("deny",): "denied", ("approve", "revoke"): "revoked"}
 DEVELOPMENT = "development_scope"
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,80}\Z")
+_NO_OWNER = object()
 
 
 class Blocked(StorageError):
@@ -325,14 +326,18 @@ def validate_approvals(records):
                 or record["id"] != approval_id or type(record["requested_at"]) is not str
                 or type(record["decisions"]) is not list):
             raise StorageError("registro de autorização inválido")
+        keys = record.keys() - {"owner_generation"}
+        if "owner_generation" in record and (type(record["owner_generation"]) is not str
+                                             or not local_server.OWNER_GENERATION.fullmatch(record["owner_generation"])):
+            raise StorageError("geração do proprietário inválida na autorização")
         if record["action"] == DEVELOPMENT:
-            if (record.keys() != common | {"scope", "workspace", "contract_revision"}
+            if (keys != common | {"scope", "workspace", "contract_revision"}
                     or type(record["workspace"]) is not str or type(record["contract_revision"]) is not str
                     or not re.fullmatch(r"[a-f0-9]{16}", record["contract_revision"])
                     or record["state"] not in ("approved", "revoked")):
                 raise StorageError("vínculo da autoridade de desenvolvimento inválido")
             _development_scope(record["scope"])
-        elif (record.keys() != common | {"run_id", "diff_sha256", "write_paths"} or record["action"] != "technical_review"
+        elif (keys != common | {"run_id", "diff_sha256", "write_paths"} or record["action"] != "technical_review"
               or type(record["run_id"]) is not str or not validation_sessions.ID.fullmatch(record["run_id"])
               or type(record["diff_sha256"]) is not str or not re.fullmatch(r"[a-f0-9]{64}", record["diff_sha256"])):
             raise StorageError("solicitação de revisão técnica inválida")
@@ -379,6 +384,9 @@ def grant_development(storage, pid, body):
         raise StorageError("informe action=development_scope, scope e revision")
     scope = _development_scope(body["scope"])
     with storage.stage_lock:
+        generation = _owner_generation(storage)
+        if generation is _NO_OWNER:
+            raise StorageError("configure a credencial do proprietário antes de conceder autoridade")
         entry, _, kind, root = project_source.source_of(storage, pid)
         if entry.get("archived"):
             raise StorageError("reabra o projeto antes de conceder autoridade de desenvolvimento")
@@ -393,8 +401,11 @@ def grant_development(storage, pid, body):
         grant = {"id": uuid.uuid4().hex[:12], "action": DEVELOPMENT, "scope": scope, "workspace": str(workspace),
                  "contract_revision": _development_revision(current), "state": "approved", "requested_at": now,
                  "decisions": [{"decision": "approve", "actor": "owner", "recorded_at": now}]}
+        if generation is not None:
+            grant["owner_generation"] = generation
         records = _approvals(storage, pid)
-        existing = next((item for item in records.values() if item["action"] == DEVELOPMENT and item["state"] == "approved"
+        existing = next((item for item in records.values() if item["action"] == DEVELOPMENT
+                         and _approval_view(item, generation)["state"] == "approved"
                          and all(item[key] == grant[key] for key in ("scope", "workspace", "contract_revision"))), None)
         if existing:
             return existing, 200
@@ -410,7 +421,7 @@ def _check_development(storage, pid, authority_id, config, workspace, agent, acc
         return None  # Existing projects retain their established per-diff workflow.
     denial = "use uma autoridade vigente para o escopo ou peça autorização individual ao proprietário"
     grant = authorities.get(authority_id) if isinstance(authority_id, str) else None
-    if not grant or grant["state"] != "approved":
+    if not grant or _approval_view(grant, _owner_generation(storage))["state"] != "approved":
         raise Blocked("development_authority_required", "authorization", "a edição exige autoridade de desenvolvimento vigente", denial)
     scope = grant["scope"]
     if grant["contract_revision"] != _development_revision(config) or Path(grant["workspace"]) != workspace:
@@ -430,15 +441,32 @@ def _approvals(storage, pid):
     return records
 
 
+def _owner_generation(storage):
+    try:
+        credential = local_server.owner_credential(storage.projects_dir)
+    except (StorageError, OSError):
+        return _NO_OWNER
+    return credential[1] if credential else _NO_OWNER
+
+
+def _approval_view(record, generation):
+    if record["state"] in ("approved", "pending") and record.get("owner_generation") != generation:
+        if generation is _NO_OWNER and record["state"] == "pending" and "owner_generation" not in record:
+            return record  # A request can await the first enrollment.
+        return {**record, "state": "stale", "recorded_state": record["state"]}
+    return record
+
+
 def approval_status(storage, pid, approval_id=None):
     with storage.stage_lock:
         records = _approvals(storage, pid)
+        generation = _owner_generation(storage)
         if approval_id is None:
-            return {"requests": list(reversed(list(records.values())))}
+            return {"requests": [_approval_view(record, generation) for record in reversed(list(records.values()))]}
         if approval_id not in records:
             raise FieldError("approval_id", "solicitação não encontrada", "ID de autorização deste projeto",
                              "consulte GET /api/projects/<id>/approvals", status=404)
-        return records[approval_id]
+        return _approval_view(records[approval_id], generation)
 
 
 def _technical_scope(storage, pid, rid, *, reconciliation=False):
@@ -465,13 +493,17 @@ def request_approval(storage, pid, body):
     with storage.stage_lock:
         run, digest = _technical_scope(storage, pid, rid)
         records = _approvals(storage, pid)
-        existing = next((item for item in records.values() if item.get("run_id") == rid and item.get("diff_sha256") == digest), None)
+        generation = _owner_generation(storage)
+        existing = next((item for item in records.values() if item.get("run_id") == rid and item.get("diff_sha256") == digest
+                         and item.get("owner_generation") == (None if generation is _NO_OWNER else generation)), None)
         if existing:
             return existing, 200
         rid_approval = uuid.uuid4().hex[:12]
         request = {"id": rid_approval, "action": "technical_review", "run_id": rid, "diff_sha256": digest,
                    "write_paths": run["execution_policy"]["write_paths"], "state": "pending",
                    "requested_at": godot_runs._now(), "decisions": []}
+        if generation not in (_NO_OWNER, None):
+            request["owner_generation"] = generation
         records[rid_approval] = request
         storage.write_history(pid, APPROVALS, records)
         return request, 201
@@ -484,6 +516,8 @@ def decide_approval(storage, pid, approval_id, body):
         raise FieldError("decision", "decisão inválida", "approve, deny ou revoke",
                          "consulte a solicitação e envie uma das decisões")
     with storage.stage_lock:
+        if _owner_generation(storage) is _NO_OWNER:
+            raise StorageError("configure a credencial do proprietário antes de decidir a autorização")
         request = approval_status(storage, pid, approval_id)
         if request["state"] == target[decision]:
             return request

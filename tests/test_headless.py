@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
-from app.lia import agent_accounts, agent_runtime, codex_transport, editor_runs, engine_process, local_server, planning, run_history, unreal_adapter
+from app.lia import agent_accounts, agent_runtime, codex_transport, editor_runs, engine_process, headless, local_server, planning, run_history, sessions, unreal_adapter, windows_consent
 from app.lia.storage import Storage, StorageError, storage_id
 import run
 from test_agent_runtime import FakeProcess
@@ -108,6 +108,105 @@ class HeadlessTests(unittest.TestCase):
             code, caps = self.request("GET", base + "/capabilities")
             self.assertEqual((code, caps["parallel_edits"], caps["parallelism_per_project"]), (200, True, 2))
             self.assertEqual(caps["runtime_revision"], enabled["revision"])
+
+    @unittest.skipUnless(os.name == "nt", "Redefinição exige Windows Hello")
+    def test_owner_reset_requires_interaction_windows_verification_and_idle_storage(self):
+        self.owner_credential()
+        root = self.store.projects_dir
+        path = root / local_server.OWNER_VERIFIER
+        before = path.read_bytes()
+        env = dict(os.environ, LIA_PROJECTS_DIR=str(root))
+        blocked = subprocess.run([sys.executable, str(Path(run.__file__).resolve()), "--reset-owner"],
+                                 input="REDEFINIR CREDENCIAL\n", text=True, capture_output=True, env=env, timeout=15)
+        self.assertNotEqual(blocked.returncode, 0)
+        self.assertIn("terminal privado", blocked.stderr)
+        self.assertEqual(path.read_bytes(), before)
+        with patch.object(windows_consent, "verify_at_desktop", side_effect=StorageError("Windows Hello recusado")) as verify:
+            with local_server.claim(root, ("127.0.0.1", 8080)):
+                with self.assertRaisesRegex(StorageError, "Studio ativo"):
+                    local_server.reset_owner(root, confirm=lambda: self.fail("fez confirmação com serviço ativo"))
+            with self.assertRaisesRegex(StorageError, "cancelada"):
+                local_server.reset_owner(root, confirm=lambda: False)
+            verify.assert_not_called()
+            with self.assertRaisesRegex(StorageError, "Windows Hello recusado"):
+                local_server.reset_owner(root, confirm=lambda: True)
+            verify.assert_called_once()
+        self.assertEqual(path.read_bytes(), before)
+        with (patch.object(windows_consent, "verify_at_desktop"),
+              patch.object(local_server.os, "replace", side_effect=OSError("falha da fixture"))):
+            with self.assertRaisesRegex(OSError, "falha da fixture"):
+                local_server.reset_owner(root, confirm=lambda: True)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(list(root.glob(".lia-owner-*")), [path])
+
+    @unittest.skipUnless(os.name == "nt", "Redefinição exige Windows Hello")
+    def test_owner_reset_rotates_verifier_and_suspends_grants_without_rewriting_history(self):
+        old_auth = self.owner_credential()
+        self.coordinator()
+        self.commit_fixture()
+        _, linked = self.link(self.game)
+        pid = linked["project_id"]
+        url = f"/api/projects/{pid}"
+        exe = self.root / "codex.exe"
+        exe.touch()
+        config = agent_runtime.save_config(self.store, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(exe), "max_budget_usd": .05, "timeout_s": 20, "billing": "local_model", "model": ""}},
+            "edit_roots": [str(self.game)], "read_roots": [], "confirm": True})
+        fixture_account = agent_accounts.create(self.store, {"agent": "codex", "name": "Conta da fixture"})
+        module = planning.create_module(self.store, pid, {"name": "Módulo da fixture"})
+        task = planning.create_task(self.store, pid, module["id"], {"name": "Tarefa da fixture"})
+        now = "2026-12-07T12:00:00+00:00"
+        session = sessions.record_simulated(self.store, pid, module["id"], task["id"], "mvp", now)
+        evidence = self.store.project_path(pid) / "fixture-evidence.log"
+        evidence.write_bytes(b"evidencia original")
+        scope = {"action": "development_scope", "scope": {"agents": ["codex"], "account_ids": [],
+                 "write_roots": ["Source"], "engine_actions": []}, "revision": config["revision"]}
+        status, grant = self.request("POST", url + "/approvals", scope, authorization=old_auth)
+        self.assertEqual(status, 201, grant)
+        pending_id, approved_id = "b" * 12, "c" * 12
+        pending = {"id": pending_id, "action": "technical_review", "run_id": "a" * 12,
+                   "diff_sha256": "d" * 64, "write_paths": ["Source/B.cpp"], "state": "pending",
+                   "requested_at": now, "decisions": []}
+        event = {"decision": "approve", "actor": "owner", "recorded_at": now}
+        self.store.write_history(pid, headless.APPROVALS, {grant["id"]: grant, pending_id: pending,
+                                 approved_id: {**pending, "id": approved_id, "state": "approved", "decisions": [event]}})
+        root = self.store.projects_dir
+        excluded = {root / local_server.OWNER_VERIFIER, root / local_server.LOCK_NAME}
+
+        def protected_files():
+            return {file: file.read_bytes() for file in root.rglob("*") if file.is_file() and file not in excluded}
+
+        before = protected_files()
+        with patch.object(windows_consent, "verify_at_desktop") as verify:
+            token = local_server.reset_owner(root, confirm=lambda: True)
+            verify.assert_called_once()
+        self.assertEqual(protected_files(), before)
+        new_auth = f"Bearer {token}"
+        self.assertNotIn(token.encode("ascii"), (root / local_server.OWNER_VERIFIER).read_bytes())
+        self.http.owner_verifier = local_server.owner_verifier(root)  # New server startup, with the same data.
+        with patch.object(server, "storage", Storage(root)):
+            self.assertEqual(sessions.list_sessions(server.storage, pid), [session])
+            self.assertEqual(agent_accounts.get_selection(server.storage, fixture_account["id"], "codex")["name"], "Conta da fixture")
+            for record_id, state in ((grant["id"], "approved"), (pending_id, "pending"), (approved_id, "approved")):
+                status, stale = self.request("GET", f"{url}/approvals/{record_id}")
+                self.assertEqual((status, stale["state"], stale["recorded_state"]), (200, "stale", state))
+            self.assertEqual(self.request("PUT", f"{url}/approvals/{pending_id}", {"decision": "approve"}, authorization=new_auth)[0], 409)
+            self.assertEqual(self.request("POST", url + "/approvals", scope, authorization=old_auth)[0], 403)
+            status, blocked = self.request("POST", url + "/delegate", {"request_id": "old-grant-fixture", "title": "Editar fixture",
+                "agent": "codex", "mode": "edit", "instruction": "Edição", "authority_id": grant["id"], "write_paths": ["Source/A.cpp"]})
+            self.assertEqual((status, blocked["blocker"]["code"]), (409, "development_authority_required"))
+            created, fresh = self.request("POST", url + "/approvals", scope, authorization=new_auth)
+            self.assertEqual(created, 201, fresh)
+            self.assertNotEqual(fresh["id"], grant["id"])
+            self.assertEqual(self.request("GET", f"{url}/approvals/{fresh['id']}")[1]["state"], "approved")
+            self.assertEqual(server.storage.read_structured(pid, headless.APPROVALS)[approved_id]["decisions"], [event])
+
+        with patch.object(windows_consent, "verify_at_desktop"):
+            next_token = local_server.reset_owner(root, confirm=lambda: True)
+        verifier = local_server.owner_verifier(root)
+        self.assertFalse(local_server.owner_authorized(new_auth, verifier))
+        self.assertTrue(local_server.owner_authorized(f"Bearer {next_token}", verifier))
+        self.assertEqual(self.request("GET", f"{url}/approvals/{fresh['id']}")[1]["state"], "stale")
 
     def test_api_validation_identifies_fields_without_echoing_values(self):
         _, linked = self.link(self.game)
@@ -347,10 +446,24 @@ class HeadlessTests(unittest.TestCase):
 
         with patch.object(agent_runtime, "_update", side_effect=fail_on_accept):
             self.assertEqual(self.request("POST", url + "/review", review)[0], 500)
-        self.assertEqual(self.request("GET", url)[1]["technical_review"]["state"], "prepared")
+        prepared = self.request("GET", url)[1]["technical_review"]
+        self.assertEqual(prepared["state"], "prepared")
+        with patch.object(windows_consent, "verify_at_desktop"):
+            recovered = local_server.reset_owner(self.store.projects_dir, confirm=lambda: True)
+        self.http.owner_verifier = local_server.owner_verifier(self.store.projects_dir)
+        auth = f"Bearer {recovered}"
+        self.assertEqual(self.request("POST", url + "/review", review)[0], 409)
+        status, renewed = self.request("POST", base + "/approvals", request)
+        self.assertEqual(status, 201, renewed)
+        route = base + "/approvals/" + renewed["id"]
+        self.assertEqual(self.request("PUT", route, {"decision": "approve"}, authorization=auth)[0], 200)
+        review = {**review, "approval_id": renewed["id"]}
         status, technical = self.request("POST", url + "/review", review)
         self.assertEqual(status, 200, technical)
         self.assertEqual((technical["review"], technical["technical_review"]["state"]), ("pending", "accepted"))
+        self.assertEqual(technical["technical_review"]["commit"], prepared["commit"])
+        self.assertEqual(technical["technical_review"]["grant_id"], pending["id"])
+        self.assertEqual(technical["technical_review"]["completion_grant_id"], renewed["id"])
         self.assertEqual(self.request("POST", url + "/review", review), (200, technical))
         commit = subprocess.check_output(["git", "-C", str(worktree), "rev-parse", "HEAD"], text=True).strip()
         self.assertEqual(commit, technical["technical_review"]["commit"])

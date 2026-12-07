@@ -63,6 +63,16 @@ Um impedimento operacional traz `blocker.code`, `blocker.category` e `blocker.ac
 
 Antes do primeiro início compatível com este fluxo, use `python run.py --init-owner` no terminal privado, com o mesmo `LIA_PROJECTS_DIR` e o serviço ocioso e encerrado. O comando gera uma credencial aleatória, exibe-a uma vez e guarda somente o verificador local. O `GET /api/headless/status` informa se o canal está disponível em `owner_channel`. Em um processo iniciado com a versão anterior, aguarde o término do trabalho antes da transição normal para a candidata atualizada.
 
+#### Redefinir uma credencial perdida
+
+1. Use a candidata atualizada na conta Windows proprietária do verificador. Abra um terminal privado e selecione o mesmo `LIA_PROJECTS_DIR` usado pelo Studio.
+2. Quando todas as execuções estiverem concluídas, encerre o serviço normalmente. No modo coordenador, `python run.py --stop` só encerra o serviço se estiver ocioso. A redefinição recusa armazenamento em uso.
+3. Execute `python run.py --reset-owner`. Confira o caminho exibido, digite `REDEFINIR CREDENCIAL` e confirme pelo Windows Hello no diálogo do Windows 11. A nova credencial é exibida uma única vez. Guarde-a em local privado e inicie o Studio normalmente.
+
+A substituição do verificador é atômica. Projetos, contas, contratos, sessões, histórico e evidências continuam no mesmo armazenamento. A API apresenta concessões e solicitações pendentes anteriores como `stale`, com seu estado original em `recorded_state`. O proprietário pode conceder um novo escopo ou aprovar uma nova solicitação individual. Decisões e resultados já registrados permanecem no histórico. A recuperação exige o terminal local e a verificação do Windows Hello. Em caso de cancelamento ou de verificação indisponível, a credencial existente permanece em vigor. [Verificação de usuário no Windows](https://learn.microsoft.com/pt-br/uwp/api/windows.security.credentials.ui.userconsentverifier)
+
+Se um aceite técnico aparecer como `prepared`, solicite uma nova aprovação individual para o mesmo diff. O Studio confere o worktree e conserva o commit preparado, registrando a nova autorização de conclusão.
+
 Quando o coordenador enviar um ID de solicitação, consulte `GET $project/approvals/<id>` e confira a execução, o hash do diff e os arquivos autorizados. Para decidir com o serviço ativo, use PowerShell no terminal privado do proprietário, com `$project` apontando para o projeto em `http://127.0.0.1`.
 
 ```powershell
