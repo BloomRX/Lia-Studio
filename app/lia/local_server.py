@@ -126,16 +126,17 @@ def source_revision(root):
     if not (root / ".git").exists():
         return identity
     prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]
-    from .engine_process import build_env
+    from .engine_process import build_env, run_command
     try:
-        hidden = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        head = subprocess.run([*prefix, "rev-parse", "HEAD"], capture_output=True, check=True,
-                              timeout=3, env=build_env(), creationflags=hidden).stdout.strip()
+        env = {**build_env(), "GIT_TERMINAL_PROMPT": "0"}
+        revision = run_command([*prefix, "rev-parse", "HEAD"], timeout=3, env=env)
+        revision.check_returncode()
+        head = revision.stdout.strip()
         if re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", head):
             identity["revision"] = head.decode("ascii")
-        status = subprocess.run([*prefix, "status", "--porcelain", "--untracked-files=no"], capture_output=True,
-                                check=True, timeout=3, env=build_env(), creationflags=hidden).stdout
-        identity["revision_dirty"] = bool(status.strip())
+        status = run_command([*prefix, "status", "--porcelain", "--untracked-files=no"], timeout=3, env=env)
+        status.check_returncode()
+        identity["revision_dirty"] = bool(status.stdout.strip())
     except (OSError, subprocess.SubprocessError):
         pass
     return identity

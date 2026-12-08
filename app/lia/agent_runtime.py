@@ -220,9 +220,7 @@ def set_parallel_edits(storage, pid, data):
 # ------------------------------------------------- autenticação e cobrança
 def _status_text(exe: str, *args: str) -> str:
     try:
-        done = subprocess.run([exe, *args], capture_output=True, timeout=30, check=False,
-                              stdin=subprocess.DEVNULL, env=engine_process.build_env(),
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        done = engine_process.run_command([exe, *args], timeout=30, env=engine_process.build_env())
     except (OSError, subprocess.SubprocessError):
         return ""
     return (done.stdout + b"\n" + done.stderr).decode("utf-8", errors="replace")
@@ -268,9 +266,8 @@ def billing_record(auth: dict) -> dict:
 # --------------------------------------------------------------------- Git
 def _git(cwd: Path, *args: str, timeout=60) -> subprocess.CompletedProcess:
     try:
-        return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, timeout=timeout,
-                              env=engine_process.build_env(), check=False,
-                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return engine_process.run_command(["git", "-C", str(cwd), *args], timeout=timeout,
+                                          env={**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0"})
     except (OSError, subprocess.SubprocessError) as exc:
         raise StorageError("git indisponível ou excedeu o tempo") from exc
 

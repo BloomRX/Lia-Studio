@@ -28,6 +28,7 @@ async function withStudio(output, python, use) {
     cwd: studio,
     env: { ...process.env, LIA_PROJECTS_DIR: path.join(output, "workspace"), PYTHONDONTWRITEBYTECODE: "1" },
     stdio: ["ignore", "pipe", "inherit"],
+    windowsHide: true,
   });
   const closed = new Promise(resolve => service.once("close", resolve));
   const lines = createInterface({ input: service.stdout });
@@ -52,7 +53,7 @@ async function withStudio(output, python, use) {
 async function verifyForge(output, forge) {
   const compose = (source, destination, approval) => run(process.execPath, [
     "scripts/animation-pipeline.mjs", source, destination, ...(approval ? [approval] : []),
-  ], { cwd: forge, timeout: 30_000 });
+  ], { cwd: forge, timeout: 30_000, windowsHide: true });
   const report = [];
   for (const id of examples) {
     const original = await readFile(path.join(forge, "examples", "animation", id + ".json"));
@@ -113,7 +114,7 @@ async function orchestrate() {
     const env = { ...process.env, LIA_STUDIO_FORGE_E2E_OUTPUT: output, LIA_STUDIO_FORGE_E2E_PORT: String(port) };
     delete env.ELECTRON_RUN_AS_NODE;
     try {
-      const { stdout, stderr } = await run(path.resolve(values.electron), [__filename], { env, timeout: 120_000 });
+      const { stdout, stderr } = await run(path.resolve(values.electron), [__filename], { env, timeout: 120_000, windowsHide: true });
       await writeFile(path.join(output, "electron.log"), stdout + stderr);
     } catch (error) {
       await writeFile(path.join(output, "electron.log"), (error.stdout ?? "") + (error.stderr ?? ""));
@@ -307,6 +308,9 @@ if (process.versions.electron) {
     () => app.exit(0),
     error => { console.error(error); app.exit(1); },
   );
+} else if (process.platform === "win32" && process.env.LIA_STUDIO_FORGE_GATE !== "1") {
+  console.error("No Windows, execute python tools/verify_forge_v1_electron.py.");
+  process.exitCode = 1;
 } else {
   orchestrate().catch(error => { console.error(error); process.exitCode = 1; });
 }

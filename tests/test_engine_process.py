@@ -42,14 +42,15 @@ class TestEngineProcess(unittest.TestCase):
                 engine_process.start(argv, self.folder, appcontainer=object(), **options)
 
     def test_console_flag_is_explicit_and_headless_failure_creates_no_window(self):
-        create = engine_process._winapi.CreateProcess
+        launcher = engine_process.windows_process_launch
+        create = launcher.create_suspended
 
-        def launch(application, command, security, thread_security, inherit, flags, *args):
-            self.assertTrue(flags & subprocess.CREATE_NO_WINDOW)
-            self.assertFalse(flags & subprocess.CREATE_NEW_CONSOLE)
-            return create(application, command, security, thread_security, inherit, flags, *args)
+        def launch(*args, **options):
+            self.assertEqual(options["window"], subprocess.CREATE_NO_WINDOW)
+            self.assertIsNotNone(options["stdio"])
+            return create(*args, **options)
 
-        with patch.object(engine_process._winapi, "CreateProcess", side_effect=launch):
+        with patch.object(launcher, "create_suspended", side_effect=launch):
             process = self.start("import sys; print('test diagnostic'); sys.exit(7)")
             self.addCleanup(process.close)
             result = process.wait(10)
@@ -57,12 +58,11 @@ class TestEngineProcess(unittest.TestCase):
         self.assertEqual(result["stdout"].strip(), "test diagnostic")
 
         argv = [sys.executable, "-I", "-S", "-B", "-c", "pass"]
-        with patch.object(engine_process._winapi, "CreateProcess", side_effect=OSError("fixture interception")) as requested:
+        with patch.object(launcher, "create_suspended", side_effect=OSError("fixture interception")) as requested:
             with self.assertRaisesRegex(OSError, "fixture interception"):
                 engine_process.start(argv, self.folder, console=True)
-        flags = requested.call_args.args[5]
-        self.assertTrue(flags & subprocess.CREATE_NEW_CONSOLE)
-        self.assertFalse(flags & subprocess.CREATE_NO_WINDOW)
+        self.assertEqual(requested.call_args.kwargs["window"], subprocess.CREATE_NEW_CONSOLE)
+        self.assertIsNone(requested.call_args.kwargs["stdio"])
 
     def test_closing_output_pipe_is_eof_and_preserves_exit_code(self):
         from ctypes import WinError
@@ -77,12 +77,15 @@ class TestEngineProcess(unittest.TestCase):
     def test_close_reaps_descendant_without_a_waiting_thread(self):
         process = self.start(self.parent_program(keep_running=True))
         self.addCleanup(process.close)
+        unrelated = self.start("import time; time.sleep(60)")
+        self.addCleanup(unrelated.close)
         with self.child_handle(self.read_child_pid()) as child:
             self.assertFalse(child.finished(0))
             process.close()
             process.close()
             self.assertTrue(child.finished(5000))
             self.assertFalse(process.is_running())
+            self.assertTrue(unrelated.is_running())
 
     def test_supervisor_exception_reaps_descendant(self):
         process = self.start(self.parent_program(keep_running=True))
@@ -121,6 +124,41 @@ class TestEngineProcess(unittest.TestCase):
                     self.assertEqual(supervisor.wait(10), 9)
                     self.assertTrue(parent.finished(5000))
                     self.assertTrue(child.finished(5000))
+            finally:
+                if supervisor.poll() is None:
+                    supervisor.kill()
+
+    def test_supervisor_exit_immediately_after_creation_reaps_suspended_process(self):
+        import _winapi
+
+        repo = str(Path(engine_process.__file__).resolve().parents[2])
+        code = (
+            "import os,sys,time\nfrom pathlib import Path\n"
+            f"sys.path.insert(0, {repo!r})\n"
+            "from app.lia import engine_process, windows_process_launch\n"
+            "create = windows_process_launch.create_suspended\n"
+            "def crash_after_creation(*args, **kwargs):\n"
+            "    _, _, pid, _ = create(*args, **kwargs)\n"
+            "    Path('child-pid.txt').write_text(str(pid), encoding='ascii')\n"
+            "    while not Path('exit.txt').exists(): time.sleep(.02)\n"
+            "    os._exit(9)\n"
+            "windows_process_launch.create_suspended = crash_after_creation\n"
+            "engine_process.start([sys.executable, '-I', '-S', '-B', '-c', 'raise SystemExit(17)'], Path.cwd())\n"
+        )
+        with subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", code], cwd=self.folder,
+                              creationflags=subprocess.CREATE_NO_WINDOW) as supervisor:
+            try:
+                pid = self.read_child_pid()
+                owned = _winapi.OpenProcess(0x00100001, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE
+                try:
+                    self.assertEqual(_winapi.WaitForSingleObject(owned, 0), _winapi.WAIT_TIMEOUT)
+                    (self.folder / "exit.txt").touch()
+                    self.assertEqual(supervisor.wait(10), 9)
+                    self.assertEqual(_winapi.WaitForSingleObject(owned, 5000), _winapi.WAIT_OBJECT_0)
+                finally:
+                    if _winapi.WaitForSingleObject(owned, 0) == _winapi.WAIT_TIMEOUT:
+                        _winapi.TerminateProcess(owned, 1)
+                    _winapi.CloseHandle(owned)
             finally:
                 if supervisor.poll() is None:
                     supervisor.kill()
@@ -170,17 +208,35 @@ class TestEngineProcess(unittest.TestCase):
         self.assertEqual(result["stderr"], "b" * engine_process._OUTPUT_LIMIT)
         self.assertTrue(result["truncated"])
 
-    def test_assignment_failure_keeps_child_code_suspended(self):
+    def test_failed_job_membership_verification_keeps_child_code_suspended(self):
         from ctypes import set_last_error
 
-        def deny_assignment(*_):
+        def deny_membership(*_):
             set_last_error(5)
             return False
 
-        with patch.object(engine_process._kernel, "AssignProcessToJobObject", deny_assignment):
+        with patch.object(engine_process._kernel, "IsProcessInJob", deny_membership):
             with self.assertRaises(OSError):
                 self.start("from pathlib import Path; Path('ran.txt').touch()")
         self.assertFalse((self.folder / "ran.txt").exists())
+
+    def test_one_shot_command_preserves_large_binary_stdout_and_stderr(self):
+        argv = [sys.executable, "-I", "-S", "-B", "-c",
+                "import os,sys; os.write(1, bytes(range(256))*1600); os.write(2, b'\\xff\\x00'); sys.exit(7)"]
+        result = engine_process.run_command(argv, cwd=self.folder, timeout=10)
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(result.stdout, bytes(range(256)) * 1600)
+        self.assertEqual(result.stderr, b"\xff\x00")
+
+    def test_one_shot_timeout_reaps_descendant(self):
+        argv = [sys.executable, "-I", "-S", "-B", "-c", self.parent_program(keep_running=True)]
+        with ThreadPoolExecutor(1) as pool:
+            operation = pool.submit(engine_process.run_command, argv, cwd=self.folder, timeout=4)
+            with self.child_handle(self.read_child_pid()) as child:
+                self.assertFalse(child.finished(0))
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    operation.result(timeout=8)
+                self.assertTrue(child.finished(0))
 
     def test_cancellation_stops_descendant(self):
         process = self.start(self.parent_program(keep_running=True))

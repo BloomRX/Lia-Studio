@@ -12,6 +12,8 @@ import time
 from contextlib import ExitStack
 from pathlib import Path
 
+from . import windows_process_launch
+
 if os.name == "nt":
     import _winapi
     import ctypes
@@ -54,8 +56,6 @@ if os.name == "nt":
     _kernel.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
                                                   ctypes.POINTER(wintypes.DWORD))
     _kernel.QueryInformationJobObject.restype = wintypes.BOOL
-    _kernel.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-    _kernel.AssignProcessToJobObject.restype = wintypes.BOOL
     _kernel.IsProcessInJob.argtypes = (wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL))
     _kernel.IsProcessInJob.restype = wintypes.BOOL
     _kernel.TerminateJobObject.argtypes = (wintypes.HANDLE, wintypes.UINT)
@@ -63,7 +63,6 @@ if os.name == "nt":
     _kernel.ResumeThread.argtypes = (wintypes.HANDLE,)
     _kernel.ResumeThread.restype = wintypes.DWORD
 
-_CREATE_SUSPENDED = 0x00000004
 _JOB_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_KILL_ON_CLOSE = 0x00002000
@@ -321,11 +320,13 @@ class EngineProcess:
                 with self._capture_lock:
                     self._stdout.truncated |= not self._stdout.eof
                     self._stderr.truncated |= not self._stderr.eof
-                return
+                return False
             if not self._drain(on_stdout, on_stderr):
                 time.sleep(0.01)
+        return True
 
-    def wait(self, timeout: float | None = None, *, on_stdout=None, on_stderr=None, on_tick=None) -> dict:
+    def wait(self, timeout: float | None = None, *, on_stdout=None, on_stderr=None, on_tick=None,
+             require_eof=False) -> dict:
         """Wait once, reaping the job and returning bounded stdout/stderr text."""
         with self._wait_lock:
             if self._result is not None:
@@ -344,7 +345,8 @@ class EngineProcess:
                 exit_code = _winapi.GetExitCodeProcess(self._process)
                 # A successful launcher can leave descendants alive and hold pipes open.
                 self._close_job()
-                self._drain_after_exit(on_stdout, on_stderr)
+                if not self._drain_after_exit(on_stdout, on_stderr) and require_eof:
+                    raise OSError("não foi possível confirmar a captura completa da saída da ferramenta")
                 self._result = {"exit_code": exit_code, **self.snapshot()}
                 return self._result.copy()
             finally:
@@ -354,8 +356,8 @@ class EngineProcess:
                     self._dispose()
 
 
-def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False,
-          memory_limit_bytes: int | None = None, handoff=False, appcontainer=None) -> EngineProcess:
+def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False,
+           memory_limit_bytes: int | None = None, handoff=False, appcontainer=None) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -379,8 +381,8 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
         with _LAUNCH_LOCK, ExitStack() as child_handles:
             if console:
                 stdout = stderr = None
-                startup = subprocess.STARTUPINFO()
                 window = subprocess.CREATE_NEW_CONSOLE
+                stdio = None
             else:
                 if stdin_pipe:
                     reader, stdin_writer = _winapi.CreatePipe(None, 0)
@@ -410,30 +412,22 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
                 else:
                     stdout, child_stdout = output_pipe()
                     stderr, child_stderr = output_pipe()
-                startup = subprocess.STARTUPINFO(
-                    dwFlags=subprocess.STARTF_USESTDHANDLES, hStdInput=stdin,
-                    hStdOutput=child_stdout, hStdError=child_stderr,
-                    lpAttributeList={"handle_list": list(dict.fromkeys((stdin, child_stdout, child_stderr)))},
-                )
+                stdio = (stdin, child_stdout, child_stderr)
                 window = subprocess.CREATE_NO_WINDOW
             if appcontainer is not None:
                 process, thread, pid, _ = appcontainer.create_suspended(argv, cwd, env, stdin=stdin,
                                                                          stdout=child_stdout, stderr=child_stderr, job=job)
             else:
-                process, thread, pid, _ = _winapi.CreateProcess(
-                    argv[0], subprocess.list2cmdline(argv), None, None, not console,
-                    _CREATE_SUSPENDED | window, minimal_env() if env is None else env, str(cwd), startup,
+                process, thread, pid, _ = windows_process_launch.create_suspended(
+                    argv, cwd, minimal_env() if env is None else env, job=job, window=window, stdio=stdio,
                 )
             temporary.callback(_winapi.CloseHandle, thread)
             failure.callback(_winapi.CloseHandle, process)
             failure.callback(_terminate_startup, process)
-        if appcontainer is not None:
-            member = wintypes.BOOL()
-            _check_win32(_kernel.IsProcessInJob(process, job, ctypes.byref(member)))
-            if not member.value:
-                raise OSError("o AppContainer não foi associado ao Job antes da execução")
-        else:
-            _check_win32(_kernel.AssignProcessToJobObject(job, process))
+        member = wintypes.BOOL()
+        _check_win32(_kernel.IsProcessInJob(process, job, ctypes.byref(member)))
+        if not member.value:
+            raise OSError("o processo não foi associado ao Job antes da execução")
         result = EngineProcess(process, pid, job, stdout, stderr, stdin_writer, handoff=handoff)
         resume_count = _kernel.ResumeThread(thread)
         _check_win32(resume_count != 0xFFFFFFFF)
@@ -441,3 +435,38 @@ def start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, cons
             raise OSError("estado inesperado ao iniciar processo supervisionado")
         failure.pop_all()
         return result
+
+
+start = _start
+
+
+def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
+                timeout: float) -> subprocess.CompletedProcess:
+    """Run an existing one-shot tool contract, returning its exact output bytes."""
+    if os.name != "nt":
+        return subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                              timeout=timeout, check=False)
+
+    directory = Path.cwd() if cwd is None else cwd.resolve()
+    environment = dict(os.environ) if env is None else env
+    executable = Path(argv[0])
+    if not executable.is_absolute():
+        if executable.name != argv[0]:
+            raise ValueError("informe uma ferramenta do PATH ou o caminho absoluto do executável")
+        name = executable.name if executable.suffix else f"{executable.name}.exe"
+        entries = (Path(entry.strip('"')) for entry in environment.get("PATH", "").split(os.pathsep))
+        executable = next((folder / name for folder in entries if folder.is_absolute() and (folder / name).is_file()), None)
+        if executable is None:
+            raise FileNotFoundError("executável da ferramenta indisponível no PATH autorizado")
+    if executable.suffix.casefold() != ".exe":
+        raise OSError("a ferramenta supervisionada deve ser um executável .exe")
+
+    stdout, stderr = bytearray(), bytearray()
+    process = _start([str(executable), *argv[1:]], directory, environment)
+    try:
+        result = process.wait(timeout, on_stdout=stdout.extend, on_stderr=stderr.extend, require_eof=True)
+    except TimeoutError as exc:
+        raise subprocess.TimeoutExpired(argv, timeout, bytes(stdout), bytes(stderr)) from exc
+    finally:
+        process.close()
+    return subprocess.CompletedProcess(argv, result["exit_code"], bytes(stdout), bytes(stderr))
