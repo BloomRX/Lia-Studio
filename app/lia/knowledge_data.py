@@ -168,4 +168,16 @@ LESSONS = (
         sources=(Source("BloomRX/Lia-Studio", "b9025ddae7c0e96420441f98d9224b75f381f231",
                         "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "TEMP redirecionado, D8050 e LNK1104"),),
     ),
+    Lesson(
+        id="ue59-meshutilities-embree-delay-load", revision=1, scope="engine", evidence="reported_runtime",
+        signals=("unrealeditor-meshutilities", "meshutilities embree", "embree4.dll"),
+        problem="O Editor da fixture interrompeu a Automation com 0xc06d007e em MeshUtilities após carregar o módulo do projeto.",
+        cause="A inspeção do binário identificou Embree como dependência de carga diferida e TBB como importação do Embree.",
+        remedy="Confira o contexto de crash e as dependências diferidas. Para uma cópia privada da UE 5.9, inclua as DLLs da instalação correspondente.",
+        regression="Execute o mesmo teste de PIE com a DLL qualificada, verifique o relatório fresco e compare os hashes antes e depois.",
+        environment="UE 5.9 Win64, BuildId 60738873, AppContainer ordinário e Editor com NullRHI.",
+        engine="unreal", engine_version="5.9",
+        sources=(Source("BloomRX/Lia-Studio", "947a41e36a111db45f8cf3e27306f1302f4480dd",
+                        "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "Crash de MeshUtilities e reteste com Embree"),),
+    ),
 )

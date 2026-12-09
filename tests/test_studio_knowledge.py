@@ -57,6 +57,14 @@ class StudioKnowledgeTests(unittest.TestCase):
         self.assertIn("dentro da área gravável", knowledge.brief_context(hits))
         self.assertEqual(knowledge.recommend("LNK1104"), [])
 
+    def test_meshutilities_diagnostic_is_version_scoped(self):
+        query = "Crash em UnrealEditor-MeshUtilities.dll com 0xc06d007e"
+        hits = knowledge.recommend(query, engine="unreal", engine_version="5.9")
+        self.assertEqual([row["id"] for row in hits], ["ue59-meshutilities-embree-delay-load"])
+        self.assertIn("dependências diferidas", knowledge.brief_context(hits))
+        self.assertEqual(knowledge.recommend("0xc06d007e", engine="unreal", engine_version="5.9"), [])
+        self.assertEqual(knowledge.recommend(query, engine="unreal", engine_version="5.8"), [])
+
     def test_latest_revision_replaces_or_invalidates_reference_without_falling_back(self):
         item = next(row for row in knowledge.LESSONS if row.id == INPUT)
         revised = replace(item, revision=2)
