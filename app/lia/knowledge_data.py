@@ -157,4 +157,15 @@ LESSONS = (
         sources=(Source("BloomRX/Lia-Studio", "d9b231edcc0731f1087bd63acea89e3e0bf44e3c",
                         "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "Probe comparativo do rc.exe e do UbaCli"),),
     ),
+    Lesson(
+        id="lia-appcontainer-private-temp", revision=1, scope="ecosystem", evidence="reported_runtime",
+        signals=("d8050 no appcontainer", "ac temp lnk", "temp redirecionado pelo appcontainer"),
+        problem="O MSVC retornou D8050 e o linker encontrou LNK1104 ao abrir um temporário do AppContainer.",
+        cause="A fixture redirecionou LOCALAPPDATA e a pasta de TEMP sob o perfil descartável ainda não existia.",
+        remedy="Confira o TEMP observado no filho. Prepare a pasta redirecionada dentro da área gravável da fixture antes de lançar as ferramentas.",
+        regression="Confirme escrita no TEMP redirecionado e geração de objetos com /Z7 e /Zi no MSVC instalado.",
+        environment="Windows 11, AppContainer ordinário e MSVC 14.44.35207 em cópia privada.",
+        sources=(Source("BloomRX/Lia-Studio", "b9025ddae7c0e96420441f98d9224b75f381f231",
+                        "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "TEMP redirecionado, D8050 e LNK1104"),),
+    ),
 )

@@ -51,6 +51,12 @@ class StudioKnowledgeTests(unittest.TestCase):
         self.assertEqual(knowledge.recommend(query, engine="unreal", engine_version="5.8"), [])
         self.assertEqual(knowledge.recommend("erro 9018", engine="unreal", engine_version="5.9.0"), [])
 
+    def test_linker_temp_diagnostic_is_recovered_only_with_its_path_signal(self):
+        hits = knowledge.recommend(r"LNK1104: AC\Temp\lnk{fixture}.tmp")
+        self.assertEqual([row["id"] for row in hits], ["lia-appcontainer-private-temp"])
+        self.assertIn("dentro da área gravável", knowledge.brief_context(hits))
+        self.assertEqual(knowledge.recommend("LNK1104"), [])
+
     def test_latest_revision_replaces_or_invalidates_reference_without_falling_back(self):
         item = next(row for row in knowledge.LESSONS if row.id == INPUT)
         revised = replace(item, revision=2)
