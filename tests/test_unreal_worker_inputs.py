@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.lia import unreal_adapter, unreal_worker_inputs as inputs
+from app.lia import engine_process, unreal_adapter, unreal_worker_inputs as inputs
 from app.lia.storage import StorageError
 
 
@@ -158,6 +158,96 @@ class WorkerInputsTest(unittest.TestCase):
             roots = [item.result(timeout=20) for item in pending]
         self.assertEqual(roots[0], roots[1])
         self.assertEqual(list(roots[0].parent.glob("*/inputs.json")), [roots[0] / inputs._MANIFEST])
+
+    def prepared_operation(self, root):
+        project = root / "work/turn/revision/project/Game.uproject"
+        self.write(project, b"{}")
+        return unreal_adapter._prepared_editor_scope(root, self.source.installation(root), project, "fixture")
+
+    @unittest.skipUnless(os.name == "nt", "lock da operação e ACLs da fixture Windows")
+    def test_waits_for_the_active_generation_and_reuses_it_after_release(self):
+        root = self.prepare()
+        waiting = Event()
+
+        def progress(stage, *_):
+            if stage == "waiting_for_engine":
+                waiting.set()
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with self.prepared_operation(root):
+                pending = workers.submit(self.source.prepare, self.project_dir, lambda: False, progress=progress)
+                self.assertTrue(waiting.wait(10))
+                self.assertFalse(pending.done())
+                self.assertEqual(list(root.parent.glob("*/inputs.json")), [root / inputs._MANIFEST])
+            self.assertEqual(pending.result(timeout=10), root)
+        self.assertEqual(unreal_adapter._prepared_operation_state(root), "ready")
+
+    @unittest.skipUnless(os.name == "nt", "lock da operação e ACLs da fixture Windows")
+    def test_waiting_is_cancelable_without_copying_or_disturbing_the_active_generation(self):
+        root = self.prepare()
+        cancelled = Event()
+
+        def progress(stage, *_):
+            if stage == "waiting_for_engine":
+                cancelled.set()
+
+        with self.prepared_operation(root):
+            with self.assertRaisesRegex(StorageError, "cancelada"):
+                self.source.prepare(self.project_dir, cancelled.is_set, progress=progress)
+            self.assertEqual(unreal_adapter._prepared_operation_state(root), "active")
+            self.assertEqual(list(root.parent.glob("*/inputs.json")), [root / inputs._MANIFEST])
+
+    @unittest.skipUnless(os.name == "nt", "lock da operação e ACLs da fixture Windows")
+    def test_republishes_after_uncertain_cleanup_and_keeps_historical_snapshot(self):
+        original = self.prepare()
+        self.addCleanup(unreal_adapter._prepared_roots.discard, original)
+        artifact = original / "work/turn/revision/project/Saved/report.json"
+        self.write(artifact, b'{"verified":true}')
+        with self.prepared_operation(original) as (*_, quarantine):
+            quarantine.set()
+        self.assertEqual(unreal_adapter._prepared_operation_state(original), "quarantined")
+
+        with unreal_adapter._lock:
+            unreal_adapter._prepared_roots.discard(original)
+        reopened = inputs.WorkerInputs(**vars(self.source))
+        replacement = reopened.prepare(self.project_dir, lambda: False)
+        self.assertNotEqual(replacement, original)
+        self.assertEqual(reopened.prepare(self.project_dir, lambda: False), replacement)
+        self.assertEqual(reopened.installation(original)["label"], "engine-fixture")
+        self.assertEqual(artifact.read_bytes(), b'{"verified":true}')
+        self.assertTrue((original / unreal_adapter._PREPARED_MARKER).is_file())
+        self.assertEqual(len(list(original.parent.glob("*/inputs.json"))), 2)
+
+    @unittest.skipUnless(os.name == "nt", "liberação do lock pelo Windows após saída abrupta")
+    def test_process_exit_releases_the_lease_and_keeps_the_generation_quarantined(self):
+        root = self.prepare()
+        # Use the lease protocol without creating a profile that would need further cleanup.
+        script = """
+from pathlib import Path
+import os
+import sys
+from app.lia import local_server, unreal_adapter
+
+root = Path(sys.argv[1])
+with unreal_adapter._prepared_operation_file(root, create=True) as operation:
+    if not local_server._acquire(operation):
+        sys.exit(87)
+    unreal_adapter._publish_prepared_marker(root / unreal_adapter._PREPARED_MARKER)
+    os._exit(23)
+"""
+        workspace = Path(__file__).resolve().parents[1]
+        result = engine_process.run_command([sys.executable, "-B", "-c", script, str(root)], cwd=workspace,
+                                            env=engine_process.build_env(), timeout=10)
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(unreal_adapter._prepared_operation_state(root), "quarantined")
+        self.assertNotEqual(self.prepare(), root)
+
+    def test_legacy_activity_marker_does_not_authorize_a_replacement_copy(self):
+        root = self.prepare()
+        (root / unreal_adapter._PREPARED_MARKER).touch()
+        with self.assertRaisesRegex(StorageError, "registro antigo ou inválido"):
+            self.prepare()
+        self.assertEqual(list(root.parent.glob("*/inputs.json")), [root / inputs._MANIFEST])
 
     def test_checks_disk_space_and_source_scope_before_writing_bundle(self):
         with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(free=1)):

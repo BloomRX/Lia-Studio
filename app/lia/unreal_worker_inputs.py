@@ -235,6 +235,33 @@ def _cache_matches(root, identity, files, directories, is_cancelled, progress):
         return False
 
 
+def _reusable_cache(parent, key, identity, files, directories, is_cancelled, progress):
+    waiting = False
+    while True:
+        _check_cancelled(is_cancelled)
+        busy = unverified = False
+        for candidate in sorted(parent.glob(key + "-*")):
+            try:
+                cached = godot._local_path(candidate)
+            except StorageError:
+                continue
+            state = unreal_adapter._prepared_operation_state(cached)
+            if state == "ready" and _cache_matches(cached, identity, files, directories, is_cancelled, progress):
+                state = unreal_adapter._prepared_operation_state(cached)
+                if state == "ready":
+                    return cached
+            busy |= state == "active"
+            unverified |= state == "unverified"
+        if not busy:
+            if unverified:
+                raise StorageError("a área Unreal tem um registro antigo ou inválido de atividade; confirme a origem antes de reutilizar")
+            return None
+        if not waiting and progress:
+            progress("waiting_for_engine", None, None, None, None)
+            waiting = True
+        sleep(.15)
+
+
 @dataclass(frozen=True)
 class WorkerInputs:
     engine: Path
@@ -280,9 +307,9 @@ class WorkerInputs:
                 identity = self._identity(is_cancelled)
                 key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
                 files, directories, size = _inventory(self._plan(), is_cancelled)
-                for cached in sorted(parent.glob(key + "-*")):
-                    if _cache_matches(cached, identity, files, directories, is_cancelled, progress):
-                        return cached
+                cached = _reusable_cache(parent, key, identity, files, directories, is_cancelled, progress)
+                if cached is not None:
+                    return cached
                 if shutil.disk_usage(parent).free < size + _DISK_MARGIN:
                     raise StorageError("espaço local insuficiente para preparar a Unreal e guardar os artefatos")
                 destination = parent / (key + "-" + uuid4().hex[:8])

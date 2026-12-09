@@ -58,6 +58,9 @@ STATES = godot_runs.STATES
 _active: dict[tuple, object] = {}
 _lock = threading.Lock()
 _prepared_roots: set[Path] = set()
+_PREPARED_MARKER = ".lia-appcontainer-active"
+_PREPARED_LOCK = ".lia-appcontainer-lock"
+_PREPARED_PROTOCOL = b"1\n"
 
 
 @dataclass(frozen=True)
@@ -1071,18 +1074,18 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, edit
 
 
 def _close_editor_scope(process, scope):
-    profile, claim = scope
+    profile, _, quarantine = scope
     try:
         process.close()
     except (OSError, RuntimeError):
         # An unconfirmed shutdown requires discarding this prepared tree.
-        claim.pop_all()
+        quarantine.set()
         raise
     finally:
         try:
             profile.close()
         except (OSError, RuntimeError, StorageError):
-            claim.pop_all()
+            quarantine.set()
             raise
 
 
@@ -1102,7 +1105,7 @@ def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, ed
         try:
             if editor_scope is not None:
                 if failure == "supervision_error":
-                    editor_scope[1].pop_all()
+                    editor_scope[2].set()
                 try:
                     _close_editor_scope(process, editor_scope)
                 except (OSError, RuntimeError, StorageError):
@@ -1153,8 +1156,68 @@ def _prepared_home(work, role, rid, profile_name):
 
 
 @contextmanager
+def _prepared_operation_file(root, *, create):
+    path = root / _PREPARED_LOCK
+    if create:
+        try:
+            with path.open("xb"):
+                pass
+        except FileExistsError:
+            pass
+    elif not os.path.lexists(path):
+        yield None
+        return
+    path = godot._local_path(path)
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise StorageError("arquivo de exclusividade da Unreal inválido")
+    with path.open("r+b", buffering=0) as stream:
+        opened = os.fstat(stream.fileno())
+        if not os.path.samestat(before, opened) or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise StorageError("arquivo de exclusividade da Unreal mudou durante a abertura")
+        yield stream
+
+
+def _prepared_operation_state(root):
+    from . import local_server
+
+    marker = root / _PREPARED_MARKER
+    with _prepared_operation_file(root, create=False) as stream:
+        if stream is None:
+            return "unverified" if os.path.lexists(marker) else "ready"
+        if not local_server._acquire(stream):
+            return "active"
+        try:
+            if not os.path.lexists(marker):
+                return "ready"
+            path = godot._local_path(marker)
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return "unverified"
+            with path.open("rb") as recorded:
+                protocol = recorded.read(len(_PREPARED_PROTOCOL) + 1)
+            return "quarantined" if protocol == _PREPARED_PROTOCOL else "unverified"
+        finally:
+            local_server._release(stream)
+
+
+def _publish_prepared_marker(marker):
+    # An abrupt exit while writing must not leave a partial protocol marker.
+    pending = marker.with_name(f"{marker.name}-{uuid.uuid4().hex}")
+    if os.path.lexists(marker):
+        raise FileExistsError(marker)
+    stream = pending.open("xb")
+    try:
+        with stream:
+            stream.write(_PREPARED_PROTOCOL)
+        pending.rename(marker)  # The Win64 adapter fails if an older operation already published it.
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+@contextmanager
 def _prepared_editor_scope(root, installation, uproject, rid, build=None):
-    from . import windows_appcontainer
+    from . import local_server, windows_appcontainer
 
     root = godot._local_path(Path(root))
     work_root = godot._local_path(root / "work")
@@ -1172,9 +1235,18 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None):
             raise StorageError("o build e o SDK devem pertencer à mesma área Unreal preparada")
         inputs += (sdk,)
 
+    quarantine = threading.Event()
+
     def release_root():
         with _lock:
-            _prepared_roots.remove(root)
+            if not quarantine.is_set():
+                _prepared_roots.remove(root)
+
+    marker = root / _PREPARED_MARKER
+
+    def release_marker():
+        if not quarantine.is_set():
+            marker.unlink()
 
     with ExitStack() as claim, ExitStack() as scope:
         with _lock:
@@ -1182,14 +1254,16 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None):
                 raise StorageError("a área Unreal preparada já está em uso")
             _prepared_roots.add(root)
         claim.callback(release_root)
-        # The marker also protects the copy across Studio processes and survives an unclean shutdown.
-        marker = root / ".lia-appcontainer-active"
+        operation = claim.enter_context(_prepared_operation_file(root, create=True))
+        if not local_server._acquire(operation):
+            raise StorageError("a área Unreal preparada já está em uso")
+        claim.callback(local_server._release, operation)
+        # An unclean shutdown releases the OS lock and leaves the generation in quarantine.
         try:
-            with marker.open("xb"):
-                pass
+            _publish_prepared_marker(marker)
         except FileExistsError as exc:
             raise StorageError("a área Unreal preparada está ativa ou aguarda limpeza após uma interrupção") from exc
-        claim.callback(marker.unlink)
+        claim.callback(release_marker)
         role = "editor" if build is None else "build"
         profile = scope.enter_context(windows_appcontainer.Profile(least_privileged=False))
         home = _prepared_home(work, role, rid, profile.name)
@@ -1199,12 +1273,12 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None):
             try:
                 windows_appcontainer.release_workspace(profile, root, work, *inputs)
             except (OSError, StorageError):
-                claim.pop_all()
+                quarantine.set()
                 raise
 
         scope.callback(release_acl)
         windows_appcontainer.prepare_workspace(profile, root, work, home, *inputs)
-        yield profile, home, scope, claim
+        yield profile, home, scope, claim, quarantine
 
 
 def _prepared_build_operation(build, profile, home, uproject, target, memory, *, cache_targets=False):
@@ -1336,7 +1410,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             _require_disposable(info)
         launch_options = {}
         if prepared is not None:
-            profile, home, scope, claim = prepared
+            profile, home, scope, claim, quarantine = prepared
             if reservation.memory_budget_bytes is None:
                 raise resource_admission.Busy("a execução contida exige uma medição de memória do host",
                                               resource_admission.status())
@@ -1434,7 +1508,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             return list_runs(storage, pid)[-1]
         with _lock:
             _active[_key(storage, pid, rid)] = process
-        editor_scope = (scope.pop_all(), claim.pop_all()) if prepared is not None else None
+        editor_scope = (scope.pop_all(), claim.pop_all(), quarantine) if prepared is not None else None
         timeout = {"build": BUILD_TIMEOUT_S, "test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
         try:
             worker = threading.Thread(target=_wait,
