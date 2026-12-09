@@ -81,6 +81,16 @@ def _permissions(path, *arguments):
         raise OSError(f"não foi possível preparar a ACL da fixture (icacls {completed.returncode})")
 
 
+def _prepare_private_package_temp(home, profile):
+    """Prepare the redirected TEMP below this fixture's private LOCALAPPDATA."""
+    directory = godot._local_path(home)
+    for name in ("Packages", profile.name.casefold(), "AC", "Temp"):
+        directory /= name
+        directory.mkdir(exist_ok=True)
+        godot._local_path(directory)
+    return directory
+
+
 @unittest.skipUnless(os.name == "nt" and os.environ.get(_SOURCE) and os.environ.get(_TEMP),
                      f"UBT instalado, opt-in via {_SOURCE} e {_TEMP}")
 class UnrealToolchainContainmentTest(unittest.TestCase):

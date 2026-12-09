@@ -10,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import engine_process, godot, unreal_adapter, windows_appcontainer
-from test_unreal_toolchain_containment import _command_output, _permissions
+from test_unreal_toolchain_containment import _command_output, _permissions, _prepare_private_package_temp
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_MSVC_CONTAINMENT_ROOT"),
@@ -88,20 +88,34 @@ class WindowsMsvcContainmentTest(unittest.TestCase):
             self.assertGreater(len(binary), 20)
             self.assertEqual(binary[:2], b"\x64\x86")  # COFF, machine AMD64
             if mode == "appcontainer" and version_root.name == "14.44.35207":
+                debug_artifact = output / "debug-missing-temp.obj"
+                debug = _command_output([*argv[:-1], f"/Fo{debug_artifact}", "/Z7"], output, env,
+                                        appcontainer=profile)
+                self.assertNotEqual(debug["exit_code"], 0, debug)
+                self.assertIn("D8050", debug["stdout"] + debug["stderr"], debug)
+                self.assertFalse(debug_artifact.exists())
+                package_temp = _prepare_private_package_temp(output, profile)
+                shell = [system / "cmd.exe", "/d", "/c", "set", "TEMP"]
+                observed = _command_output(shell, output, env, appcontainer=profile)
+                self.assertEqual(observed["exit_code"], 0, observed)
+                self.assertIn(f"TEMP={package_temp}".casefold(), observed["stdout"].casefold().splitlines())
                 for option in ("/Z7", "/Zi"):
                     with self.subTest(debug=option):
-                        debug_artifact = output / "debug.obj"
+                        debug_artifact = output / f"debug-{option[1:]}.obj"
                         debug_argv = [*argv[:-1], f"/Fo{debug_artifact}", option, f"/Fd{output / 'debug.pdb'}"]
                         debug = _command_output(debug_argv, output, env, appcontainer=profile)
-                        self.assertNotEqual(debug["exit_code"], 0, debug)
-                        self.assertIn("D8050", debug["stdout"] + debug["stderr"], debug)
-                        self.assertFalse(debug_artifact.exists())
+                        self.assertEqual(debug["exit_code"], 0, debug)
+                        self.assertEqual(debug_artifact.read_bytes()[:2], b"\x64\x86")
+                self.assertTrue((output / "debug.pdb").is_file())
             library = output / "Character.dll"
+            symbols = output / "Character.pdb"
             link = [compiler / "link.exe", "/NOLOGO", "/DLL", "/NOENTRY", "/NODEFAULTLIB",
-                    "/MACHINE:X64", "/BREPRO", f"/OUT:{library}", artifact]
+                    "/MACHINE:X64", "/BREPRO", "/DEBUG:FULL", f"/PDB:{symbols}", f"/OUT:{library}", artifact]
             linked = _command_output(link, output, env, appcontainer=profile)
             self.assertEqual(linked["exit_code"], 0, linked)
             digest, size = unreal_adapter._binary_digest(library, limit=64 * 1024, editor_dll=True)
+            with symbols.open("rb") as stream:
+                self.assertEqual(stream.read(19), b"Microsoft C/C++ MSF")
             print(f"LINK {mode}: DLL PE32+ AMD64 de {size:,} bytes, SHA-256 {digest}", flush=True)
             denied_artifact = outside / "outside.obj"
             self.assertNotEqual(compile_source(denied_artifact)["exit_code"], 0)

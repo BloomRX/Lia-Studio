@@ -1,6 +1,7 @@
 """Opt-in UBT, UHT and Editor probes against disposable Unreal and AutoSDK copies."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,8 +16,10 @@ from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 from uuid import UUID
 
-from test_unreal_toolchain_containment import _DOTNET, _SOURCE, _TEMP, _UBT, _command_output, _copy_inputs, _permissions
-from test_unreal_pie import PROJECT, create_fixture
+from test_unreal_toolchain_containment import (
+    _DOTNET, _SOURCE, _TEMP, _UBT, _command_output, _copy_inputs, _permissions, _prepare_private_package_temp,
+)
+from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
 
 from app.lia import engine_process, godot, resource_admission, unreal_adapter
 from app.lia.storage import StorageError
@@ -24,6 +27,7 @@ from app.lia.storage import StorageError
 
 _OPT_IN = "LIA_TEST_UNREAL_BUILD_CONTAINMENT"
 _EDITOR_OPT_IN = "LIA_TEST_UNREAL_EDITOR_CONTAINMENT"
+_AUTOMATION_OPT_IN = "LIA_TEST_UNREAL_AUTOMATION_CONTAINMENT"
 _EXPORT_ACTIONS = "LIA_TEST_UNREAL_EXPORT_ACTIONS"
 _REPLAY_ACTIONS = "LIA_TEST_UNREAL_REPLAY_ACTIONS"
 _MSVC = "LIA_TEST_UNREAL_MSVC_ROOT"
@@ -38,7 +42,11 @@ _EXPORT_MIN_MEMORY = 1280 * 1024**2
 _OUTPUT_RESERVE = 1024**3
 _UHT_CONFIG = "Engine/Programs/UnrealHeaderTool/Config"
 _MISSING_RUNTIME_SOURCE = re.compile(r"FilePatternSourceFileMissingException: Source file '([^\r\n]{1,2048})' does not exist")
-_MISSING_EDITOR_DLL = re.compile(r"LogWindows: File '([^\r\n]{1,2048}\.dll)' does not exist", re.IGNORECASE)
+_MISSING_EDITOR_DLL = re.compile(
+    r"LogWindows: (?:File '([^\r\n]{1,2048}\.dll)' does not exist"
+    r"|[ \t]*Missing import:[ \t]*([a-z0-9_.+-]{1,200}\.dll)[ \t]*\r?$)",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 _ENGINE_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.exe",
@@ -71,13 +79,15 @@ _EDITOR_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.version", "Engine/Binaries/Win64/UnrealEditor.uclasses",
     # Native imports of UnrealEditor-UnrealEd and UnrealEditor-Core, outside the module map.
     "Engine/Binaries/Win64/libfbxsdk.dll", "Engine/Binaries/Win64/tbbmalloc.dll",
+    "Engine/Binaries/Win64/tbb12.dll",
     "Engine/Binaries/Win64/astcenc_thunk_win64_5.0.1.dll",
     "Engine/Binaries/Win64/oo2tex_win64_2.9.16.dll",
     "Engine/Binaries/Win64/metalirconverter.dll",
     "Engine/Binaries/ThirdParty/Ogg/Win64/VS2015", "Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015",
     "Engine/Binaries/ThirdParty/ShaderConductor/Win64",
     "Engine/Binaries/Win64/UnrealEditor.target", "Engine/Build/Build.version", "Engine/Build/InstalledBuild.txt",
-    "Engine/Config", "Engine/Shaders", "Engine/Content/Internationalization/icudt78l", "Engine/Content/Maps/Entry.umap",
+    "Engine/Config", "Engine/Shaders", "Engine/Content/Internationalization/icudt78l",
+    "Engine/Content/Maps/Entry.umap", "Engine/Content/Maps/Entry_BuiltData.uasset",
     "Engine/Content/Slate", "Engine/Content/EngineFonts", "Engine/Content/EngineMaterials", "Engine/Content/EngineMeshes",
     "Engine/Content/EngineResources", "Engine/Content/Editor", "Engine/Content/EditorMaterials",
     "Engine/Content/EditorMeshes", "Engine/Content/EditorResources",
@@ -86,7 +96,7 @@ _EDITOR_INPUTS = (
 )
 
 
-def _copy_build_inputs(inputs, fixture, previous_bytes, *, report_groups=True):
+def _copy_build_inputs(inputs, fixture, previous_bytes, *, report_groups=True, reuse=False):
     """Inventory first, then make regular-file copies under the fixture."""
     groups = []
     total = previous_bytes
@@ -97,13 +107,17 @@ def _copy_build_inputs(inputs, fixture, previous_bytes, *, report_groups=True):
         while pending:
             original, copy = pending.pop()
             info = original.lstat()
-            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            if getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
                 raise OSError(f"insumo da fixture é link ou junction: {original}")
             if stat.S_ISDIR(info.st_mode):
                 pending.extend((child, copy / child.name) for child in original.iterdir())
                 continue
             if not stat.S_ISREG(info.st_mode):
                 raise OSError(f"insumo da fixture não é arquivo regular: {original}")
+            if reuse and os.path.lexists(copy):
+                if unreal_adapter._binary_digest(original) != unreal_adapter._binary_digest(copy):
+                    raise OSError(f"insumo privado mudou entre build e Editor: {copy.relative_to(fixture)}")
+                continue
             total += info.st_size
             if total > _MAX_COPY_BYTES:
                 raise OSError(f"insumos do build excedem {_MAX_COPY_BYTES} bytes")
@@ -162,7 +176,7 @@ def _missing_runtime_files(log, source, engine, *, editor=False):
     binaries = Path("Engine/Binaries")
     pattern = _MISSING_EDITOR_DLL if editor else _MISSING_RUNTIME_SOURCE
     for match in pattern.finditer(log):
-        value = match[1].replace("\\", "/")
+        value = next(group for group in match.groups() if group).replace("\\", "/")
         if editor:
             if value.startswith("../../../Engine/Binaries/"):
                 value = str(engine / value.removeprefix("../../../"))
@@ -339,6 +353,20 @@ def _replay_argv(action, engine, project, sdk):
 
 
 class BuildPreparationTest(unittest.TestCase):
+    def test_reuses_identical_inputs_without_resetting_the_copy_budget(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        installed, fixture = root / "installed", root / "fixture"
+        installed.mkdir()
+        fixture.mkdir()
+        source, staged = installed / "Default.ini", fixture / "Default.ini"
+        source.write_bytes(b"first")
+        self.assertEqual(_copy_build_inputs([(source, staged)], fixture, 0, report_groups=False), 5)
+        self.assertEqual(_copy_build_inputs([(source, staged)], fixture, 5, report_groups=False, reuse=True), 5)
+        staged.write_bytes(b"other")
+        with self.assertRaisesRegex(OSError, "insumo privado mudou"):
+            _copy_build_inputs([(source, staged)], fixture, 5, report_groups=False, reuse=True)
+        self.assertEqual(staged.read_bytes(), b"other")
+
     @unittest.skipUnless(os.name == "nt", "interpretação nativa da linha de comando do Windows")
     def test_replay_checks_response_files_and_preserves_resource_argument_quoting(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -452,11 +480,16 @@ class BuildPreparationTest(unittest.TestCase):
         installed.parent.mkdir(parents=True)
         installed.touch()
         engine.mkdir()
+        import_path = Path("Engine/Binaries/Win64/tbb12.dll")
+        (source / import_path).parent.mkdir(parents=True)
+        (source / import_path).touch()
         log = "\n".join(f"LogWindows: File '{file}' does not exist" for file in (
             "../../../Engine/Binaries/ThirdParty/ShaderConductor/Win64/dxil.dll",
             "../../../Engine/Binaries/../../elsewhere.dll", str(root / "outside.dll"),
         ))
-        self.assertEqual(_missing_runtime_files(log, source, engine, editor=True), [(installed, requested)])
+        log += "\nLogWindows:   Missing import: tbb12.dll\r\nLogWindows:   Missing import: ../../outside.dll"
+        self.assertEqual(_missing_runtime_files(log, source, engine, editor=True),
+                         [(installed, requested), (source / import_path, engine / import_path)])
 
 
 @unittest.skipUnless(
@@ -527,7 +560,10 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         self.assertEqual(msvc.name, _MSVC_PACKAGE, "informe a raiz versionada do pacote MSVC 2022")
         export_actions = os.environ.get(_EXPORT_ACTIONS) == "1"
         replay_actions = os.environ.get(_REPLAY_ACTIONS) == "1"
+        automation = os.environ.get(_AUTOMATION_OPT_IN) == "1"
         self.assertFalse(replay_actions and not export_actions, f"{_REPLAY_ACTIONS} requer {_EXPORT_ACTIONS}")
+        self.assertFalse(automation and export_actions and not replay_actions,
+                         f"{_AUTOMATION_OPT_IN} requer uma DLL compilada na fixture")
         # Export stops before cl.exe, link.exe and the other scheduled actions.
         minimum = _EXPORT_MIN_MEMORY if export_actions else _MIN_MEMORY
         self.job_memory(minimum=minimum)
@@ -576,12 +612,9 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         actions_file = work / "Actions.json"
         if export_actions:
             command.extend(("-NoVFS", f"-WriteOutdatedActions={actions_file}"))
-        if replay_actions:
-            # The installed MSVC reports D8050 for /Z7 and /Zi under AppContainer.
-            # Generate this fixture's graph without compiler debug records.
-            command.append("-NoDebugInfo")
         with Profile(least_privileged=False) as profile:
             _fixture_permissions(profile, root, work, engine, autosdk)
+            _prepare_private_package_temp(home, profile)
             deadline = time.monotonic() + 360
             while True:
                 free, budget = self.job_memory(minimum=minimum)
@@ -649,6 +682,7 @@ class UnrealBuildContainmentTest(unittest.TestCase):
                                           env["PATH"]))
             with Profile(least_privileged=False) as profile:
                 _fixture_permissions(profile, root, work, engine, autosdk)
+                _prepare_private_package_temp(home, profile)
                 deadline = time.monotonic() + 180
                 for step, argv in prepared:
                     remaining = deadline - time.monotonic()
@@ -674,21 +708,40 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         sha256, size = unreal_adapter._binary_digest(artifact, editor_dll=True)
         print(f"UBT: comprovou compilação e link de {artifact.name} ({size:,} bytes), "
               f"SHA-256 {sha256}, MSVC {_MSVC_VERSION}, Windows SDK {_SDK_VERSION}", flush=True)
+        if automation:
+            rid = "fa0100000000"
+            command = unreal_adapter.build_argv({"root": str(engine)}, descriptor, "test", test_filter=PIE_TEST, rid=rid)
+            logfile = work / "EditorAutomation.log"
+            directory = unreal_adapter.report_dir(descriptor, rid)
+            self.assertFalse(directory.exists())
+            result, log = self._editor_run(source, engine, command, logfile,
+                                           previous_bytes=copied, report_directory=directory)
+            diagnostic = result["stdout"][-3000:] + result["stderr"][-3000:] + log[-8000:]
+            self.assertEqual(result["exit_code"], 0, diagnostic)
+            report = unreal_adapter.read_automation_report(directory)
+            self.assertIsNotNone(report, diagnostic)
+            self.assertEqual((report["total"], report["succeeded"], report["failed"]), (1, 1, 0), report)
+            raw_report = unreal_adapter._evidence_bytes(directory / "index.json", 8 * 1024**2)
+            self.assertIsNotNone(raw_report, diagnostic)
+            self.assertEqual(hashlib.sha256(raw_report).hexdigest(), report["sha256"])
+            [test] = json.loads(raw_report)["tests"]
+            self.assertEqual((test.get("fullTestPath"), test.get("state")), (PIE_TEST, "Success"))
+            self.assertIn(b"with a local PlayerController", raw_report)
+            with logfile.open("r", encoding="utf-8", errors="replace") as stream:
+                load = stream.read(8 * 1024**2).replace("\\", "/").casefold()
+            self.assertIn(f"internalloadlibrary: '{PROJECT}' ('{artifact.as_posix()}')".casefold(), load)
+            self.assertEqual(unreal_adapter._editor_engine_evidence(engine), engine_evidence)
+            self.assertEqual(unreal_adapter._editor_artifacts(
+                descriptor, PROJECT + "Editor", "Development", engine_evidence), evidence)
+            print(f"PIE: {PIE_TEST} passou com a DLL SHA-256 {sha256}; relatório SHA-256 {report['sha256']}",
+                  flush=True)
 
-    @unittest.skipUnless(os.environ.get(_EDITOR_OPT_IN) == "1", f"Editor NullRHI opt-in via {_EDITOR_OPT_IN}=1")
-    def test_unreal_editor_dispatches_a_commandlet_in_appcontainer(self):
+    def _editor_run(self, source, engine, command, logfile, *, previous_bytes=0, report_directory=None):
         from ctypes import WinDLL
         from app.lia.windows_appcontainer import Profile
 
-        source = godot._local_path(Path(os.environ[_SOURCE]))
-        fixtures = godot._local_path(Path(os.environ[_TEMP]))
-        self.assertNotIn(source, (fixtures, *fixtures.parents))
         self.job_memory(3 * 1024**3, 2 * 1024**3)
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ue-editor-", dir=fixtures)))
-        engine, work = root / "ue", root / "work"
-        engine.mkdir()
-        work.mkdir()
-        print(f"Editor: preparando fixture em {root}", flush=True)
+        root, work = engine.parent, engine.parent / "work"
         binaries = Path("Engine/Binaries/Win64")
         modules = godot._local_path(source / binaries / "UnrealEditor.modules")
         module_names = set(json.loads(modules.read_bytes())["Modules"].values())
@@ -700,21 +753,16 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         additional.extend(path.relative_to(source) for pattern in ("*/*.locmeta", "*/en/*.locres")
                           for path in localization.glob(pattern))
         copied = _copy_build_inputs(
-            [(source / path, engine / path) for path in (*_EDITOR_INPUTS, *additional)], root, 0, report_groups=False,
+            [(source / path, engine / path) for path in (*_EDITOR_INPUTS, *additional)],
+            root, previous_bytes, report_groups=False, reuse=previous_bytes > 0,
         )
-        project = work / "EditorProbe.uproject"
-        project.write_text('{"FileVersion":3,"EngineAssociation":"5.9","DisableEnginePluginsByDefault":true}',
-                           encoding="utf-8")
-        logfile = work / "EditorProbe.log"
-        editor = engine / binaries / "UnrealEditor-Cmd.exe"
-        # The actual commandlet reports invalid usage without modifying assets.
-        command = [str(editor), str(project), "-run=AssetRegistryDump", "-NullRHI", "-Unattended", "-NoSound",
-                   "-NoSplash", "-NoCrashDialog", "-nop4", "-culture=en", "-stdout", "-FullStdOutLogOutput",
-                   "-DDC=(Memory=(Type=Memory))", "-DDC-NoDefaultGraph", f"-UserDir={work}", f"-ABSLOG={logfile}"]
+        command = [*command, "-NoCrashDialog", "-nop4", "-culture=en", "-DDC=(Memory=(Type=Memory))",
+                   "-DDC-NoDefaultGraph", f"-UserDir={work}", f"-ABSLOG={logfile}"]
         env = {**engine_process.minimal_env(),
                **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(work))}
         with Profile(least_privileged=False) as profile:
             _fixture_permissions(profile, root, work, engine)
+            _prepare_private_package_temp(work, profile)
             kernel = WinDLL("kernel32", winmode=0x00000800)
             deadline = time.monotonic() + 180
             while True:
@@ -734,12 +782,34 @@ class UnrealBuildContainmentTest(unittest.TestCase):
                 log = _log_tail(logfile)
                 if result["exit_code"] != 3 or time.monotonic() >= deadline:
                     break
+                if report_directory is not None and report_directory.exists():
+                    break  # Preserve evidence from the first attempt that emitted a report.
                 missing = _missing_runtime_files(log, source, engine, editor=True)
                 if not missing:
                     break
                 copied = _copy_build_inputs(missing, root, copied)
                 if time.monotonic() >= deadline:
                     break
+        return result, log
+
+    @unittest.skipUnless(os.environ.get(_EDITOR_OPT_IN) == "1", f"Editor NullRHI opt-in via {_EDITOR_OPT_IN}=1")
+    def test_unreal_editor_dispatches_a_commandlet_in_appcontainer(self):
+        source = godot._local_path(Path(os.environ[_SOURCE]))
+        fixtures = godot._local_path(Path(os.environ[_TEMP]))
+        self.assertNotIn(source, (fixtures, *fixtures.parents))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ue-editor-", dir=fixtures)))
+        engine, work = root / "ue", root / "work"
+        engine.mkdir()
+        work.mkdir()
+        print(f"Editor: preparando fixture em {root}", flush=True)
+        project = work / "EditorProbe.uproject"
+        project.write_text('{"FileVersion":3,"EngineAssociation":"5.9","DisableEnginePluginsByDefault":true}',
+                           encoding="utf-8")
+        logfile = work / "EditorProbe.log"
+        # The actual commandlet reports invalid usage without modifying assets.
+        command = [str(engine / unreal_adapter.CMD_REL), str(project), "-run=AssetRegistryDump", "-NullRHI",
+                   "-Unattended", "-NoSound", "-NoSplash", "-stdout", "-FullStdOutLogOutput"]
+        result, log = self._editor_run(source, engine, command, logfile)
         diagnostic = result["stdout"][-3000:] + result["stderr"][-3000:] + log[-8000:]
         self.assertEqual(result["exit_code"], 1, diagnostic)
         self.assertIn("Usage: -input <AssetRegistry.bin Filepath> -outdir", log, diagnostic)
