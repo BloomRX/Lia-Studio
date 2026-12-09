@@ -649,12 +649,13 @@ def validate_entries(records) -> None:
             if "dynamic_tools" in policy:
                 tools = policy["dynamic_tools"]
                 if (r.get("transport") != "app_server" or not (policy.get("engine_actions") or policy.get("editor_operations"))
-                        or type(tools) is not list or not 1 <= len(tools) <= 5 or any(type(tool) is not dict for tool in tools)):
+                        or type(tools) is not list or not 1 <= len(tools) <= 6 or any(type(tool) is not dict for tool in tools)):
                     raise StorageError("registro de ferramentas do worker inválido")
             if "editor_operations" in policy:
                 ops = policy["editor_operations"]
-                if (not policy.get("authority_id") or not isinstance(ops, list) or not ops or len(ops) > 2
-                        or any(op not in ("list_tags", "list_plugins") for op in ops) or len(ops) != len(set(ops))):
+                if (not policy.get("authority_id") or not isinstance(ops, list) or not ops or len(ops) > 3
+                        or any(op not in ("list_tags", "list_plugins", "add_tag") for op in ops)
+                        or ("add_tag" in ops and r["mode"] != "edit") or len(ops) != len(set(ops))):
                     raise StorageError("registro de operações do Editor inválido")
             if "unreal_contained" in policy and (policy["unreal_contained"] is not True or not policy.get("dynamic_tools")
                                                   or not policy.get("authority_id")):
@@ -1220,7 +1221,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
     prepared_inputs = None
     prior_tools = prior.get("execution_policy", {}).get("dynamic_tools", []) if resume and prior else []
     if app_server and authority and authorize_start and grants:
-        from . import project_source, unreal_mcp
+        from . import project_source, unreal_mcp, unreal_tag_authoring
         if actions and (not prior_tools or prior["execution_policy"].get("unreal_contained")):
             prepared_inputs = worker_engine.discover_prepared_inputs(workspace, base)
         enabled_tools = worker_engine.definitions(actions, prepared_inputs) if actions else []
@@ -1235,6 +1236,17 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             except (StorageError, OSError, ValueError):
                 editor_note = "\nA leitura do Editor aguarda um endpoint local confirmado para este worktree.\n"
             enabled_tools.extend(unreal_mcp.read_definitions(editor_ops))
+        if unreal_tag_authoring.ACTION in grants and mode == "edit":
+            try:
+                _, source, kind, _ = project_source.source_of(storage, pid)
+                if kind != "unreal" or unreal_tag_authoring.scoped_path(source, workspace, paths) is None:
+                    raise StorageError("DefaultGameplayTags.ini está fora do escopo")
+                unreal_tag_authoring.installation(source)
+            except (StorageError, OSError, ValueError):
+                editor_note += "\nA declaração de Gameplay Tags requer Unreal 5.9 e DefaultGameplayTags.ini no escopo.\n"
+            else:
+                editor_ops.append(unreal_tag_authoring.OPERATION)
+                enabled_tools.append(unreal_tag_authoring.DEFINITION)
         if prior_tools and prior_tools != enabled_tools:
             raise StorageError("as ferramentas autorizadas mudaram; use uma nova sessão a partir do checkpoint")
         dynamic_tools = prior_tools if resume else enabled_tools

@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
 from app.lia import agent_accounts, agent_runtime, codex_transport, editor_runs, engine_process, headless, local_server, planning, resource_admission, run_history, sessions, unreal_adapter, windows_consent
 from app.lia.storage import Storage, StorageError, storage_id
-from app.lia import unreal_mcp
+from app.lia import unreal_mcp, unreal_tag_authoring
 import run
 from test_agent_runtime import FakeProcess
 
@@ -317,6 +317,74 @@ class HeadlessTests(unittest.TestCase):
                     if agent_runtime.get_run(self.store, pid, run["run_id"])["finished_at"]:
                         break
                     time.sleep(.05)
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_editor_tag_write_uses_the_granted_worktree_and_rechecks_revocation(self):
+        owner, body = self.policy_fixture()
+        body.update(engine_actions=["mcp_add_tag"], write_roots=["Config"])
+        config = self.game / unreal_tag_authoring.TAG_FILE
+        config.parent.mkdir()
+        original = (unreal_tag_authoring.SECTION + "\nImportTagsFromConfig=True\n").encode()
+        config.write_bytes(original)
+        (self.game / ".gitattributes").write_text("*.ini text eol=lf\n", encoding="utf-8")
+        self.commit_fixture()
+        policy_route = "/api/headless/development-policy"
+        code, preview = self.request("POST", policy_route, body, authorization=owner)
+        self.assertEqual(code, 200, preview)
+        code, applied = self.request("POST", policy_route, {**body, "confirm": True, "revision": preview["revision"]},
+                                     authorization=owner)
+        self.assertEqual(code, 200, applied)
+        pid, scope = applied["project_id"], applied["authority_id"]
+        replies, tools = [], []
+        auth = {"state": "connected", "_identity": "a" * 64, "limits": [{"used_percent": 15}]}
+
+        def native_add(_, engine, tag, authorize, is_cancelled):
+            if tag.endswith(".Revoked"):
+                headless.decide_approval(self.store, pid, scope, {"decision": "revoke"})
+            return "2025-11-25"
+
+        def start(*args, dynamic_tools, tool_handler, **kwargs):
+            tools.extend(tool["name"] for tool in dynamic_tools)
+            fake = FakeProcess(stdout='{"type":"turn.completed"}')
+            wait = fake.wait
+
+            def finish(timeout=None):
+                for tag in ("Lia.Tag.Allowed", "Lia.Tag.Allowed", "Lia.Tag.Revoked"):
+                    replies.append(tool_handler("lia_unreal_add_tag", {"tag": tag}, lambda: False))
+                return wait(timeout)
+
+            fake.wait = finish
+            return fake
+
+        request = {"request_id": "mcp-tag-fixture", "title": "Declarar Gameplay Tag", "mode": "edit",
+                   "agent": "codex", "transport": "app_server", "write_paths": [unreal_tag_authoring.TAG_FILE.as_posix()],
+                   "instruction": "Declare a tag autorizada."}
+        with (patch.object(agent_accounts, "probe", return_value=auth),
+              patch.object(codex_transport, "start", side_effect=start),
+              patch.object(unreal_tag_authoring, "installation", return_value={"version": "5.9.0"}),
+              patch.object(unreal_tag_authoring, "_native_add", side_effect=native_add) as native):
+            base = f"/api/projects/{pid}"
+            code, run = self.request("POST", base + "/delegate", request)
+            self.assertEqual(code, 201, run)
+            route = f"{base}/agent-runs/{run['run_id']}/editor"
+            self.assertEqual(self.request("POST", route, {"operation": "add_tag", "tag": "Lia.Tag.Direct"})[0], 400)
+            for _ in range(160):
+                run_record = agent_runtime.get_run(self.store, pid, run["run_id"])
+                if run_record["finished_at"]:
+                    break
+                time.sleep(.05)
+            self.assertEqual(run_record["status"], "completed")
+            self.assertEqual(native.call_count, 2)
+        self.assertEqual(tools, ["lia_unreal_add_tag"])
+        self.assertEqual(replies[0]["status"], "applied")
+        self.assertEqual(replies[1], {"ok": True, "status": "already_present"})
+        self.assertFalse(replies[2]["ok"])
+        self.assertEqual(config.read_bytes(), original)
+        edited = Path(run_record["cwd"]) / unreal_tag_authoring.TAG_FILE
+        self.assertEqual(edited.read_bytes(), original + b'+GameplayTagList=(Tag="Lia.Tag.Allowed",DevComment="")\n')
+        link, = run_record["result"]["unreal_runs"]
+        self.assertEqual((link["unreal_run_id"], link["action"]), (replies[0]["run_id"], "mcp-add-tag"))
+        self.assertEqual(run_record["result"]["diff"]["files"], [unreal_tag_authoring.TAG_FILE.as_posix()])
 
     def test_development_policy_rejects_a_git_root_containing_the_studio_store(self):
         owner, request = self.policy_fixture()

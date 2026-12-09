@@ -15,13 +15,40 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, planning, run_history, unreal_adapter, unreal_mcp, unreal_plugins
+from app.lia import editor_runs, planning, run_history, unreal_adapter, unreal_mcp, unreal_plugins, unreal_tag_authoring
 from app.lia.storage import Storage
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_MCP_ROOT"),
                      "Unreal MCP opt-in via LIA_TEST_UNREAL_MCP_ROOT")
 class LiveUnrealMCP(unittest.TestCase):
+    def test_native_tag_authoring_copies_back_only_the_persisted_declaration(self):
+        engine = unreal_adapter.read_install(os.environ["LIA_TEST_UNREAL_MCP_ROOT"])
+        base = Path(self.enterContext(tempfile.TemporaryDirectory(
+            prefix="lia-mcp-tags-", dir=os.environ.get("LIA_TEST_UNREAL_TEMP")))).resolve()
+        game = base / "worktree"
+        target = game / unreal_tag_authoring.TAG_FILE
+        target.parent.mkdir(parents=True)
+        descriptor = game / "Game.uproject"
+        descriptor.write_text('{"FileVersion":3,"EngineAssociation":"5.9"}', encoding="utf-8")
+        original = ((unreal_tag_authoring.SECTION + "\nImportTagsFromConfig=True\n").encode()
+                    + b'+GameplayTagList=(Tag="Lia.Existing",DevComment="fixture")\n')
+        target.write_bytes(original)
+        store = Storage(base / "studio")
+        pid = store.create_project("Native tag fixture")["id"]
+        mid = planning.create_module(store, pid, {"name": "Gameplay"})["id"]
+        tid = planning.create_task(store, pid, mid, {"name": "Declarar Gameplay Tag"})["id"]
+        record = {"id": "a" * 12, "cwd": str(game), "module_id": mid, "task_id": tid}
+        with patch.object(unreal_adapter, "discover_installs", return_value=[engine]):
+            result = unreal_tag_authoring.add_tag(store, pid, "Lia.Mcp.Native", lambda: (record, descriptor, target))
+        self.assertEqual(result["status"], "applied")
+        self.assertEqual(target.read_bytes(), original + b'+GameplayTagList=(Tag="Lia.Mcp.Native",DevComment="")\n')
+        detail = run_history.run_detail(Storage(store.projects_dir), pid, result["run_id"])
+        self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+        self.assertEqual(list(store.project_path(pid).glob("mcp-tag-*")), [])
+        print(f"AddTag via Editor oficial: {result['run_id']}; arquivo {detail['run']['result']['tag_write']['sha256_after']}",
+              flush=True)
+
     def _request_through_studio(self, store, pid, route, data, process, deadline):
         from app import server
         with patch.object(server, "storage", store), ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as api:

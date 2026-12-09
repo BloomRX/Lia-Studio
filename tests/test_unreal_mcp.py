@@ -13,13 +13,73 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, planning, run_history, unreal_adapter, unreal_mcp
+from app.lia import editor_runs, planning, run_history, unreal_adapter, unreal_mcp, unreal_tag_authoring
 from app.lia.storage import Storage, StorageError
 
 
 class UnrealMCPTest(unittest.TestCase):
     def setUp(self):
         self.process = SimpleNamespace(pid=os.getpid(), is_running=lambda: True)
+
+    def test_tag_declaration_records_the_worktree_change_and_refuses_stale_bytes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source, worktree = root / "source", root / "worktree"
+        config = b"\xef\xbb\xbf" + (
+            unreal_tag_authoring.SECTION + "\r\nImportTagsFromConfig=True\r\n; comentario\r\n"
+            "[AnotherSection]\r\nKeep=True\r\n").encode()
+        for folder in (source, worktree):
+            file = folder / unreal_tag_authoring.TAG_FILE
+            file.parent.mkdir(parents=True)
+            file.write_bytes(config)
+        descriptor = worktree / "Fixture.uproject"
+        tags = worktree / unreal_tag_authoring.TAG_FILE
+        store = Storage(root / "studio")
+        pid = store.create_project("Tag fixture")["id"]
+        mid = planning.create_module(store, pid, {"name": "Gameplay"})["id"]
+        tid = planning.create_task(store, pid, mid, {"name": "Tags autorizadas"})["id"]
+        record = {"id": "c" * 12, "cwd": str(worktree), "module_id": mid, "task_id": tid}
+        authorize = lambda: (record, descriptor, tags)
+        with (patch.object(unreal_tag_authoring, "installation", return_value={"version": "5.9.0"}),
+              patch.object(unreal_tag_authoring, "_native_add", return_value="2025-11-25") as engine):
+            result = unreal_tag_authoring.add_tag(store, pid, "Lia.Test.Local", authorize)
+            again = unreal_tag_authoring.add_tag(store, pid, "Lia.Test.Local", authorize)
+            self.assertEqual(again, {"status": "already_present"})
+            engine.assert_called_once()
+            self.assertEqual(result["status"], "applied")
+            changed = tags.read_bytes()
+            self.assertEqual(changed.replace(b'+GameplayTagList=(Tag="Lia.Test.Local",DevComment="")\r\n', b""), config)
+            detail = run_history.run_detail(Storage(store.projects_dir), pid, result["run_id"])
+            self.assertEqual(detail["run"]["result"]["agent_run_id"], record["id"])
+            self.assertEqual(detail["evidence"][0]["integrity"], "intact")
+
+            def competing_edit(*args):
+                tags.write_bytes(config)
+                return "2025-11-25"
+
+            engine.side_effect = competing_edit
+            with self.assertRaisesRegex(StorageError, "mudou durante a operação"):
+                unreal_tag_authoring.add_tag(store, pid, "Lia.Test.Second", authorize)
+        self.assertEqual(tags.read_bytes(), config)
+        self.assertEqual((source / unreal_tag_authoring.TAG_FILE).read_bytes(), config)
+
+    def test_tag_declaration_refuses_disabled_import_and_unverified_tool_contract(self):
+        config = (unreal_tag_authoring.SECTION + '\n+GameplayTagList=(Tag="Lia.Test.Blocked",DevComment="")'
+                  "\nImportTagsFromConfig=False\n").encode()
+        with self.assertRaisesRegex(StorageError, "desabilitado"):
+            unreal_tag_authoring._insert_tag(config, "Lia.Test.Blocked")
+        session = Mock()
+        schema = {"name": unreal_tag_authoring.ADD_TOOL, "annotations": {"accessMode": "read"},
+                  "inputSchema": {"type": "object", "additionalProperties": False,
+                                  "properties": {key: {"type": "string"}
+                                                 for key in ("tagName", "devComment", "tagSource")}}}
+        session.request.return_value = {"tools": [schema]}
+        with self.assertRaisesRegex(StorageError, "contrato de escrita"):
+            unreal_tag_authoring._verify_add_contract(session)
+        schema["annotations"]["accessMode"] = "write"
+        unreal_tag_authoring._verify_add_contract(session)
+        session.request.return_value["tools"].append({"name": "Unrelated"})
+        with self.assertRaisesRegex(StorageError, "contrato de escrita"):
+            unreal_tag_authoring._verify_add_contract(session)
 
     def test_client_readiness_records_divergence_without_credentials_or_writes(self):
         from app.lia import codex_transport

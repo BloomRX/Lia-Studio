@@ -238,3 +238,11 @@ As partes 7 e 8 passaram novamente com a consulta seletiva de plugins, o control
 ## Preparação para execução não assistida no Windows
 
 Use `python run.py --prepare-unattended PASTA [PASTA ...]` para conferir as dependências dos projetos da rodada. Uma Task que exige intervenção mostra o bloqueio em `--result`. Os procedimentos de preparação em lote e remoção das regras específicas estão no [guia de supervisão do Windows](SUPERVISAO-PROCESSOS-WINDOWS.md).
+
+## Declaração de Gameplay Tags pelo worker Unreal
+
+Em um projeto compatível com Unreal 5.9, o proprietário pode incluir `--engine-action mcp_add_tag` na política de desenvolvimento. A edição deve declarar o caminho exato de `Config/DefaultGameplayTags.ini` em `--write-path`, relativo à raiz Git do projeto. Um projeto em subpasta inclui a subpasta no caminho. Com esses requisitos, o App Server do Codex disponibiliza `lia_unreal_add_tag` ao worker.
+
+O Studio abre um Editor descartável, com os componentes MCP e Toolset Registry do perfil `unreal-ai-editor` e apenas a operação oficial `AddTag`. Confere o PID, o endpoint loopback, o projeto, o schema e a declaração persistida após encerrar o processo. Depois, revalida a autorização e os bytes de origem e aplica somente a declaração ao arquivo autorizado no worktree. O resultado registra hashes, aparece no histórico da Task e segue a revisão normal do diff. Repetir a mesma declaração devolve `already_present`.
+
+O Editor descartável usa um projeto limpo e recebe somente os dados da tag. Carregar a tag no jogo, compilar e rodar testes são validações separadas. A preparação de outras operações de escrita do MCP exige contratos próprios.

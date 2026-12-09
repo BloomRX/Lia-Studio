@@ -216,7 +216,7 @@ def _policy_summary(policy, state):
             or any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
                    or item.get("agent") not in ("codex", "claude") for item in accounts)
             or not isinstance(roots, list) or not roots or any(not isinstance(path, str) for path in roots)
-            or not isinstance(actions, list) or any(action not in ("build", "test", "mcp_read") for action in actions)
+            or not isinstance(actions, list) or any(action not in ("build", "test", "mcp_read", "mcp_add_tag") for action in actions)
             or type(policy.get("additional_budget_usd")) is not int or policy["additional_budget_usd"] != 0):
         raise ValueError("resposta inválida da política ou orçamento adicional diferente de zero")
     return {"workspace": workspace, "accounts": [{"name": item["name"], "agent": item["agent"]} for item in accounts],
@@ -298,7 +298,7 @@ def main() -> int:
     modes.add_argument("--result", metavar="PASTA", help="consulta o resultado usando os mesmos argumentos da delegação")
     parser.add_argument("--account", action="append", metavar="NOME", help="nome exato de uma conta já cadastrada; pode ser repetido")
     parser.add_argument("--write-root", action="append", metavar="CAMINHO", help="escopo de edição relativo à raiz Git; pode ser repetido")
-    parser.add_argument("--engine-action", action="append", choices=("build", "test", "mcp_read"), help="operação Unreal autorizada; pode ser repetida")
+    parser.add_argument("--engine-action", action="append", choices=("build", "test", "mcp_read", "mcp_add_tag"), help="operação Unreal autorizada; pode ser repetida")
     parser.add_argument("--objective", metavar="TEXTO", help="objetivo da solicitação")
     parser.add_argument("--verify", metavar="CRITÉRIO", help="critério de verificação opcional")
     parser.add_argument("--write-path", action="append", metavar="ARQUIVO", help="arquivo relativo à raiz Git; indica uma edição e pode ser repetido")

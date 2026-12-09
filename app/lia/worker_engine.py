@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from threading import Lock
 from time import monotonic, sleep
 
-from . import (agent_runtime as runtime, godot, resource_admission, snapshot_git,
+from . import (agent_runtime as runtime, engine_process, godot, resource_admission, snapshot_git,
                unreal_adapter, unreal_plugins, unreal_preflight)
 from .storage import StorageError
 
@@ -503,13 +503,21 @@ class WorkerEngine:
     def __call__(self, name, arguments, is_cancelled):
         try:
             operation = name.removeprefix("lia_unreal_")
-            if operation in ("list_tags", "list_plugins"):
+            if operation in ("list_tags", "list_plugins", "add_tag"):
                 from . import headless
                 self._check_active(is_cancelled)
                 if (operation not in self.record["execution_policy"].get("editor_operations", [])
                         or not isinstance(arguments, dict) or "operation" in arguments):
                     raise StorageError("a ferramenta MCP não foi concedida nesta execução")
-                run = headless.editor_operation(self.storage, self.pid, self.record["id"], dict(arguments, operation=operation))
+                while True:
+                    try:
+                        run = headless.editor_operation(self.storage, self.pid, self.record["id"],
+                                                        dict(arguments, operation=operation), is_cancelled=is_cancelled)
+                        break
+                    except resource_admission.Busy as busy:
+                        self._wait_for_admission("editor", is_cancelled, busy)
+                if operation == "add_tag":
+                    return {"ok": True, **run}
                 report = run["result"]["tag_read" if operation == "list_tags" else "plugin_observation"]
                 entries = report["tags" if operation == "list_tags" else "enabled"]
                 return {"ok": True, "run_id": run["id"], "count": report["count"], "items": entries[:64],
@@ -522,6 +530,8 @@ class WorkerEngine:
             return {"ok": False, "code": "resource_pressure", "message": str(exc), "pressure": exc.pressure}
         except unreal_preflight.LiveCodingActive as exc:
             return {"ok": False, "code": "unreal_live_coding_active", "message": str(exc)}
+        except engine_process.InteractionRequired as exc:
+            return {"ok": False, "code": exc.code}
         except (KeyError, OSError, ValueError, StorageError) as exc:
             return {"ok": False, "code": "engine_operation_blocked",
                     "message": str(exc) if isinstance(exc, StorageError) else "não foi possível preparar a operação Unreal"}

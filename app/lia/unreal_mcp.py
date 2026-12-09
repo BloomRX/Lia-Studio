@@ -281,7 +281,13 @@ def _verified_session(storage, pid, data):
     run_id, descriptor, process = editor_runs.active_unreal_editor(storage, pid, data["revision"])
     if "editor_run_id" in data and data["editor_run_id"] != run_id:
         raise StorageError("o editor Unreal mudou; descubra a sessão atual e confirme novamente")
-    session = _DiscoverySession(process, data["port"])
+    with verified_process_session(descriptor, process, data["port"]) as (protocol, session):
+        yield run_id, protocol, session
+
+
+@contextmanager
+def verified_process_session(descriptor, process, port):
+    session = _DiscoverySession(process, port)
     try:
         hello = session.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
                                                "clientInfo": {"name": "lia-studio", "version": "1"}})
@@ -298,7 +304,7 @@ def _verified_session(storage, pid, data):
             raise StorageError("o Unreal MCP não confirmou a identidade do editor vinculado")
         session.headers["MCP-Protocol-Version"] = protocol
         session.request("notifications/initialized", notify=True)
-        yield run_id, protocol, session
+        yield protocol, session
     except (OSError, http.client.HTTPException, ValueError, RecursionError, struct.error) as exc:
         raise StorageError("não foi possível consultar o Unreal MCP da sessão vinculada") from exc
     finally:

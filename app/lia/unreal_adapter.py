@@ -35,9 +35,11 @@ NAME = "unreal_runs.json"
 ACTIONS = ("build", "test", "package", "playtest")
 MCP_TAGS_ACTION = "mcp-tags"
 MCP_PLUGINS_ACTION = "mcp-plugins"
+MCP_ADD_TAG_ACTION = "mcp-add-tag"
 MCP_REPORTS = {
     MCP_TAGS_ACTION: ("tag_read", "mcp_tags_read", 64 * 1024),
     MCP_PLUGINS_ACTION: ("plugin_observation", "mcp_plugins_read", 2 * 1024 * 1024),
+    MCP_ADD_TAG_ACTION: ("tag_write", "mcp_tag_added", 64 * 1024),
 }
 BUILD_TIMEOUT_S = 60 * 60
 AUTOMATION_TIMEOUT_S = 20 * 60
@@ -811,7 +813,7 @@ def _mcp_report(project_root, action, rid):
 
 
 def record_mcp_observation(storage, pid, mid, tid, uproject, engine_version, started, action, observation):
-    """Keep a bounded local report and an immutable Task result after an authorized MCP read."""
+    """Keep a bounded local report and an immutable Task result from an authorized MCP operation."""
     with storage.stage_lock:
         godot_runs._validate_target(storage, pid, mid, tid)
         if (storage.get_entry(pid) or {}).get("archived"):
@@ -828,6 +830,8 @@ def record_mcp_observation(storage, pid, mid, tid, uproject, engine_version, sta
             raise StorageError("a evidência MCP excedeu o limite de armazenamento")
         result = godot_runs._result(code)
         result.update({field: observation, "report": {"sha256": hashlib.sha256(payload).hexdigest(), "bytes": len(payload)}})
+        if action == MCP_ADD_TAG_ACTION:
+            result["agent_run_id"] = observation["agent_run_id"]
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": uproject, "target": "", "configuration": "", "test_filter": "",
                   "engine_version": engine_version, "state": "completed", "started_at": started,

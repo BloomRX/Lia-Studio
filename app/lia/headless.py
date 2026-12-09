@@ -370,10 +370,31 @@ def engine_readiness(storage, pid, *, worktree=None, workspace=None):
             "editor_operations": [], "server": "no_mcp_adapter"}
 
 
-def editor_operation(storage, pid, rid, body):
-    from . import unreal_mcp
+def editor_operation(storage, pid, rid, body, *, is_cancelled=None):
+    from . import unreal_mcp, unreal_tag_authoring
 
     operation = body.get("operation") if isinstance(body, dict) else None
+    if operation == unreal_tag_authoring.OPERATION:
+        if set(body) != {"operation", "tag"} or not callable(is_cancelled):
+            raise StorageError("a declaração de Gameplay Tag exige a ferramenta tipada no turno do worker")
+
+        def authorize_tag():
+            with storage.stage_lock:
+                if is_cancelled is not None and is_cancelled():
+                    raise StorageError("o turno do worker encerrou")
+                record, descriptor = _editor_scope(storage, pid, rid, unreal_tag_authoring.ACTION)
+                policy = record["execution_policy"]
+                if record["mode"] != "edit" or operation not in policy.get("editor_operations", ()):
+                    raise Blocked("editor_scope_denied", "authorization", "a edição ativa não concede esta operação",
+                                  "delegue uma edição com mcp_add_tag e o arquivo autorizado")
+                cwd = runtime._registered_edit_worktree(storage, pid, record)
+                target = unreal_tag_authoring.scoped_path(descriptor, cwd, policy.get("write_paths", ()))
+                if target is None or not runtime._matching_worktree(cwd, policy["base_commit"], record["branch"]):
+                    raise Blocked("editor_scope_denied", "authorization",
+                                  "a declaração exige o DefaultGameplayTags.ini no escopo desta edição",
+                                  "delegue uma edição com mcp_add_tag e o arquivo autorizado")
+                return record, descriptor, target
+        return unreal_tag_authoring.add_tag(storage, pid, body["tag"], authorize_tag, is_cancelled=is_cancelled)
     if operation not in ("discover", "list_tags", "list_plugins") or set(body) != (
             {"operation", "parent_tag"} if operation == "list_tags" else {"operation"}):
         raise StorageError("selecione uma operação MCP de leitura e informe somente seus campos")
@@ -393,8 +414,7 @@ def editor_operation(storage, pid, rid, body):
     return unreal_mcp.read_plugins(storage, pid, request, authorize=authorize)
 
 
-def _editor_scope(storage, pid, rid):
-    from . import unreal_mcp
+def _editor_scope(storage, pid, rid, action="mcp_read"):
     record = next((item for item in runtime._load(storage, pid) if item["id"] == rid), None)
     if record is None:
         raise StorageError("execução do agente não encontrada")
@@ -404,9 +424,9 @@ def _editor_scope(storage, pid, rid):
         raise Blocked("editor_scope_denied", "authorization", "a execução do agente não está autorizada e ativa",
                       "use uma delegação ativa sob política do projeto")
     grant = _run_authority(storage, pid, record)
-    if unreal_mcp.POLICY_READ not in grant["scope"]["engine_actions"]:
-        raise Blocked("editor_scope_denied", "authorization", "a política não concede leitura do Editor",
-                      "selecione uma autorização de desenvolvimento com mcp_read")
+    if action not in grant["scope"]["engine_actions"]:
+        raise Blocked("editor_scope_denied", "authorization", "a política não concede a operação do Editor",
+                      f"selecione uma autorização de desenvolvimento com {action}")
     _, source, kind, _ = project_source.source_of(storage, pid)
     if kind != "unreal":
         raise StorageError("esta operação exige um projeto Unreal")
@@ -487,7 +507,7 @@ def _development_scope(scope):
     if type(scope) is not dict or not required <= scope.keys() or scope.keys() - (required | {"request_id"}):
         raise StorageError("informe agents, account_ids, write_roots e engine_actions no escopo de desenvolvimento")
     for field, allowed, minimum, maximum in (("agents", tuple(runtime.AGENTS), 1, len(runtime.AGENTS)),
-                                              ("engine_actions", ("build", "test", "mcp_read"), 0, 3)):
+                                              ("engine_actions", ("build", "test", "mcp_read", "mcp_add_tag"), 0, 4)):
         values = scope[field]
         if (type(values) is not list or not minimum <= len(values) <= maximum
                 or any(value not in allowed for value in values) or len(set(values)) != len(values)):
