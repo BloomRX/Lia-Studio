@@ -12,6 +12,7 @@ from functools import lru_cache
 import os
 from pathlib import Path
 import stat
+import subprocess
 from threading import Lock
 import uuid
 
@@ -158,15 +159,38 @@ def _reject_workspace_links(folder: Path):
         raise StorageError("não foi possível verificar a árvore descartável do AppContainer") from exc
 
 
+def _workspace_acl(path, *args):
+    from . import engine_process, godot
+
+    system = C.create_unicode_buffer(1024)
+    length = _api().system_directory(system, len(system))
+    if not 0 < length < len(system):
+        raise OSError("diretório do icacls do Windows indisponível")
+    icacls = godot._executable(str(Path(system.value) / "icacls.exe"))
+    try:
+        result = engine_process.run_command([str(icacls), str(godot._local_path(path)), *args, "/L"],
+                                            cwd=icacls.parent, env=engine_process.build_env(), timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        raise OSError("a alteração da ACL do AppContainer excedeu o prazo") from exc
+    if result.returncode:
+        raise OSError(f"não foi possível alterar a ACL do AppContainer (icacls {result.returncode})")
+
+
+def _directory_identity(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or not info.st_ino:
+        raise OSError("não foi possível identificar o diretório da ACL do AppContainer")
+    return info.st_dev, info.st_ino
+
+
 def prepare_workspace(profile: Profile, root: Path, work: Path, home: Path, *read_only: Path) -> Path:
     """Set ACLs on a caller-owned disposable tree before launching contained code.
 
-    The caller must prevent concurrent writes during preparation and discard the
-    entire tree if preparation fails after applying any of the ACLs.
+    The caller must prevent concurrent writes during preparation. A reusable
+    root requires release_workspace even after a partial preparation failure.
     """
-    from . import engine_process, godot
+    from . import godot
 
-    sid = f"*{profile.sid}"
     root, work, home = (godot._local_path(path) for path in (root, work, home))
     read_only = tuple(godot._local_path(path) for path in read_only)
     trees = (work, *read_only)
@@ -179,30 +203,62 @@ def prepare_workspace(profile: Profile, root: Path, work: Path, home: Path, *rea
             raise StorageError("as árvores de escrita e de leitura do AppContainer devem ser separadas")
         _reject_workspace_links(tree)
 
-    system = C.create_unicode_buffer(1024)
-    length = _api().system_directory(system, len(system))
-    if not 0 < length < len(system):
-        raise OSError("diretório do icacls do Windows indisponível")
-    icacls = godot._executable(str(Path(system.value) / "icacls.exe"))
-    env = engine_process.build_env()
+    with profile._workspace_lock:
+        sid = f"*{profile.sid}"
+        if profile._workspace is not None:
+            raise OSError("o perfil AppContainer já tem uma área de trabalho preparada")
+        profile._workspace = (root, work, *read_only)
+        package_temp = home
+        for name in ("Packages", profile.name.casefold(), "AC", "Temp"):
+            package_temp /= name
+            package_temp.mkdir(exist_ok=True)
+            godot._local_path(package_temp)
 
-    def grant(path, *args):
-        result = engine_process.run_command([str(icacls), str(godot._local_path(path)), *args, "/L"],
-                                            cwd=icacls.parent, env=env, timeout=30)
-        if result.returncode:
-            raise OSError(f"não foi possível preparar a ACL do AppContainer (icacls {result.returncode})")
+        grants = [(root, "(RX)")]
+        grants.extend((tree, "(OI)(CI)(RX)") for tree in read_only)
+        grants.append((work, "(OI)(CI)(M)"))
+        for path, permissions in grants:
+            # Even a failed ACL command can have applied part of the change.
+            profile._workspace_grants[path] = _directory_identity(godot._local_path(path))
+            _workspace_acl(path, "/grant:r", f"{sid}:{permissions}")
+        _workspace_acl(work, "/setintegritylevel", "(OI)(CI)L")
+        return package_temp
 
-    package_temp = home
-    for name in ("Packages", profile.name.casefold(), "AC", "Temp"):
-        package_temp /= name
-        package_temp.mkdir(exist_ok=True)
-        godot._local_path(package_temp)
-    grant(root, "/grant:r", f"{sid}:(RX)")
-    for tree in read_only:
-        grant(tree, "/grant:r", f"{sid}:(OI)(CI)(RX)")
-    grant(work, "/grant:r", f"{sid}:(OI)(CI)(M)")
-    grant(work, "/setintegritylevel", "(OI)(CI)L")
-    return package_temp
+
+def release_workspace(profile: Profile, root: Path, work: Path, *read_only: Path) -> None:
+    """Revoke the recorded package grants after its Jobs exit, before closing the profile.
+
+    The caller keeps exclusive access until release completes. If cleanup
+    fails, quarantine the root until cleanup can be confirmed. The writable
+    tree remains disposable and keeps its low integrity label.
+    """
+    from . import godot
+
+    with profile._workspace_lock:
+        sid = f"*{profile.sid}"
+        if profile._workspace is None:
+            return
+        if profile._workspace != (root, work, *read_only):
+            raise OSError("a liberação da ACL exige o escopo preparado do mesmo AppContainer")
+        try:
+            for path, identity in profile._workspace_grants.items():
+                if _directory_identity(godot._local_path(path)) != identity:
+                    raise OSError("o diretório da ACL do AppContainer mudou")
+                if path != root:
+                    _reject_workspace_links(path)
+        except StorageError as exc:
+            raise OSError("a área do AppContainer mudou durante a execução") from exc
+
+        failure = None
+        for path in reversed(tuple(profile._workspace_grants)):
+            try:
+                _workspace_acl(path, "/remove:g", sid)
+            except (OSError, StorageError) as exc:
+                failure = failure or exc
+            else:
+                del profile._workspace_grants[path]
+        if failure is not None:
+            raise OSError("não foi possível revogar todas as ACLs do AppContainer; preserve a área em quarentena") from failure
 
 
 class Profile:
@@ -217,6 +273,9 @@ class Profile:
         self._sid_text = None
         self._used = False
         self._lock = Lock()
+        self._workspace_lock = Lock()
+        self._workspace: tuple[Path, ...] | None = None
+        self._workspace_grants: dict[Path, tuple[int, int]] = {}
 
     @property
     def name(self):
@@ -252,7 +311,7 @@ class Profile:
 
     def close(self):
         """Remove exactly this profile after all processes using it have been reaped."""
-        with self._lock:
+        with self._workspace_lock, self._lock:
             if self._sid is None:
                 return
             api = _api()

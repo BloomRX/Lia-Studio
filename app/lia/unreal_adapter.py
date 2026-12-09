@@ -25,9 +25,10 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import editor_runs, engine_process, godot, godot_runs, validation_sessions
+from . import editor_runs, engine_process, godot, godot_runs, snapshot_git, validation_sessions
 from .editor_runs import UNREAL_FIXTURE_MARKER as DISPOSABLE_MARKER
 from .storage import StorageError
+from .unreal_build_execution import BuildInputError
 from .unreal_build_plan import _BuildPlanScope
 
 NAME = "unreal_runs.json"
@@ -148,17 +149,21 @@ def _install_for(association: str, installs: list[dict]) -> dict | None:
 
 
 # ------------------------------------------------------------------ inspeção
-def _git(cwd: Path, *args: str) -> str | None:
+def _git(cwd: Path, *args: str, guarded=False) -> str | None:
     try:
-        out = engine_process.run_command(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
-                                         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=15)
-    except (OSError, subprocess.SubprocessError):
+        if guarded:
+            out = snapshot_git.command(cwd, "--no-optional-locks", *args, timeout=15)
+        else:
+            out = engine_process.run_command(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
+                                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=15)
+    except (OSError, subprocess.SubprocessError, StorageError):
         return None
     return out.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").strip() if out.returncode == 0 else None
 
 
-def _source_checkpoint(uproject):
-    status = _git(uproject.parent, "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none", "--", ".")
+def _source_checkpoint(uproject, *, guarded=False):
+    status = _git(uproject.parent, "status", "--porcelain=v2", "--branch", "--untracked-files=normal",
+                  "--ignore-submodules=none", "--", ".", guarded=guarded)
     git = None
     if status is not None:
         lines = status.splitlines()
@@ -186,7 +191,7 @@ def _source_comparison(start, finish):
     return "unavailable"
 
 
-def inspect_project(uproject: str, installs: list[dict] | None = None) -> dict:
+def inspect_project(uproject: str, installs: list[dict] | None = None, *, guarded_git=False) -> dict:
     """Leitura somente: módulos, targets, plugins, engine associada e estado Git."""
     path = godot._local_path(Path(uproject))
     if path.suffix.casefold() != ".uproject" or not path.is_file():
@@ -203,7 +208,7 @@ def inspect_project(uproject: str, installs: list[dict] | None = None) -> dict:
     engine = _install_for(association, installs)
     targets = sorted(p.name[:-len(".Target.cs")] for p in (root / "Source").glob("*.Target.cs")) \
         if (root / "Source").is_dir() else []
-    porcelain = _git(root, "status", "--porcelain")
+    porcelain = _git(root, "status", "--porcelain", guarded=guarded_git)
     return {
         "project": path.stem, "uproject": str(path), "root": str(root),
         "engine_association": association,
@@ -1065,7 +1070,11 @@ def _close_editor_scope(process, scope):
         claim.pop_all()
         raise
     finally:
-        profile.close()
+        try:
+            profile.close()
+        except (OSError, RuntimeError, StorageError):
+            claim.pop_all()
+            raise
 
 
 def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, editor_baseline=None, editor_scope=None,
@@ -1076,31 +1085,37 @@ def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, ed
     except TimeoutError:
         # O supervisor fecha o Job Object e libera a árvore antes de reportar timeout.
         failure = "timeout"
+    except BuildInputError:
+        failure = "build_inputs_rejected"
     except Exception:
         failure = "supervision_error"
-    try:
-        if editor_scope is not None:
-            if failure == "supervision_error":
-                editor_scope[1].pop_all()
+    with ExitStack() as publication:
+        try:
+            if editor_scope is not None:
+                if failure == "supervision_error":
+                    editor_scope[1].pop_all()
+                try:
+                    _close_editor_scope(process, editor_scope)
+                except (OSError, RuntimeError, StorageError):
+                    failure = "supervision_error"
+            finish = _source_checkpoint(source_path, guarded=editor_scope is not None) if source_path is not None else None
+            if failure and composed:
+                output = process.snapshot()
+            usage = process.resource_usage() if composed or isinstance(process, engine_process.EngineProcess) else None
+            publication.enter_context(storage.stage_lock)
+            _finish(storage, pid, rid, output, failure, source_finish=finish, editor_baseline=editor_baseline,
+                    resource_usage=usage, contained=editor_scope is not None and (not composed or usage is not None))
+        except (OSError, StorageError):
+            pass
+        finally:
+            with _lock:
+                _active.pop(_key(storage, pid, rid), None)
             try:
-                _close_editor_scope(process, editor_scope)
-            except (OSError, RuntimeError):
-                failure = "supervision_error"
-        finish = _source_checkpoint(source_path) if source_path is not None else None
-        if failure and composed:
-            output = process.snapshot()
-        usage = process.resource_usage() if composed or isinstance(process, engine_process.EngineProcess) else None
-        _finish(storage, pid, rid, output, failure, source_finish=finish, editor_baseline=editor_baseline,
-                resource_usage=usage, contained=editor_scope is not None and (not composed or usage is not None))
-    except (OSError, StorageError):
-        pass
-    finally:
-        with _lock:
-            _active.pop(_key(storage, pid, rid), None)
-        if editor_scope is not None:
-            editor_scope[1].close()
-        if reservation:
-            reservation.release()
+                if editor_scope is not None:
+                    editor_scope[1].close()
+            finally:
+                if reservation:
+                    reservation.release()
 
 
 def _is_game_target(info, target):
@@ -1146,15 +1161,32 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None):
                 raise StorageError("a área Unreal preparada já está em uso")
             _prepared_roots.add(root)
         claim.callback(release_root)
+        # The marker also protects the copy across Studio processes and survives an unclean shutdown.
+        marker = root / ".lia-appcontainer-active"
+        try:
+            with marker.open("xb"):
+                pass
+        except FileExistsError as exc:
+            raise StorageError("a área Unreal preparada está ativa ou aguarda limpeza após uma interrupção") from exc
+        claim.callback(marker.unlink)
         role = "editor" if build is None else "build"
         home = work / f".{role}-home-{rid}"
         home.mkdir()
         profile = scope.enter_context(windows_appcontainer.Profile(least_privileged=False))
+
+        def release_acl():
+            try:
+                windows_appcontainer.release_workspace(profile, root, work, *inputs)
+            except (OSError, StorageError):
+                claim.pop_all()
+                raise
+
+        scope.callback(release_acl)
         windows_appcontainer.prepare_workspace(profile, root, work, home, *inputs)
         yield profile, home, scope, claim
 
 
-def _prepared_build_operation(build, profile, home, uproject, target, memory):
+def _prepared_build_operation(build, profile, home, uproject, target, memory, *, cache_targets=False):
     from .unreal_build_execution import UnrealBuildExecution
 
     scope = build.scope
@@ -1178,13 +1210,22 @@ def _prepared_build_operation(build, profile, home, uproject, target, memory):
            "UE_SDKS_ROOT": str(scope.sdk),
            "PATH": os.pathsep.join(map(str, (scope.compiler.parent, scope.resource_compiler.parent, scope.dotnet.parent,
                                            Path(os.environ["SystemRoot"]) / "System32")))}
-    return UnrealBuildExecution(argv, plan, scope, profile=profile, env=env, memory_limit_bytes=memory)
+    options = {}
+    if cache_targets:
+        from .unreal_build_execution import TargetQuery
+
+        candidate = scope.project / "Intermediate" / f"LiaTargetInfo-{home.name.removeprefix('.build-home-')}.json"
+        query = (str(scope.dotnet), str(scope.ubt), "-Quiet", "-UsePrecompiled", "-Mode=QueryTargets",
+                 f"-Project={uproject}", f"-Output={candidate}", "-IncludeAllTargets", "-DontIncludeParentAssembly",
+                 "-DontIncludeProgramTargets", f"-XmlConfigCache={config}", f"-Log={home / 'EditorTargets.log'}")
+        options["target_query"] = TargetQuery(argv=query, candidate=candidate, target=target)
+    return UnrealBuildExecution(argv, plan, scope, profile=profile, env=env, memory_limit_bytes=memory, **options)
 
 
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None,
         approved_worktree: Path | None = None, technical_approval: str | None = None,
         worker_editor_evidence: bool = False, prepared_root: Path | None = None,
-        prepared_build: _PreparedBuildInputs | None = None) -> dict:
+        prepared_build: _PreparedBuildInputs | None = None, authorize_launch=None) -> dict:
     """Start supervised Unreal. Only an internal caller may supply its own disposable prepared tree."""
     from . import agent_runtime, resource_admission
     if os.name != "nt":
@@ -1222,9 +1263,17 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     mid, tid = data.get("module_id", ""), data.get("task_id", "")
     godot_runs._validate_target(storage, pid, mid, tid)
     project_path = _selected_project(storage, pid, data)
-    info = inspect_project(project_path, installs)
+    info = inspect_project(project_path, installs, guarded_git=prepared_root is not None)
     _require_disposable(info, approved_worktree)
-    if prepared_root is not None and approved_worktree is not None:
+    live_snapshot = prepared_root is not None and approved_worktree is not None and authorize_launch is not None
+    if live_snapshot:
+        root = godot._local_path(prepared_root)
+        tree = _git(approved_worktree, "rev-parse", "HEAD^{tree}", guarded=True)
+        if (not worker_editor_evidence or root.parent != storage.project_path(pid) / "unreal_worker"
+                or not tree or not GIT_COMMIT.fullmatch(tree)
+                or approved_worktree != root / "work" / agent_run_id / tree / "project"):
+            raise StorageError("a execução do worker exige o snapshot privado da revisão e da execução autorizadas")
+    elif prepared_root is not None and approved_worktree is not None:
         _require_disposable(info)
     build_run_id = data.get("build_run_id")
     if build_run_id is not None and (action != "test" or not validation_sessions.ID.fullmatch(build_run_id)):
@@ -1251,6 +1300,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     prepared_context = (nullcontext() if prepared_root is None
                         else _prepared_editor_scope(prepared_root, info["engine"], uproject, rid, prepared_build))
     with prepared_context as prepared, storage.stage_lock, resource_admission.reserve(action) as reservation:
+        if authorize_launch is not None:
+            authorize_launch()
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de executar")
@@ -1260,7 +1311,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
         _require_disposable(info, approved_worktree)
-        if prepared is not None and approved_worktree is not None:
+        if prepared is not None and approved_worktree is not None and not live_snapshot:
             _require_disposable(info)
         launch_options = {}
         if prepared is not None:
@@ -1302,7 +1353,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                     f"-UserDir={output}"]
             initial_result = {"package_prerequisite": provenance}
         if not playtest:
-            checkpoint = _source_checkpoint(uproject)
+            checkpoint = _source_checkpoint(uproject, guarded=prepared is not None)
             if checkpoint["descriptor_sha256"] is None:
                 raise StorageError("não foi possível registrar o descritor Unreal")
             descriptor = {"sha256": checkpoint["descriptor_sha256"], "bytes": checkpoint["descriptor_bytes"]}
@@ -1348,7 +1399,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         try:
             if prepared_build is not None:
                 process = _prepared_build_operation(prepared_build, profile, home, uproject, target,
-                                                    reservation.memory_budget_bytes)
+                                                    reservation.memory_budget_bytes, cache_targets=worker_editor_evidence)
             else:
                 process = engine_process.start(argv, cwd, env, **launch_options)
         except (OSError, ValueError):
@@ -1356,7 +1407,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             if prepared is not None:
                 try:
                     scope.close()
-                except (OSError, RuntimeError):
+                except (OSError, RuntimeError, StorageError):
                     failure = "supervision_error"
             _finish(storage, pid, rid, None, failure)
             return list_runs(storage, pid)[-1]
@@ -1376,7 +1427,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                     process.close()
                 else:
                     _close_editor_scope(process, editor_scope)
-            except (OSError, TimeoutError, RuntimeError):
+            except (OSError, TimeoutError, RuntimeError, StorageError):
                 pass
             finally:
                 with _lock:

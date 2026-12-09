@@ -10,13 +10,15 @@ import sys
 import tempfile
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, engine_process, planning, resource_admission, run_history, windows_appcontainer
+from app.lia import (editor_runs, engine_process, planning, resource_admission, run_history, snapshot_git,
+                     windows_appcontainer, worker_engine)
 from app.lia import unreal_adapter as ua
 from app.lia.storage import Storage, StorageError
 from app.lia.unreal_build_plan import _BuildPlanScope
@@ -201,6 +203,7 @@ class UnrealAdapterTest(unittest.TestCase):
 
         with (patch.object(windows_appcontainer, "Profile", return_value=profile) as profile_factory,
               patch.object(windows_appcontainer, "prepare_workspace", side_effect=prepare, create=True) as preparation,
+              patch.object(windows_appcontainer, "release_workspace"),
               patch.object(engine_process, "start", side_effect=launch) as start,
               patch.object(self.store, "write_history", side_effect=write_history)):
             yield profile, profile_factory, preparation, start
@@ -300,6 +303,51 @@ class UnrealAdapterTest(unittest.TestCase):
         self.assertEqual(events, ["profile_opened", "workspace_prepared", "start", "job_closed",
                                   "profile_closed", "terminal_published"])
 
+    @unittest.skipUnless(os.name == "nt", "usa AppContainer e Job reais no Windows")
+    def test_worker_cancellation_reaps_the_prepared_job_and_preserves_terminal_history(self):
+        import _winapi
+
+        root, installs, payload = self.prepared_automation()
+        project = Path(payload["uproject"])
+        worker = worker_engine.WorkerEngine(self.store, self.pid, {"cwd": str(project.parent), "id": "fixture"},
+                                            {"scope": {"engine_actions": ["test"]}}, lambda _: None)
+        started, cancel = threading.Event(), threading.Event()
+        launch = engine_process.start
+        handles, runs = [], []
+
+        def start_waiting_process(_argv, cwd, env, **options):
+            self.assertIsInstance(options["appcontainer"], windows_appcontainer.Profile)
+            exe = Path(os.environ["SystemRoot"]) / "System32/findstr.exe"
+            job = launch([str(exe), "fixture"], cwd, env, stdin_pipe=True, **options)
+            self.addCleanup(job.close)
+            handle = _winapi.OpenProcess(0x00100000, False, job.pid)
+            self.addCleanup(_winapi.CloseHandle, handle)
+            handles.append(handle)
+            return job
+
+        def start_tool(*_):
+            run = ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+            runs.append(run["id"])
+            started.set()
+            return None, (run["id"], project.parent, project, None)
+
+        with (patch.object(worker, "_start", side_effect=start_tool),
+              patch.object(engine_process, "start", side_effect=start_waiting_process), ThreadPoolExecutor(1) as pool):
+            pending = pool.submit(worker, "lia_unreal_test", {"test_filter": "Project"}, cancel.is_set)
+            try:
+                self.assertTrue(started.wait(10))
+                self.assertEqual(_winapi.WaitForSingleObject(handles[0], 0), _winapi.WAIT_TIMEOUT)
+            finally:
+                cancel.set()
+            result = pending.result(timeout=15)
+        self.assertEqual((result["ok"], result["state"], result["run_id"]), (False, "cancelled", runs[0]))
+        self.assertEqual(_winapi.WaitForSingleObject(handles[0], 0), _winapi.WAIT_OBJECT_0)
+        self.assertFalse((root / ".lia-appcontainer-active").exists())
+        outcome = ua.get_run(Storage(self.store.projects_dir), self.pid, runs[0])
+        self.assertEqual(outcome["result"]["containment"], "appcontainer")
+        self.assertEqual(outcome["result"]["validation_status"], "not_run")
+        self.assertEqual(outcome["status"], "cancelled")
+
     def test_prepared_automation_blocks_reuse_after_unconfirmed_job_cleanup(self):
         root, installs, payload = self.prepared_automation()
         self.addCleanup(ua._prepared_roots.discard, root)
@@ -317,6 +365,12 @@ class UnrealAdapterTest(unittest.TestCase):
                        installs=installs, prepared_root=root)
             start.assert_called_once()
             profile.close.assert_called_once()
+            with ua._lock:
+                ua._prepared_roots.discard(root)  # Simulate the in-memory state being lost at restart.
+            with self.assertRaisesRegex(StorageError, "aguarda limpeza"):
+                ua.run(self.store, other, {"action": "test", "uproject": payload["uproject"],
+                                          "test_filter": "Project", "confirm": True},
+                       installs=installs, prepared_root=root)
 
     def test_prepared_automation_grants_write_only_to_selected_snapshot_tree(self):
         root, installs, payload = self.prepared_automation()
@@ -337,6 +391,37 @@ class UnrealAdapterTest(unittest.TestCase):
             self.assertEqual(writable, work)
             self.assertEqual(home.parent, work)
             self.assertFalse(other.is_relative_to(writable))
+
+    def test_unmarked_project_requires_the_authorized_private_worker_tree(self):
+        grant = self.editor_worker()
+        root = self.store.project_path(self.pid) / "unreal_worker" / "fixture-copy"
+        engine = shutil.copytree(Path(self.installs[0]["root"]), root / "ue")
+        installs = [ua.read_install(engine, "5.9")]
+        snapshot_git.output(self.game, "init", "-q")
+        snapshot_git.output(self.game, "add", "-A")
+        snapshot_git.output(self.game, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "-qm", "project")
+        tree = snapshot_git.output(self.game, "rev-parse", "HEAD^{tree}")
+        copy = root / "work" / grant["agent_run_id"] / tree / "project"
+        copy.parent.mkdir(parents=True)
+        snapshot_git.output(self.game, "worktree", "add", "--detach", str(copy), "HEAD")
+        payload = self.payload(action="test", build_run_id="abcabcabcabc", test_filter="Project")
+        payload.pop("target")
+        authorize = Mock(side_effect=StorageError("autoridade revogada durante a preparação"))
+        with self.trace_prepared_automation([], Mock()) as (_, _, prepare, launch):
+            with self.assertRaisesRegex(StorageError, "snapshot privado"):
+                ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root,
+                       authorize_launch=authorize, **grant)
+            prepare.assert_not_called()
+            self.assertFalse((copy / ua.DISPOSABLE_MARKER).exists())
+            with self.assertRaisesRegex(StorageError, "revogada"):
+                ua.run(self.store, self.pid, {**payload, "uproject": str(copy / self.uproject.name)}, installs=installs,
+                       prepared_root=root, authorize_launch=authorize, **{**grant, "approved_worktree": copy})
+            prepare.assert_called_once()
+            authorize.assert_called_once_with()
+            launch.assert_not_called()
+        self.assertFalse((root / ".lia-appcontainer-active").exists())
+        self.assertFalse((self.game / ua.DISPOSABLE_MARKER).exists())
 
     def test_prepared_build_qualifies_git_snapshot_and_links_contained_automation(self):
         root, installs, project, inputs, build, test = self.prepared_build()
@@ -420,6 +505,11 @@ class UnrealAdapterTest(unittest.TestCase):
                              ("failed", "timeout", "not_run"))
             self.assertEqual(result["stderr"], "Diagnóstico parcial")
             self.assertTrue(result["truncated"])
+            composed.wait.side_effect = ua.BuildInputError("plano incompatível")
+            rejected = ua.run(self.store, self.pid, build, installs=installs, prepared_root=root, prepared_build=inputs)
+            done = ua.wait_for(self.store, self.pid, rejected["id"], 10)
+            self.assertEqual((done["status"], done["result"]["code"]), ("failed", "build_inputs_rejected"))
+            self.assertFalse((root / ".lia-appcontainer-active").exists())
             launch.assert_not_called()
 
     def test_prepared_automation_rejects_out_of_scope_inputs_without_starting(self):

@@ -80,9 +80,27 @@ class UnrealBuildExecutionTests(unittest.TestCase):
         self.memory = 64 * 1024 * 1024
         self.execution = self._execution()
 
-    def _execution(self):
+    def _execution(self, *, query=None):
         return build.UnrealBuildExecution(self.export_argv, self.plan_path, self.scope, profile=self.profile,
-                                          env=self.env, memory_limit_bytes=self.memory)
+                                          env=self.env, memory_limit_bytes=self.memory, target_query=query)
+
+    def _query(self):
+        project = self.scope.project / "Fixture.uproject"
+        project.touch()
+        source = self.scope.project / "Source"
+        source.mkdir()
+        for name in ("Fixture", "FixtureEditor"):
+            (source / f"{name}.Target.cs").touch()
+        candidate = self.intermediate / "LiaQueryTargets-fixture.json"
+        argv = (str(self.scope.dotnet), str(self.scope.ubt), "-Mode=QueryTargets", f"-Project={project}",
+                f"-Output={candidate}")
+        return build.TargetQuery(argv, candidate, "FixtureEditor"), self.intermediate / "TargetInfo.json"
+
+    def _emit_targets(self, query, *, editor_path="../Source/FixtureEditor.Target.cs", editor_type="Editor"):
+        query.candidate.write_text(json.dumps({"Targets": [
+            {"Name": "Fixture", "Path": "../Source/Fixture.Target.cs", "Type": "Game"},
+            {"Name": query.target, "Path": editor_path, "Type": editor_type},
+        ]}), encoding="utf-8")
 
     def _write_plan(self, *, invalid_link=False):
         nodes = []
@@ -235,6 +253,92 @@ class UnrealBuildExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "arquivo novo"):
             self.execution.wait(5)
         start.assert_not_called()
+
+    def test_query_targets_runs_after_replay_and_atomically_publishes_cache(self):
+        query, destination = self._query()
+        execution = self._execution(query=query)
+        destination.write_bytes(b"previous cache")
+
+        def emit_candidate():
+            self.assertEqual(destination.read_bytes(), b"previous cache")
+            self._emit_targets(query)
+
+        child = _Child(b"targets listed", on_wait=emit_candidate)
+        start = self._children(_Child(on_wait=self._write_plan), _Child(), _Child(), child)
+        result = execution.wait(10)
+        self.assertEqual(result["exit_code"], 0)
+        self.assertIn("UBT QueryTargets", result["stdout"])
+        self.assertIn("targets listed", result["stdout"])
+        self.assertFalse(query.candidate.exists())
+        self.assertEqual(json.loads(destination.read_bytes())["Targets"][-1]["Name"], query.target)
+        self.assertEqual(start.call_count, 4)
+        self.assertEqual(start.call_args.args, (list(query.argv), self.scope.work, self.env))
+        self.assertEqual(start.call_args.kwargs, {"appcontainer": self.profile, "memory_limit_bytes": self.memory})
+        self.assertTrue(child.closed)
+
+    def test_wrong_editor_type_keeps_previous_cache_and_preserves_diagnostic(self):
+        query, destination = self._query()
+        execution = self._execution(query=query)
+        destination.write_bytes(b"previous cache")
+        query_child = _Child(on_wait=lambda: self._emit_targets(query, editor_type="Game"))
+        self._children(_Child(on_wait=self._write_plan), _Child(), _Child(), query_child)
+        with self.assertRaisesRegex(ValueError, "target Editor autorizado"):
+            execution.wait(10)
+        self.assertEqual(destination.read_bytes(), b"previous cache")
+        self.assertIn("TargetInfo recusado", execution.snapshot()["stderr"])
+        self.assertTrue(query_child.closed)
+
+    def test_query_targets_refuses_outside_target_path_and_oversized_output(self):
+        query, destination = self._query()
+        self._emit_targets(query, editor_path="../../outer.Target.cs")
+        with self.assertRaisesRegex(ValueError, "fora do snapshot"):
+            self.execution._validate_target_cache(query)
+        query.candidate.write_bytes(b" " * (1024**2 + 1))
+        with self.assertRaisesRegex(ValueError, "acima de 1 MiB"):
+            self.execution._validate_target_cache(query)
+        self.assertFalse(destination.exists())
+
+    def test_query_targets_rejects_preexisting_candidate_before_that_launch(self):
+        query, destination = self._query()
+        self._emit_targets(query)
+        execution = self._execution(query=query)
+        start = self._children(_Child(on_wait=self._write_plan), _Child(), _Child())
+        with self.assertRaisesRegex(ValueError, "candidato JSON novo"):
+            execution.wait(10)
+        self.assertEqual(start.call_count, 3)
+        self.assertFalse(destination.exists())
+
+    def test_query_targets_refuses_output_linked_to_another_file(self):
+        query, destination = self._query()
+        execution = self._execution(query=query)
+        outside = self.root / "outside.json"
+        outside.write_bytes(b"outside")
+        self._children(_Child(on_wait=self._write_plan), _Child(), _Child(),
+                       _Child(on_wait=lambda: os.link(outside, query.candidate)))
+        with self.assertRaisesRegex(ValueError, "regular e independente"):
+            execution.wait(10)
+        self.assertEqual(outside.read_bytes(), b"outside")
+        self.assertFalse(destination.exists())
+
+    def test_query_targets_cancellation_after_job_reap_leaves_previous_cache(self):
+        query, destination = self._query()
+        execution = self._execution(query=query)
+        destination.write_bytes(b"previous cache")
+        self._children(_Child(on_wait=self._write_plan), _Child(), _Child(),
+                       _Child(on_close=execution.cancel))
+        result = execution.wait(10)
+        self.assertEqual(result["exit_code"], engine_process.CANCEL_EXIT_CODE)
+        self.assertEqual(destination.read_bytes(), b"previous cache")
+
+    def test_nonzero_query_targets_exit_skips_publication(self):
+        query, destination = self._query()
+        execution = self._execution(query=query)
+        self._children(_Child(on_wait=self._write_plan), _Child(), _Child(),
+                       _Child(code=6, stderr=b"target rule error", on_wait=lambda: self._emit_targets(query)))
+        result = execution.wait(10)
+        self.assertEqual(result["exit_code"], 6)
+        self.assertIn("target rule error", result["stderr"])
+        self.assertFalse(destination.exists())
 
 
 if __name__ == "__main__":

@@ -92,6 +92,80 @@ class WindowsAppContainerTests(unittest.TestCase):
         self.assertEqual(outcome["exit_code"], 0, outcome["stderr"])
         self.assertEqual((self.root / relative).read_text(encoding="utf-8").strip(), "prepared")
 
+    def test_releases_only_the_retiring_profile_and_reuses_the_copy(self):
+        first = self._profile(least_privileged=False)
+        second = self._profile(least_privileged=False)
+        canary = self.sources / "canary.txt"
+        self.assertEqual(self._read_canary(first, canary)["exit_code"], 0)
+        self.assertEqual(self._read_canary(second, canary)["exit_code"], 0)
+
+        windows_appcontainer.release_workspace(first, self.root, self.output, self.sources)
+        self.assertNotEqual(self._read_canary(first, canary)["exit_code"], 0)
+        self.assertEqual(self._read_canary(second, canary)["exit_code"], 0)
+        with patch.object(engine_process, "run_command") as command:
+            windows_appcontainer.release_workspace(first, self.root, self.output, self.sources)
+            command.assert_not_called()
+        windows_appcontainer.release_workspace(second, self.root, self.output, self.sources)
+        self.assertNotEqual(self._read_canary(second, canary)["exit_code"], 0)
+        self.assertEqual(canary.read_text(encoding="utf-8"), "inputs")
+
+    def test_cleans_uncertain_grant_and_retries_only_pending_revocations(self):
+        profile = self.stack.enter_context(windows_appcontainer.Profile())
+        native = windows_appcontainer._workspace_acl
+
+        def fail_during_work_grant(path, *args):
+            native(path, *args)
+            if path == self.output:
+                raise OSError("fixture: uncertain grant")
+
+        with patch.object(windows_appcontainer, "_workspace_acl", side_effect=fail_during_work_grant):
+            with self.assertRaisesRegex(OSError, "uncertain grant"):
+                windows_appcontainer.prepare_workspace(profile, self.root, self.output, self.output, self.sources)
+
+        def fail_during_read_only_revocation(path, *args):
+            if path == self.sources:
+                raise OSError("fixture: incomplete cleanup")
+            native(path, *args)
+
+        with patch.object(windows_appcontainer, "_workspace_acl", side_effect=fail_during_read_only_revocation) as acl:
+            with self.assertRaisesRegex(OSError, "quarentena"):
+                windows_appcontainer.release_workspace(profile, self.root, self.output, self.sources)
+            self.assertEqual([item.args[0] for item in acl.call_args_list], [self.output, self.sources, self.root])
+
+        with patch.object(windows_appcontainer, "_workspace_acl", wraps=native) as acl:
+            with self.assertRaisesRegex(OSError, "escopo preparado"):
+                windows_appcontainer.release_workspace(profile, self.root, self.outside, self.sources)
+            acl.assert_not_called()
+            windows_appcontainer.release_workspace(profile, self.root, self.output, self.sources)
+            acl.assert_called_once_with(self.sources, "/remove:g", f"*{profile.sid}")
+
+    def test_release_refuses_a_redirected_path_added_after_preparation(self):
+        profile = self._profile(least_privileged=True)
+        relative = self.output.relative_to(self.root) / "redirected"
+        redirected = self.root / relative
+        self._system_command("cmd.exe", "/d", "/c", "mklink", "/J", str(relative), self.outside.name)
+        try:
+            with patch.object(engine_process, "run_command") as command, self.assertRaisesRegex(OSError, "área.*mudou"):
+                windows_appcontainer.release_workspace(profile, self.root, self.output, self.sources)
+            command.assert_not_called()
+        finally:
+            redirected.rmdir()
+        windows_appcontainer.release_workspace(profile, self.root, self.output, self.sources)
+
+    def test_release_refuses_a_directory_replaced_at_the_prepared_path(self):
+        profile = self._profile(least_privileged=True)
+        displaced = self.output.with_name("displaced")
+        self.output.rename(displaced)
+        self.output.mkdir()
+        try:
+            with patch.object(engine_process, "run_command") as command, self.assertRaisesRegex(OSError, "diretório.*mudou"):
+                windows_appcontainer.release_workspace(profile, self.root, self.output, self.sources)
+            command.assert_not_called()
+        finally:
+            self.output.rmdir()
+            displaced.rename(self.output)
+        windows_appcontainer.release_workspace(profile, self.root, self.output, self.sources)
+
     def test_rejects_overlapping_and_outside_trees_before_changing_permissions(self):
         profile = self.stack.enter_context(windows_appcontainer.Profile())
         for root, work, home, read_only in (

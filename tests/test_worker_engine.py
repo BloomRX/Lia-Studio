@@ -1,22 +1,30 @@
 """A controlled provider turn compiles, reads a diagnostic, fixes it and runs Automation."""
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import (agent_accounts, agent_runtime, codex_transport, engine_process, headless, local_server,
-                     project_source, resource_admission, unreal_adapter, worker_engine)
+                     project_source, resource_admission, snapshot_git, unreal_adapter, unreal_worker_inputs, worker_engine)
 from app.lia.storage import Storage, StorageError
 from test_agent_runtime import FakeProcess
 from test_unreal_adapter import editor_dll_bytes, write_editor_artifacts, write_engine_editor_map
+from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
+
+
+def fixture_git(cwd, *args):
+    result = engine_process.run_command(["git", "-C", str(cwd), *args], cwd=cwd,
+                                        env=engine_process.build_env(), timeout=30)
+    result.check_returncode()
+    return result.stdout.decode("utf-8").strip()
 
 
 PROVIDER = r'''
@@ -24,6 +32,17 @@ import json, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 thread, turn = 'fixture-thread', 'fixture-turn'
+native = sys.argv[2] == 'native'
+target = 'LiaPieSmokeEditor' if native else 'FixtureEditor'
+test_filter = 'LiaStudio.Fixture.PlayInEditor' if native else 'Fixture.Traversal'
+source = root / ('Source/LiaPieSmoke/LiaCompileProbe.cpp' if native else 'Source/Combat.cpp')
+def edit(local):
+    if native:
+        source.write_text('#include "GameFramework/Character.h"\n#pragma warning(error:4458)\n'
+                          'class FLiaCompileProbe : public ACharacter { public:\n'
+                          f'int Probe() const {{ const int {local} = 0; return {local}; }}\n}};\n', encoding='utf-8')
+    else:
+        source.write_text(f'const int {local} = 0;\n', encoding='utf-8')
 def send(message):
     print(json.dumps(message), flush=True)
 def call(index, tool, arguments):
@@ -36,18 +55,18 @@ for line in sys.stdin:
         reply = json.loads(message['result']['contentItems'][0]['text'])
         if ident == 101:
             assert reply['ok'] is False and 'C4458' in ' '.join(reply['diagnostics']), reply
-            (root / 'Source/Combat.cpp').write_text('const int LocalController = 0;\n')
-            call(102, 'lia_unreal_build', {'target': 'FixtureEditor'})
+            edit('LocalController')
+            call(102, 'lia_unreal_build', {'target': target})
         elif ident == 102:
             assert reply['ok'] is True and reply['action'] == 'build' and reply['reused'] is False, reply
             build_run = reply['run_id']
-            call(105, 'lia_unreal_build', {'target': 'FixtureEditor'})
+            call(105, 'lia_unreal_build', {'target': target})
         elif ident == 105:
             assert reply['ok'] is True and reply['reused'] is True and reply['run_id'] == build_run, reply
-            call(103, 'lia_unreal_test', {'test_filter': 'Fixture.Traversal'})
+            call(103, 'lia_unreal_test', {'test_filter': test_filter})
         elif ident == 103 and sys.argv[2] == 'damaged-report':
             assert reply['ok'] is True and reply['validation'] == 'passed', reply
-            call(104, 'lia_unreal_test', {'test_filter': 'Fixture.Traversal'})
+            call(104, 'lia_unreal_test', {'test_filter': test_filter})
         else:
             assert reply['ok'] is True and reply['validation'] == 'passed', reply
             if ident == 104:
@@ -72,10 +91,10 @@ for line in sys.stdin:
                   'sandbox': {'type': 'workspaceWrite', 'networkAccess': False}, 'cwd': str(root), 'serviceTier': 'default'}
     elif method == 'turn/start':
         assert args['sandboxPolicy']['networkAccess'] is False
-        (root / 'Source/Combat.cpp').write_text('const int Controller = 0;\n')
+        edit('Controller')
         send({'id': ident, 'result': {'turn': {'id': turn}}})
         send({'method': 'turn/started', 'params': {'threadId': thread, 'turn': {'id': turn}}})
-        call(101, 'lia_unreal_build', {'target': 'FixtureEditor'})
+        call(101, 'lia_unreal_build', {'target': target})
         continue
     else:
         raise AssertionError(method)
@@ -85,8 +104,87 @@ for line in sys.stdin:
 
 @unittest.skipUnless(os.name == "nt", "A fixture usa o supervisor Job Object")
 class WorkerEngineTest(unittest.TestCase):
+    def test_live_engine_tools_require_tracked_project_and_supported_local_inputs(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        fixture_git(root, "init", "-q")
+        descriptor = create_fixture(root, "5.9")
+        (root / ".lia-disposable").unlink()
+        config = json.loads(descriptor.read_bytes())
+        config.update(DisableEnginePluginsByDefault=True, Plugins=[])
+        descriptor.write_text(json.dumps(config), encoding="utf-8")
+        install = {"label": "5.9", "root": "fixture", "verified": True, "version": "5.9.0"}
+        with (patch.object(unreal_adapter, "discover_installs", return_value=[install]),
+              patch.object(unreal_worker_inputs, "discover", return_value=object()) as toolchain):
+            self.assertIsNone(worker_engine.discover_prepared_inputs(root, "HEAD"))
+            toolchain.assert_not_called()
+            fixture_git(root, "add", "--all")
+            fixture_git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "fixture")
+            base = fixture_git(root, "rev-parse", "HEAD")
+            discovered = worker_engine.discover_prepared_inputs(root, base)
+            self.assertIs(discovered, toolchain.return_value)
+            self.assertEqual([tool["name"] for tool in worker_engine.definitions(["build"], discovered)],
+                             ["lia_unreal_status", "lia_unreal_build"])
+            config["Plugins"] = [{"Name": "FixturePlugin", "Enabled": True}]
+            descriptor.write_text(json.dumps(config), encoding="utf-8")
+            self.assertIsNone(worker_engine.discover_prepared_inputs(root, base))
+            toolchain.assert_called_once_with(install)
+
+    def test_snapshot_git_ignores_external_filter_and_leaves_real_index_untouched(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        fixture_git(root, "init", "-q")
+        (root / ".gitattributes").write_text("*.cpp filter=fixture\n", encoding="ascii")
+        (root / "Module.cpp").write_text("int Fixture = 0;\n", encoding="ascii")
+        fixture_git(root, "config", "filter.fixture.process", "nonexistent-fixture-filter")
+        fixture_git(root, "config", "filter.fixture.required", "true")
+        index = root / ".git" / "lia-validation-index"
+        staged = snapshot_git.command(root, "add", "--", "Module.cpp", index=index)
+        self.assertEqual(staged.returncode, 0, staged.stderr)
+        self.assertEqual(snapshot_git.command(root, "show", ":Module.cpp", index=index).stdout, b"int Fixture = 0;\n")
+        self.assertEqual(snapshot_git.output(root, "ls-files"), "")
+        self.assertEqual(fixture_git(root, "config", "filter.fixture.process"), "nonexistent-fixture-filter")
+
+    def test_final_diff_and_checkpoint_use_the_same_git_filters_as_the_contained_build(self):
+        worker = self.fixture_worker()
+        repo = worker.cwd
+        fixture_git(repo, "init", "-q", "-b", "worker")
+        (repo / ".gitattributes").write_text("*.cpp filter=fixture\n", encoding="ascii")
+        fixture_git(repo, "add", "--all")
+        fixture_git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "base")
+        fixture_git(repo, "config", "filter.fixture.process", "nonexistent-fixture-filter")
+        fixture_git(repo, "config", "filter.fixture.required", "true")
+        record = worker.record
+        base = snapshot_git.output(repo, "rev-parse", "HEAD")
+        record["execution_policy"].update(base_commit=base, unreal_contained=True)
+        (repo / "Source/Combat.cpp").write_text("int LocalController = 0;\n", encoding="ascii")
+        tree = worker_engine._tree(worker.dir, repo, base, record["execution_policy"]["write_paths"])
+        diff, violation = agent_runtime._capture_diff(worker.storage, worker.pid, record, repo)
+        self.assertIsNone(violation)
+        self.assertEqual(diff["files"], ["Source/Combat.cpp"])
+        self.assertEqual(snapshot_git.output(repo, "write-tree"), tree)
+        self.assertFalse(agent_runtime._check_technical_checkout(record, repo, diff["diff_sha256"]))
+
+    @unittest.skipUnless(os.environ.get("LIA_TEST_UNREAL_WORKER_ROOT") and os.environ.get("LIA_TEST_UNREAL_TEMP"),
+                         "Unreal instalada no turno via LIA_TEST_UNREAL_WORKER_ROOT e LIA_TEST_UNREAL_TEMP")
+    def test_native_unreal_worker_diagnoses_corrects_and_runs_pie(self):
+        install = unreal_adapter.read_install(os.environ["LIA_TEST_UNREAL_WORKER_ROOT"], "5.9")
+        self.assertTrue(install["verified"], install)
+        self.exercise_worker(changed=False, native_install=install)
+
     def test_engine_round_trip_finishes_in_one_provider_turn(self):
         self.exercise_worker(changed=False)
+
+    def test_diagnostic_reply_keeps_compiler_errors_after_warnings_and_long_paths(self):
+        warnings = [f"warning: preflight {index}" for index in range(18)]
+        error = "a" * 410 + "(3): error C4458: Controller hides class member"
+        run = {"status": "failed", "id": "fixture", "action": "build",
+               "result": {"stdout": "\n".join(warnings), "stderr": error + "\n" + error}}
+        reply = worker_engine._summary(run, Path("fixture"))
+        self.assertIn("error C4458: Controller hides class member", reply["diagnostics"][0])
+        self.assertEqual(sum("C4458" in item for item in reply["diagnostics"]), 1)
+        self.assertEqual(len(reply["diagnostics"]), 10)
+        self.assertTrue(all(len(item) <= 350 for item in reply["diagnostics"]))
 
     def test_validation_of_previous_tree_does_not_accept_changed_delivery(self):
         self.exercise_worker(changed=True)
@@ -139,6 +237,15 @@ class WorkerEngineTest(unittest.TestCase):
         self.assertIn("turno do worker encerrou", denied["message"])
         engine.assert_not_called()
 
+    def test_engine_tool_returns_when_supervision_was_lost(self):
+        worker = self.fixture_worker()
+        rid = "bbaaddffeedd"
+        with (patch.object(worker, "_start", return_value=(None, (rid, worker.cwd, None, None))),
+              patch.object(unreal_adapter, "get_run", return_value={"status": "interrupted", "finished_at": None}),
+              patch.object(worker_engine, "sleep", side_effect=AssertionError("no active engine process"))):
+            self.assertEqual(worker("lia_unreal_build", {"target": "FixtureEditor"}, lambda: False),
+                             {"ok": False, "code": "engine_supervision_interrupted", "run_id": rid})
+
     def test_snapshot_preparation_leaves_storage_available_and_rechecks_authority(self):
         worker = self.fixture_worker()
         preparing, release, revoked = Event(), Event(), Event()
@@ -180,11 +287,11 @@ class WorkerEngineTest(unittest.TestCase):
         outside = worker.cwd.parent / "outside"
         outside.mkdir()
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-                        "New-Item -ItemType Junction -Path $env:LIA_FIXTURE_LINK "
-                        "-Target $env:LIA_FIXTURE_TARGET -ErrorAction Stop | Out-Null"],
-                       env={**os.environ, "LIA_FIXTURE_LINK": str(worker.snapshot_root.parent), "LIA_FIXTURE_TARGET": str(outside)},
-                       timeout=10, check=True, capture_output=True)
+        engine_process.run_command([str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+                                    "New-Item -ItemType Junction -Path $env:LIA_FIXTURE_LINK "
+                                    "-Target $env:LIA_FIXTURE_TARGET -ErrorAction Stop | Out-Null"], cwd=worker.cwd,
+                                   env={**engine_process.build_env(), "LIA_FIXTURE_LINK": str(worker.snapshot_root.parent),
+                                        "LIA_FIXTURE_TARGET": str(outside)}, timeout=10).check_returncode()
         with (patch.object(agent_runtime, "_matching_worktree", return_value=True),
               patch.object(worker_engine, "_tree", return_value="a" * 40),
               patch.object(agent_runtime, "_git_out") as git):
@@ -206,29 +313,42 @@ class WorkerEngineTest(unittest.TestCase):
         grant = {"id": "fixture-grant", "scope": {"engine_actions": ["build", "test"]}}
         return worker_engine.WorkerEngine(store, pid, record, grant, lambda _: None)
 
-    def exercise_worker(self, *, changed, damage_report=False, later_failure=False):
-        self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(
-            16 * 1024**3, 8 * 1024**3, 5,
-        )))
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+    def exercise_worker(self, *, changed, damage_report=False, later_failure=False, native_install=None):
+        native = native_install is not None
+        if not native:
+            self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(
+                16 * 1024**3, 8 * 1024**3, 5,
+            )))
+        temp = os.environ["LIA_TEST_UNREAL_TEMP"] if native else None
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-worker-", dir=temp))).resolve()
         game = root / "game"
-        (game / "Source").mkdir(parents=True)
-        (game / "Source" / "FixtureEditor.Target.cs").write_text("// Editor fixture\n", encoding="utf-8")
-        (game / "Fixture.uproject").write_text('{"FileVersion":3,"EngineAssociation":"5.9"}', encoding="utf-8")
-        (game / ".gitignore").write_text("/Saved/\n/Binaries/\n", encoding="utf-8")
-        git = ["git", "-C", str(game)]
-        subprocess.run([*git, "init", "-q"], check=True)
-        subprocess.run([*git, "add", "--all"], check=True)
-        subprocess.run([*git, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                        "commit", "-qm", "base"], check=True)
-        original_head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+        write_path = "Source/Combat.cpp"
+        if native:
+            descriptor = create_fixture(game, "5.9")
+            (game / ".lia-disposable").unlink()
+            project = json.loads(descriptor.read_bytes())
+            project.update(DisableEnginePluginsByDefault=True, Plugins=[])
+            descriptor.write_text(json.dumps(project), encoding="utf-8")
+            write_path = f"Source/{PROJECT}/LiaCompileProbe.cpp"
+        else:
+            (game / "Source").mkdir(parents=True)
+            (game / "Source" / "FixtureEditor.Target.cs").write_text("// Editor fixture\n", encoding="utf-8")
+            (game / "Fixture.uproject").write_text('{"FileVersion":3,"EngineAssociation":"5.9"}', encoding="utf-8")
+        (game / ".gitignore").write_text("/Saved/\n/Binaries/\n/Intermediate/\n/DerivedDataCache/\n", encoding="utf-8")
+        fixture_git(game, "init", "-q")
+        fixture_git(game, "add", "--all")
+        fixture_git(game, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+        original_head = fixture_git(game, "rev-parse", "HEAD")
         store = Storage(root / "store")
         local_server.enroll_owner(store.projects_dir)
         pid = project_source.link(store, {"path": str(game)})["project_id"]
         exe = root / "codex.exe"
         exe.touch()
+        # Exercise the same cold first use and operational ceiling as the standard development policy.
+        timeout_s = agent_runtime.TIMEOUT_CAP_S if native else 55
         config = agent_runtime.save_config(store, pid, {"enabled": True, "agents": {"codex": {
-            "executable": str(exe), "max_budget_usd": .05, "timeout_s": 55, "billing": "subscription", "model": ""}},
+            "executable": str(exe), "max_budget_usd": .05, "timeout_s": timeout_s,
+            "billing": "subscription", "model": ""}},
             "edit_roots": [str(game)], "read_roots": [], "confirm": True})
         aid = agent_accounts.create(store, {"agent": "codex", "name": "Fixture"})["id"]
         status = {"state": "connected", "_identity": "a" * 64, "limits": [{"used_percent": 2}]}
@@ -236,20 +356,42 @@ class WorkerEngineTest(unittest.TestCase):
         agent_accounts.update(store, aid, {"name": "Fixture", "enabled": True, "default": False, "subscription_only": True})
         authority, _ = headless.grant_development(store, pid, {"action": "development_scope", "revision": config["revision"],
             "scope": {"agents": ["codex"], "account_ids": [aid], "write_roots": ["Source"], "engine_actions": ["build", "test"]}})
-        engine_root = root / "UE"
-        build_version = engine_root / unreal_adapter.VERSION_REL
-        build_version.parent.mkdir(parents=True)
-        build_version.write_text(json.dumps({"MajorVersion": 5, "MinorVersion": 9, "PatchVersion": 0, "Changelist": 1}),
-                                 encoding="utf-8")
-        write_engine_editor_map(engine_root)
-        engine = {"root": str(engine_root), "label": "5.9", "version": "5.9.0", "verified": True, "changelist": 1}
+        if native:
+            engine = native_install
+            print(f"Unreal do worker: primeiro uso em {store.project_path(pid)}", flush=True)
+        else:
+            engine_root = root / "UE"
+            build_version = engine_root / unreal_adapter.VERSION_REL
+            build_version.parent.mkdir(parents=True)
+            build_version.write_text(json.dumps({"MajorVersion": 5, "MinorVersion": 9, "PatchVersion": 0, "Changelist": 1}),
+                                     encoding="utf-8")
+            write_engine_editor_map(engine_root)
+            engine = {"root": str(engine_root), "label": "5.9", "version": "5.9.0", "verified": True, "changelist": 1}
         launched, provider_processes = [], []
         system_start = engine_process.start
         verify_evidence = unreal_adapter.run_evidence
         initial_report = []
+        preparation_ms = []
+        prepare_inputs = unreal_worker_inputs.WorkerInputs.prepare
+
+        def timed_prepare(inputs, folder, is_cancelled):
+            began = time.monotonic()
+            result = prepare_inputs(inputs, folder, is_cancelled)
+            preparation_ms.append(round((time.monotonic() - began) * 1000))
+            print(f"Unreal do worker: insumos prontos em {preparation_ms[-1]} ms", flush=True)
+            return result
 
         def provider(executable, workspace, cwd, env, mode, prompt, **options):
-            flags = "damaged-report" if damage_report else "changed" if changed else "unchanged"
+            flags = "native" if native else "damaged-report" if damage_report else "changed" if changed else "unchanged"
+            if native:
+                handler = options["tool_handler"]
+
+                def report_tool(name, args, stopped):
+                    reply = handler(name, args, stopped)
+                    print(json.dumps({"tool": name, "reply": reply}, ensure_ascii=True), flush=True)
+                    return reply
+
+                options["tool_handler"] = report_tool
             process = system_start([sys.executable, "-I", "-S", "-B", "-c", PROVIDER, str(cwd), flags], cwd, stdin_pipe=True)
             provider_processes.append(process)
             return codex_transport.Session(process, cwd, mode, prompt, **options)
@@ -282,22 +424,26 @@ class WorkerEngineTest(unittest.TestCase):
                     initial_report.append(None)
             return verify_evidence(run, project_path)
 
-        with (patch.object(worker_engine, "supervisor_supports_worker_code", return_value=True),
-              patch.object(agent_accounts, "probe", return_value=status),
+        with (ExitStack() as controlled, patch.object(agent_accounts, "probe", return_value=status),
               patch.object(codex_transport, "start", side_effect=provider),
               patch.object(unreal_adapter, "run_evidence", side_effect=evidence_check),
-              patch.object(unreal_adapter, "discover_installs", return_value=[engine]),
-              patch("app.lia.unreal_preflight.check"), patch.object(engine_process, "start", side_effect=engine_start)):
+              patch.object(unreal_adapter, "discover_installs", return_value=[engine])):
+            if native:
+                controlled.enter_context(patch.object(unreal_worker_inputs.WorkerInputs, "prepare", timed_prepare))
+            else:
+                controlled.enter_context(patch.object(worker_engine, "supervisor_supports_worker_code", return_value=True))
+                controlled.enter_context(patch("app.lia.unreal_preflight.check"))
+                controlled.enter_context(patch.object(engine_process, "start", side_effect=engine_start))
             started = headless.delegate(store, pid, {"request_id": "live-engine-fixture", "title": "Corrigir C4458",
                 "instruction": "Implemente e valide", "agent": "codex", "mode": "edit", "transport": "app_server",
-                "authority_id": authority["id"], "account_id": aid, "write_paths": ["Source/Combat.cpp"]})
+                "authority_id": authority["id"], "account_id": aid, "write_paths": [write_path]})
             try:
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + (timeout_s + 20 if native else 30)
                 while time.monotonic() < deadline:
                     run = agent_runtime.get_run(store, pid, started["run_id"])
                     if run["finished_at"]:
                         break
-                    time.sleep(.1)
+                    time.sleep(.5 if native else .1)
             finally:
                 for proc in provider_processes:
                     if proc.is_running():
@@ -307,6 +453,28 @@ class WorkerEngineTest(unittest.TestCase):
         self.assertEqual([item["status"] for item in engine_runs], ["failed"] + ["completed"] * (3 if damage_report else 2))
         self.assertEqual(engine_runs[-1]["result"]["validation_status"], "passed")
         validation = run["result"]["worker_engine_validation"]
+        if native:
+            self.assertTrue(run["execution_policy"]["unreal_contained"], run["execution_policy"])
+            self.assertEqual(validation["evidence"], {"build": engine_runs[1]["id"], "test": engine_runs[2]["id"]})
+            failed, build, pie = (unreal_adapter.get_run(store, pid, entry["id"]) for entry in engine_runs)
+            self.assertIn("C4458", failed["result"]["stdout"] + failed["result"]["stderr"])
+            self.assertTrue(all(row["result"]["containment"] == "appcontainer" for row in (failed, build, pie)))
+            report = unreal_adapter.report_dir(Path(pie["uproject"]), pie["id"]) / "index.json"
+            raw = report.read_text(encoding="utf-8")
+            self.assertIn(PIE_TEST, raw)
+            self.assertIn("with a local PlayerController", raw)
+            self.assertEqual(agent_runtime.get_run(Storage(store.projects_dir), pid, run["id"])["result"][
+                "worker_engine_validation"], validation)
+            self.assertFalse((game / write_path).exists())
+            self.assertFalse((game / ".lia-disposable").exists())
+            self.assertEqual(len(preparation_ms), 1)
+            print(json.dumps({"worker": run["id"], "failed": failed["id"], "build": build["id"], "PIE": pie["id"],
+                              "input_preparation_ms": preparation_ms[0], "observation": run["result"]["observation"],
+                              "manifest": build["result"]["editor_artifacts"]["sha256"],
+                              "automation": pie["result"]["automation"],
+                              "jobs": {entry["id"]: entry["result"]["resource_usage"] for entry in (failed, build, pie)}}),
+                  flush=True)
+            return
         if changed:
             self.assertEqual(validation["status"], "pending")
             self.assertEqual(validation["missing"], ["build", "test"])
@@ -342,7 +510,7 @@ class WorkerEngineTest(unittest.TestCase):
         self.assertTrue((launched[0] / "Saved/fixture-state.txt").is_file())
         self.assertNotEqual(launched[0], Path(run["cwd"]))
         self.assertIn("+const int LocalController", agent_runtime.read_diff(store, pid, run["id"])["diff"])
-        self.assertEqual(subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip(), original_head)
+        self.assertEqual(fixture_git(game, "rev-parse", "HEAD"), original_head)
         self.assertFalse((game / "Source" / "Combat.cpp").exists())
 
 

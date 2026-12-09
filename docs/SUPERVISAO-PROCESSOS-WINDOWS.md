@@ -18,6 +18,7 @@ O supervisor lê os contadores do Job depois de confirmar o encerramento da árv
 
 ## Prática para agentes e testes
 
+- A regressão de cancelamento de uma operação do worker executa um utilitário local com entrada por pipe e o AppContainer do adapter. A fixture verifica o handle antes e depois do cancelamento, a liberação da área e a recuperação do resultado `cancelled` ao reabrir o armazenamento. Os auxiliares Git e PowerShell da fixture de autocorreção também passam pelo supervisor headless.
 - Use `EngineProcess` com pipes para operações headless no Windows. Crie o filho suspenso e associado ao Job no mesmo `CreateProcessW`. Use `run_command()` para consultas com prazo e saída binária, e `close()` se uma falha impedir a entrega do processo à thread de supervisão.
 - Teste a seleção de `CREATE_NEW_CONSOLE` interceptando a chamada de criação. Reserve a janela real para fluxos explicitamente interativos, como autenticação no cliente oficial. A opção `-NonInteractive` do PowerShell controla interação com o shell. A criação da janela depende das flags Win32.
 - Registre o resultado do processo e verifique o término dos descendentes da fixture por handles. Cubra saída com erro, timeout, cancelamento, falha após iniciar o filho e queda do supervisor. Um pipe fechado em modo headless pode retornar 109, 232 ou 233 no lado de leitura. Modele o final do stream separadamente do código de saída.

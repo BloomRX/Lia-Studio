@@ -27,7 +27,8 @@ import uuid
 from pathlib import Path
 from time import monotonic
 
-from . import agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, engine_process, godot, godot_runs, hub_skills, planning, validation_sessions
+from . import (agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, engine_process, godot,
+               godot_runs, hub_skills, planning, snapshot_git, validation_sessions)
 from .storage import FieldError, StorageError
 
 NAME = "agent_runs.json"
@@ -562,8 +563,9 @@ def spec_references(value):
     return value
 
 
-def _git_entries(cwd, tree, paths):
-    output = _git(cwd, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", *paths)
+def _git_entries(cwd, tree, paths, *, guarded=False):
+    command = snapshot_git.command if guarded else _git
+    output = command(cwd, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", *paths)
     if output.returncode:
         raise StorageError("não foi possível conferir os arquivos na revisão Git")
     entries = {}
@@ -614,7 +616,8 @@ def validate_entries(records) -> None:
             raise StorageError("registro do Agent Runtime inválido")
         if "execution_policy" in r:
             policy = r["execution_policy"]
-            optional = {"write_paths", "base_commit", "authority_id", "engine_actions", "specs", "session_strategy", "dynamic_tools"}
+            optional = {"write_paths", "base_commit", "authority_id", "engine_actions", "specs", "session_strategy",
+                        "dynamic_tools", "unreal_contained"}
             if (not isinstance(policy, dict) or policy.keys() - optional != {"estimated_prompt_tokens", "tier", "effort", "budget"}
                     or type(policy["estimated_prompt_tokens"]) is not int or policy["estimated_prompt_tokens"] < 0
                     or policy["tier"] not in agent_brief.TIERS
@@ -645,6 +648,9 @@ def validate_entries(records) -> None:
                 if (r.get("transport") != "app_server" or not policy.get("engine_actions") or type(tools) is not list
                         or not 1 <= len(tools) <= 3 or any(type(tool) is not dict for tool in tools)):
                     raise StorageError("registro de ferramentas do worker inválido")
+            if "unreal_contained" in policy and (policy["unreal_contained"] is not True or not policy.get("dynamic_tools")
+                                                  or not policy.get("authority_id")):
+                raise StorageError("escopo Unreal contido inválido no registro do worker")
         if "technical_review" in r:
             review = r["technical_review"]
             if (type(review) is not dict or review.keys() - {"completion_grant_id"} != {"grant_id", "commit", "state", "recorded_at", "actor"}
@@ -857,11 +863,12 @@ def _matching_worktree(cwd, base, branch):
 
 def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | None]:
     policy = record.get("execution_policy", {})
+    git = snapshot_git.command if policy.get("unreal_contained") else _git
     exclude = ["--", ".", f":(exclude,top,literal){ENGINE_REQUEST_FILE}"] if policy.get("engine_actions") else []
-    staged = _git(cwd, "add", "-A", *exclude)
+    staged = git(cwd, "add", "-A", *exclude)
     base = policy.get("base_commit")
-    args = ["diff", "--cached"] + (["--no-renames", base] if base else [])
-    names = _git(cwd, *args, "--name-only", "-z")
+    args = ["diff", "--cached", "--no-ext-diff", "--no-textconv"] + (["--no-renames", base] if base else [])
+    names = git(cwd, *args, "--name-only", "-z")
     if staged.returncode or names.returncode:
         raise StorageError("o Git não conseguiu registrar as alterações do worktree")
     files = [f.decode("utf-8", errors="replace") for f in names.stdout.split(b"\0") if f]
@@ -875,15 +882,16 @@ def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | 
                          "worktree_history_changed": history_changed}
     if not files and not violation:
         return None, None
-    stat = _git_out(cwd, *args, "--stat")
-    diff = _git(cwd, *args, "--binary")
-    if diff.returncode:
+    stat = git(cwd, *args, "--stat")
+    diff = git(cwd, *args, "--binary")
+    if stat.returncode or diff.returncode:
         raise StorageError("o Git não conseguiu registrar o diff do worktree")
     patch = diff.stdout[:MAX_DIFF]
     folder = storage.project_path(pid) / "agent_diffs"
     folder.mkdir(exist_ok=True)
     (folder / f"{record['id']}.diff").write_bytes(patch)
-    return {"files": files[:200], "stat": stat[-2000:], "diff_sha256": hashlib.sha256(patch).hexdigest(),
+    return {"files": files[:200], "stat": stat.stdout.decode("utf-8", errors="replace").strip()[-2000:],
+            "diff_sha256": hashlib.sha256(patch).hexdigest(),
             "diff_truncated": len(patch) >= MAX_DIFF}, violation
 
 
@@ -1189,9 +1197,12 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
     actions = authority["scope"]["engine_actions"] if authority and mode == "edit" else []
     app_server = data.get("transport") == "app_server" or bool(prior and prior.get("transport") == "app_server")
     dynamic_tools = []
+    prepared_inputs = None
     prior_tools = prior.get("execution_policy", {}).get("dynamic_tools", []) if resume and prior else []
     if app_server and authority and authorize_start and actions:
-        enabled_tools = worker_engine.definitions(actions)
+        if not prior_tools or prior["execution_policy"].get("unreal_contained"):
+            prepared_inputs = worker_engine.discover_prepared_inputs(workspace, base)
+        enabled_tools = worker_engine.definitions(actions, prepared_inputs)
         if prior_tools and prior_tools != enabled_tools:
             raise StorageError("as ferramentas autorizadas mudaram; use uma nova sessão a partir do checkpoint")
         dynamic_tools = prior_tools if resume else enabled_tools
@@ -1326,7 +1337,8 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                 check_edit_checkpoint(storage, pid, prior)
         if mode == "edit" and prior is None:
             cwd.parent.mkdir(exist_ok=True)
-            _git_out(workspace, "worktree", "add", "-b", branch, str(cwd), base or "HEAD")
+            checkout = snapshot_git.output if prepared_inputs is not None else _git_out
+            checkout(workspace, "worktree", "add", "-b", branch, str(cwd), base or "HEAD")
         if paths:
             base = prior["execution_policy"]["base_commit"] if prior else _git_out(cwd, "rev-parse", "HEAD")
             record["execution_policy"].update(write_paths=paths, base_commit=base)
@@ -1336,6 +1348,8 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             record["execution_policy"].update(authority_id=authority["id"], engine_actions=actions)
         if dynamic_tools:
             record["execution_policy"]["dynamic_tools"] = dynamic_tools
+        if prepared_inputs is not None:
+            record["execution_policy"]["unreal_contained"] = True
         if new_session:
             record["execution_policy"]["session_strategy"] = "checkpoint_new_session"
         records.append(record)
@@ -1344,7 +1358,8 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         try:
             started = monotonic()
             if app_server:
-                live_engine = worker_engine.WorkerEngine(storage, pid, record, authority, authorize_start) if dynamic_tools else None
+                live_engine = (worker_engine.WorkerEngine(storage, pid, record, authority, authorize_start,
+                                                          prepared_inputs=prepared_inputs) if dynamic_tools else None)
                 process = codex_transport.start(str(exe), workspace, cwd, env, mode, prompt,
                                                 model=model, effort=effort, resume=resume, remaining=remaining,
                                                 reserve_tokens=reserve_tokens, dynamic_tools=dynamic_tools,
@@ -1476,7 +1491,7 @@ def _check_technical_checkout(run, cwd, digest):
     if not moved and (prepared.get("state") == "accepted" or not _matching_worktree(cwd, base, run["branch"])):
         raise StorageError("a branch ou o commit do worktree mudou desde a revisão")
     manifest = b"?? " + ENGINE_REQUEST_FILE.encode("ascii") if run["execution_policy"].get("engine_actions") else None
-    _check_worktree_clean_against_index(cwd, manifest)
+    _check_worktree_clean_against_index(cwd, manifest, guarded=bool(run["execution_policy"].get("unreal_contained")))
     current = _git(cwd, "diff", "--cached", "--no-renames", base, "--binary", "--no-ext-diff", "--no-textconv")
     if current.returncode or hashlib.sha256(current.stdout).hexdigest() != digest:
         raise StorageError("o conteúdo do worktree mudou desde a revisão do diff")
@@ -1485,8 +1500,9 @@ def _check_technical_checkout(run, cwd, digest):
     return moved
 
 
-def _check_worktree_clean_against_index(cwd, manifest=None):
-    dirty = _git(cwd, "-c", "core.fsmonitor=false", "status", "--porcelain", "-z", "--no-renames",
+def _check_worktree_clean_against_index(cwd, manifest=None, *, guarded=False):
+    git = snapshot_git.command if guarded else _git
+    dirty = git(cwd, "-c", "core.fsmonitor=false", "status", "--porcelain", "-z", "--no-renames",
                  "--untracked-files=all", "--ignore-submodules=none")
     if dirty.returncode or any(entry[1:2] != b" " for entry in dirty.stdout.split(b"\0") if entry and entry != manifest):
         raise StorageError("o worktree contém alterações fora do diff preparado")
