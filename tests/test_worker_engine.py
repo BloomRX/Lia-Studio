@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import time
@@ -119,7 +120,45 @@ for line in sys.stdin:
 
 
 @unittest.skipUnless(os.name == "nt", "A fixture usa o supervisor Job Object")
+def remove_native_fixture(root, base):
+    if godot._local_path(root).parent != base or not root.name.startswith("lia-worker-"):
+        raise RuntimeError("a área descartável mudou antes da limpeza")
+
+    def retry_read_only(remove, name, error_info):
+        error = error_info[1]
+        if remove is not os.unlink or not isinstance(error, PermissionError):
+            raise error
+        path = godot._local_path(Path(name))
+        info = path.lstat()
+        if (root not in path.parents or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY):
+            raise error
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
+        remove(path)
+
+    shutil.rmtree(root, onerror=retry_read_only)
+
+
 class WorkerEngineTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "atributo somente leitura do Windows")
+    def test_native_fixture_cleanup_removes_readonly_git_objects_only_in_its_root(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        repo = base / "lia-worker-cleanup"
+        objects = repo / "game/.git/objects/0a"
+        objects.mkdir(parents=True)
+        git_object = objects / "fixture"
+        git_object.write_bytes(b"fixture")
+        git_object.chmod(stat.S_IREAD)
+        outside = base / "owner"
+        outside.mkdir()
+        canary = outside / "keep"
+        canary.write_bytes(b"preserve")
+        with self.assertRaises(RuntimeError):
+            remove_native_fixture(outside, base)
+        remove_native_fixture(repo, base)
+        self.assertFalse(repo.exists())
+        self.assertEqual(canary.read_bytes(), b"preserve")
+
     def test_live_engine_tools_require_tracked_project_and_supported_local_inputs(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         fixture_git(root, "init", "-q")
@@ -454,9 +493,7 @@ class WorkerEngineTest(unittest.TestCase):
                 if pid and (agent_runtime.has_active(store, pid) or unreal_adapter.has_active(store, pid)):
                     print(f"Fixture preservada enquanto a supervisão confirma a limpeza: {root}", flush=True)
                     return
-                if godot._local_path(root).parent != base or not root.name.startswith("lia-worker-"):
-                    raise RuntimeError("a área descartável mudou antes da limpeza")
-                shutil.rmtree(root)
+                remove_native_fixture(root, base)
 
             self.addCleanup(remove_fixture)
         else:
