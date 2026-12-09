@@ -47,6 +47,7 @@ _MISSING_EDITOR_DLL = re.compile(
     r"|[ \t]*Missing import:[ \t]*([a-z0-9_.+-]{1,200}\.dll)[ \t]*\r?$)",
     re.IGNORECASE | re.MULTILINE,
 )
+_MISSING_EDITOR_CONTENT = re.compile(r"The uncooked file would be expected on disk at '([^\r\n]{1,2048})'\.")
 
 _ENGINE_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.exe",
@@ -79,7 +80,7 @@ _EDITOR_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.version", "Engine/Binaries/Win64/UnrealEditor.uclasses",
     # Native imports of UnrealEditor-UnrealEd and UnrealEditor-Core, outside the module map.
     "Engine/Binaries/Win64/libfbxsdk.dll", "Engine/Binaries/Win64/tbbmalloc.dll",
-    "Engine/Binaries/Win64/tbb12.dll",
+    "Engine/Binaries/Win64/tbb12.dll", "Engine/Binaries/Win64/embree4.dll",
     "Engine/Binaries/Win64/astcenc_thunk_win64_5.0.1.dll",
     "Engine/Binaries/Win64/oo2tex_win64_2.9.16.dll",
     "Engine/Binaries/Win64/metalirconverter.dll",
@@ -93,6 +94,8 @@ _EDITOR_INPUTS = (
     "Engine/Content/EditorMeshes", "Engine/Content/EditorResources",
     "Engine/Content/EngineDamageTypes", "Engine/Content/EngineDebugMaterials",
     "Engine/Content/EditorLandscapeResources", "Engine/Content/VREditor", "Engine/Content/Animation",
+    "Engine/Content/Functions", "Engine/Content/BasicShapes", "Engine/Content/BufferVisualization",
+    "Engine/Content/ArtTools", "Engine/Content/MapTemplates",
 )
 
 
@@ -199,6 +202,35 @@ def _missing_runtime_files(log, source, engine, *, editor=False):
         if installed.is_file():
             inputs[requested] = installed
     return [(installed, requested) for requested, installed in inputs.items()]
+
+
+def _missing_editor_packages(log, source, engine):
+    """Recover engine-owned package files named by the loader in a disposable fixture."""
+    content = engine / "Engine/Content"
+    copies = {}
+    for value in _MISSING_EDITOR_CONTENT.findall(log):
+        package = Path(value)
+        if not package.is_relative_to(content):
+            continue
+        relative = package.relative_to(engine)
+        if any(part == ".." or ":" in part for part in relative.parts):
+            continue
+        try:
+            parent = next(parent for parent in package.parents if os.path.lexists(parent))
+            godot._local_path(parent)
+        except StorageError:
+            continue
+        for suffix in (".uasset", ".umap", ".uexp", ".ubulk", ".uptnl"):
+            requested = package.with_suffix(suffix)
+            if os.path.lexists(requested):
+                continue
+            try:
+                installed = godot._local_path((source / relative).with_suffix(suffix))
+            except StorageError:
+                continue
+            if installed.is_file():
+                copies[requested] = installed
+    return [(installed, requested) for requested, installed in copies.items()]
 
 
 @dataclass(frozen=True)
@@ -491,6 +523,21 @@ class BuildPreparationTest(unittest.TestCase):
         self.assertEqual(_missing_runtime_files(log, source, engine, editor=True),
                          [(installed, requested), (source / import_path, engine / import_path)])
 
+    def test_editor_package_recovery_uses_only_missing_engine_content(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source, engine = root / "installed", root / "private"
+        relative = Path("Engine/Content/Functions/CameraDepthFade")
+        engine.mkdir()
+        (source / relative).parent.mkdir(parents=True)
+        for suffix in (".uasset", ".ubulk"):
+            (source / relative).with_suffix(suffix).touch()
+        log = "\n".join(f"The uncooked file would be expected on disk at '{path}'. Perhaps it has been deleted?"
+                        for path in (engine / relative, engine / "Engine/Content/../outside", root / relative))
+        self.assertEqual(_missing_editor_packages(log, source, engine), [
+            ((source / relative).with_suffix(suffix), (engine / relative).with_suffix(suffix))
+            for suffix in (".uasset", ".ubulk")
+        ])
+
 
 @unittest.skipUnless(
     os.name == "nt" and os.environ.get(_OPT_IN) == "1",
@@ -709,32 +756,71 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         print(f"UBT: comprovou compilação e link de {artifact.name} ({size:,} bytes), "
               f"SHA-256 {sha256}, MSVC {_MSVC_VERSION}, Windows SDK {_SDK_VERSION}", flush=True)
         if automation:
-            rid = "fa0100000000"
-            command = unreal_adapter.build_argv({"root": str(engine)}, descriptor, "test", test_filter=PIE_TEST, rid=rid)
-            logfile = work / "EditorAutomation.log"
-            directory = unreal_adapter.report_dir(descriptor, rid)
-            self.assertFalse(directory.exists())
-            result, log = self._editor_run(source, engine, command, logfile,
-                                           previous_bytes=copied, report_directory=directory)
-            diagnostic = result["stdout"][-3000:] + result["stderr"][-3000:] + log[-8000:]
-            self.assertEqual(result["exit_code"], 0, diagnostic)
-            report = unreal_adapter.read_automation_report(directory)
-            self.assertIsNotNone(report, diagnostic)
-            self.assertEqual((report["total"], report["succeeded"], report["failed"]), (1, 1, 0), report)
-            raw_report = unreal_adapter._evidence_bytes(directory / "index.json", 8 * 1024**2)
-            self.assertIsNotNone(raw_report, diagnostic)
-            self.assertEqual(hashlib.sha256(raw_report).hexdigest(), report["sha256"])
-            [test] = json.loads(raw_report)["tests"]
-            self.assertEqual((test.get("fullTestPath"), test.get("state")), (PIE_TEST, "Success"))
-            self.assertIn(b"with a local PlayerController", raw_report)
-            with logfile.open("r", encoding="utf-8", errors="replace") as stream:
-                load = stream.read(8 * 1024**2).replace("\\", "/").casefold()
-            self.assertIn(f"internalloadlibrary: '{PROJECT}' ('{artifact.as_posix()}')".casefold(), load)
-            self.assertEqual(unreal_adapter._editor_engine_evidence(engine), engine_evidence)
-            self.assertEqual(unreal_adapter._editor_artifacts(
-                descriptor, PROJECT + "Editor", "Development", engine_evidence), evidence)
-            print(f"PIE: {PIE_TEST} passou com a DLL SHA-256 {sha256}; relatório SHA-256 {report['sha256']}",
-                  flush=True)
+            self._verify_pie(source, engine, descriptor, engine_evidence, evidence, previous_bytes=copied)
+
+    def _verify_pie(self, source, engine, descriptor, engine_evidence, evidence, *, previous_bytes):
+        self._prepare_editor_target_info(engine, descriptor)
+        rid = "fa0100000000"
+        artifact = descriptor.parent / "Binaries/Win64" / f"UnrealEditor-{PROJECT}.dll"
+        sha256, _ = unreal_adapter._binary_digest(artifact, editor_dll=True)
+        command = unreal_adapter.build_argv({"root": str(engine)}, descriptor, "test", test_filter=PIE_TEST, rid=rid)
+        logfile = engine.parent / "work" / "EditorAutomation.log"
+        directory = unreal_adapter.report_dir(descriptor, rid)
+        self.assertFalse(directory.exists())
+        result, log = self._editor_run(source, engine, command, logfile,
+                                       previous_bytes=previous_bytes, report_directory=directory)
+        diagnostic = result["stdout"][-3000:] + result["stderr"][-3000:] + log[-8000:]
+        self.assertEqual(result["exit_code"], 0, diagnostic)
+        report = unreal_adapter.read_automation_report(directory)
+        self.assertIsNotNone(report, diagnostic)
+        self.assertEqual((report["total"], report["succeeded"], report["failed"]), (1, 1, 0), report)
+        raw_report = unreal_adapter._evidence_bytes(directory / "index.json", 8 * 1024**2)
+        self.assertIsNotNone(raw_report, diagnostic)
+        self.assertEqual(hashlib.sha256(raw_report).hexdigest(), report["sha256"])
+        [test] = json.loads(raw_report)["tests"]
+        self.assertEqual((test.get("fullTestPath"), test.get("state")), (PIE_TEST, "Success"))
+        self.assertIn(b"with a local PlayerController", raw_report)
+        with logfile.open("r", encoding="utf-8", errors="replace") as stream:
+            load = stream.read(8 * 1024**2).replace("\\", "/").casefold()
+        self.assertIn(f"internalloadlibrary: '{PROJECT}' ('{artifact.as_posix()}')".casefold(), load)
+        self.assertEqual(unreal_adapter._editor_engine_evidence(engine), engine_evidence)
+        self.assertEqual(unreal_adapter._editor_artifacts(
+            descriptor, PROJECT + "Editor", "Development", engine_evidence), evidence)
+        print(f"PIE: {PIE_TEST} passou com a DLL SHA-256 {sha256}; relatório SHA-256 {report['sha256']}", flush=True)
+
+    def _prepare_editor_target_info(self, engine, descriptor):
+        from app.lia.windows_appcontainer import Profile
+
+        root = engine.parent
+        work = root / "work"
+        home = work / "home"
+        home.mkdir(exist_ok=True)
+        dotnet = engine / _DOTNET / "dotnet.exe"
+        output = descriptor.parent / "Intermediate/TargetInfo.json"
+        candidate = output.with_name("LiaQueryTargets.json")
+        self.assertFalse(os.path.lexists(candidate))
+        config_cache = work / "EditorTargetXmlConfigCache.bin"
+        config_cache.write_bytes(struct.pack("<iii", 2, 0, 0))
+        command = [dotnet, engine / _UBT / "UnrealBuildTool.dll", "-Quiet", "-UsePrecompiled", "-Mode=QueryTargets",
+                   f"-Project={descriptor}", f"-Output={candidate}", "-IncludeAllTargets", "-DontIncludeParentAssembly",
+                   "-DontIncludeProgramTargets", f"-XmlConfigCache={config_cache}", f"-Log={work / 'EditorTargets.log'}"]
+        with Profile(least_privileged=False) as profile:
+            _fixture_permissions(profile, root, work, engine)
+            _prepare_private_package_temp(home, profile)
+            _, budget = self.job_memory(maximum=768 * 1024**2, minimum=256 * 1024**2)
+            process = engine_process.start(list(map(str, command)), work, _private_environment(home, dotnet, work),
+                                           appcontainer=profile, memory_limit_bytes=budget)
+            try:
+                result = process.wait(45)
+            finally:
+                process.close()
+        self.assertEqual(result["exit_code"], 0, result)
+        candidate = godot._local_path(candidate)
+        targets = json.loads(candidate.read_bytes())["Targets"]
+        target, = [item for item in targets if item["Name"] == PROJECT + "Editor" and item["Type"] == "Editor"]
+        self.assertEqual((output.parent / target["Path"]).resolve(),
+                         descriptor.parent / "Source" / f"{PROJECT}Editor.Target.cs")
+        candidate.replace(output)
 
     def _editor_run(self, source, engine, command, logfile, *, previous_bytes=0, report_directory=None):
         from ctypes import WinDLL
@@ -759,7 +845,8 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         command = [*command, "-NoCrashDialog", "-nop4", "-culture=en", "-DDC=(Memory=(Type=Memory))",
                    "-DDC-NoDefaultGraph", f"-UserDir={work}", f"-ABSLOG={logfile}"]
         env = {**engine_process.minimal_env(),
-               **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(work))}
+               **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(work)),
+               "UE_SKIP_UBT_SDK_SETUP": "1"}
         with Profile(least_privileged=False) as profile:
             _fixture_permissions(profile, root, work, engine)
             _prepare_private_package_temp(work, profile)
@@ -784,7 +871,8 @@ class UnrealBuildContainmentTest(unittest.TestCase):
                     break
                 if report_directory is not None and report_directory.exists():
                     break  # Preserve evidence from the first attempt that emitted a report.
-                missing = _missing_runtime_files(log, source, engine, editor=True)
+                missing = (_missing_runtime_files(log, source, engine, editor=True)
+                           + _missing_editor_packages(log, source, engine))
                 if not missing:
                     break
                 copied = _copy_build_inputs(missing, root, copied)

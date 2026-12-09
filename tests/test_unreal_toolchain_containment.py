@@ -155,6 +155,7 @@ class UnrealToolchainContainmentTest(unittest.TestCase):
         _permissions(self.engine, "/grant:r", f"{sid}:(OI)(CI)(RX)")
         _permissions(self.work, "/grant:r", f"{sid}:(OI)(CI)(M)")
         _permissions(self.work, "/setintegritylevel", "(OI)(CI)L")
+        _prepare_private_package_temp(self.home, profile)
         return profile
 
     def _contained_targets(self, *, least_privileged):

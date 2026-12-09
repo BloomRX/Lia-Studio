@@ -61,6 +61,9 @@ class WindowsMsvcContainmentTest(unittest.TestCase):
             env.update(PATH=os.pathsep.join(map(str, (compiler, system))), VSLANG=language.parent.name)
             for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEPATH", "TEMP", "TMP"):
                 env[key] = str(output)
+            check_missing_temp = mode == "appcontainer" and version_root.name == "14.44.35207"
+            if not check_missing_temp:
+                _prepare_private_package_temp(output, profile)
             source, artifact = inputs / "Character.cpp", output / "Character.obj"
             bad = ("struct Character { int Controller; int Evaluate() const; };\n"
                    "int Character::Evaluate() const { const int Controller = 1; return Controller; }\n"
@@ -87,7 +90,7 @@ class WindowsMsvcContainmentTest(unittest.TestCase):
             binary = artifact.read_bytes()
             self.assertGreater(len(binary), 20)
             self.assertEqual(binary[:2], b"\x64\x86")  # COFF, machine AMD64
-            if mode == "appcontainer" and version_root.name == "14.44.35207":
+            if check_missing_temp:
                 debug_artifact = output / "debug-missing-temp.obj"
                 debug = _command_output([*argv[:-1], f"/Fo{debug_artifact}", "/Z7"], output, env,
                                         appcontainer=profile)
