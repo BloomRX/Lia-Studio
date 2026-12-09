@@ -951,7 +951,7 @@ def _playtest_source(records, source_id, info):
     return source, executable, provenance
 
 
-def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, editor_baseline=None):
+def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, editor_baseline=None, resource_usage=None):
     with storage.stage_lock:
         records = _load(storage, pid)
         current = next((r for r in records if r["id"] == rid), None)
@@ -1027,6 +1027,8 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, edit
                 result[key] = initial[key]
         if source is not None:
             result["source_provenance"] = {**source, "finish": source_finish, "comparison": comparison}
+        if resource_usage is not None:
+            result["resource_usage"] = resource_usage
         current.update(state=state, result=result,
                        finished_at=max(godot_runs._now(), current["started_at"]))
         validate_entries(records)
@@ -1045,7 +1047,9 @@ def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, ed
         failure = "supervision_error"
     try:
         finish = _source_checkpoint(source_path) if source_path is not None else None
-        _finish(storage, pid, rid, output, failure, source_finish=finish, editor_baseline=editor_baseline)
+        usage = process.resource_usage() if isinstance(process, engine_process.EngineProcess) else None
+        _finish(storage, pid, rid, output, failure, source_finish=finish, editor_baseline=editor_baseline,
+                resource_usage=usage)
     except (OSError, StorageError):
         pass
     finally:

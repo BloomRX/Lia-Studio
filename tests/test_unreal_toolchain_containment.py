@@ -1,6 +1,7 @@
 """Opt-in smoke tests against a private, bounded copy of the installed UBT."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.lia import engine_process, godot
+from app.lia import engine_process, godot, resource_admission
 from test_unreal_pie import PROJECT, create_fixture
 
 
@@ -135,17 +136,68 @@ class UnrealToolchainContainmentTest(unittest.TestCase):
     def test_private_ubt_project_targets_baseline(self):
         self._targets(create_fixture(self.work / "game", "5.9"))
 
-    def _contained_targets(self, *, least_privileged):
+    def _profile(self, *, least_privileged):
         from app.lia.windows_appcontainer import Profile
 
+        profile = self.enterContext(Profile(least_privileged=least_privileged))
+        sid = "*" + profile.sid
+        _permissions(self.root, "/grant:r", f"{sid}:(RX)")
+        _permissions(self.engine, "/grant:r", f"{sid}:(OI)(CI)(RX)")
+        _permissions(self.work, "/grant:r", f"{sid}:(OI)(CI)(M)")
+        _permissions(self.work, "/setintegritylevel", "(OI)(CI)L")
+        return profile
+
+    def _contained_targets(self, *, least_privileged):
         descriptor = create_fixture(self.work / "game", "5.9")
-        with Profile(least_privileged=least_privileged) as profile:
-            sid = "*" + profile.sid
-            _permissions(self.root, "/grant:r", f"{sid}:(RX)")
-            _permissions(self.engine, "/grant:r", f"{sid}:(OI)(CI)(RX)")
-            _permissions(self.work, "/grant:r", f"{sid}:(OI)(CI)(M)")
-            _permissions(self.work, "/setintegritylevel", "(OI)(CI)L")
-            self._targets(descriptor, profile)
+        self._targets(descriptor, self._profile(least_privileged=least_privileged))
+
+    def test_private_ubt_writes_module_metadata_in_appcontainer(self):
+        binaries = Path("Engine/Binaries/Win64")
+        installed = godot._local_path(Path(os.environ[_SOURCE]) / binaries)
+        version_data = godot._local_path(installed / "UnrealEditor.version").read_bytes()
+        build_id = json.loads(version_data)["BuildId"]
+        self.assertTrue(build_id)
+        modules = json.loads(godot._local_path(installed / "UnrealEditor.modules").read_bytes())
+        self.assertEqual(modules["BuildId"], build_id)
+        dll = modules["Modules"]["NullDrv"]
+        self.assertEqual(Path(dll).name, dll)
+
+        version = self.engine / binaries / "UnrealEditor.version"
+        version.parent.mkdir(parents=True)
+        version.write_bytes(version_data)
+        manifest = self.work / "FixtureMetadata.modules"
+        target_info = self.work / "TargetMetadata.json"
+        target_info.write_text(json.dumps({
+            "VersionFile": str(version),
+            "MergeModules": False,
+            "FileToManifest": {str(manifest): {"BuildId": "", "ModuleNameToFileName": {"NullDrv": dll}}},
+            "FileToLoadOrderManifest": {},
+            "FileToClassManifestInputs": {},
+            "FileToExecutableClassManifestInputs": {},
+        }), encoding="utf-8")
+        profile = self._profile(least_privileged=False)
+        pressure = resource_admission.status()
+        free, reserve = pressure["memory_available_bytes"], pressure["memory_headroom_bytes"]
+        if free is None or reserve is None or free - reserve < 128 * 1024**2:
+            self.skipTest("memória disponível insuficiente para a ação WriteMetadata")
+        budget = min(192 * 1024**2, free - reserve)
+        command = [self.dotnet, self.ubt, "-Quiet", "-Mode=WriteMetadata",
+                   f"-Input={target_info}", "-Version=4", f"-Log={self.work / 'WriteMetadata.log'}"]
+        self.assertFalse(manifest.exists())
+        process = engine_process.start([str(part) for part in command], self.work, self.env,
+                                       memory_limit_bytes=budget, appcontainer=profile)
+        try:
+            result = process.wait(25)
+        finally:
+            process.close()
+        self.assertEqual(result["exit_code"], 0, result)
+        output = manifest.read_bytes()
+        evidence = json.loads(output)
+        self.assertEqual(evidence["BuildId"], build_id)
+        self.assertEqual(evidence["Modules"], {"NullDrv": dll})
+        self.assertEqual(version.read_bytes(), version_data)
+        print(f"UBT WriteMetadata: BuildId {build_id}, SHA-256 {hashlib.sha256(output).hexdigest()}, "
+              f"limite {budget} bytes; {process.resource_usage()}", flush=True)
 
     def test_private_ubt_project_targets_under_appcontainer(self):
         self._contained_targets(least_privileged=False)

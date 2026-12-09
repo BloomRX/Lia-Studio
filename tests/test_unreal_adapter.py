@@ -176,11 +176,33 @@ class UnrealAdapterTest(unittest.TestCase):
         summary = ua.list_runs(again, self.pid)[0]
         self.assertEqual(summary["status"], "completed")
         self.assertNotIn("stdout", summary["result"])
+        self.assertNotIn("resource_usage", summary["result"])
         self.assertEqual(ua.get_run(again, self.pid, started["id"])["result"]["stdout"], "Build ok\n")
         evidence = run_history.run_detail(again, self.pid, started["id"])["evidence"][0]
         self.assertEqual((evidence["origin"], evidence["integrity"]), ("unreal-build-project-reference", "intact"))
         with self.assertRaises(StorageError):
             ua.get_run(again, self.pid, "000000000000")
+
+    @unittest.skipUnless(os.name == "nt", "contabilização do Job é específica do Windows")
+    def test_build_preserves_job_usage_after_failure_or_cancellation(self):
+        (self.game / ua.DISPOSABLE_MARKER).touch()
+        cases = (("failed", "raise SystemExit(7)", 7),
+                 ("cancelled", "import time; time.sleep(60)", engine_process.CANCEL_EXIT_CODE))
+        for state, code, exit_code in cases:
+            with self.subTest(state=state):
+                proc = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.game)
+                self.addCleanup(proc.close)
+                with patch.object(engine_process, "start", return_value=proc):
+                    started = ua.run(self.store, self.pid, self.payload(), installs=self.installs)
+                    if state == "cancelled":
+                        ua.cancel(self.store, self.pid, started["id"], {"confirm": True})
+                    done = ua.wait_for(self.store, self.pid, started["id"], 10)
+                self.assertEqual(done["state"], state)
+                restarted = Storage(self.store.projects_dir)
+                result = ua.get_run(restarted, self.pid, started["id"])["result"]
+                self.assertEqual(result["exit_code"], exit_code)
+                self.assertEqual(result["resource_usage"], proc.resource_usage())
+                self.assertGreaterEqual(result["resource_usage"]["job_process_count"], 1)
 
     def test_linked_workspace_survives_restart_and_rejects_stale_revision(self):
         self.assertEqual(ua.workspace(self.store, self.pid), {"binding": None, "project": None})

@@ -14,6 +14,8 @@ A revisão de código encontrou uma janela de falha entre a criação suspensa e
 
 As consultas de autenticação legadas e as operações Git do runtime, da revisão de origem e dos snapshots usam a mesma supervisão no Windows. As operações que dependem de diferenças Git recebem os bytes integrais, inclusive acima do limite da prévia de logs. O gate Electron do Forge inicia Node, Python e Electron sob um Job dedicado. O teste de prontidão usa um Job externo para manter sob responsabilidade da fixture o servidor que o bootstrap libera após o handoff. A regressão de limpeza também confirma que outro processo Python simultâneo continua ativo.
 
+O supervisor lê os contadores do Job depois de confirmar o encerramento da árvore e antes de fechar o handle. O histórico Unreal registra `resource_usage` quando disponível. A duração cobre a supervisão até o encerramento da árvore. O tempo de CPU soma os processos contabilizados pelo Windows. O pico de memória do Job e a folga física do host são medidas distintas. Os limites de admissão permanecem os mesmos. [Contadores do Job](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_basic_accounting_information) · [Pico de memória do Job](https://learn.microsoft.com/en-us/windows/win32/api/winnt/ns-winnt-jobobject_extended_limit_information)
+
 ## Prática para agentes e testes
 
 - Use `EngineProcess` com pipes para operações headless no Windows. Crie o filho suspenso e associado ao Job no mesmo `CreateProcessW`. Use `run_command()` para consultas com prazo e saída binária, e `close()` se uma falha impedir a entrega do processo à thread de supervisão.

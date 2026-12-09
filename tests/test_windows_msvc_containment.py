@@ -112,6 +112,7 @@ class WindowsResourceCompilerContainmentTest(unittest.TestCase):
     def setUp(self):
         kits = godot._local_path(Path(os.environ["LIA_TEST_UNREAL_WINDOWS_KITS"]))
         sdk = godot._local_path(kits / "bin/10.0.22621.0/x64")
+        self.sdk_headers = kits / "Include/10.0.22621.0"
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-rc-", dir=os.environ.get(
             "LIA_TEST_UNREAL_TEMP")))).resolve()
         self.tools, self.inputs, self.output = (self.root / name for name in ("tools", "Source", "work"))
@@ -149,6 +150,38 @@ class WindowsResourceCompilerContainmentTest(unittest.TestCase):
                 command = [self.tools / "rc.exe", "/nologo", "/fo", artifact, self.source]
                 result = _command_output(command, self.inputs, self.env, appcontainer=container)
                 self._assert_resource(result, artifact, mode)
+
+    @unittest.skipUnless(os.environ.get("LIA_TEST_UNREAL_CONTAINMENT_ROOT"), "Default.rc2 requer a Unreal instalada")
+    def test_private_sdk_compiles_real_unreal_default_resource_directly(self):
+        from test_unreal_build_containment import _copy_build_inputs
+
+        engine = godot._local_path(Path(os.environ["LIA_TEST_UNREAL_CONTAINMENT_ROOT"]))
+        resource = "Engine/Build/Windows/Resources/Default.rc2"
+        headers = (
+            "Engine/Source/Runtime/Launch/Resources/Windows/resource.h",
+            "Engine/Source/Runtime/Launch/Resources/Version.h",
+            "Engine/Source/Runtime/Core/Public/HAL/PreprocessorHelpers.h",
+        )
+        sdk_includes = ("ucrt", "shared", "um", "winrt")
+        _copy_build_inputs(
+            [(engine / relative, self.inputs / relative) for relative in (resource, *headers)]
+            + [(self.sdk_headers / name, self.inputs / "SDK Headers" / name) for name in sdk_includes],
+            self.root, 0, report_groups=False,
+        )
+        profile = self._appcontainer()
+        artifact = self.output / "Default.rc2.res"
+        command = [self.tools / "rc.exe", "/nologo", "/D_WIN64", "/DUE_APP_NAME=LiaFixtureApp",
+                   "/DPROJECT_PRODUCT_IDENTIFIER=LiaFixtureResource", "/l", "0x409", "/I", "."]
+        for name in sdk_includes:
+            command.extend(("/I", self.inputs / "SDK Headers" / name))
+        command.extend(("/fo", artifact, "../Build/Windows/Resources/Default.rc2"))
+        result = _command_output(command, self.inputs / "Engine/Source", self.env, appcontainer=profile)
+        self.assertEqual(result["exit_code"], 0, result)
+        output = artifact.read_bytes()
+        self.assertIn("LiaFixtureResource".encode("utf-16le"), output)
+        self.assertIn("LiaFixtureApp".encode("utf-16le"), output)
+        print(f"Default.rc2 appcontainer: {len(output):,} bytes, SHA-256 {hashlib.sha256(output).hexdigest()}",
+              flush=True)
 
     @unittest.skipUnless(os.environ.get("LIA_TEST_UNREAL_CONTAINMENT_ROOT"), "replay UBA requer a instalação Unreal local")
     def test_uba_local_scheduler_reports_missing_standard_pipes_in_appcontainer(self):

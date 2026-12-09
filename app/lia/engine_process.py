@@ -147,13 +147,14 @@ def _reap_job(job):
         return accounting.active_processes
 
     if not active():
-        return
+        return accounting
     _check_win32(_kernel.TerminateJobObject(job, CANCEL_EXIT_CODE))
     deadline = time.monotonic() + 5
     while active():
         if time.monotonic() >= deadline:
             raise OSError("o encerramento dos descendentes supervisionados não foi confirmado")
         time.sleep(.02)
+    return accounting
 
 
 class _Capture:
@@ -205,6 +206,8 @@ class EngineProcess:
         self._capture_lock = threading.Lock()
         self._result = None
         self._last_output = None
+        self._started = time.monotonic()
+        self._resource_usage = None
 
     def is_running(self) -> bool:
         with self._job_lock:
@@ -222,10 +225,26 @@ class EngineProcess:
         with self._job_lock:
             if self._job is not None:
                 try:
-                    _reap_job(self._job)
+                    accounting = _reap_job(self._job)
+                    self._resource_usage = {
+                        "elapsed_ms": round((time.monotonic() - self._started) * 1000),
+                        "job_cpu_ms": (accounting.user_time + accounting.kernel_time) // 10_000,
+                        "job_process_count": accounting.total_processes,
+                    }
+                    limits = _ExtendedLimits()
+                    queried = _kernel.QueryInformationJobObject(
+                        self._job, _JOB_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits), None,
+                    )
+                    if queried and limits.peak_job_memory:
+                        self._resource_usage["job_peak_memory_bytes"] = limits.peak_job_memory
                 finally:
                     _winapi.CloseHandle(self._job)
                     self._job = None
+
+    def resource_usage(self) -> dict[str, int] | None:
+        """Return final Windows job accounting, where available."""
+        with self._job_lock:
+            return self._resource_usage.copy() if self._resource_usage is not None else None
 
     def _dispose(self):
         if self._process is None:

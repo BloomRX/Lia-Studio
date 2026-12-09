@@ -35,6 +35,25 @@ class TestEngineProcess(unittest.TestCase):
         self.assertEqual(process.wait(), result)
         self.assertFalse(process.cancel())
 
+    def test_job_usage_counts_completed_descendant_and_peak_memory(self):
+        child = ("allocation = bytearray(16 * 1024 ** 2); "
+                 "allocation[::4096] = b'x' * 4096; "
+                 "sum(range(4000000))")
+        process = self.start(
+            f"import subprocess,sys; subprocess.run([sys.executable, '-I', '-S', '-B', '-c', {child!r}], "
+            "creationflags=subprocess.CREATE_NO_WINDOW, check=True)"
+        )
+        self.addCleanup(process.close)
+        self.assertIsNone(process.resource_usage())
+        self.assertEqual(process.wait(10)["exit_code"], 0)
+        usage = process.resource_usage()
+        self.assertGreaterEqual(usage["job_process_count"], 2)
+        self.assertGreater(usage["job_cpu_ms"], 0)
+        self.assertGreater(usage["elapsed_ms"], 0)
+        self.assertGreaterEqual(usage["job_peak_memory_bytes"], 16 * 1024 ** 2)
+        usage["job_process_count"] = 999
+        self.assertNotEqual(process.resource_usage()["job_process_count"], 999)
+
     def test_contained_launch_rejects_interactive_handoff_and_implicit_environment(self):
         argv = [sys.executable, "-I", "-S", "-B", "-c", "pass"]
         for options in ({"env": None}, {"env": {}, "console": True}, {"env": {}, "handoff": True}):
@@ -279,6 +298,7 @@ class TestEngineProcess(unittest.TestCase):
                 with self.assertRaises(TimeoutError):
                     process.wait(timeout=0.05)
                 self.assertTrue(child.finished(5000))
+                self.assertGreaterEqual(process.resource_usage()["job_process_count"], 2)
         finally:
             process.cancel()
 

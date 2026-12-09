@@ -218,12 +218,18 @@ def _exported_actions(path, engine, work, expected_tools):
         if not directory.is_dir() or not any(directory.is_relative_to(root) for root in (engine, work)):
             raise ValueError(f"diretório fora da fixture na ação {action_id}")
         outputs = action.get("ProducedItems")
-        if not isinstance(outputs, list) or any(type(output) is not str for output in outputs):
+        deletions = action.get("DeleteItems")
+        dependency_list = [action["DependencyListFile"]] if "DependencyListFile" in action else []
+        if not isinstance(outputs, list) or not isinstance(deletions, list):
             raise ValueError(f"lista de saídas inválida na ação {action_id}")
-        outputs = tuple(Path(output) for output in outputs)
-        if any(".." in output.parts or not any(root in output.parents for root in (engine, work)) for output in outputs):
-            raise ValueError(f"saída fora da fixture na ação {action_id}")
-        steps[action_id] = (kind, tool, outputs)
+        for value in (*outputs, *deletions, *dependency_list):
+            if type(value) is not str:
+                raise ValueError(f"saída inválida na ação {action_id}")
+            output = Path(value)
+            if (work not in output.parents
+                    or any(part == ".." or ":" in part or part.rstrip(" .") != part for part in output.parts[1:])):
+                raise ValueError(f"saída fora da área gravável da fixture na ação {action_id}")
+        steps[action_id] = (kind, tool, tuple(Path(output) for output in outputs))
         dependencies[action_id] = prerequisites
     if any(item not in steps for prerequisites in dependencies.values() for item in prerequisites):
         raise ValueError("grafo da fixture referencia uma ação ausente")
@@ -239,18 +245,21 @@ class BuildPreparationTest(unittest.TestCase):
         tool = root / "cl.exe"
         tool.touch()
         plan = root / "Actions.json"
+        engine, work = root / "ue", root / "work"
+        engine.mkdir()
+        work.mkdir()
 
         def action(action_id, prerequisites, **fields):
             return {
-                "Id": action_id, "Type": "Compile", "CommandPath": str(tool), "WorkingDirectory": str(root),
+                "Id": action_id, "Type": "Compile", "CommandPath": str(tool), "WorkingDirectory": str(engine),
                 "CommandArguments": "/nologo @fixture.rsp", "PrerequisiteActions": prerequisites,
-                "RootPaths": {"bUseVfs": False},
-                "ProducedItems": [str(root / f"{action_id}.obj")], **fields,
+                "RootPaths": {"bUseVfs": False}, "DeleteItems": [],
+                "ProducedItems": [str(work / f"{action_id}.obj")], **fields,
             }
 
         def inspect(actions):
             plan.write_text(json.dumps({"Environment": {"CL": "/invalid"}, "Actions": actions}), encoding="utf-8")
-            return _exported_actions(plan, root, root, {("Compile", tool)})
+            return _exported_actions(plan, engine, work, {("Compile", tool)})
 
         steps = inspect([action(0, [1]), action(1, [])])
         self.assertEqual([outputs[0].name for _, _, outputs in steps], ["1.obj", "0.obj"])
@@ -260,7 +269,9 @@ class BuildPreparationTest(unittest.TestCase):
             ([action(0, []), action(0, [])], "duplicado"),
             ([action(0, [], RootPaths={"bUseVfs": True})], "virtuais"),
             ([action(0, [], Type="BuildProject")], "ferramenta inesperada"),
-            ([action(0, [], ProducedItems=[str(root / "../outside.obj")])], "saída fora"),
+            ([action(0, [], ProducedItems=[str(work / "../outside.obj")])], "saída fora"),
+            ([action(0, [], DeleteItems=[str(engine / "installed.dll")])], "saída fora"),
+            ([action(0, [], DependencyListFile=str(work / "0.obj:data"))], "saída fora"),
         ):
             with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
                 inspect(actions)
@@ -423,6 +434,7 @@ class UnrealBuildContainmentTest(unittest.TestCase):
                     result = process.wait(max(0, deadline - time.monotonic()))
                 finally:
                     process.close()
+                    print(f"UBT: métricas do Job {process.resource_usage()}", flush=True)
                 log = _log_tail(logfile)
                 if result["exit_code"] != 6 or time.monotonic() >= deadline:
                     break
@@ -534,6 +546,7 @@ class UnrealBuildContainmentTest(unittest.TestCase):
                     result = process.wait(max(0, deadline - time.monotonic()))
                 finally:
                     process.close()
+                    print(f"Editor: métricas do Job {process.resource_usage()}", flush=True)
                 log = _log_tail(logfile)
                 if result["exit_code"] != 3 or time.monotonic() >= deadline:
                     break
