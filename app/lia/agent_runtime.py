@@ -1940,7 +1940,7 @@ def verify_with_unreal(storage, pid, rid, data: dict, *, technical_approval=None
     """Constrói/testa o resultado de uma edição de agente NO worktree dela, via API pública do
     ``unreal_adapter`` (mantido pelo Codex). As travas do adapter (fixture .lia-disposable,
     engine verificada) continuam valendo; aqui só se vincula o resultado à execução do agente."""
-    from . import unreal_adapter, unreal_preflight
+    from . import unreal_adapter
     allowed = {"action", "target", "configuration", "test_filter", "confirm", "build_run_id"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("action") not in ("build", "test")
@@ -1966,7 +1966,6 @@ def verify_with_unreal(storage, pid, rid, data: dict, *, technical_approval=None
                 raise StorageError("selecione um build desta execução de agente")
         body.update(action=data["action"], uproject=str(projects[0]), module_id=r["module_id"],
                     task_id=r["task_id"], confirm=True)
-        unreal_preflight.check(body["action"])
         scope = {"approved_worktree": projects[0].parent, "technical_approval": technical_approval} if technical_approval else {}
         started = unreal_adapter.run(storage, pid, body, agent_run_id=rid, **scope)
     link = {"unreal_run_id": started["id"], "action": data["action"]}

@@ -95,7 +95,7 @@ CHECKS = {
     "studio_knowledge": ("Conhecimento técnico seletivo com evidência versionada", [sys.executable, "tests/test_studio_knowledge.py"]),
     "knowledge_regression": ("Regressão de Enhanced Input em nova sessão controlada", [sys.executable, "tests/test_knowledge_regression.py"]),
     "unreal_development_resources": ("Templates e recursos de instalações Unreal vinculadas", [sys.executable, "tests/test_unreal_development_resources.py"]),
-    "unreal_preflight": ("Aviso de editor Unreal aberto antes de compilar", [sys.executable, "tests/test_unreal_preflight.py"]),
+    "unreal_preflight": ("Verificação do Live Coding do target Unreal", [sys.executable, "tests/test_unreal_preflight.py"]),
     "unreal_adapter": ("Adapter Unreal: descoberta, inspeção, build/teste com supervisor falso", [sys.executable, "tests/test_unreal_adapter.py"]),
     "unreal_toolchain_containment": ("UBT real em cópia privada com contenção Windows (opt-in)", [sys.executable, "tests/test_unreal_toolchain_containment.py"]),
     "unreal_build_containment": ("Build Editor Unreal em cópia privada com contenção Windows (opt-in)", [sys.executable, "tests/test_unreal_build_containment.py"]),

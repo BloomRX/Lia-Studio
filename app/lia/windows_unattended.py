@@ -25,7 +25,7 @@ def firewall_state(program):
                                              "-File", str(SCRIPT), "-Program", str(program)], timeout=20)
         rows = json.loads(result.stdout.decode("utf-8-sig")) if not result.returncode else []
         if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
-                and Path(rows[0]["Program"]) == program and rows[0]["State"] in ("prepared", "missing", "conflict")):
+                and Path(rows[0]["Program"]) == program and rows[0]["State"] in ("prepared", "missing", "inactive", "conflict")):
             return rows[0]["State"]
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         pass
@@ -77,29 +77,61 @@ def diagnostic_uba(engine, *, prepare=False):
 
 
 def preparation(storage, project_paths):
-    from . import agent_runtime, headless_request_cli, project_source, unreal_adapter
+    from . import (agent_runtime, editor_runs, godot_runs, headless_request_cli, project_source, unreal_adapter,
+                   unreal_plugins, unreal_worker_inputs)
 
     projects, programs = [], set()
     for path in project_paths:
-        pid = headless_request_cli._linked_project(storage, path)
-        _, descriptor, kind, _ = project_source.source_of(storage, pid)
-        contract = agent_runtime.get_contract(storage, pid)
+        try:
+            pid = headless_request_cli._linked_project(storage, path)
+            entry, descriptor, kind, _ = project_source.source_of(storage, pid)
+            contract = agent_runtime.get_contract(storage, pid)
+        except (StorageError, OSError, ValueError) as exc:
+            message = str(exc) if isinstance(exc, (StorageError, ValueError)) else "descritor ou vínculo local inacessível"
+            projects.append({"project": path, "status": "blocked", "reason": message})
+            continue
         clients = []
         for agent, settings in contract["agents"].items():
             exe = settings["executable"]
             clients.append({"agent": agent, "installed": Path(exe).is_file(),
                             "interactive": agent == "claude" and settings["billing"] == "subscription"})
-        projects.append({"project": str(descriptor), "engine": kind, "runtime_enabled": contract["enabled"],
-                         "clients": clients, "authentication": "rechecked_before_run"})
-        if kind != "unreal":
+        details = {"project": str(descriptor), "engine": kind, "runtime_enabled": contract["enabled"],
+                   "clients": clients, "authentication": "rechecked_before_run"}
+        projects.append(details)
+        if entry.get("archived"):
+            details.update(status="blocked", reason="projeto arquivado")
             continue
-        parent = storage.project_path(pid) / "unreal_worker"
-        if parent.is_dir():
-            for bundle in godot._local_path(parent).iterdir():
-                if re.fullmatch(r"[a-f0-9]{24}-[a-f0-9]{8}", bundle.name):
-                    exe = bundle / "ue" / unreal_adapter.CMD_REL
-                    if exe.is_file():
-                        programs.add(godot._local_path(exe))
+        if kind != "unreal":
+            try:
+                binding = (godot_runs.get_config(storage, pid)["config"] if kind == "godot"
+                           else editor_runs.get_config(storage, pid).get(kind))
+                usable = bool(binding and Path(binding["executable"]).is_file())
+                details["engine_installation"] = {"state": "configured" if usable else "binding_required"}
+                details["status"] = "checked"
+            except (StorageError, OSError, ValueError):
+                details.update(status="blocked", reason="não foi possível conferir o vínculo da engine")
+            continue
+        try:
+            descriptor_data, _ = unreal_plugins._read_descriptor(descriptor, ".uproject")
+            install = unreal_adapter._install_for(str(descriptor_data.get("EngineAssociation", "")),
+                                                    unreal_adapter.discover_installs())
+            details["engine_installation"] = {"state": "detected" if install else "unavailable",
+                                               "version": install["version"] if install else None}
+            prepared = unreal_worker_inputs.discover(install) if install else None
+            details["worker_toolchain"] = "supported" if prepared else "unavailable"
+            details["status"] = "checked"
+        except (StorageError, OSError, ValueError):
+            details.update(status="blocked", reason="não foi possível verificar a instalação ou o toolchain Unreal")
+        try:
+            parent = storage.project_path(pid) / "unreal_worker"
+            if parent.is_dir():
+                for bundle in godot._local_path(parent).iterdir():
+                    if re.fullmatch(r"[a-f0-9]{24}-[a-f0-9]{8}", bundle.name):
+                        exe = bundle / "ue" / unreal_adapter.CMD_REL
+                        if exe.is_file():
+                            programs.add(godot._local_path(exe))
+        except (StorageError, OSError):
+            details["private_copies"] = "unavailable"
     rows = [{"program": str(path), "state": firewall_state(path), "purpose": "optional_block_for_contained_editor"}
             for path in sorted(programs)]
     if engine_root := os.environ.get("LIA_TEST_UNREAL_CONTAINMENT_ROOT"):

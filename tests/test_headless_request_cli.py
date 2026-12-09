@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run
 from app import server
 from app.lia import agent_accounts, agent_runtime, engine_process, headless, headless_request_cli, local_server, planning
-from app.lia import resource_admission
+from app.lia import resource_admission, windows_unattended
 from app.lia.storage import Storage
 from test_agent_runtime import FakeProcess
 
@@ -57,6 +57,18 @@ class HeadlessRequestBodyTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "nt", "o Agent Runtime exige Windows")
 class HeadlessRequestCLITests(unittest.TestCase):
+    def test_unattended_preparation_reports_missing_project_without_skipping_next(self):
+        from app.lia import project_source
+        pid = project_source.link(self.store, {"path": str(self.game)})["project_id"]
+        result = windows_unattended.preparation(self.store, [str(self.game / "absent"), str(self.game)])
+        failed, checked = result["projects"]
+        self.assertEqual(failed["status"], "blocked")
+        self.assertEqual((checked["status"], checked["engine"]), ("checked", "godot"))
+        self.assertEqual(checked["engine_installation"]["state"], "binding_required")
+        self.assertEqual(result["coordinator_bind"], "127.0.0.1")
+        self.assertEqual(result["firewall"], [])
+        self.assertEqual([item["id"] for item in self.store.list_projects()], [pid])
+
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-cli-request-"))).resolve()
         self.store = Storage(root / "studio")

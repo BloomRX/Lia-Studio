@@ -142,12 +142,14 @@ def _verify_token(api, process, sid, sid_text, least_privileged):
             raise OSError("o acesso efetivo do token AppContainer não corresponde à política solicitada")
 
 
-def _reject_workspace_links(folder: Path):
+def _reject_workspace_links(folder: Path, is_cancelled=None):
     pending = [folder]
     try:
         while pending:
             with os.scandir(pending.pop()) as entries:
                 for entry in entries:
+                    if is_cancelled and is_cancelled():
+                        raise StorageError("preparação do AppContainer cancelada")
                     info = os.stat(entry.path, follow_symlinks=False)
                     if (stat.S_ISLNK(info.st_mode)
                             or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
@@ -183,7 +185,7 @@ def _directory_identity(path):
     return info.st_dev, info.st_ino
 
 
-def prepare_workspace(profile: Profile, root: Path, work: Path, home: Path, *read_only: Path) -> Path:
+def prepare_workspace(profile: Profile, root: Path, work: Path, home: Path, *read_only: Path, is_cancelled=None) -> Path:
     """Set ACLs on a caller-owned disposable tree before launching contained code.
 
     The caller must prevent concurrent writes during preparation. A reusable
@@ -201,7 +203,7 @@ def prepare_workspace(profile: Profile, root: Path, work: Path, home: Path, *rea
     for index, tree in enumerate(trees):
         if any(tree.is_relative_to(other) or other.is_relative_to(tree) for other in trees[:index]):
             raise StorageError("as árvores de escrita e de leitura do AppContainer devem ser separadas")
-        _reject_workspace_links(tree)
+        _reject_workspace_links(tree, is_cancelled)
 
     with profile._workspace_lock:
         sid = f"*{profile.sid}"
@@ -218,6 +220,8 @@ def prepare_workspace(profile: Profile, root: Path, work: Path, home: Path, *rea
         grants.extend((tree, "(OI)(CI)(RX)") for tree in read_only)
         grants.append((work, "(OI)(CI)(M)"))
         for path, permissions in grants:
+            if is_cancelled and is_cancelled():
+                raise StorageError("preparação do AppContainer cancelada")
             # Even a failed ACL command can have applied part of the change.
             profile._workspace_grants[path] = _directory_identity(godot._local_path(path))
             _workspace_acl(path, "/grant:r", f"{sid}:{permissions}")

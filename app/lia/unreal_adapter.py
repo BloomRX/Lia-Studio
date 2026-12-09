@@ -1003,6 +1003,10 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, edit
             state = "cancelled" if cancelled else "completed" if code_ == 0 else "failed"
             result = godot_runs._result("cancelled" if cancelled else
                                         "exit_zero" if code_ == 0 else "exit_nonzero", **output)
+            if (state == "failed" and current["action"] in ("build", "package")
+                    and any("Unable to build while Live Coding is active" in output.get(key, "")
+                            for key in ("stdout", "stderr"))):
+                result["code"] = "unreal_live_coding_active"
             if current["action"] == "test" and not cancelled:
                 report = read_automation_report(report_dir(Path(current["uproject"]), rid))
                 result["automation"] = report
@@ -1218,7 +1222,7 @@ def _publish_prepared_marker(marker):
 
 
 @contextmanager
-def _prepared_editor_scope(root, installation, uproject, rid, build=None):
+def _prepared_editor_scope(root, installation, uproject, rid, build=None, *, is_cancelled=None):
     from . import local_server, windows_appcontainer
 
     root = godot._local_path(Path(root))
@@ -1279,7 +1283,8 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None):
                 raise
 
         scope.callback(release_acl)
-        windows_appcontainer.prepare_workspace(profile, root, work, home, *inputs)
+        options = {"is_cancelled": is_cancelled} if is_cancelled else {}
+        windows_appcontainer.prepare_workspace(profile, root, work, home, *inputs, **options)
         yield profile, home, scope, claim, quarantine
 
 
@@ -1322,7 +1327,7 @@ def _prepared_build_operation(build, profile, home, uproject, target, memory, *,
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None,
         approved_worktree: Path | None = None, technical_approval: str | None = None,
         worker_editor_evidence: bool = False, prepared_root: Path | None = None,
-        prepared_build: _PreparedBuildInputs | None = None, authorize_launch=None) -> dict:
+        prepared_build: _PreparedBuildInputs | None = None, authorize_launch=None, is_cancelled=None) -> dict:
     """Start supervised Unreal. Only an internal caller may supply its own disposable prepared tree."""
     from . import agent_runtime, resource_admission
     if os.name != "nt":
@@ -1396,8 +1401,11 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     if not playtest:
         argv = build_argv(info["engine"], uproject, action, target=target, configuration=configuration,
                           test_filter=data.get("test_filter", ""), rid=rid)
+        from . import unreal_preflight
+        unreal_preflight.check(action, uproject, target, configuration, info["engine"])
     prepared_context = (nullcontext() if prepared_root is None
-                        else _prepared_editor_scope(prepared_root, info["engine"], uproject, rid, prepared_build))
+                        else _prepared_editor_scope(prepared_root, info["engine"], uproject, rid, prepared_build,
+                                                    is_cancelled=is_cancelled))
     with prepared_context as prepared, storage.stage_lock, resource_admission.reserve(action) as reservation:
         if authorize_launch is not None:
             authorize_launch()

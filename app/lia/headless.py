@@ -234,7 +234,7 @@ def _fields(body):
     runtime.skill_context(body.get("skills", []))
 
 
-def _task(storage, pid, body, digest):
+def _task(storage, pid, body, digest, previous_digests):
     with storage.stage_lock:
         modules = planning.get_modules(storage, pid)
         module = next((item for item in modules
@@ -243,7 +243,7 @@ def _task(storage, pid, body, digest):
             for task in item["tasks"]:
                 request = task.get("operational_request")
                 if request and request["id"] == body["request_id"]:
-                    if request["sha256"] != digest:
+                    if request["sha256"] != digest and request["sha256"] not in previous_digests:
                         raise StorageError("request_id já usado com parâmetros diferentes")
                     return item["id"], task["id"]
         if module is None:
@@ -301,8 +301,12 @@ def _delegate(storage, pid, entry, root, body):
                                       selection.get("account_id"), selection.get("write_paths", []), body["request_id"], mode=mode)
         with storage.stage_lock:
             approval = authorize(runtime._load_config(storage, pid))
-    digest = hashlib.sha256(json.dumps({**body, **selection}, sort_keys=True).encode()).hexdigest()
-    mid, tid = _task(storage, pid, body, digest)
+    identity = {**body, **selection}
+    identity.pop("unattended", None)
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    previous_digests = {hashlib.sha256(json.dumps(dict(identity, unattended=value), sort_keys=True).encode()).hexdigest()
+                        for value in (True, False)}
+    mid, tid = _task(storage, pid, body, digest, previous_digests)
     previous = runtime.initial_task_run(storage, pid, mid, tid)
     if previous:
         return {"module_id": mid, "task_id": tid, "run_id": previous, "reused": True}

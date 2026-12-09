@@ -1,51 +1,48 @@
-"""Verifica se há um Unreal Editor aberto antes de compilar/testar/empacotar.
-
-O UnrealBuildTool recusa compilar enquanto o Live Coding está ativo em qualquer editor da
-máquina (exit 6, "Unable to build while Live Coding is active"). O Studio não consegue ver o
-estado do Live Coding, então trata qualquer UnrealEditor aberto como impedimento provável e
-orienta o Dev antes de gastar uma execução. Falha aberta: se a listagem não funcionar, não bloqueia.
-"""
-from __future__ import annotations
-
-import json
+"""Consult the Live Coding mutex of an identified Editor build target on Windows."""
+import ctypes
+from ctypes import wintypes
 import os
 from pathlib import Path
 
-from . import engine_process
 from .storage import StorageError
 
-GUARDED_ACTIONS = ("build", "test", "package")
+
+class LiveCodingActive(StorageError):
+    pass
 
 
-def _editors() -> list[dict]:
-    if os.name != "nt":
-        return []
-    exe = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32",
-                       "WindowsPowerShell", "v1.0", "powershell.exe")
-    script = ("Get-CimInstance Win32_Process -Filter \"Name='UnrealEditor.exe'\" | "
-              "Select-Object @{n='pid';e={$_.ProcessId}} | ConvertTo-Json -Compress")
+def _active(executable):
+    # HotReload.IsLiveCodingSessionActive in UBT uses the full executable path.
+    # Opening a handle for observation never acquires or releases the UE mutex.
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True, winmode=0x800)
+    from .windows_process_launch import bind
+    open_mutex = bind(kernel, "OpenMutexW", wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    close = bind(kernel, "CloseHandle", wintypes.BOOL, wintypes.HANDLE)
+    name = "Global\\LiveCoding_" + str(executable).translate(str.maketrans({"/": "+", "\\": "+", ":": "+"}))
+    handle = open_mutex(0x00100000, False, name)  # SYNCHRONIZE
+    if handle:
+        close(handle)
+        return True
+    return False  # UBT checks the actual makefile at build time.
+
+
+def check(action, project, target, configuration, installation):
+    from . import unreal_adapter
+    if (os.name != "nt" or action != "build" or not target.endswith("Editor")
+            or not installation or not installation.get("verified")):
+        return
     try:
-        process = engine_process.start([exe, "-NoProfile", "-NonInteractive", "-Command", script], Path(exe).parent)
-        try:
-            result = process.wait(15)
-        finally:
-            process.close()
-        rows = json.loads(result["stdout"]) if result["exit_code"] == 0 and result["stdout"].strip() else []
-    except (OSError, ValueError):
-        return []
-    return [rows] if isinstance(rows, dict) else [r for r in rows if isinstance(r, dict)]
-
-
-def check(action: str) -> None:
-    """Levanta StorageError com orientação se um editor Unreal estiver aberto."""
-    if action not in GUARDED_ACTIONS:
+        path = unreal_adapter._editor_receipt(project, target)
+        receipt, _ = unreal_adapter._editor_metadata(path)
+        if ((receipt.get("TargetName"), receipt.get("Configuration"), receipt.get("TargetType"), receipt.get("Platform"))
+                != (target, configuration, "Editor", "Win64")
+                or receipt.get("Launch") != "$(EngineDir)/Binaries/Win64/UnrealEditor.exe"
+                or not isinstance(receipt.get("Project"), str)
+                or Path(receipt["Project"]) != Path(os.path.relpath(project, path.parent))):
+            return
+        observed = _active(Path(installation["root"]) / unreal_adapter.EDITOR_REL)
+    except (OSError, ValueError, RecursionError, StorageError):
         return
-    editors = _editors()
-    if not editors:
-        return
-    pids = ", ".join(str(item.get("pid")) for item in editors[:3])
-    raise StorageError(
-        f"Há um Unreal Editor aberto (PID {pids}). Com o Live Coding ativo o UnrealBuildTool recusa compilar "
-        "(exit 6). Feche o editor (pelo painel Unreal ou pela janela) e tente de novo; ou desative o Live Coding "
-        "(Editor Preferences → Live Coding, ou Ctrl+Alt+F11) e confirme que nenhum editor o usa. "
-        "Nada foi iniciado.")
+    if observed:
+        raise LiveCodingActive("Live Coding está ativo para o executável deste target. "
+                               "Retome o build quando a sessão de Live Coding terminar.")

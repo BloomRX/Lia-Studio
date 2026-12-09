@@ -73,6 +73,7 @@ function Get-PreparationState($item, $store) {
         $entry[0].Platform -or $entry[0].LocalOnlyMapping -eq $true -or $entry[0].LooseSourceMapping -eq $true) {
         return 'conflict'
     }
+    if ($store -eq 'ActiveStore' -and 'Enforced' -notin @($entry[0].EnforcementStatus)) { return 'inactive' }
     return 'prepared'
 }
 
@@ -85,6 +86,9 @@ function Invoke-Preparation($plan, $action, [bool]$administrator) {
     if ($action -eq 'Inspect') { return $rows }
     if (@($rows | Where-Object { $_.State -eq 'conflict' -or $_.Local -eq 'conflict' }).Count) {
         throw 'Há divergência na política. Nenhuma alteração foi iniciada.'
+    }
+    if ($action -eq 'Apply' -and @($rows | Where-Object State -eq 'inactive').Count) {
+        throw 'O Windows não aplica a regra existente. Consulte a política efetiva antes da rodada.'
     }
     if (!$administrator) {
         throw 'Execute esta preparação uma vez no terminal administrativo do proprietário.'

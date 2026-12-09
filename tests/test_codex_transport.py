@@ -388,6 +388,36 @@ class CodexTransportTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], engine_process.CANCEL_EXIT_CODE)
         self.assertTrue(run.observation()["interrupt_confirmed"])
 
+    def test_provider_can_exit_while_owned_tool_finishes_cleanup(self):
+        started, cleaning, release = threading.Event(), threading.Event(), threading.Event()
+
+        def call(_name, _arguments, is_cancelled):
+            started.set()
+            while not is_cancelled():
+                if release.wait(.02):
+                    return {"ok": False}
+            cleaning.set()
+            release.wait(5)
+            return {"ok": False}
+
+        with patch.object(codex_transport, "GRACE_SECONDS", .2), ThreadPoolExecutor(1) as executor:
+            run = self.session("dynamic-cancel", dynamic_tools=TOOLS, tool_handler=call)
+            future = executor.submit(run.wait, 10)
+            try:
+                self.assertTrue(started.wait(4))
+                self.assertTrue(run.cancel())
+                self.assertTrue(cleaning.wait(3))
+                end = time.monotonic() + 3
+                while run.observation()["phase"] != "tool_cleanup" and time.monotonic() < end:
+                    time.sleep(.02)
+                self.assertEqual(run.observation()["phase"], "tool_cleanup")
+                self.assertFalse(run.process.is_running())
+                self.assertFalse(future.done())
+            finally:
+                release.set()
+            self.assertEqual(future.result(4)["exit_code"], engine_process.CANCEL_EXIT_CODE)
+            self.assertIsNone(run.observation()["protocol_problem"])
+
     def test_reported_budget_waits_while_callback_is_running(self):
         release = threading.Event()
 

@@ -13,10 +13,10 @@ Push-Location $root
 try {
     & $python -m PyInstaller --noconfirm --clean --windowed --onedir --contents-directory . `
         --name LiaStudio --add-data 'app/static;app/static' `
-        --add-data 'desktop/hub-skills.lock.json;desktop' desktop.py
+        --add-data 'desktop/hub-skills.lock.json;desktop' --add-data 'tools/Prepare-Unattended.ps1;tools' desktop.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller falhou ($LASTEXITCODE)" }
     $package = Join-Path $root 'dist\LiaStudio'
-    foreach ($relative in @('LiaStudio.exe', 'app\static\index.html', 'desktop\hub-skills.lock.json')) {
+    foreach ($relative in @('LiaStudio.exe', 'app\static\index.html', 'desktop\hub-skills.lock.json', 'tools\Prepare-Unattended.ps1')) {
         if (-not (Test-Path (Join-Path $package $relative))) { throw "Pacote incompleto: $relative" }
     }
     if ($IncludeMaterializedSkills) {

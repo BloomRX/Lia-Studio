@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
 from app.lia import agent_accounts, agent_runtime, codex_transport, editor_runs, engine_process, headless, local_server, planning, resource_admission, run_history, sessions, unreal_adapter, windows_consent
 from app.lia.storage import Storage, StorageError, storage_id
+from app.lia import unreal_mcp
 import run
 from test_agent_runtime import FakeProcess
 
@@ -135,6 +136,11 @@ class HeadlessTests(unittest.TestCase):
             matching = [task for module in planning.get_modules(Storage(self.store.projects_dir), pid)
                         for task in module["tasks"] if task.get("operational_request", {}).get("id") == "claude-manual"]
             self.assertEqual(len(matching), 1)
+            with patch.object(agent_runtime, "run", return_value={"id": "d" * 12, "handoff": "fixture"}) as launch:
+                code, resumed = self.request("POST", delegate, {**manual, "unattended": False})
+                self.assertEqual(code, 201, resumed)
+                self.assertEqual(resumed["task_id"], matching[0]["id"])
+                launch.assert_called_once()
 
     def test_development_policy_conflicts_on_stale_review_and_preserves_existing_contract(self):
         owner, request = self.policy_fixture(coordinator=False)
@@ -258,6 +264,59 @@ class HeadlessTests(unittest.TestCase):
             code, blocked = self.request("POST", f"{base}/agent-runs/{run_record['id']}/continue", {"instruction": "Continue a leitura."})
             self.assertEqual(code, 409, blocked)
             start.assert_called_once()
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_editor_read_rechecks_owner_authority_in_active_run(self):
+        owner, body = self.policy_fixture()
+        body["engine_actions"] = ["mcp_read"]
+        self.commit_fixture()
+        policy_route = "/api/headless/development-policy"
+        code, preview = self.request("POST", policy_route, body, authorization=owner)
+        self.assertEqual(code, 200, preview)
+        code, applied = self.request("POST", policy_route, {**body, "confirm": True, "revision": preview["revision"]},
+                                     authorization=owner)
+        self.assertEqual(code, 200, applied)
+        pid, scope = applied["project_id"], applied["authority_id"]
+        base = f"/api/projects/{pid}"
+        stopped = threading.Event()
+        fake = FakeProcess(stdout='{"type":"turn.completed"}')
+        wait = fake.wait
+
+        def finish(timeout=None):
+            stopped.wait(10)
+            return wait(timeout)
+
+        fake.wait = finish
+        intent = {"request_id": "scoped-editor", "title": "Consultar o Editor", "agent": "codex", "mode": "read_only",
+                  "instruction": "Consulte as tags do projeto."}
+        auth = {"state": "connected", "_identity": "a" * 64, "limits": [{"used_percent": 15}]}
+        try:
+            with (patch.object(agent_accounts, "probe", return_value=auth),
+                  patch.object(engine_process, "start", return_value=fake)):
+                code, run = self.request("POST", base + "/delegate", intent)
+            self.assertEqual(code, 201, run)
+            route = f"{base}/agent-runs/{run['run_id']}/editor"
+            endpoint = {"revision": "editor-rev", "editor_run_id": "b" * 12, "port": 8000, "confirm": True}
+            with (patch.object(unreal_mcp, "bound_endpoint", return_value=endpoint) as launch,
+                  patch.object(unreal_mcp, "verified_reads", return_value=["list_tags"]) as verify):
+                code, result = self.request("POST", route, {"operation": "discover"})
+                self.assertEqual((code, result["operations"]), (200, ["list_tags"]))
+                self.assertEqual(launch.call_args.args[2], self.descriptor)
+                self.assertEqual(self.request("POST", route, {"operation": "tools/call"})[0], 400)
+                verify.side_effect = lambda *_: (
+                    headless.decide_approval(self.store, pid, scope, {"decision": "revoke"}) and ["list_tags"])
+                code, refused = self.request("POST", route, {"operation": "discover"})
+                self.assertEqual(code, 409, refused)
+                code, refused = self.request("POST", route, {"operation": "discover"})
+                self.assertEqual(code, 409, refused)
+                self.assertEqual(verify.call_count, 2)
+        finally:
+            stopped.set()
+            if "run_id" in run:
+                for _ in range(60):
+                    if agent_runtime.get_run(self.store, pid, run["run_id"])["finished_at"]:
+                        break
+                    time.sleep(.05)
 
     def test_development_policy_rejects_a_git_root_containing_the_studio_store(self):
         owner, request = self.policy_fixture()

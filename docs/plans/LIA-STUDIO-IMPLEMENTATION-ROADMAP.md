@@ -40,7 +40,7 @@ Os modos do Runtime regem autorização. A conta do Windows, a engine e o execut
 | Aprovação durante a execução | Não existe. Os CLIs rodam com `approval_policy="never"`; o Studio não recebe nem retransmite pedidos de permissão do agente. A aprovação é antes (confirm) e depois (diff). |
 | Ativação de plugins | A aplicação confirmada do Codex só vale em fixtures descartáveis. Relatos exige autorização do Dev; a validação do pacote Shipping e a reversão pela UI seguem pendentes. Nada disso é sandbox. |
 | Operações modificadoras via Unreal MCP | **Recusadas** para agentes e rotas diretas. Só há descoberta e leituras por contrato por ferramenta (ListTags). Escrita exige autorização por ferramenta, fixture `.lia-disposable`, confirmação e revisão própria: não coberta pelo diff. |
-| Live Coding / editor aberto | O Studio agora checa editores abertos antes de build/teste/pacote e orienta o Dev (`unreal_preflight`); não enxerga o estado do Live Coding. A fusão com o painel do adapter (Codex) segue pendente. |
+| Live Coding / editor aberto | Antes do build, o adapter verifica o mutex do executável confirmado pelo recibo do target Editor. O próprio UBT decide quando o recibo está indisponível ou a situação muda durante o build. A Automation e os projetos de outras instalações podem continuar. |
 | Agente LLM real | NÃO EXECUTADO; depende do Dev testar `claude -p` atrás do gateway. |
 
 ## Plano histórico (Agent 0)

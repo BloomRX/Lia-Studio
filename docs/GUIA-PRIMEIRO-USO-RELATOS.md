@@ -6,7 +6,7 @@ Estado: **prévia executável**, não release. Relatos permanece em **R0**: o St
 Abra a prévia indicada em **Contas e agentes** no checkout da candidata e mantenha os arquivos da pasta juntos. A prévia usa WebView2 e carrega 16 Skills verificadas ao lado do executável. Para outras builds, o Hub materializa as Skills em `.agents/skills` com `desktop/prepare_hub_skills.ps1`. O Studio salva dados em `%USERPROFILE%\LiaStudioProjects` ou na pasta definida por `LIA_PROJECTS_DIR`. [Prévia atual, Contas e agentes](GUIA-CONTAS-E-AGENTES.md#prévia-windows-da-candidata) · [Histórico da homologação Unreal](UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md)
 
 ## Antes de compilar
-Feche o Unreal Editor antes de **Compilar/Testar/Empacotar**. Com o Live Coding ativo o UnrealBuildTool recusa (exit 6). O Studio agora avisa e não inicia a execução se detectar um editor aberto; ele não enxerga o estado do Live Coding.
+Ao compilar com o Live Coding ativo no executável do target, aguarde o término da sessão do Live Coding. O Studio consulta o mutex quando há um recibo compatível. O próprio UBT também pode informar esse impedimento durante o build.
 
 ## Limites desta prévia (no roadmap, não concluídos)
 Só existem os modos `read_only` e `edit`; não há pedido de aprovação durante a execução do agente (a aprovação é antes e no diff); aplicação de plugins só em fixture descartável; escrita via Unreal MCP é recusada. Detalhes: `docs/plans/LIA-STUDIO-IMPLEMENTATION-ROADMAP.md`.

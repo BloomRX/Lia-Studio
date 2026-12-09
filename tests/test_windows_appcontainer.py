@@ -166,6 +166,16 @@ class WindowsAppContainerTests(unittest.TestCase):
             displaced.rename(self.output)
         windows_appcontainer.release_workspace(profile, self.root, self.output, self.sources)
 
+    def test_cancelled_workspace_walk_finishes_before_granting_permissions(self):
+        profile = self.stack.enter_context(windows_appcontainer.Profile())
+        (self.sources / "first.txt").write_bytes(b"fixture")
+        with patch.object(windows_appcontainer, "_workspace_acl") as acl:
+            with self.assertRaisesRegex(StorageError, "cancelada"):
+                windows_appcontainer.prepare_workspace(profile, self.root, self.output, self.output,
+                                                        self.sources, is_cancelled=lambda: True)
+            windows_appcontainer.release_workspace(profile, self.root, self.output, self.sources)
+            acl.assert_not_called()
+
     def test_rejects_overlapping_and_outside_trees_before_changing_permissions(self):
         profile = self.stack.enter_context(windows_appcontainer.Profile())
         for root, work, home, read_only in (

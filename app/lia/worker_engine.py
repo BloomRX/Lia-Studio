@@ -486,8 +486,6 @@ class WorkerEngine:
             self.authorize(runtime._load_config(self.storage, self.pid))
             _clean_snapshot(snapshot, commit)
             self._check_active(is_cancelled)
-            if self._prepared_root is None:
-                unreal_preflight.check(action)
 
         while True:
             try:
@@ -496,7 +494,7 @@ class WorkerEngine:
                         "uproject": str(descriptor), "module_id": self.record["module_id"], "task_id": self.record["task_id"]},
                         installs=[install], agent_run_id=self.record["id"], approved_worktree=snapshot,
                         technical_approval=self.authority["id"], worker_editor_evidence=True,
-                        authorize_launch=authorize_launch, **prepared)
+                        authorize_launch=authorize_launch, is_cancelled=is_cancelled, **prepared)
                 break
             except resource_admission.Busy as busy:
                 self._wait_for_admission(action, is_cancelled, busy)
@@ -522,10 +520,12 @@ class WorkerEngine:
             rid, snapshot, descriptor, commit = operation
         except resource_admission.Busy as exc:
             return {"ok": False, "code": "resource_pressure", "message": str(exc), "pressure": exc.pressure}
+        except unreal_preflight.LiveCodingActive as exc:
+            return {"ok": False, "code": "unreal_live_coding_active", "message": str(exc)}
         except (KeyError, OSError, ValueError, StorageError) as exc:
             return {"ok": False, "code": "engine_operation_blocked",
                     "message": str(exc) if isinstance(exc, StorageError) else "não foi possível preparar a operação Unreal"}
-        cancel_deadline = None
+        cancellation_requested = False
         while True:
             run = unreal_adapter.get_run(self.storage, self.pid, rid)
             if run["status"] == "interrupted":
@@ -534,12 +534,10 @@ class WorkerEngine:
                 if run["status"] == "completed" and not _verified_run(run, self.record, self.dir, descriptor, commit):
                     return {"ok": False, "code": "engine_evidence_unavailable", "run_id": rid}
                 return _summary(run, snapshot)
-            if is_cancelled() and cancel_deadline is None:
-                cancel_deadline = monotonic() + 10
+            if is_cancelled() and not cancellation_requested:
+                cancellation_requested = True
                 try:
                     unreal_adapter.cancel(self.storage, self.pid, rid, {"confirm": True})
                 except StorageError:
                     pass  # The process may have ended while the cancellation was requested.
-            if cancel_deadline is not None and monotonic() >= cancel_deadline:
-                return {"ok": False, "code": "engine_cancellation_pending", "run_id": rid}
             sleep(.15)

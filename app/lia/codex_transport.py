@@ -131,6 +131,7 @@ class Session:
         self._dynamic_names = {spec["name"] for spec in self._dynamic_tools}
         self._tool_handler = tool_handler
         self._tool_thread = None
+        self._cleaning_tool = False
         self._active_call = None
         self._tool_started = None
         self._studio_tool_duration_ms = None
@@ -320,7 +321,9 @@ class Session:
             return
         self._active_call = call
         self._tool_started = time.monotonic()
-        self._tool_thread = threading.Thread(target=self._execute_tool, args=(ident, name, args), daemon=True)
+        # A trusted Studio callback can own an engine Job, ACLs and a private
+        # profile. Its cleanup must survive the end of the provider process.
+        self._tool_thread = threading.Thread(target=self._execute_tool, args=(ident, name, args), daemon=False)
         self._tool_thread.start()
 
     def _execute_tool(self, ident, name, args):
@@ -334,7 +337,7 @@ class Session:
                 raise ValueError("oversized tool result")
             success = result.get("ok") is not False
             if not success and result.get("code") in ("windows_dialog_required", "windows_elevation_required",
-                                                      "windows_firewall_preparation_required"):
+                                                      "windows_firewall_preparation_required", "unreal_live_coding_active"):
                 blocker = result["code"]
         except Exception:
             text, success = '{"ok":false,"error":"tool_result_unavailable"}', False
@@ -567,10 +570,13 @@ class Session:
                 if writer is not None and writer.ident is not None:
                     writer.join(1)
                 if self._tool_thread is not None and self._tool_thread.ident is not None:
-                    self._tool_thread.join(GRACE_SECONDS)
-                    if self._tool_thread.is_alive():
+                    with self._lock:
+                        self._cleaning_tool = self._tool_thread.is_alive()
+                    try:
+                        self._tool_thread.join()
+                    finally:
                         with self._lock:
-                            self._fail("app_server_tool_shutdown_unconfirmed")
+                            self._cleaning_tool = False
         code = output["exit_code"]
         if self._problem:
             code = code if code not in (0, engine_process.CANCEL_EXIT_CODE) else 1
@@ -608,6 +614,8 @@ class Session:
             counted = None if usage is None else usage["fresh_input_tokens"] + (usage["cache_write_tokens"] or 0) + usage["output_tokens"]
             phase = self._terminal or ("tool_active" if self._active_tools or self._active_call
                                        else "turn_active" if self._turn else "starting")
+            if self._cleaning_tool:
+                phase = "tool_cleanup"
             return {"elapsed_ms": elapsed_ms, "source": "codex_app_server", "phase": phase,
                     "turns_started": int(self._turn is not None), "turns_completed": int(self._terminal == "completed"),
                     "tool_calls_observed": len(self._known_tools), "usage": usage, "counted_tokens": counted,

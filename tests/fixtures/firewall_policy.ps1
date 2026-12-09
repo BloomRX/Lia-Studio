@@ -30,7 +30,7 @@ function New-NetFirewallRule($PolicyStore,$Name,$DisplayName,$Group,$Program,$Pr
     $rules[$Name] = [pscustomobject]@{ Name=$Name; Program=$Program; Group=$Group; Enabled=$Enabled; Profile=$Profile
         Action=$Action; Direction=$Direction; Protocol='Any'; LocalPort='Any'; RemotePort='Any'; LocalAddress='Any'
         RemoteAddress='Any'; InterfaceAlias='Any'; InterfaceType='Any'; Service='Any'; LocalUser='Any'; RemoteUser='Any'
-        RemoteMachine='Any'; Authentication='NotRequired'; Encryption='NotRequired' }
+        RemoteMachine='Any'; Authentication='NotRequired'; Encryption='NotRequired'; EnforcementStatus=@('Enforced') }
 }
 function Remove-NetFirewallRule($PolicyStore,$Name) {
     if ($PolicyStore -ne 'PersistentStore') { throw 'wrong store' }
@@ -54,6 +54,9 @@ $rules[$two.Name].Service = 'OtherService'
 try { Invoke-Preparation $plan Remove $true; throw 'unexpected success' } catch { Require ($_.Exception.Message -like '*pol*tica*') }
 Require ($audit.Count -eq 2)
 $rules[$two.Name].Service = 'Any'
+$rules[$one.Name].EnforcementStatus = @('ProfileInactive')
+Require (@(Invoke-Preparation $plan Inspect $false | Where-Object State -eq inactive).Count -eq 1)
+try { Invoke-Preparation $plan Apply $true; throw 'unexpected success' } catch { Require ($_.Exception.Message -like '*regra existente*') }
 $rules['foreign'] = [pscustomobject]@{Name='foreign'; Group='owner'}
 $null = Invoke-Preparation $plan Remove $true
 $null = Invoke-Preparation $plan Remove $true

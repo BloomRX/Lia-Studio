@@ -357,6 +357,20 @@ class TestAgentAccounts(unittest.TestCase):
                 self.assert_probe_stopped(process, handles)
 
     @unittest.skipUnless(os.name == "nt", "Windows Job Object")
+    def test_codex_probe_reports_supervisor_intervention(self):
+        row, _, process, handles = self.supervised_codex_fixture("no_response")
+        prompt = accounts.engine_process.InteractionRequired("windows_dialog_required")
+        with (patch.object(accounts.engine_process, "start", return_value=process),
+              patch.object(process, "wait", side_effect=prompt)):
+            status = accounts.probe(self.store, row, "codex.exe")
+        self.assertEqual(status, {"state": "unavailable", "interaction": "windows_dialog_required"})
+        with patch.object(accounts, "probe", return_value=status):
+            with self.assertRaises(accounts.ExecutionBlocked) as error:
+                accounts.check_execution(self.store, next(iter(accounts._load(self.store)["accounts"])), row, "codex.exe")
+        self.assertEqual(error.exception.code, "windows_dialog_required")
+        self.assert_probe_stopped(process, handles)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object")
     def test_codex_probe_closes_job_if_reader_cannot_start(self):
         row, _, process, handles = self.supervised_codex_fixture("no_reader")
         with (patch.object(accounts.engine_process, "start", return_value=process),

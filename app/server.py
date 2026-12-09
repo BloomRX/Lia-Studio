@@ -20,7 +20,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins, unreal_preflight
+from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
 from .lia.storage import FieldError, Storage, StorageError, storage_id
 from .lia import resource_admission
 
@@ -497,7 +497,6 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             return unreal_adapter.get_run(storage, pid, sub[2])
         if method == "POST" and sub == ["unreal", "run"]:
             _require_policy_owner(handler, pid)
-            unreal_preflight.check(body.get("action") if type(body) is dict else "")
             return unreal_adapter.run(storage, pid, body), 201
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return unreal_adapter.cancel(storage, pid, sub[2], body)

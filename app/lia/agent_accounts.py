@@ -334,6 +334,7 @@ class _Rpc:
         self.sequence = 0
         self.deadline = time.monotonic() + _CODEX_METADATA_TIMEOUT
         self._buffer = bytearray()
+        self._interaction = None
         try:
             threading.Thread(target=self._read, daemon=True).start()
         except RuntimeError as exc:
@@ -358,6 +359,8 @@ class _Rpc:
                     if not raw.endswith(b"\n"):
                         break
                     self.lines.put_nowait(raw)
+        except engine_process.InteractionRequired as exc:
+            self._interaction = exc
         except (OSError, queue.Full, RuntimeError, ValueError):
             pass
         finally:
@@ -369,6 +372,8 @@ class _Rpc:
     def send(self, msg):
         frame = json.dumps(msg).encode("ascii") + b"\n"
         if self.supervised:
+            if self._interaction is not None:
+                raise self._interaction
             self.process.write_stdin(frame)
         else:
             self.process.stdin.write(frame)
@@ -389,6 +394,8 @@ class _Rpc:
             if isinstance(message, dict) and message.get("id") == request_id and "method" not in message:
                 result = message.get("result")
                 return result if isinstance(result, dict) else {}
+        if self._interaction is not None:
+            raise self._interaction
         raise TimeoutError("resposta do Codex indisponível")
 
 
@@ -473,6 +480,8 @@ def _read_codex_status(rpc):
               "_subject": account.get("email")}
     try:
         status["models"] = _model_list(rpc)
+    except engine_process.InteractionRequired:
+        raise
     except (OSError, ValueError, queue.Empty):
         pass
     try:
@@ -480,6 +489,8 @@ def _read_codex_status(rpc):
         status.update(limits=limits, extra_credits_reported=extra)
         if reached:
             status["state"] = "limited"
+    except engine_process.InteractionRequired:
+        raise
     except (OSError, ValueError, queue.Empty):
         pass  # the login remains known if optional metadata is unavailable
     return status
@@ -543,7 +554,11 @@ def probe(storage, row, exe):
         if isinstance(subject, str) and 0 < len(subject.strip()) <= 320:
             status["_identity"] = hmac.digest(bytes.fromhex(row["profile"]), subject.strip().casefold().encode("utf-8"), "sha256").hex()
         return status
-    except (OSError, ValueError, subprocess.SubprocessError, TimeoutError, queue.Empty):
+    except engine_process.InteractionRequired as exc:
+        return {"state": "unavailable", "interaction": exc.code}
+    except (OSError, ValueError, subprocess.SubprocessError, TimeoutError, queue.Empty) as exc:
+        if getattr(exc, "winerror", None) == 740:
+            return {"state": "unavailable", "interaction": "windows_elevation_required"}
         return {"state": "unavailable"}
 
 
@@ -703,6 +718,8 @@ def release(storage, account_id):
 def check_execution(storage, account_id, row, exe):
     status = probe(storage, row, exe)
     _remember_identity(storage, account_id, status, enroll=False)
+    if status.get("interaction") in ("windows_dialog_required", "windows_elevation_required"):
+        raise ExecutionBlocked(status["interaction"], "o CLI oficial exige intervenção local do proprietário")
     if status["state"] == "limited":
         raise ExecutionBlocked("quota_reached", "a franquia da conta selecionada atingiu o limite")
     if status["state"] != "connected":
