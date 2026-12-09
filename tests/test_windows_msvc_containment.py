@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import engine_process, godot, windows_appcontainer
+from app.lia import engine_process, godot, unreal_adapter, windows_appcontainer
 from test_unreal_toolchain_containment import _command_output, _permissions
 
 
@@ -63,7 +63,8 @@ class WindowsMsvcContainmentTest(unittest.TestCase):
                 env[key] = str(output)
             source, artifact = inputs / "Character.cpp", output / "Character.obj"
             bad = ("struct Character { int Controller; int Evaluate() const; };\n"
-                   "int Character::Evaluate() const { const int Controller = 1; return Controller; }\n")
+                   "int Character::Evaluate() const { const int Controller = 1; return Controller; }\n"
+                   'extern "C" __declspec(dllexport) int EvaluateFixture() { return Character{}.Evaluate(); }\n')
             source.write_text(bad, encoding="ascii")
             argv = [str(compiler / "cl.exe"), "/nologo", "/c", "/W4", "/WX", str(source), f"/Fo{artifact}"]
 
@@ -86,6 +87,13 @@ class WindowsMsvcContainmentTest(unittest.TestCase):
             binary = artifact.read_bytes()
             self.assertGreater(len(binary), 20)
             self.assertEqual(binary[:2], b"\x64\x86")  # COFF, machine AMD64
+            library = output / "Character.dll"
+            link = [compiler / "link.exe", "/NOLOGO", "/DLL", "/NOENTRY", "/NODEFAULTLIB",
+                    "/MACHINE:X64", "/BREPRO", f"/OUT:{library}", artifact]
+            linked = _command_output(link, output, env, appcontainer=profile)
+            self.assertEqual(linked["exit_code"], 0, linked)
+            digest, size = unreal_adapter._binary_digest(library, limit=64 * 1024, editor_dll=True)
+            print(f"LINK {mode}: DLL PE32+ AMD64 de {size:,} bytes, SHA-256 {digest}", flush=True)
             denied_artifact = outside / "outside.obj"
             self.assertNotEqual(compile_source(denied_artifact)["exit_code"], 0)
             self.assertFalse(denied_artifact.exists())

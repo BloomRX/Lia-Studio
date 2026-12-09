@@ -11,6 +11,7 @@ import struct
 import tempfile
 import time
 import unittest
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 from test_unreal_toolchain_containment import _DOTNET, _SOURCE, _TEMP, _UBT, _command_output, _copy_inputs, _permissions
@@ -22,6 +23,7 @@ from app.lia.storage import StorageError
 
 _OPT_IN = "LIA_TEST_UNREAL_BUILD_CONTAINMENT"
 _EDITOR_OPT_IN = "LIA_TEST_UNREAL_EDITOR_CONTAINMENT"
+_EXPORT_ACTIONS = "LIA_TEST_UNREAL_EXPORT_ACTIONS"
 _MSVC = "LIA_TEST_UNREAL_MSVC_ROOT"
 _WINDOWS_KITS = "LIA_TEST_UNREAL_WINDOWS_KITS"
 _MSVC_PACKAGE = "14.44.35207"
@@ -182,7 +184,87 @@ def _missing_runtime_files(log, source, engine, *, editor=False):
     return [(installed, requested) for requested, installed in inputs.items()]
 
 
+def _exported_actions(path, engine, work, expected_tools):
+    """Inspect the fixture's native plan without importing its environment or launching actions."""
+    with godot._local_path(path).open("rb") as stream:
+        data = stream.read(1024**2 + 1)
+    if len(data) > 1024**2:
+        raise ValueError("grafo da fixture excede 1 MiB")
+    plan = json.loads(data)
+    if not isinstance(plan, dict) or not isinstance(plan.get("Environment"), dict):
+        raise ValueError("exportação UBT sem Environment")
+    actions = plan.get("Actions")
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 32:
+        raise ValueError("quantidade de ações fora dos limites da fixture")
+    steps = {}
+    dependencies = {}
+    for action in actions:
+        action_id = action.get("Id") if isinstance(action, dict) else None
+        if type(action_id) is not int or action_id < 0 or action_id in steps:
+            raise ValueError("ID de ação inválido ou duplicado")
+        prerequisites = action.get("PrerequisiteActions")
+        if not isinstance(prerequisites, list) or any(type(item) is not int for item in prerequisites):
+            raise ValueError(f"pré-requisitos inválidos na ação {action_id}")
+        root_paths = action.get("RootPaths")
+        if not isinstance(root_paths, dict) or root_paths.get("bUseVfs") is not False:
+            raise ValueError(f"ação {action_id} exige caminhos virtuais ou omite o modo de caminho")
+        kind = action.get("Type")
+        if any(type(action.get(key)) is not str for key in ("CommandPath", "WorkingDirectory", "CommandArguments", "Type")):
+            raise ValueError(f"comando inválido na ação {action_id}")
+        tool = godot._local_path(Path(action["CommandPath"]))
+        if not tool.is_file() or (kind, tool) not in expected_tools:
+            raise ValueError(f"ferramenta inesperada na ação {action_id}: {tool.name}")
+        directory = godot._local_path(Path(action["WorkingDirectory"]))
+        if not directory.is_dir() or not any(directory.is_relative_to(root) for root in (engine, work)):
+            raise ValueError(f"diretório fora da fixture na ação {action_id}")
+        outputs = action.get("ProducedItems")
+        if not isinstance(outputs, list) or any(type(output) is not str for output in outputs):
+            raise ValueError(f"lista de saídas inválida na ação {action_id}")
+        outputs = tuple(Path(output) for output in outputs)
+        if any(".." in output.parts or not any(root in output.parents for root in (engine, work)) for output in outputs):
+            raise ValueError(f"saída fora da fixture na ação {action_id}")
+        steps[action_id] = (kind, tool, outputs)
+        dependencies[action_id] = prerequisites
+    if any(item not in steps for prerequisites in dependencies.values() for item in prerequisites):
+        raise ValueError("grafo da fixture referencia uma ação ausente")
+    try:
+        return [steps[action_id] for action_id in TopologicalSorter(dependencies).static_order()]
+    except CycleError as error:
+        raise ValueError("grafo da fixture tem pré-requisitos cíclicos") from error
+
+
 class BuildPreparationTest(unittest.TestCase):
+    def test_inspects_ubt_export_in_dependency_order(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        tool = root / "cl.exe"
+        tool.touch()
+        plan = root / "Actions.json"
+
+        def action(action_id, prerequisites, **fields):
+            return {
+                "Id": action_id, "Type": "Compile", "CommandPath": str(tool), "WorkingDirectory": str(root),
+                "CommandArguments": "/nologo @fixture.rsp", "PrerequisiteActions": prerequisites,
+                "RootPaths": {"bUseVfs": False},
+                "ProducedItems": [str(root / f"{action_id}.obj")], **fields,
+            }
+
+        def inspect(actions):
+            plan.write_text(json.dumps({"Environment": {"CL": "/invalid"}, "Actions": actions}), encoding="utf-8")
+            return _exported_actions(plan, root, root, {("Compile", tool)})
+
+        steps = inspect([action(0, [1]), action(1, [])])
+        self.assertEqual([outputs[0].name for _, _, outputs in steps], ["1.obj", "0.obj"])
+        for actions, error in (
+            ([action(0, [1])], "ausente"),
+            ([action(0, [1]), action(1, [0])], "cíclicos"),
+            ([action(0, []), action(0, [])], "duplicado"),
+            ([action(0, [], RootPaths={"bUseVfs": True})], "virtuais"),
+            ([action(0, [], Type="BuildProject")], "ferramenta inesperada"),
+            ([action(0, [], ProducedItems=[str(root / "../outside.obj")])], "saída fora"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                inspect(actions)
+
     def test_runtime_recovery_copies_only_new_inputs_beneath_private_engine_binaries(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         source, engine = root / "installed", root / "fixture owner's copy"
@@ -323,6 +405,10 @@ class UnrealBuildContainmentTest(unittest.TestCase):
             # UBT reserves -Session for nested invocations. Top-level UBA needs its own trace.
             f"-XmlConfigCache={config_cache}", f"-Log={logfile}",
         ]
+        actions_file = work / "Actions.json"
+        export_actions = os.environ.get(_EXPORT_ACTIONS) == "1"
+        if export_actions:
+            command.extend(("-NoVFS", f"-WriteOutdatedActions={actions_file}"))
         with Profile(least_privileged=False) as profile:
             _fixture_permissions(profile, root, work, engine, autosdk)
             deadline = time.monotonic() + 360
@@ -366,6 +452,19 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         self.assertFalse(missing, f"caminhos privados sem evidência no log: {', '.join(missing)}\n{diagnostic}")
         binaries = descriptor.parent / "Binaries/Win64"
         artifact = binaries / f"UnrealEditor-{PROJECT}.dll"
+        if export_actions:
+            compiler = expected_paths["Compiler:"]
+            expected_tools = {
+                ("Compile", compiler), ("Compile", compiler.with_name("cvtres.exe")),
+                ("Compile", expected_paths["Resource Compiler:"]),
+                ("Link", expected_paths["Linker:"]), ("WriteMetadata", dotnet),
+            }
+            steps = _exported_actions(actions_file, engine, work, expected_tools)
+            self.assertTrue(any(kind == "Link" and artifact in outputs for kind, _, outputs in steps))
+            self.assertFalse(artifact.exists(), "exportar o grafo não deve compilar a DLL")
+            print(f"UBT: exportou {len(steps)} ações sem executar compilação: "
+                  + ", ".join(f"{kind}/{tool.name}" for kind, tool, _ in steps), flush=True)
+            return
         with artifact.open("rb") as binary:
             self.assertEqual(binary.read(2), b"MZ")
             binary.seek(0x3C)
