@@ -6,6 +6,7 @@ import re
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Lock
 from time import monotonic, sleep
 
 from . import agent_runtime as runtime, engine_process, godot, resource_admission, unreal_adapter, unreal_plugins, unreal_preflight
@@ -186,6 +187,7 @@ class WorkerEngine:
         self.snapshot_root = self.dir / "agent_validation_worktrees" / record["id"]
         self.actions = tuple(authority["scope"]["engine_actions"])
         self._snapshots = {}
+        self._snapshot_lock = Lock()
 
     def _descriptor(self, cwd):
         projects = sorted(godot._local_path(cwd).glob("*.uproject"))
@@ -254,30 +256,44 @@ class WorkerEngine:
         with self.storage.stage_lock:
             self._check_active(is_cancelled)
             self.authorize(runtime._load_config(self.storage, self.pid))
-            action, _, fields = _TOOLS[name]
-            if not isinstance(arguments, dict) or arguments.keys() != fields.keys() or any(type(v) is not str for v in arguments.values()):
-                raise StorageError("argumentos da operação Unreal inválidos")
-            if action is None:
-                return self._project_status(), None
-            if action not in self.actions:
-                raise StorageError("operação Unreal fora da autoridade do worker")
-            if not supervisor_supports_worker_code():
-                raise StorageError("o supervisor atual não oferece isolamento verificado para executar código do worker")
-            pattern = unreal_adapter.SAFE if action == "build" else unreal_adapter.FILTER
-            if not pattern.fullmatch(next(iter(arguments.values()))):
-                raise StorageError("target ou filtro da Unreal inválido")
-            if action == "build" and not arguments["target"].endswith("Editor"):
-                raise StorageError("escolha um target Editor declarado no projeto")
-            resource_admission.check(action)
-            unreal_preflight.check(action)
+        action, _, fields = _TOOLS[name]
+        if not isinstance(arguments, dict) or arguments.keys() != fields.keys() or any(type(v) is not str for v in arguments.values()):
+            raise StorageError("argumentos da operação Unreal inválidos")
+        if action is None:
+            status = self._project_status()
+            with self.storage.stage_lock:
+                self._check_active(is_cancelled)
+                self.authorize(runtime._load_config(self.storage, self.pid))
+            return status, None
+        if action not in self.actions:
+            raise StorageError("operação Unreal fora da autoridade do worker")
+        if not supervisor_supports_worker_code():
+            raise StorageError("o supervisor atual não oferece isolamento verificado para executar código do worker")
+        pattern = unreal_adapter.SAFE if action == "build" else unreal_adapter.FILTER
+        if not pattern.fullmatch(next(iter(arguments.values()))):
+            raise StorageError("target ou filtro da Unreal inválido")
+        if action == "build" and not arguments["target"].endswith("Editor"):
+            raise StorageError("escolha um target Editor declarado no projeto")
+        with self._snapshot_lock:
+            self._check_active(is_cancelled)
             snapshot, commit = self._snapshot_commit()
-            descriptor = self._descriptor(snapshot)
-            install = unreal_adapter.inspect_project(str(descriptor))["engine"]
-            if not install:
-                raise StorageError("instalação Unreal indisponível para o snapshot")
+        descriptor = self._descriptor(snapshot)
+        install = unreal_adapter.inspect_project(str(descriptor))["engine"]
+        if not install:
+            raise StorageError("instalação Unreal indisponível para o snapshot")
+        with self.storage.stage_lock:
+            self._check_active(is_cancelled)
+            self.authorize(runtime._load_config(self.storage, self.pid))
             extra = {}
+            runs = self._runs(commit, install, descriptor)
+            if action == "build":
+                for item in reversed(runs):
+                    if item["action"] == "build" and item["target"] == arguments["target"]:
+                        cached = unreal_adapter.get_run(self.storage, self.pid, item["id"])
+                        if _verified_run(cached, self.record, self.dir, descriptor, commit):
+                            self._check_active(is_cancelled)
+                            return _summary(cached, snapshot, reused=True), None
             if action == "test":
-                runs = self._runs(commit, install, descriptor)
                 build = next((item for item in reversed(runs) if item["action"] == "build"), None)
                 if build is None:
                     raise StorageError("compile primeiro o snapshot atual com o target Editor e evidência íntegra")
@@ -293,8 +309,8 @@ class WorkerEngine:
                         self._check_active(is_cancelled)
                         return _summary(cached, snapshot, reused=True), None
             _clean_snapshot(snapshot, commit)
-            self.authorize(runtime._load_config(self.storage, self.pid))
             self._check_active(is_cancelled)
+            unreal_preflight.check(action)
             run = unreal_adapter.run(self.storage, self.pid, {**arguments, **extra, "action": action, "confirm": True,
                     "uproject": str(descriptor), "module_id": self.record["module_id"], "task_id": self.record["task_id"]},
                     installs=[install], agent_run_id=self.record["id"], approved_worktree=snapshot,

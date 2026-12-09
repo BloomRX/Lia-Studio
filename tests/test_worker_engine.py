@@ -6,7 +6,9 @@ import sys
 import tempfile
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -37,7 +39,11 @@ for line in sys.stdin:
             (root / 'Source/Combat.cpp').write_text('const int LocalController = 0;\n')
             call(102, 'lia_unreal_build', {'target': 'FixtureEditor'})
         elif ident == 102:
-            assert reply['ok'] is True and reply['action'] == 'build', reply
+            assert reply['ok'] is True and reply['action'] == 'build' and reply['reused'] is False, reply
+            build_run = reply['run_id']
+            call(105, 'lia_unreal_build', {'target': 'FixtureEditor'})
+        elif ident == 105:
+            assert reply['ok'] is True and reply['reused'] is True and reply['run_id'] == build_run, reply
             call(103, 'lia_unreal_test', {'test_filter': 'Fixture.Traversal'})
         elif ident == 103 and sys.argv[2] == 'damaged-report':
             assert reply['ok'] is True and reply['validation'] == 'passed', reply
@@ -132,6 +138,42 @@ class WorkerEngineTest(unittest.TestCase):
         self.assertEqual(denied["code"], "engine_operation_blocked")
         self.assertIn("turno do worker encerrou", denied["message"])
         engine.assert_not_called()
+
+    def test_snapshot_preparation_leaves_storage_available_and_rechecks_authority(self):
+        worker = self.fixture_worker()
+        preparing, release, revoked = Event(), Event(), Event()
+
+        def snapshot():
+            preparing.set()
+            if not release.wait(5):
+                raise TimeoutError("fixture de snapshot")
+            return worker.cwd, "a" * 40
+
+        def authorize(_):
+            if revoked.is_set():
+                raise StorageError("autoridade revogada")
+
+        worker.authorize = authorize
+        with (patch.object(worker_engine, "supervisor_supports_worker_code", return_value=True),
+              patch.object(agent_runtime, "_process_for", return_value=object()),
+              patch.object(agent_runtime, "_load_config", return_value={}),
+              patch.object(resource_admission, "check"), patch("app.lia.unreal_preflight.check"),
+              patch.object(worker, "_snapshot_commit", side_effect=snapshot),
+              patch.object(unreal_adapter, "inspect_project", return_value={"engine": {"version": "5.9.0"}}),
+              patch.object(unreal_adapter, "run") as engine, ThreadPoolExecutor(max_workers=1) as executor):
+            result = executor.submit(worker, "lia_unreal_build", {"target": "FixtureEditor"}, lambda: False)
+            try:
+                self.assertTrue(preparing.wait(3))
+                self.assertTrue(worker.storage.stage_lock.acquire(timeout=1))
+                try:
+                    self.assertEqual(worker.storage.get_entry(worker.pid)["id"], worker.pid)
+                    revoked.set()
+                finally:
+                    worker.storage.stage_lock.release()
+            finally:
+                release.set()
+            self.assertIn("autoridade revogada", result.result(timeout=3)["message"])
+            engine.assert_not_called()
 
     def test_snapshot_root_refuses_a_windows_junction(self):
         worker = self.fixture_worker()
