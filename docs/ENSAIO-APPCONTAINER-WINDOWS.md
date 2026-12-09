@@ -86,6 +86,12 @@ Com a configuração do UHT, o terceiro build chegou à população da tabela de
 
 Um ensaio independente preparou 1.071.891.267 bytes para `UnrealEditor-Cmd` com NullRHI. Em 102,929 segundos, incluindo a cópia, o processo saiu com `0xc0000135` antes de produzir log da engine. A inspeção das importações PE encontrou `libfbxsdk.dll` e `tbbmalloc.dll` fora do mapa de módulos. Elas foram acrescentadas à cópia seletiva. O ensaio verifica a chamada real de `AssetRegistryDump` pela mensagem de uso do commandlet, com parâmetros de entrada omitidos de propósito. Essa etapa antecede o PIE.
 
+O build seguinte criou o trace do UBA no perfil da fixture, registrou a execução remota desabilitada e chegou à preparação das dependências em 624,525 segundos, incluindo a cópia. `SwarmInterface` exigiu `Engine/Binaries/DotNET/AgentInterface.dll` (21.944 bytes) como origem. O receipt da instalação indica o destino, por isso não substitui a leitura da regra `SwarmInterface.Build.cs`. A fixture agora inclui a origem exata.
+
+Com as duas DLLs de importação inicial, o Editor iniciou o NullRHI e gerou diagnósticos de carga. Os ensaios seguintes identificaram ASTC, Oodle, Ogg/Vorbis e ShaderConductor. O último ensaio reutilizou a cópia e passou a carga de WinPix, libsndfile e DbgHelp. A inicialização seguinte parou em `MetalShaderFormat`, cuja importação de `metalirconverter.dll` foi confirmada por PE e incluída na fixture.
+
+Quando uma tentativa informa arquivos ausentes, os probes verificam os caminhos e reutilizam a área privada para a retomada. A origem deve ser um arquivo da instalação local correspondente a `Engine/Binaries`. A validação rejeita travessia de diretório, streams alternativos e reparses. O loop prossegue se houver novos arquivos e espaço dentro do teto, com diagnóstico de tamanho limitado e prazo operacional. O tratamento pertence às fixtures. A homologação de link e PIE ainda depende de execução real.
+
 ```powershell
 $env:LIA_TEST_UNREAL_EDITOR_CONTAINMENT = '1'
 python -B -u tests/test_unreal_build_containment.py UnrealBuildContainmentTest.test_unreal_editor_dispatches_a_commandlet_in_appcontainer -v

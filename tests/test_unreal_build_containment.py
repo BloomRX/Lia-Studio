@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import struct
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -15,6 +17,7 @@ from test_unreal_toolchain_containment import _DOTNET, _SOURCE, _TEMP, _UBT, _co
 from test_unreal_pie import PROJECT, create_fixture
 
 from app.lia import engine_process, godot, resource_admission
+from app.lia.storage import StorageError
 
 
 _OPT_IN = "LIA_TEST_UNREAL_BUILD_CONTAINMENT"
@@ -29,6 +32,8 @@ _MEMORY_LIMIT = 2304 * 1024**2
 _MIN_MEMORY = 1792 * 1024**2
 _OUTPUT_RESERVE = 1024**3
 _UHT_CONFIG = "Engine/Programs/UnrealHeaderTool/Config"
+_MISSING_RUNTIME_SOURCE = re.compile(r"FilePatternSourceFileMissingException: Source file '([^\r\n]{1,2048})' does not exist")
+_MISSING_EDITOR_DLL = re.compile(r"LogWindows: File '([^\r\n]{1,2048}\.dll)' does not exist", re.IGNORECASE)
 
 _ENGINE_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.exe",
@@ -36,6 +41,7 @@ _ENGINE_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.modules",
     "Engine/Binaries/Win64/UnrealEditor.version",
     "Engine/Binaries/Win64/UnrealBuildAccelerator/x64/UbaHost.toml",
+    "Engine/Binaries/DotNET/AgentInterface.dll",
     "Engine/Binaries/ThirdParty/libsndfile/Win64",
     "Engine/Build/Windows",
     "Engine/Intermediate/Build/Win64/UnrealEditor",
@@ -60,6 +66,11 @@ _EDITOR_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.version", "Engine/Binaries/Win64/UnrealEditor.uclasses",
     # Native imports of UnrealEditor-UnrealEd and UnrealEditor-Core, outside the module map.
     "Engine/Binaries/Win64/libfbxsdk.dll", "Engine/Binaries/Win64/tbbmalloc.dll",
+    "Engine/Binaries/Win64/astcenc_thunk_win64_5.0.1.dll",
+    "Engine/Binaries/Win64/oo2tex_win64_2.9.16.dll",
+    "Engine/Binaries/Win64/metalirconverter.dll",
+    "Engine/Binaries/ThirdParty/Ogg/Win64/VS2015", "Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015",
+    "Engine/Binaries/ThirdParty/ShaderConductor/Win64",
     "Engine/Binaries/Win64/UnrealEditor.target", "Engine/Build/Build.version", "Engine/Build/InstalledBuild.txt",
     "Engine/Config", "Engine/Shaders", "Engine/Content/Internationalization/icudt78l", "Engine/Content/Maps/Entry.umap",
     "Engine/Content/Slate", "Engine/Content/EngineFonts", "Engine/Content/EngineMaterials", "Engine/Content/EngineMeshes",
@@ -126,6 +137,79 @@ def _fixture_permissions(profile, root, work, *read_only):
         _permissions(folder, "/grant:r", f"{sid}:(OI)(CI)(RX)")
     _permissions(work, "/grant:r", f"{sid}:(OI)(CI)(M)")
     _permissions(work, "/setintegritylevel", "(OI)(CI)L")
+
+
+def _log_tail(path, limit=256 * 1024):
+    try:
+        with godot._local_path(path).open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            stream.seek(max(0, size - limit))
+            return stream.read(limit).decode("utf-8", errors="replace")
+    except (OSError, StorageError):
+        return ""
+
+
+def _missing_runtime_files(log, source, engine, *, editor=False):
+    """A trusted fixture can repair missing inputs inside its private engine copy."""
+    inputs = {}
+    binaries = Path("Engine/Binaries")
+    pattern = _MISSING_EDITOR_DLL if editor else _MISSING_RUNTIME_SOURCE
+    for match in pattern.finditer(log):
+        value = match[1].replace("\\", "/")
+        if editor:
+            if value.startswith("../../../Engine/Binaries/"):
+                value = str(engine / value.removeprefix("../../../"))
+            elif value == Path(value).name:
+                value = str(engine / binaries / "Win64" / value)
+        requested = Path(value)
+        if not requested.is_relative_to(engine):
+            continue
+        relative = requested.relative_to(engine)
+        if not relative.is_relative_to(binaries) or any(part == ".." or ":" in part for part in relative.parts):
+            continue
+        try:
+            parent = next(parent for parent in requested.parents if os.path.lexists(parent))
+            godot._local_path(parent)
+            if os.path.lexists(requested):
+                continue
+            installed = godot._local_path(source / relative)
+        except StorageError:
+            continue
+        if installed.is_file():
+            inputs[requested] = installed
+    return [(installed, requested) for requested, installed in inputs.items()]
+
+
+class BuildPreparationTest(unittest.TestCase):
+    def test_runtime_recovery_copies_only_new_inputs_beneath_private_engine_binaries(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source, engine = root / "installed", root / "fixture owner's copy"
+        relative = Path("Engine/Binaries/DotNET/AgentInterface.dll")
+        installed, requested = source / relative, engine / relative
+        installed.parent.mkdir(parents=True)
+        installed.touch()
+        requested.parent.mkdir(parents=True)
+        invalid = (root / relative, engine / "work/other.dll", engine / "Engine/Binaries/../../other.dll",
+                   engine / "Engine/Binaries/missing.dll")
+        log = "\n".join(f"FilePatternSourceFileMissingException: Source file '{file}' does not exist"
+                        for file in (requested, *invalid, requested))
+        self.assertEqual(_missing_runtime_files(log, source, engine), [(installed, requested)])
+        requested.touch()
+        self.assertEqual(_missing_runtime_files(log, source, engine), [])
+
+    def test_editor_recovery_maps_only_local_loader_paths(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source, engine = root / "installed", root / "private"
+        relative = Path("Engine/Binaries/ThirdParty/ShaderConductor/Win64/dxil.dll")
+        installed, requested = source / relative, engine / relative
+        installed.parent.mkdir(parents=True)
+        installed.touch()
+        engine.mkdir()
+        log = "\n".join(f"LogWindows: File '{file}' does not exist" for file in (
+            "../../../Engine/Binaries/ThirdParty/ShaderConductor/Win64/dxil.dll",
+            "../../../Engine/Binaries/../../elsewhere.dll", str(root / "outside.dll"),
+        ))
+        self.assertEqual(_missing_runtime_files(log, source, engine, editor=True), [(installed, requested)])
 
 
 @unittest.skipUnless(
@@ -239,17 +323,28 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         ]
         with Profile(least_privileged=False) as profile:
             _fixture_permissions(profile, root, work, engine, autosdk)
-            free, budget = self.job_memory()
-            process = engine_process.start(
-                [str(value) for value in command], work, _private_environment(home, dotnet, autosdk),
-                appcontainer=profile, memory_limit_bytes=budget,
-            )
-            try:
-                print(f"UBT: PID {process.pid}; free physical memory {free:,} bytes; Job limit {budget:,} bytes", flush=True)
-                result = process.wait(360)
-            finally:
-                process.close()
-        log = logfile.read_text(encoding="utf-8", errors="replace") if logfile.is_file() else ""
+            deadline = time.monotonic() + 360
+            while True:
+                free, budget = self.job_memory()
+                process = engine_process.start(
+                    [str(value) for value in command], work, _private_environment(home, dotnet, autosdk),
+                    appcontainer=profile, memory_limit_bytes=budget,
+                )
+                try:
+                    print(f"UBT: PID {process.pid}; free physical memory {free:,} bytes; Job limit {budget:,} bytes", flush=True)
+                    result = process.wait(max(0, deadline - time.monotonic()))
+                finally:
+                    process.close()
+                log = _log_tail(logfile)
+                if result["exit_code"] != 6 or time.monotonic() >= deadline:
+                    break
+                output = "\n".join((result["stdout"], result["stderr"], log))
+                missing = _missing_runtime_files(output, source, engine)
+                if not missing:
+                    break
+                copied = _copy_build_inputs(missing, root, copied)
+                if time.monotonic() >= deadline:
+                    break
         diagnostic = result["stdout"][-4000:] + result["stderr"][-4000:] + log[-6000:]
         expected_paths = {
             "Compiler:": toolchain / "bin/Hostx64/x64/cl.exe",
@@ -323,20 +418,30 @@ class UnrealBuildContainmentTest(unittest.TestCase):
                **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(work))}
         with Profile(least_privileged=False) as profile:
             _fixture_permissions(profile, root, work, engine)
-            free, budget = self.job_memory(3 * 1024**3, 2 * 1024**3)
             kernel = WinDLL("kernel32", winmode=0x00000800)
-            # The child inherits this mode. Loader failures should reach the Job as exit codes.
-            previous_mode = kernel.SetErrorMode(kernel.GetErrorMode() | 0x0001 | 0x0002)
-            try:
-                process = engine_process.start(command, work, env, appcontainer=profile, memory_limit_bytes=budget)
-            finally:
-                kernel.SetErrorMode(previous_mode)
-            try:
-                print(f"Editor: PID {process.pid}, cópia de {copied:,} bytes, memória livre {free:,} bytes", flush=True)
-                result = process.wait(180)
-            finally:
-                process.close()
-        log = logfile.read_text(encoding="utf-8", errors="replace") if logfile.is_file() else ""
+            deadline = time.monotonic() + 180
+            while True:
+                free, budget = self.job_memory(3 * 1024**3, 2 * 1024**3)
+                # The child inherits this mode. Loader failures should reach the Job as exit codes.
+                previous_mode = kernel.SetErrorMode(kernel.GetErrorMode() | 0x0001 | 0x0002)
+                try:
+                    process = engine_process.start(command, work, env, appcontainer=profile, memory_limit_bytes=budget)
+                finally:
+                    kernel.SetErrorMode(previous_mode)
+                try:
+                    print(f"Editor: PID {process.pid}, cópia de {copied:,} bytes, memória livre {free:,} bytes", flush=True)
+                    result = process.wait(max(0, deadline - time.monotonic()))
+                finally:
+                    process.close()
+                log = _log_tail(logfile)
+                if result["exit_code"] != 3 or time.monotonic() >= deadline:
+                    break
+                missing = _missing_runtime_files(log, source, engine, editor=True)
+                if not missing:
+                    break
+                copied = _copy_build_inputs(missing, root, copied)
+                if time.monotonic() >= deadline:
+                    break
         diagnostic = result["stdout"][-3000:] + result["stderr"][-3000:] + log[-8000:]
         self.assertEqual(result["exit_code"], 1, diagnostic)
         self.assertIn("Usage: -input <AssetRegistry.bin Filepath> -outdir", log, diagnostic)
