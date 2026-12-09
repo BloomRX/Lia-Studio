@@ -134,6 +134,10 @@ A passagem combinada posterior, iniciada em `b72c034`, compilou e executou a mes
 
 O ensaio combinado levou 979,594 segundos e preparou 6.044.536.205 bytes. O Job do UBT durou 33,092 segundos, os seis Jobs de replay somaram 27,024 segundos e o Job do Editor durou 35,487 segundos. Os picos de memória foram 1.549.561.856 bytes no UBT, 1.001.615.360 bytes na ação de replay mais pesada e 1.404.284.928 bytes no Editor. A duração do ensaio inclui preparação, verificações e remoção da fixture. Esse ensaio usou o launcher experimental do Editor que estava em `b72c034`.
 
+Na execução `5ece49cfeabf`, o adapter da candidata lançou a Unreal 5.9.0 com `prepared_root`, usando 1.426.621.693 bytes de insumos e os binários preservados do build que produziu a DLL `1a8a36b1970b49314ace1df6fd7c5451fc81e73f0cef53aeafa3f79b97837f59`. A Automation confirmou o carregamento da DLL e registrou um sucesso com `PlayerController` local. Os artefatos conservaram os hashes antes e depois da execução. O adapter registrou `completed`, código 0, validação `passed` e contenção `appcontainer`. O Job durou 32,851 segundos, registrou dois processos e atingiu 1.391.321.088 bytes.
+
+A reabertura do armazenamento devolveu o mesmo registro terminal. O relatório original de 1.398 bytes foi preservado localmente com SHA-256 `ec0a1a66aed84d5b6e2e6baf03bd3ae6279363ae0a2a374557f17e0b3e5326e7`. A cópia local do registro do Studio tem SHA-256 `de55dc631fd899cba00a82e0e85a301b3137321a6a340235c6845d23ccb06517`. A fixture foi removida após a validação. Essa execução verificou a Automation pelo adapter sobre o artefato preservado. O ciclo completo pelo worker ainda exige ligar a execução de build e o replay ao mesmo histórico do adapter.
+
 Com as variáveis de caminhos da fixture já configuradas, habilite o ensaio combinado assim.
 
 ```powershell
