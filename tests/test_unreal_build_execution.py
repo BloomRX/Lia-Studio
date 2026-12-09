@@ -174,6 +174,15 @@ class UnrealBuildExecutionTests(unittest.TestCase):
         self.assertEqual(start.call_count, 2)
         self.assertNotIn("job_cpu_ms", self.execution.resource_usage())
 
+    def test_silent_compiler_exit_identifies_failed_stage_and_preserves_native_code(self):
+        start = self._children(_Child(on_wait=self._write_plan), _Child(b"Probe.cpp", code=0xC0000409))
+        result = self.execution.wait(10)
+        self.assertEqual(result["exit_code"], 0xC0000409)
+        self.assertIn("Erro em Compile/cl.exe", result["stdout"])
+        self.assertIn("3221226505 (0xC0000409)", result["stdout"])
+        self.assertEqual(result["stderr"], "")
+        self.assertEqual(start.call_count, 2)
+
     def test_timeout_reaps_child_without_running_remaining_actions(self):
         child = _Child(b"timed out", failure=TimeoutError("fixture deadline"))
         start = self._children(_Child(b"export", on_wait=self._write_plan), child)

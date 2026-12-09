@@ -203,7 +203,11 @@ class UnrealBuildExecution:
             output = child.wait(_remaining(deadline), require_eof=True,
                                 on_stdout=lambda block: self._append(self._stdout, block),
                                 on_stderr=lambda block: self._append(self._stderr, block))
-            return output["exit_code"]
+            code = output["exit_code"]
+            if code and code != engine_process.CANCEL_EXIT_CODE:
+                message = f"\n[Unreal] Erro em {name}: processo encerrou com {code} (0x{code & 0xFFFFFFFF:08X}).\n"
+                self._append(self._stdout, message.encode("utf-8"))
+            return code
         finally:
             try:
                 child.close()
