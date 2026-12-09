@@ -42,6 +42,15 @@ class StudioKnowledgeTests(unittest.TestCase):
         self.assertEqual([(row["id"], row["evidence"]) for row in candidate], [(SHADOWING, "unconfirmed")])
         self.assertEqual(knowledge.brief_context(candidate), "")
 
+    def test_uba_pipe_diagnostic_recovers_versioned_fixture_evidence_for_unreal_59(self):
+        query = "UbaSessionServer: Failed to create standard pipes (Unknown win32 error 5)"
+        hits = knowledge.recommend(query, engine="unreal", engine_version="5.9.0")
+        self.assertEqual([row["id"] for row in hits], ["ue59-uba-appcontainer-standard-pipes"])
+        self.assertEqual(hits[0]["sources"][0]["revision"], "d9b231edcc0731f1087bd63acea89e3e0bf44e3c")
+        self.assertIn("rc.exe direto", knowledge.brief_context(hits))
+        self.assertEqual(knowledge.recommend(query, engine="unreal", engine_version="5.8"), [])
+        self.assertEqual(knowledge.recommend("erro 9018", engine="unreal", engine_version="5.9.0"), [])
+
     def test_latest_revision_replaces_or_invalidates_reference_without_falling_back(self):
         item = next(row for row in knowledge.LESSONS if row.id == INPUT)
         revised = replace(item, revision=2)

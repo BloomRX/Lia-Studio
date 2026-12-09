@@ -145,4 +145,16 @@ LESSONS = (
         sources=(Source("BloomRX/Lia-Studio", "d625ae2f83def40008a7a58b02df35f5ad63f56d",
                         "docs/SUPERVISAO-PROCESSOS-WINDOWS.md", "Auditoria de processos silenciosos"),),
     ),
+    Lesson(
+        id="ue59-uba-appcontainer-standard-pipes", revision=1, scope="engine", evidence="reported_runtime",
+        signals=("failed to create standard pipes", "uba 9018", "9018 no appcontainer"),
+        problem="Uma ação de recursos da UE 5.9 retornou 9018 no build em AppContainer, mesmo com -NoUBA.",
+        cause="O UBA local continua agendando as ações. As chamadas para criar os pipes padrão falharam com erro Win32 5.",
+        remedy="Compare rc.exe direto e UBA local na mesma fixture com SDK privado. Mantenha a contenção e registre qual processo retornou 9018.",
+        regression="Confira os bytes do recurso nos controles e o diagnóstico dos pipes. A prova de um build completo exige DLL, recibo e Automation.",
+        environment="Windows 11, AppContainer ordinário sem capacidades, UbaCli 5.9.0 e Windows SDK 10.0.22621.0.",
+        engine="unreal", engine_version="5.9",
+        sources=(Source("BloomRX/Lia-Studio", "d9b231edcc0731f1087bd63acea89e3e0bf44e3c",
+                        "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "Probe comparativo do rc.exe e do UbaCli"),),
+    ),
 )
