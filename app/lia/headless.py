@@ -876,7 +876,7 @@ def resume(storage, pid, rid, body, *, require_authority=False):
         raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
     previous = runtime.get_run(storage, pid, rid)
     agent, mode = previous["agent"], previous["mode"]
-    config, _, workspace = _approved_workspace(storage, pid, root, agent, mode)
+    config, approved, workspace = _approved_workspace(storage, pid, root, agent, mode)
     if Path(previous["workspace"]) != workspace:
         raise StorageError("a sessão não pertence à raiz Git vinculada")
     if not previous["finished_at"] or not new_session and not (previous.get("result") or {}).get("session_id"):
@@ -901,7 +901,22 @@ def resume(storage, pid, rid, body, *, require_authority=False):
         options["write_paths"] = runtime.write_paths([*previous_paths, *new_paths])
     approval = authorize = None
     if mode == "edit" or coordinator_required(storage, pid):
+        legacy_read = mode == "read_only" and not previous.get("execution_policy", {}).get("authority_id")
+        legacy_authority = request_id = None
+        if legacy_read:
+            if "account_id" not in options:
+                raise Blocked("development_authority_required", "authorization", "a sessão anterior não registrou uma conta verificável",
+                              "abra uma nova leitura com uma conta autorizada pela política do projeto")
+            task = runtime.task_of(storage, pid, previous["module_id"], previous["task_id"])
+            request_id = task.get("operational_request", {}).get("id")
+            with storage.stage_lock:
+                legacy_authority, _ = _select_development(storage, pid, runtime._load_config(storage, pid), workspace,
+                                                          {"agent": agent, "mode": mode, "request_id": request_id,
+                                                           "account_id": options["account_id"]}, approved["billing"])
         def authorize(current):
+            if legacy_read:
+                return _check_development(storage, pid, legacy_authority, current, workspace, agent,
+                                          options["account_id"], [], request_id, mode=mode)
             if extend_scope or new_session:
                 authority_id = body.get("authority_id", previous.get("execution_policy", {}).get("authority_id"))
                 task = runtime.task_of(storage, pid, previous["module_id"], previous["task_id"])

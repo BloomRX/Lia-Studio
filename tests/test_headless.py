@@ -1,6 +1,7 @@
 """Headless API and service discovery, using temporary stores and no providers."""
 import http.client
 from http.server import ThreadingHTTPServer
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 import io
 import json
@@ -259,6 +260,55 @@ class HeadlessTests(unittest.TestCase):
         self.assertEqual(code, 400, response)
         self.assertIn("raiz Git e o armazenamento", response["error"])
         self.assertEqual(self.store.list_projects(), [])
+
+    @unittest.skipUnless(os.name == "nt", "Agent Runtime exige Windows")
+    def test_read_session_created_before_policy_resumes_with_the_same_authorized_account(self):
+        owner, request = self.policy_fixture()
+        self.commit_fixture()
+        request["accounts"] = request["accounts"][:1]
+        _, linked = self.link(self.game)
+        pid = linked["project_id"]
+        agent_runtime.save_config(self.store, pid, {"enabled": True, "agents": {"codex": {
+            "executable": str(self.root / "codex.exe"), "max_budget_usd": .05, "timeout_s": 20, "billing": "subscription",
+            "model": ""}}, "edit_roots": [str(self.game)], "read_roots": [], "confirm": True})
+        aid, _ = agent_accounts.policy_accounts(self.store, request["accounts"])[0]
+        base = f"/api/projects/{pid}"
+        stream = json.dumps({"type": "thread.started", "thread_id": "pre-policy-read"})
+
+        def finished(rid):
+            for _ in range(100):
+                run_record = agent_runtime.get_run(self.store, pid, rid)
+                if run_record["finished_at"]:
+                    return run_record
+                time.sleep(.05)
+            self.fail("o processo controlado não concluiu")
+
+        with (patch.object(agent_accounts, "probe", return_value={"state": "connected", "_identity": "a" * 64,
+                                                                   "limits": [{"used_percent": 15}]}),
+              patch.object(engine_process, "start", side_effect=lambda *_a, **_k: FakeProcess(stdout=stream)) as start):
+            code, result = self.request("POST", base + "/delegate", {"request_id": "legacy-policy-read",
+                "title": "Leitura prévia", "agent": "codex", "mode": "read_only", "instruction": "Leia a especificação.",
+                "account_id": aid})
+            self.assertEqual(code, 201, result)
+            previous = finished(result["run_id"])
+            self.assertNotIn("authority_id", previous["execution_policy"])
+            route = "/api/headless/development-policy"
+            _, preview = self.request("POST", route, request, authorization=owner)
+            code, applied = self.request("POST", route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+            self.assertEqual(code, 200, applied)
+            resume = f"{base}/agent-runs/{previous['id']}/continue"
+            code, response = self.request("POST", resume, {"instruction": "Continue."})
+            self.assertEqual(code, 201, response)
+            resumed = finished(response["run_id"])
+            self.assertEqual(resumed["resume_of"], previous["id"])
+            self.assertEqual(resumed["account"], previous["account"])
+            self.assertEqual(resumed["execution_policy"]["authority_id"], applied["authority_id"])
+            self.assertIn("pre-policy-read", start.call_args.args[0])
+            self.assertEqual(agent_runtime.get_run(self.store, pid, previous["id"]), previous)
+            code, _ = self.request("PUT", f"{base}/approvals/{applied['authority_id']}", {"decision": "revoke"}, authorization=owner)
+            self.assertEqual(code, 200)
+            self.assertEqual(self.request("POST", resume, {"instruction": "Continue."})[0], 409)
+            self.assertEqual(start.call_count, 2)
 
     def test_health_exposes_started_revision_in_coordinator_mode_after_checkout_changes(self):
         self.coordinator()
@@ -1275,10 +1325,54 @@ class HeadlessTests(unittest.TestCase):
             return subprocess.run([sys.executable, launcher, *args], env=env, capture_output=True,
                                   text=True, timeout=25, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
 
-        started = cli("--ensure", "--port", str(port))
-        self.assertEqual(started.returncode, 0, started)
+        bootstrap = None
+        if os.name == "nt":
+            # Hold a separate Job around the persistent handoff while this disposable test owns it.
+            driver = (
+                "import runpy,sys\n"
+                "try:\n"
+                "    runpy.run_path(sys.argv.pop(1), run_name='__main__')\n"
+                "except SystemExit as result:\n"
+                "    if result.code: raise\n"
+                "sys.stdin.read()\n"
+            )
+            bootstrap = run.engine_process.start([sys.executable, "-u", "-c", driver, launcher,
+                                                   "--ensure", "--port", str(port)], Path(launcher).parent, env,
+                                                  stdin_pipe=True)
+            self.addCleanup(bootstrap.close)
         try:
-            status = json.loads(started.stdout)
+            if bootstrap is None:
+                started = cli("--ensure", "--port", str(port))
+                self.assertEqual(started.returncode, 0, started)
+                status = json.loads(started.stdout)
+            else:
+                ready = bytearray()
+
+                def stdout(chunk):
+                    ready.extend(chunk)
+                    if b"\n" in ready:
+                        readiness.set()
+
+                readiness = threading.Event()
+                with ThreadPoolExecutor(1) as pool:
+                    waiting = pool.submit(bootstrap.wait, 30, on_stdout=stdout)
+                    try:
+                        self.assertTrue(readiness.wait(15), "bootstrap da fixture não sinalizou prontidão")
+                        status = json.loads(bytes(ready).splitlines()[0])
+                        self._assert_launcher_reuses_service(cli, status, port, alternate, launcher)
+                    finally:
+                        bootstrap.close_stdin()
+                        waiting.result(timeout=20)
+                self.assertEqual(local_server.active(self.store.projects_dir), (False, None))
+                return
+            self._assert_launcher_reuses_service(cli, status, port, alternate, launcher)
+        finally:
+            if bootstrap is None and local_server.active(self.store.projects_dir)[0]:
+                cli("--stop", "--port", str(alternate))
+        self.assertEqual(local_server.active(self.store.projects_dir), (False, None))
+
+    def _assert_launcher_reuses_service(self, cli, status, port, alternate, launcher):
+        try:
             self.assertEqual(status, {"state": "ready", "url": f"http://127.0.0.1:{port}"})
             connection = http.client.HTTPConnection("127.0.0.1", port, timeout=8)
             try:
@@ -1298,7 +1392,6 @@ class HeadlessTests(unittest.TestCase):
             stopped = cli("--stop", "--port", str(alternate))
             self.assertEqual(stopped.returncode, 0, stopped)
             self.assertEqual(json.loads(stopped.stdout), {"state": "stopped"})
-        self.assertEqual(local_server.active(self.store.projects_dir), (False, None))
 
     def test_interrupted_launcher_only_reaps_its_new_process(self):
         from unittest.mock import Mock, call
