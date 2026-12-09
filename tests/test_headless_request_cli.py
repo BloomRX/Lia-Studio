@@ -59,9 +59,16 @@ class HeadlessRequestBodyTests(unittest.TestCase):
 class HeadlessRequestCLITests(unittest.TestCase):
     def test_unattended_preparation_reports_missing_project_without_skipping_next(self):
         pid = project_source.link(self.store, {"path": str(self.game)})["project_id"]
-        result = windows_unattended.preparation(self.store, [str(self.game / "absent"), str(self.game)])
+        absent = str(self.game / "projeto ausente 漢")
+        entry = Path(run.__file__).resolve()
+        env = {**engine_process.build_env(), "LIA_PROJECTS_DIR": str(self.store.projects_dir), "PYTHONIOENCODING": "ascii"}
+        cli = engine_process.run_command([sys.executable, "-B", str(entry), "--prepare-unattended", absent, str(self.game)],
+                                         cwd=entry.parent, env=env, timeout=20)
+        self.assertEqual(cli.returncode, 0, cli.stderr)
+        result = json.loads(cli.stdout.decode("ascii"))
         failed, checked = result["projects"]
         self.assertEqual(failed["status"], "blocked")
+        self.assertEqual(failed["project"], absent)
         self.assertEqual((checked["status"], checked["engine"]), ("checked", "godot"))
         self.assertEqual(checked["engine_installation"]["state"], "binding_required")
         self.assertEqual(result["coordinator_bind"], "127.0.0.1")
