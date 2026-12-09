@@ -1,0 +1,378 @@
+"""Provision the proven Win64 Unreal toolchain inside the Studio project store."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+from tempfile import TemporaryDirectory
+from time import sleep
+from uuid import uuid4
+
+from . import godot, local_server, unreal_adapter
+from .storage import StorageError
+from .unreal_build_plan import _BuildPlanScope
+
+_MSVC_PACKAGE = "14.44.35207"
+_COMPILER_VERSION = "14.44.35228"
+_SDK_VERSION = "10.0.22621.0"
+_MSVC_DEST = Path("HostWin64/Win64/VS2022") / _MSVC_PACKAGE
+_SDK_DEST = Path("HostWin64/Win64/Windows Kits/10")
+_MSVC_BIN = Path("bin/Hostx64/x64")
+_SDK_BIN = Path("bin") / _SDK_VERSION / "x64"
+_DOTNET = Path("Engine/Binaries/ThirdParty/DotNet/10.0/win-x64")
+_UBT = unreal_adapter.UBT_REL.with_suffix(".dll")
+_RESOURCE = Path("Engine/Build/Windows/Resources/Default.rc2")
+_MANIFEST = "inputs.json"
+_RECIPE_VERSION = 1
+_MAX_BYTES = 7 * 1024**3
+_DISK_MARGIN = 1024**3
+_MAX_ENTRIES = 150_000
+_MAX_MANIFEST = 32 * 1024**2
+_DLL_NAME = re.compile(r"[A-Za-z0-9_.-]+\.dll", re.IGNORECASE)
+
+# Selected inputs exercised by the Win64 UBT and PIE containment probes.
+_ENGINE_INPUTS = (
+    _UBT.parent, _DOTNET / "host", _DOTNET / "shared/Microsoft.NETCore.App",
+    _DOTNET / "dotnet.exe", _DOTNET / "LICENSE.txt", _DOTNET / "ThirdPartyNotices.txt",
+    unreal_adapter.VERSION_REL, Path("Engine/Build/InstalledBuild.txt"),
+    unreal_adapter.EDITOR_REL, unreal_adapter.CMD_REL, unreal_adapter.EDITOR_MODULES_REL,
+    *map(Path, (
+        "Engine/Binaries/Win64/UnrealEditor.target", "Engine/Binaries/Win64/UnrealEditor.version",
+        "Engine/Binaries/Win64/UnrealEditor.uclasses", "Engine/Binaries/Win64/libfbxsdk.dll",
+        "Engine/Binaries/Win64/tbbmalloc.dll", "Engine/Binaries/Win64/tbb12.dll", "Engine/Binaries/Win64/embree4.dll",
+        "Engine/Binaries/Win64/astcenc_thunk_win64_5.0.1.dll", "Engine/Binaries/Win64/oo2tex_win64_2.9.16.dll",
+        "Engine/Binaries/Win64/metalirconverter.dll", "Engine/Binaries/Win64/UnrealBuildAccelerator/x64/UbaHost.toml",
+        "Engine/Binaries/DotNET/AgentInterface.dll", "Engine/Binaries/ThirdParty/libsndfile/Win64",
+        "Engine/Binaries/ThirdParty/Ogg/Win64/VS2015", "Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015",
+        "Engine/Binaries/ThirdParty/ShaderConductor/Win64", "Engine/Binaries/ThirdParty/DbgHelp/dbghelp.dll",
+        "Engine/Binaries/ThirdParty/Windows/WinPixEventRuntime/x64/WinPixEventRuntime.dll",
+        "Engine/Build/Windows", "Engine/Config", "Engine/Intermediate/Build/BuildRules",
+        "Engine/Intermediate/Build/Win64/UnrealEditor", "Engine/Intermediate/Build/Win64/x64/UnrealEditor/Development",
+        "Engine/Platforms/Windows", "Engine/Programs/UnrealHeaderTool/Config", "Engine/Shaders",
+        "Engine/Source/UnrealEditor.Target.cs", "Engine/Source/UnrealGame.Target.cs",
+        "Engine/Source/Programs/UnrealLightmass/Public", "Engine/Source/Developer", "Engine/Source/Editor",
+        "Engine/Source/Runtime", "Engine/Source/ThirdParty", "Engine/Content/Internationalization/icudt78l",
+        "Engine/Content/Maps/Entry.umap", "Engine/Content/Maps/Entry_BuiltData.uasset", "Engine/Content/Slate",
+        "Engine/Content/EngineFonts", "Engine/Content/EngineMaterials", "Engine/Content/EngineMeshes",
+        "Engine/Content/EngineResources", "Engine/Content/Editor", "Engine/Content/EditorMaterials",
+        "Engine/Content/EditorMeshes", "Engine/Content/EditorResources", "Engine/Content/EngineDamageTypes",
+        "Engine/Content/EngineDebugMaterials", "Engine/Content/EditorLandscapeResources", "Engine/Content/VREditor",
+        "Engine/Content/Animation", "Engine/Content/Functions", "Engine/Content/BasicShapes",
+        "Engine/Content/BufferVisualization", "Engine/Content/ArtTools", "Engine/Content/MapTemplates",
+    )),
+)
+
+
+def _check_cancelled(is_cancelled):
+    if is_cancelled():
+        raise StorageError("a preparação local da Unreal foi cancelada")
+
+
+def _entry(path):
+    info = path.lstat()
+    if (getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode))
+            or stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
+        raise StorageError("os insumos Unreal devem ser arquivos locais sem redirecionamentos ou hardlinks")
+    return info
+
+
+def _stream(path, expected, is_cancelled, output=None):
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        if unreal_adapter._binary_identity(os.fstat(source.fileno())) != expected:
+            raise StorageError("um insumo Unreal mudou durante a abertura")
+        for block in iter(lambda: source.read(1024**2), b""):
+            _check_cancelled(is_cancelled)
+            size += len(block)
+            if size > expected[3]:
+                raise StorageError("um insumo Unreal mudou durante a leitura")
+            digest.update(block)
+            if output is not None:
+                output.write(block)
+    if size != expected[3] or unreal_adapter._binary_identity(_entry(path)) != expected:
+        raise StorageError("um insumo Unreal mudou durante a leitura")
+    return digest.hexdigest()
+
+
+def _file_hash(path, is_cancelled):
+    path = godot._local_path(path)
+    info = _entry(path)
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_BYTES:
+        raise StorageError("insumo de identidade da Unreal inválido")
+    return _stream(path, unreal_adapter._binary_identity(info), is_cancelled)
+
+
+def _editor_files(engine):
+    modules, _ = unreal_adapter._editor_metadata(engine / unreal_adapter.EDITOR_MODULES_REL)
+    entries = modules.get("Modules")
+    if not isinstance(entries, dict) or not 1 <= len(entries) <= 1024:
+        raise StorageError("mapa de módulos da Unreal fora do perfil de preparação")
+    if any(type(name) is not str or not _DLL_NAME.fullmatch(name) for name in entries.values()):
+        raise StorageError("nome de módulo Unreal inválido")
+    files = {unreal_adapter.EDITOR_REL.parent / name for name in entries.values()}
+    localization = godot._local_path(engine / "Engine/Content/Localization")
+    for category in localization.iterdir():
+        if not stat.S_ISDIR(_entry(category).st_mode):
+            continue
+        files.update(path.relative_to(engine) for path in category.glob("*.locmeta"))
+        english = category / "en"
+        if os.path.lexists(english) and stat.S_ISDIR(_entry(english).st_mode):
+            files.update(path.relative_to(engine) for path in english.glob("*.locres"))
+    return files
+
+
+def _inventory(plan, is_cancelled):
+    files, directories = {}, set()
+    total = 0
+    pending = [(godot._local_path(source), relative) for source, relative in plan]
+    while pending:
+        _check_cancelled(is_cancelled)
+        source, relative = pending.pop()
+        info = _entry(source)
+        if stat.S_ISDIR(info.st_mode):
+            if relative not in directories:
+                directories.add(relative)
+                pending.extend((child, relative / child.name) for child in source.iterdir())
+        elif relative not in files:
+            files[relative] = source, unreal_adapter._binary_identity(info)
+            total += info.st_size
+        if total > _MAX_BYTES or len(files) + len(directories) + len(pending) > _MAX_ENTRIES:
+            raise StorageError("insumos Unreal acima do limite de preparação local")
+    directories.update(parent for path in tuple(directories) + tuple(files) for parent in path.parents)
+    return files, directories, total
+
+
+@contextmanager
+def _publish_lock(parent, is_cancelled):
+    path = parent / ".inputs-lock"
+    if os.path.lexists(path):
+        godot._local_path(path)
+        if not stat.S_ISREG(_entry(path).st_mode):
+            raise StorageError("arquivo de preparação Unreal inválido")
+    with path.open("a+b", buffering=0) as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or os.fstat(stream.fileno()).st_nlink != 1:
+            raise StorageError("arquivo de preparação Unreal inválido")
+        while True:
+            _check_cancelled(is_cancelled)
+            if local_server._acquire(stream):
+                break
+            sleep(.15)
+        try:
+            yield
+        finally:
+            local_server._release(stream)
+
+
+def _cache_matches(root, identity, files, directories, is_cancelled):
+    try:
+        root = godot._local_path(root)
+        if not godot._local_path(root / "work").is_dir():
+            return False
+        manifest = godot._local_path(root / _MANIFEST)
+        if not stat.S_ISREG(_entry(manifest).st_mode):
+            return False
+        with manifest.open("rb") as source:
+            raw = source.read(_MAX_MANIFEST + 1)
+        data = json.loads(raw) if len(raw) <= _MAX_MANIFEST else None
+        if not isinstance(data, dict) or data.get("identity") != identity:
+            return False
+        recorded = data.get("files")
+        if not isinstance(recorded, dict) or len(recorded) != len(files):
+            return False
+        cached, folders, _ = _inventory(((root / name, Path(name)) for name in ("ue", "sdk")), is_cancelled)
+        if files.keys() != cached.keys() or directories != folders:
+            return False
+        for relative, (_, signature) in files.items():
+            _check_cancelled(is_cancelled)
+            entry = recorded.get(relative.as_posix())
+            if not isinstance(entry, list) or len(entry) != 2 or entry[0] != list(signature):
+                return False
+            path, current = cached[relative]
+            if signature[3] != current[3] or entry[1] != _stream(path, current, is_cancelled):
+                return False
+        return True
+    except (OSError, ValueError, StorageError, RecursionError):
+        _check_cancelled(is_cancelled)
+        return False
+
+
+@dataclass(frozen=True)
+class WorkerInputs:
+    engine: Path
+    msvc: Path
+    kits: Path
+    label: str
+    version: str
+    changelist: int
+
+    def _identity(self, is_cancelled):
+        seeds = (self.engine / unreal_adapter.VERSION_REL, self.engine / unreal_adapter.EDITOR_MODULES_REL,
+                 self.engine / _UBT, self.engine / unreal_adapter.CMD_REL,
+                 self.msvc / _MSVC_BIN / "cl.exe", self.msvc / _MSVC_BIN / "link.exe",
+                 self.kits / _SDK_BIN / "rc.exe")
+        return {"recipe": _RECIPE_VERSION, "version": self.version, "changelist": self.changelist,
+                "msvc": _COMPILER_VERSION, "sdk": _SDK_VERSION,
+                "seeds": {str(path): _file_hash(path, is_cancelled) for path in seeds}}
+
+    def _plan(self):
+        engine_paths = {*_ENGINE_INPUTS, *_editor_files(self.engine)}
+        msvc_paths = (_MSVC_BIN, Path("include"), Path("lib/x64"))
+        sdk_paths = (_SDK_BIN, Path("Include") / _SDK_VERSION,
+                     *(Path("Lib") / _SDK_VERSION / path for path in ("um/x64", "ucrt/x64")))
+        return ([(self.engine / path, Path("ue") / path) for path in sorted(engine_paths)]
+                + [(self.msvc / path, Path("sdk") / _MSVC_DEST / path) for path in msvc_paths]
+                + [(self.kits / path, Path("sdk") / _SDK_DEST / path) for path in sdk_paths])
+
+    def prepare(self, project_dir: Path, is_cancelled) -> Path:
+        """Publish a ready tree atomically. Never reuse partial or damaged inputs."""
+        try:
+            project_dir = godot._local_path(project_dir)
+            if any(project_dir.is_relative_to(source) or source.is_relative_to(project_dir)
+                   for source in (self.engine, self.msvc, self.kits)):
+                raise StorageError("o armazenamento precisa estar separado das instalações Unreal e SDK")
+            _check_cancelled(is_cancelled)
+            parent = project_dir / "unreal_worker"
+            if not os.path.lexists(parent):
+                parent.mkdir(exist_ok=True)
+            parent = godot._local_path(parent)
+            with _publish_lock(parent, is_cancelled):
+                identity = self._identity(is_cancelled)
+                key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+                files, directories, size = _inventory(self._plan(), is_cancelled)
+                for cached in sorted(parent.glob(key + "-*")):
+                    if _cache_matches(cached, identity, files, directories, is_cancelled):
+                        return cached
+                if shutil.disk_usage(parent).free < size + _DISK_MARGIN:
+                    raise StorageError("espaço local insuficiente para preparar a Unreal e guardar os artefatos")
+                destination = parent / (key + "-" + uuid4().hex[:8])
+                with TemporaryDirectory(prefix=".unreal-", dir=parent) as temporary:
+                    staging = godot._local_path(Path(temporary))
+                    (staging / "work").mkdir()
+                    for folder in sorted(directories):
+                        (staging / folder).mkdir(exist_ok=True)
+                    entries = {}
+                    for relative, (source, signature) in files.items():
+                        _check_cancelled(is_cancelled)
+                        with (staging / relative).open("xb") as output:
+                            digest = _stream(source, signature, is_cancelled, output)
+                        entries[relative.as_posix()] = signature, digest
+                    if self._identity(is_cancelled) != identity:
+                        raise StorageError("a instalação Unreal ou o compilador mudou durante a preparação")
+                    (staging / _MANIFEST).write_text(json.dumps({"identity": identity, "files": entries}), encoding="utf-8")
+                    _check_cancelled(is_cancelled)
+                    staging.rename(destination)
+                return godot._local_path(destination)
+        except OSError as exc:
+            raise StorageError("não foi possível preparar os insumos da Unreal no armazenamento local") from exc
+
+    def installation(self, root: Path) -> dict:
+        engine = godot._local_path(godot._local_path(root) / "ue")
+        staged = unreal_adapter.read_install(engine, self.label)
+        origin = unreal_adapter._editor_engine_evidence(self.engine)
+        evidence = unreal_adapter._editor_engine_evidence(engine)
+        if (not staged.get("verified") or (staged["version"], staged["changelist"]) != (self.version, self.changelist)
+                or origin is None or evidence is None or {**origin, "root": str(engine)} != evidence):
+            raise StorageError("a cópia da engine não corresponde à instalação Unreal descoberta")
+        return staged
+
+    def build(self, root: Path, work: Path, project: Path) -> unreal_adapter._PreparedBuildInputs:
+        root, work, project = map(godot._local_path, (root, work, project))
+        if not work.is_relative_to(root / "work") or project.parent != work:
+            raise StorageError("o snapshot precisa de uma pasta de trabalho separada dentro da área Unreal")
+        engine = godot._local_path(root / "ue")
+        sdk = godot._local_path(root / "sdk")
+        msvc_bin = sdk / _MSVC_DEST / _MSVC_BIN
+        scope = _BuildPlanScope(engine, work, project, sdk, msvc_bin / "cl.exe", msvc_bin / "link.exe",
+                                sdk / _SDK_DEST / _SDK_BIN / "rc.exe", engine / _DOTNET / "dotnet.exe",
+                                engine / _UBT, engine / _RESOURCE)
+        return unreal_adapter._PreparedBuildInputs(scope, _COMPILER_VERSION, _SDK_VERSION)
+
+
+def _registry_paths(key, value):
+    import winreg
+
+    for view in (winreg.KEY_WOW64_32KEY, winreg.KEY_WOW64_64KEY):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_READ | view) as entry:
+                path, kind = winreg.QueryValueEx(entry, value)
+        except OSError:
+            continue
+        if kind == winreg.REG_SZ and isinstance(path, str):
+            yield Path(path)
+
+
+def _product_version(path):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    api = ct.WinDLL("version.dll", winmode=0x800)
+    size_info = api.GetFileVersionInfoSizeW
+    size_info.argtypes = (wt.LPCWSTR, ct.POINTER(wt.DWORD))
+    size_info.restype = wt.DWORD
+    read_info = api.GetFileVersionInfoW
+    read_info.argtypes = (wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID)
+    read_info.restype = wt.BOOL
+    query = api.VerQueryValueW
+    query.argtypes = (wt.LPCVOID, wt.LPCWSTR, ct.POINTER(wt.LPVOID), ct.POINTER(wt.UINT))
+    query.restype = wt.BOOL
+    size = size_info(str(path), ct.byref(wt.DWORD()))
+    if not 0 < size <= 1024**2:
+        return None
+    buffer = ct.create_string_buffer(size)
+    address, length = wt.LPVOID(), wt.UINT()
+    if not read_info(str(path), 0, size, buffer) or not query(buffer, "\\", ct.byref(address), ct.byref(length)):
+        return None
+    fixed_info_size = ct.sizeof(wt.DWORD) * 13
+    if length.value < fixed_info_size or not address.value:
+        return None
+    info = (wt.DWORD * 13).from_address(address.value)
+    if info[0] != 0xFEEF04BD:
+        return None
+    return f"{info[4] >> 16}.{info[4] & 0xffff}.{info[5] >> 16}"
+
+
+def _find_root(candidates, required, version):
+    for path in candidates:
+        try:
+            path = godot._local_path(path)
+            if all(_product_version(godot._local_path(path / name)) == version for name in required):
+                return path
+        except (OSError, StorageError):
+            continue
+    return None
+
+
+def discover(install: dict) -> WorkerInputs | None:
+    """Find the locally installed toolchain supported by the contained UE 5.9 recipe."""
+    if os.name != "nt" or not isinstance(install, dict) or not install.get("verified"):
+        return None
+    try:
+        engine = godot._local_path(Path(install["root"]))
+        evidence = unreal_adapter._editor_engine_evidence(engine)
+        if not evidence or not evidence["version"].startswith("5.9."):
+            return None
+        if (evidence["version"], evidence["changelist"]) != (install.get("version"), install.get("changelist")):
+            return None
+        if not all(godot._local_path(engine / name).is_file() for name in (_UBT, _RESOURCE, _DOTNET / "dotnet.exe")):
+            return None
+        program_files = Path(os.environ.get("ProgramFiles(x86)", ""))
+        vs_roots = list(_registry_paths(r"SOFTWARE\Microsoft\VisualStudio\SxS\VS7", "17.0"))
+        vs_roots.extend((program_files / "Microsoft Visual Studio/2022").glob("*") if program_files.is_absolute() else ())
+        msvc = _find_root((root / "VC/Tools/MSVC" / _MSVC_PACKAGE for root in vs_roots),
+                          (_MSVC_BIN / "cl.exe", _MSVC_BIN / "link.exe"), _COMPILER_VERSION)
+        kits_roots = list(_registry_paths(r"SOFTWARE\Microsoft\Windows Kits\Installed Roots", "KitsRoot10"))
+        kits_roots.append(program_files / "Windows Kits/10")
+        kits = _find_root(kits_roots, (_SDK_BIN / "rc.exe",), _SDK_VERSION.rsplit(".", 1)[0])
+        if msvc is not None and kits is not None:
+            return WorkerInputs(engine, msvc, kits, str(install.get("label", "")), evidence["version"], evidence["changelist"])
+    except (OSError, StorageError, KeyError, TypeError):
+        return None
+    return None
