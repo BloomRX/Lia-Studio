@@ -77,7 +77,7 @@ for line in sys.stdin:
             assert spec["inputSchema"]["additionalProperties"] is False
         else:
             assert "dynamicTools" not in request["params"]
-        if mode == "dynamic-resume":
+        if mode in ("dynamic-resume", "resume-after-input"):
             assert method == "thread/resume" and request["params"]["threadId"] == thread_id
         if method == "thread/resume" and mode == "resume-baseline":
             previous={"inputTokens":30,"cachedInputTokens":10,"outputTokens":3,"reasoningOutputTokens":0}
@@ -94,13 +94,23 @@ for line in sys.stdin:
         Path(root, "turn-started.txt").touch()
         emit({"id":ident,"result":{"turn":{"id":turn_id}}})
         notify("turn/started", {"turn":{"id":turn_id}})
-        if mode in ("complete", "resume-baseline"):
+        if mode in ("complete", "resume-baseline", "resume-after-input"):
+            if mode == "resume-after-input":
+                assert Path(root, "before-input.txt").read_text() == "checkpoint fixture"
             usage()
             notify("item/completed", {"turnId":turn_id,"item":{"type":"contextCompaction","id":"compaction"}})
             notify("item/completed", {"turnId":turn_id,"item":{"type":"agentMessage","text":"fixture answer"}})
             notify("turn/completed", {"turn":{"id":turn_id,"status":"completed","durationMs":50}})
         elif mode == "approval":
             emit({"id":"approval","method":"item/commandExecution/requestApproval","params":{}})
+        elif mode in ("user-input", "mcp-input", "foreign-input"):
+            Path(root, "before-input.txt").write_text("checkpoint fixture")
+            method = "mcpServer/elicitation/request" if mode == "mcp-input" else "item/tool/requestUserInput"
+            params = {"threadId":"foreign" if mode == "foreign-input" else thread_id,
+                      "message":"fixture payload that must not be retained"}
+            if mode != "mcp-input":
+                params["turnId"] = turn_id
+            emit({"id":"input", "method":method, "params":params})
         elif mode.startswith("dynamic"):
             if mode not in ("dynamic-cancel", "dynamic-budget"):
                 notify("item/started", {"turnId":turn_id,"item":tool_item})
@@ -234,6 +244,27 @@ class CodexTransportTest(unittest.TestCase):
         self.assertTrue(seen["context_sample_precedes_compaction"])
         self.assertIn("fixture answer", result["stdout"])
         self.assertNotIn("fixture prompt", result["stdout"])
+
+    def test_unattended_input_interrupts_only_its_turn_and_resumes_its_checkpoint(self):
+        for mode in ("user-input", "mcp-input"):
+            with self.subTest(mode=mode):
+                run = self.session(mode)
+                independent = self.session("complete")
+                with ThreadPoolExecutor(2) as executor:
+                    waiting = executor.submit(run.wait, 10)
+                    self.assertEqual(executor.submit(independent.wait, 10).result(12)["exit_code"], 0)
+                    result = waiting.result(12)
+                seen = run.observation()
+                self.assertEqual(result["exit_code"], engine_process.CANCEL_EXIT_CODE)
+                self.assertTrue(seen["interrupt_confirmed"])
+                self.assertEqual(seen["pause_reason"], "app_server_human_input_required")
+                self.assertNotIn("fixture payload", result["stdout"])
+                self.assertFalse(run.process.is_running())
+                resumed = self.session("resume-after-input", resume=run._thread)
+                self.assertEqual(resumed.wait(10)["exit_code"], 0)
+        foreign = self.session("foreign-input")
+        self.assertNotEqual(foreign.wait(10)["exit_code"], 0)
+        self.assertEqual(foreign.observation()["protocol_problem"], "app_server_approval_required")
 
     def test_manual_interrupt_waits_for_acknowledged_turn_and_retains_session(self):
         run = self.session("manual")

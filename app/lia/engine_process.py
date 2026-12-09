@@ -141,6 +141,15 @@ def minimal_env() -> dict[str, str]:
     return {key: os.environ[key] for key in keys if os.environ.get(key)}
 
 
+def configure_headless_errors():
+    """Set inherited Win32 error handling once in the headless executable's entry point."""
+    if os.name == "nt":
+        kernel = ctypes.WinDLL("kernel32")
+        # SEM_FAILCRITICALERRORS and SEM_NOOPENFILEERRORBOX preserve the errors
+        # as return codes in this process and its children, without changing WER.
+        kernel.SetErrorMode(kernel.GetErrorMode() | 0x0001 | 0x8000)
+
+
 _BUILD_KEYS = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "APPDATA",
                "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
                "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "ALLUSERSPROFILE", "PUBLIC",
@@ -532,6 +541,12 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
 start = _start
 
 
+def path_executable(command, env):
+    name = command if Path(command).suffix else f"{command}.exe"
+    entries = (Path(entry.strip('"')) for entry in env.get("PATH", "").split(os.pathsep))
+    return next((folder / name for folder in entries if folder.is_absolute() and (folder / name).is_file()), None)
+
+
 def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
                 timeout: float) -> subprocess.CompletedProcess:
     """Run an existing one-shot tool contract, returning its exact output bytes."""
@@ -545,9 +560,7 @@ def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str]
     if not executable.is_absolute():
         if executable.name != argv[0]:
             raise ValueError("informe uma ferramenta do PATH ou o caminho absoluto do executável")
-        name = executable.name if executable.suffix else f"{executable.name}.exe"
-        entries = (Path(entry.strip('"')) for entry in environment.get("PATH", "").split(os.pathsep))
-        executable = next((folder / name for folder in entries if folder.is_absolute() and (folder / name).is_file()), None)
+        executable = path_executable(executable.name, environment)
         if executable is None:
             raise FileNotFoundError("executável da ferramenta indisponível no PATH autorizado")
     if executable.suffix.casefold() != ".exe":

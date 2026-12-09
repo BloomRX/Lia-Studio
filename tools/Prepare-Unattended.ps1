@@ -49,9 +49,10 @@ try {
     })
 } finally { $sha.Dispose() }
 
-function Get-PreparationState($item, $store) {
+function Get-PreparationState($item, $store, $index) {
     # Also detect a colliding name outside the managed group.
-    $entry = @(Get-NetFirewallRule -PolicyStore $store | Where-Object Name -eq $item.Name)
+    $entry = @(if ($null -eq $index) { Get-NetFirewallRule -PolicyStore $store | Where-Object Name -eq $item.Name }
+               elseif ($index.ContainsKey($item.Name)) { $index[$item.Name] })
     if (!$entry.Count) { return 'missing' }
     if ($entry.Count -ne 1 -or $entry[0].Group -ne $groupName -or $entry[0].Enabled -ne 'True' -or
         $entry[0].Direction -ne 'Inbound' -or $entry[0].Action -ne 'Block' -or $entry[0].Profile -ne 'Any') {
@@ -78,16 +79,19 @@ function Get-PreparationState($item, $store) {
 }
 
 function Invoke-Preparation($plan, $action, [bool]$administrator) {
+    $active = Get-NetFirewallRule -PolicyStore ActiveStore | Group-Object -Property Name -AsHashTable -AsString
+    $persistent = Get-NetFirewallRule -PolicyStore PersistentStore | Group-Object -Property Name -AsHashTable -AsString
     $rows = @(foreach ($item in $plan) {
-        $state = Get-PreparationState $item 'ActiveStore'
-        $local = Get-PreparationState $item 'PersistentStore'
+        $state = Get-PreparationState $item 'ActiveStore' $active
+        $local = Get-PreparationState $item 'PersistentStore' $persistent
         [pscustomobject]@{Program=$item.Program; Name=$item.Name; State=$state; Local=$local}
     })
     if ($action -eq 'Inspect') { return $rows }
     if (@($rows | Where-Object { $_.State -eq 'conflict' -or $_.Local -eq 'conflict' }).Count) {
         throw 'Há divergência na política. Nenhuma alteração foi iniciada.'
     }
-    if ($action -eq 'Apply' -and @($rows | Where-Object State -eq 'inactive').Count) {
+    if ($action -eq 'Apply' -and @($rows | Where-Object {
+            $_.State -eq 'inactive' -or ($_.Local -eq 'prepared' -and $_.State -eq 'missing') }).Count) {
         throw 'O Windows não aplica a regra existente. Consulte a política efetiva antes da rodada.'
     }
     if (!$administrator) {

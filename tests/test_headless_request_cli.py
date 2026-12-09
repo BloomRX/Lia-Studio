@@ -73,7 +73,26 @@ class HeadlessRequestCLITests(unittest.TestCase):
         self.assertEqual(checked["engine_installation"]["state"], "binding_required")
         self.assertEqual(result["coordinator_bind"], "127.0.0.1")
         self.assertEqual(result["firewall"], [])
+        host_launch = "unelevated_session_required" if engine_process.windows_process_launch.elevated() else "available"
+        self.assertEqual(result["host"], {"git_for_edits": "available", "worker_launch": host_launch})
         self.assertEqual([item["id"] for item in self.store.list_projects()], [pid])
+
+    def test_preparation_classifies_interactive_clients_and_missing_dependencies_without_launching(self):
+        project_source.link(self.store, {"path": str(self.game)})
+        contract = {"enabled": True, "agents": {
+            "codex": {"executable": str(self.game / "missing.exe"), "billing": "subscription"},
+            "claude": {"executable": sys.executable, "billing": "subscription"},
+        }}
+        with (patch.object(agent_runtime, "get_contract", return_value=contract),
+              patch.object(engine_process, "path_executable", return_value=None),
+              patch.object(engine_process.windows_process_launch, "elevated", return_value=True),
+              patch.object(engine_process, "start") as launch):
+            report = windows_unattended.preparation(self.store, [str(self.game)])
+        self.assertEqual(report["host"], {"git_for_edits": "unavailable", "worker_launch": "unelevated_session_required"})
+        project, = report["projects"]
+        self.assertEqual({row["agent"]: row["readiness"] for row in project["clients"]},
+                         {"codex": "executable_unavailable", "claude": "official_console_required"})
+        launch.assert_not_called()
 
     def test_toolchain_preparation_uses_existing_owner_scope_without_starting_agent(self):
         game = self.game / "unreal"

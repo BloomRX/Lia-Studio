@@ -55,6 +55,37 @@ class TestEngineProcess(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [])
 
+    def test_firewall_inspection_checks_multiple_exact_programs_in_one_command(self):
+        candidates = [self.folder / "LiaStudio" / "diagnostics" / "uba" / (letter * 64) / "UbaCli.exe"
+                      for letter in ("a", "b")]
+        for program in candidates:
+            program.parent.mkdir(parents=True)
+            program.touch()
+        with patch.object(engine_process, "run_command", wraps=engine_process.run_command) as call:
+            self.assertEqual(windows_unattended.firewall_states(candidates), dict.fromkeys(candidates, "missing"))
+            call.assert_called_once()
+            argv, = call.call_args.args
+            self.assertIn("-NonInteractive", argv)
+            self.assertNotIn("Apply", argv)
+            self.assertFalse(Path(argv[-1]).exists())
+
+    def test_headless_error_mode_is_inherited_by_supervised_child(self):
+        import ctypes
+
+        mode = ctypes.windll.kernel32.GetErrorMode()
+        repo = Path(__file__).resolve().parents[1]
+        program = (
+            f"import sys; from pathlib import Path; sys.path.insert(0, {str(repo)!r}); "
+            "from app.lia import engine_process; engine_process.configure_headless_errors(); "
+            "child = engine_process.start([sys.executable, '-I', '-S', '-B', '-c', "
+            "'import ctypes; print(ctypes.windll.kernel32.GetErrorMode())'], Path.cwd()); "
+            "print(child.wait(5)['stdout'].strip())"
+        )
+        result = self.start(program).wait(10)
+        self.assertEqual(result["exit_code"], 0, result["stderr"])
+        self.assertEqual(int(result["stdout"].strip()), mode | 0x8001)
+        self.assertEqual(ctypes.windll.kernel32.GetErrorMode(), mode)
+
     def test_exit_pipes_minimal_environment_and_no_stdin(self):
         with patch.dict(os.environ, {"LIA_TEST_SECRET": "synthetic"}):
             process = self.start(

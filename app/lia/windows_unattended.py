@@ -15,21 +15,33 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "Prepare-Unattended.ps1
 UBA_FILES = ("UbaCli.exe", "UbaHost.dll", "UbaDetours.dll", "UbaHost.toml")
 
 
-def firewall_state(program):
-    """Never elevate. Only an effective rule verified by the OS counts."""
-    if os.name != "nt":
-        return "unavailable"
+def firewall_states(programs):
+    """Fetch effective rule status in one unelevated invocation, even for many paths."""
+    states = dict.fromkeys(programs, "unavailable")
+    if not states or os.name != "nt":
+        return states
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     try:
-        result = engine_process.run_command([str(shell), "-NoLogo", "-NoProfile", "-NonInteractive",
-                                             "-File", str(SCRIPT), "-Program", str(program)], timeout=20)
+        report = {"schema": 1, "coordinator_bind": "127.0.0.1",
+                  "firewall": [{"program": str(program)} for program in states]}
+        with tempfile.TemporaryDirectory(prefix="lia-firewall-inspect-") as folder:
+            manifest = Path(folder) / "inspect.json"
+            manifest.write_text(json.dumps(report, ensure_ascii=True), encoding="utf-8")
+            result = engine_process.run_command([str(shell), "-NoLogo", "-NoProfile", "-NonInteractive",
+                                                 "-File", str(SCRIPT), "-PlanFile", str(manifest)], timeout=40)
         rows = json.loads(result.stdout.decode("utf-8-sig")) if not result.returncode else []
-        if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
-                and Path(rows[0]["Program"]) == program and rows[0]["State"] in ("prepared", "missing", "inactive", "conflict")):
-            return rows[0]["State"]
+        if isinstance(rows, list) and len(rows) == len(states):
+            verified = {Path(row["Program"]): row["State"] for row in rows}
+            if verified.keys() == states.keys() and all(value in ("prepared", "missing", "inactive", "conflict")
+                                                         for value in verified.values()):
+                return verified
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
         pass
-    return "unavailable"
+    return states
+
+
+def firewall_state(program):
+    return firewall_states([program])[program]
 
 
 def _uba_inputs(engine):
@@ -80,7 +92,11 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
     from . import (agent_runtime, editor_runs, godot_runs, headless, headless_request_cli, project_source, unreal_adapter,
                    unreal_plugins, unreal_worker_inputs)
 
-    projects, programs = [], set()
+    windows = os.name == "nt"
+    launch = ("unsupported_platform" if not windows else
+              "unelevated_session_required" if engine_process.windows_process_launch.elevated() else "available")
+    has_git = windows and engine_process.path_executable("git", engine_process.build_env()) is not None
+    projects, programs, diagnostics = [], set(), []
     for path in project_paths:
         if is_cancelled():
             break
@@ -95,8 +111,11 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
         clients = []
         for agent, settings in contract["agents"].items():
             exe = settings["executable"]
-            clients.append({"agent": agent, "installed": Path(exe).is_file(),
-                            "interactive": agent == "claude" and settings["billing"] == "subscription"})
+            installed = Path(exe).is_file()
+            console = agent == "claude" and settings["billing"] == "subscription"
+            readiness = ("executable_unavailable" if not installed else "official_console_required" if console
+                         else "authentication_check_at_launch")
+            clients.append({"agent": agent, "installed": installed, "interactive": console, "readiness": readiness})
         details = {"project": str(descriptor), "engine": kind, "runtime_enabled": contract["enabled"],
                    "clients": clients, "authentication": "rechecked_before_run"}
         projects.append(details)
@@ -147,16 +166,19 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
                             programs.add(godot._local_path(exe))
         except (StorageError, OSError):
             details["private_copies"] = "unavailable"
-    rows = []
-    for path in sorted(programs):
-        if is_cancelled():
-            break
-        rows.append({"program": str(path), "state": firewall_state(path), "purpose": "optional_block_for_contained_editor"})
+    purposes = dict.fromkeys(sorted(programs), "optional_block_for_contained_editor")
     if engine_root := os.environ.get("LIA_TEST_UNREAL_CONTAINMENT_ROOT"):
         if os.environ.get("LIA_TEST_UNREAL_WINDOWS_KITS") and not is_cancelled():
-            diagnostic = diagnostic_uba(Path(engine_root), prepare=True)
-            rows.append({"program": str(diagnostic), "state": firewall_state(diagnostic),
-                         "purpose": "required_for_uncontained_uba_diagnostic"})
+            try:
+                diagnostic = diagnostic_uba(Path(engine_root), prepare=True)
+            except (OSError, StorageError, ValueError):
+                diagnostics.append({"diagnostic": "uba", "status": "blocked", "reason": "insumos indisponíveis"})
+            else:
+                purposes[diagnostic] = "required_for_uncontained_uba_diagnostic"
+    rules = {} if is_cancelled() else firewall_states(purposes)
+    rows = [{"program": str(path), "state": state, "purpose": purposes[path]} for path, state in rules.items()]
     return {"schema": 1, "projects": projects, "coordinator_bind": "127.0.0.1", "codex_app_server": "stdio",
             "cancelled": is_cancelled(),
+            "host": {"worker_launch": launch, "git_for_edits": "available" if has_git else "unavailable"},
+            "diagnostics": diagnostics,
             "firewall": rows, "owner_script": str(SCRIPT), "elevated_workers": False}

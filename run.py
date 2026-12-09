@@ -341,8 +341,10 @@ def main() -> int:
     if args.prepare_unattended:
         import signal
         from threading import Event
+        from app.lia.engine_process import configure_headless_errors
         from app.lia.storage import Storage
         from app.lia.windows_unattended import preparation
+        configure_headless_errors()
         cancelled = Event()
         last_stage = None
 
@@ -388,6 +390,9 @@ def main() -> int:
             return 1
         return code
 
+    if args.coordinator:
+        from app.lia.engine_process import configure_headless_errors
+        configure_headless_errors()
     from app import server
     try:
         server.run(host=os.environ.get("HOST", "127.0.0.1"), port=args.port, coordinator_only=args.coordinator)

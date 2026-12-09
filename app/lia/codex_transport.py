@@ -20,6 +20,7 @@ _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _TOOL_KINDS = {"commandExecution": "command_execution", "mcpToolCall": "mcp_tool_call",
                "webSearch": "web_search", "dynamicToolCall": "dynamic_tool_call"}
+_INPUT_REQUESTS = {"item/tool/requestUserInput", "mcpServer/elicitation/request"}
 _USAGE = {"input_tokens": "inputTokens", "cached_input_tokens": "cachedInputTokens",
           "output_tokens": "outputTokens", "reasoning_output_tokens": "reasoningOutputTokens",
           "cache_creation_input_tokens": "cacheWriteInputTokens"}
@@ -362,6 +363,10 @@ class Session:
             if method is not None:
                 if method == "item/tool/call":
                     self._call_tool(message["id"], message.get("params"))
+                elif isinstance(method, str) and method in _INPUT_REQUESTS and self._is_current_input(message):
+                    # Interrupt the turn without answering the request or retaining its payload.
+                    self._pause_reason = self._pause_reason or "app_server_human_input_required"
+                    self._cancelled.set()
                 else:
                     self._fail("app_server_approval_required")
                 return
@@ -408,6 +413,13 @@ class Session:
             return
         if method in ("item/started", "item/completed"):
             self._observe_item(method, params.get("item"))
+
+    def _is_current_input(self, message):
+        params = message.get("params")
+        if not self._turn or not isinstance(params, dict) or params.get("threadId") != self._thread:
+            return False
+        ident = params.get("turnId")
+        return ident == self._turn or (ident is None and message["method"] == "mcpServer/elicitation/request")
 
     def _update_usage(self, params):
         obj = params.get("tokenUsage")
@@ -580,7 +592,7 @@ class Session:
         code = output["exit_code"]
         if self._problem:
             code = code if code not in (0, engine_process.CANCEL_EXIT_CODE) else 1
-        elif self._terminal == "interrupted":
+        elif self._terminal == "interrupted" or self._pause_reason == "app_server_human_input_required":
             code = engine_process.CANCEL_EXIT_CODE
         elif self._terminal != "completed":
             code = code or 1

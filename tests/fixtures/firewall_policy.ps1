@@ -15,7 +15,11 @@ $rules = @{}
 $audit = [Collections.Generic.List[string]]::new()
 $one = [pscustomobject]@{Name='fixture-one'; Program='X:\fixture\one.exe'}
 $two = [pscustomobject]@{Name='fixture-two'; Program='X:\fixture\two.exe'}
-function Get-NetFirewallRule($PolicyStore) { $rules.Values }
+function Get-NetFirewallRule($PolicyStore) {
+    foreach ($entry in $rules.Values) {
+        if ($PolicyStore -ne 'ActiveStore' -or $entry.Name -ne $missingFromActiveStore) { $entry }
+    }
+}
 function Get-NetFirewallApplicationFilter { process { $_ } }
 function Get-NetFirewallPortFilter { process { $_ } }
 function Get-NetFirewallAddressFilter { process { $_ } }
@@ -50,6 +54,13 @@ $failAt = $null
 Require (@(Invoke-Preparation $plan Apply $true | Where-Object State -eq prepared).Count -eq 2)
 $null = Invoke-Preparation $plan Apply $true
 Require ($audit.Count -eq 2)
+$missingFromActiveStore = $one.Name
+$third = [pscustomobject]@{Name='fixture-third'; Program='X:\fixture\three.exe'}
+try { Invoke-Preparation @($third,$one) Apply $true; throw 'unexpected success' } catch {
+    Require ($_.Exception.Message -like '*regra existente*')
+}
+Require ($audit.Count -eq 2)
+$missingFromActiveStore = $null
 $rules[$two.Name].Service = 'OtherService'
 try { Invoke-Preparation $plan Remove $true; throw 'unexpected success' } catch { Require ($_.Exception.Message -like '*pol*tica*') }
 Require ($audit.Count -eq 2)
