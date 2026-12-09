@@ -113,8 +113,9 @@ def check(kind):
 
 
 class _Reservation:
-    def __init__(self):
+    def __init__(self, memory_budget_bytes):
         self.retained = False
+        self.memory_budget_bytes = memory_budget_bytes
 
     def __enter__(self):
         return self
@@ -138,6 +139,10 @@ def reserve(kind):
         pressure = _pressure(sample, now)
         if reason := _denial(kind, pressure):
             raise Busy(reason, pressure)
-        lease = _Reservation()
+        free, headroom = pressure["memory_available_bytes"], pressure["memory_headroom_bytes"]
+        budget = None
+        if free is not None and headroom is not None:
+            budget = free - headroom - pressure["memory_startup_reserved_bytes"]
+        lease = _Reservation(budget)
         _leases[lease] = (kind, now)
         return lease

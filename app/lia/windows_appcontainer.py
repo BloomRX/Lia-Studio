@@ -1,7 +1,7 @@
 """Launch suspended Windows processes in a per-run AppContainer.
 
-The caller owns filesystem ACLs and the Job. It resumes the verified child and
-closes the profile only after the Job is reaped.
+The caller owns the disposable filesystem and the Job. It resumes the verified
+child and closes the profile only after the Job is reaped.
 """
 from __future__ import annotations
 
@@ -11,10 +11,12 @@ from contextlib import ExitStack
 from functools import lru_cache
 import os
 from pathlib import Path
+import stat
 from threading import Lock
 import uuid
 
 from . import windows_process_launch
+from .storage import StorageError
 from .windows_process_launch import bind as _bind, check_win32 as _check_win32
 
 if os.name == "nt":
@@ -54,6 +56,7 @@ class _WindowsApi:
         self.sid_text = _bind(security, "ConvertSidToStringSidW", W.BOOL, pointer, C.POINTER(pointer))
         self.free_sid = _bind(security, "FreeSid", pointer, pointer)
         self.local_free = _bind(kernel, "LocalFree", W.HLOCAL, W.HLOCAL)
+        self.system_directory = _bind(kernel, "GetSystemDirectoryW", W.UINT, W.LPWSTR, W.UINT)
         self.equal_sid = _bind(security, "EqualSid", W.BOOL, pointer, pointer)
         self.open_token = _bind(security, "OpenProcessToken", W.BOOL, W.HANDLE, W.DWORD, C.POINTER(W.HANDLE))
         self.token_info = _bind(security, "GetTokenInformation", W.BOOL,
@@ -136,6 +139,70 @@ def _verify_token(api, process, sid, sid_text, least_privileged):
         cleanup.callback(_winapi.CloseHandle, impersonation.value)
         if not _can_read(api, impersonation, sid_text) or _can_read(api, impersonation, "AC") == least_privileged:
             raise OSError("o acesso efetivo do token AppContainer não corresponde à política solicitada")
+
+
+def _reject_workspace_links(folder: Path):
+    pending = [folder]
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    info = os.stat(entry.path, follow_symlinks=False)
+                    if (stat.S_ISLNK(info.st_mode)
+                            or info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                            or stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+                        raise StorageError("a árvore do AppContainer não pode conter links, junctions ou hardlinks")
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(entry.path)
+    except OSError as exc:
+        raise StorageError("não foi possível verificar a árvore descartável do AppContainer") from exc
+
+
+def prepare_workspace(profile: Profile, root: Path, work: Path, home: Path, *read_only: Path) -> Path:
+    """Set ACLs on a caller-owned disposable tree before launching contained code.
+
+    The caller must prevent concurrent writes during preparation and discard the
+    entire tree if preparation fails after applying any of the ACLs.
+    """
+    from . import engine_process, godot
+
+    sid = f"*{profile.sid}"
+    root, work, home = (godot._local_path(path) for path in (root, work, home))
+    read_only = tuple(godot._local_path(path) for path in read_only)
+    trees = (work, *read_only)
+    if root.parent == root or not all(path.is_dir() for path in (root, home, *trees)):
+        raise StorageError("informe diretórios locais em uma raiz descartável do AppContainer")
+    if not all(root in tree.parents for tree in trees) or not home.is_relative_to(work):
+        raise StorageError("as árvores devem ficar dentro da raiz descartável e o home dentro da árvore de trabalho")
+    for index, tree in enumerate(trees):
+        if any(tree.is_relative_to(other) or other.is_relative_to(tree) for other in trees[:index]):
+            raise StorageError("as árvores de escrita e de leitura do AppContainer devem ser separadas")
+        _reject_workspace_links(tree)
+
+    system = C.create_unicode_buffer(1024)
+    length = _api().system_directory(system, len(system))
+    if not 0 < length < len(system):
+        raise OSError("diretório do icacls do Windows indisponível")
+    icacls = godot._executable(str(Path(system.value) / "icacls.exe"))
+    env = engine_process.build_env()
+
+    def grant(path, *args):
+        result = engine_process.run_command([str(icacls), str(godot._local_path(path)), *args, "/L"],
+                                            cwd=icacls.parent, env=env, timeout=30)
+        if result.returncode:
+            raise OSError(f"não foi possível preparar a ACL do AppContainer (icacls {result.returncode})")
+
+    package_temp = home
+    for name in ("Packages", profile.name.casefold(), "AC", "Temp"):
+        package_temp /= name
+        package_temp.mkdir(exist_ok=True)
+        godot._local_path(package_temp)
+    grant(root, "/grant:r", f"{sid}:(RX)")
+    for tree in read_only:
+        grant(tree, "/grant:r", f"{sid}:(OI)(CI)(RX)")
+    grant(work, "/grant:r", f"{sid}:(OI)(CI)(M)")
+    grant(work, "/setintegritylevel", "(OI)(CI)L")
+    return package_temp
 
 
 class Profile:

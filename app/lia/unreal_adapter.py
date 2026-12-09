@@ -21,6 +21,7 @@ import struct
 import subprocess
 import threading
 import uuid
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 from . import editor_runs, engine_process, godot, godot_runs, validation_sessions
@@ -53,6 +54,7 @@ GIT_COMMIT = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 STATES = godot_runs.STATES
 _active: dict[tuple, object] = {}
 _lock = threading.Lock()
+_prepared_roots: set[Path] = set()
 
 UAT_REL = Path("Engine/Binaries/DotNET/AutomationTool/AutomationTool.exe")
 UBT_REL = Path("Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.exe")
@@ -951,7 +953,8 @@ def _playtest_source(records, source_id, info):
     return source, executable, provenance
 
 
-def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, editor_baseline=None, resource_usage=None):
+def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, editor_baseline=None, resource_usage=None,
+            contained=False):
     with storage.stage_lock:
         records = _load(storage, pid)
         current = next((r for r in records if r["id"] == rid), None)
@@ -1029,6 +1032,8 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, edit
             result["source_provenance"] = {**source, "finish": source_finish, "comparison": comparison}
         if resource_usage is not None:
             result["resource_usage"] = resource_usage
+        if contained:
+            result["containment"] = "appcontainer"
         current.update(state=state, result=result,
                        finished_at=max(godot_runs._now(), current["started_at"]))
         validate_entries(records)
@@ -1036,7 +1041,19 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, edit
         return current
 
 
-def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, editor_baseline=None):
+def _close_editor_scope(process, scope):
+    profile, claim = scope
+    try:
+        process.close()
+    except (OSError, RuntimeError):
+        # An unconfirmed shutdown requires discarding this prepared tree.
+        claim.pop_all()
+        raise
+    finally:
+        profile.close()
+
+
+def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, editor_baseline=None, editor_scope=None):
     output, failure = None, None
     try:
         output = process.wait(timeout=timeout)
@@ -1046,15 +1063,24 @@ def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, ed
     except Exception:
         failure = "supervision_error"
     try:
+        if editor_scope is not None:
+            if failure == "supervision_error":
+                editor_scope[1].pop_all()
+            try:
+                _close_editor_scope(process, editor_scope)
+            except (OSError, RuntimeError):
+                failure = "supervision_error"
         finish = _source_checkpoint(source_path) if source_path is not None else None
         usage = process.resource_usage() if isinstance(process, engine_process.EngineProcess) else None
         _finish(storage, pid, rid, output, failure, source_finish=finish, editor_baseline=editor_baseline,
-                resource_usage=usage)
+                resource_usage=usage, contained=editor_scope is not None)
     except (OSError, StorageError):
         pass
     finally:
         with _lock:
             _active.pop(_key(storage, pid, rid), None)
+        if editor_scope is not None:
+            editor_scope[1].close()
         if reservation:
             reservation.release()
 
@@ -1072,10 +1098,39 @@ def _is_game_target(info, target):
         rb"(?m)^\s*Type\s*=\s*TargetType\.Game\s*;", source) is not None
 
 
+@contextmanager
+def _prepared_editor_scope(root, installation, uproject, rid):
+    from . import windows_appcontainer
+
+    root = godot._local_path(Path(root))
+    work = godot._local_path(root / "work")
+    engine = godot._local_path(root / "ue")
+    if Path(installation["root"]) != engine or not uproject.is_relative_to(work):
+        raise StorageError("o Editor e o projeto precisam pertencer à mesma área Unreal preparada")
+    if not installation["version"].startswith("5.9."):
+        raise StorageError("a área contida do Editor exige uma instalação Unreal 5.9 verificada")
+
+    def release_root():
+        with _lock:
+            _prepared_roots.remove(root)
+
+    with ExitStack() as claim, ExitStack() as scope:
+        with _lock:
+            if any(root.is_relative_to(active) or active.is_relative_to(root) for active in _prepared_roots):
+                raise StorageError("a área Unreal preparada já está em uso")
+            _prepared_roots.add(root)
+        claim.callback(release_root)
+        home = work / f".editor-home-{rid}"
+        home.mkdir()
+        profile = scope.enter_context(windows_appcontainer.Profile(least_privileged=False))
+        windows_appcontainer.prepare_workspace(profile, root, work, home, engine)
+        yield profile, home, scope, claim
+
+
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None,
         approved_worktree: Path | None = None, technical_approval: str | None = None,
-        worker_editor_evidence: bool = False) -> dict:
-    """Start a supervised Unreal operation or a playtest from a recorded package."""
+        worker_editor_evidence: bool = False, prepared_root: Path | None = None) -> dict:
+    """Start supervised Unreal. Only an internal caller may supply its own disposable prepared tree."""
     from . import agent_runtime, resource_admission
     if os.name != "nt":
         raise StorageError("build, testes e pacotes Unreal exigem Studio em Windows")
@@ -1086,6 +1141,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             or any(type(data.get(k, "")) is not str for k in allowed - {"confirm"})):
         raise StorageError("confirme a ação Unreal e informe campos válidos")
     action = data["action"]
+    if prepared_root is not None and action != "test":
+        raise StorageError("a área Unreal preparada é exclusiva da Automation")
     if agent_run_id is not None and (action not in ("build", "test") or not validation_sessions.ID.fullmatch(agent_run_id)):
         raise StorageError("origem da execução de agente inválida")
     if approved_worktree is not None and (not agent_run_id or not technical_approval
@@ -1105,6 +1162,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     project_path = _selected_project(storage, pid, data)
     info = inspect_project(project_path, installs)
     _require_disposable(info, approved_worktree)
+    if prepared_root is not None and approved_worktree is not None:
+        _require_disposable(info)
     build_run_id = data.get("build_run_id")
     if build_run_id is not None and (action != "test" or not validation_sessions.ID.fullmatch(build_run_id)):
         raise StorageError("build_run_id deve identificar um build anterior para a Automation")
@@ -1125,7 +1184,9 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     if not playtest:
         argv = build_argv(info["engine"], uproject, action, target=target, configuration=configuration,
                           test_filter=data.get("test_filter", ""), rid=rid)
-    with storage.stage_lock, resource_admission.reserve(action) as reservation:
+    prepared_context = (nullcontext() if prepared_root is None
+                        else _prepared_editor_scope(prepared_root, info["engine"], uproject, rid))
+    with prepared_context as prepared, storage.stage_lock, resource_admission.reserve(action) as reservation:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de executar")
@@ -1135,6 +1196,20 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         if has_active(storage, pid):
             raise StorageError("encerre a execução Unreal ativa antes de iniciar outra")
         _require_disposable(info, approved_worktree)
+        if prepared is not None and approved_worktree is not None:
+            _require_disposable(info)
+        launch_options = {}
+        if prepared is not None:
+            profile, home, scope, claim = prepared
+            if reservation.memory_budget_bytes is None:
+                raise resource_admission.Busy("a execução contida exige uma medição de memória do host",
+                                              resource_admission.status())
+            launch_options = {"appcontainer": profile, "memory_limit_bytes": reservation.memory_budget_bytes}
+            env = {**engine_process.minimal_env(),
+                   **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
+                   "UE_SKIP_UBT_SDK_SETUP": "1"}
+            argv.extend(("-NoCrashDialog", "-nop4", "-culture=en", "-DDC=(Memory=(Type=Memory))",
+                         "-DDC-NoDefaultGraph", f"-UserDir={home}", f"-ABSLOG={home / 'Editor.log'}"))
         if action == "package":
             output = package_dir(uproject, rid)
             for parent in (output.parent.parent, output.parent):
@@ -1204,29 +1279,43 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
-            process = engine_process.start(argv, cwd, env)
+            process = engine_process.start(argv, cwd, env, **launch_options)
         except OSError:
-            _finish(storage, pid, rid, None, "start_error")
+            failure = "start_error"
+            if prepared is not None:
+                try:
+                    scope.close()
+                except (OSError, RuntimeError):
+                    failure = "supervision_error"
+            _finish(storage, pid, rid, None, failure)
             return list_runs(storage, pid)[-1]
         with _lock:
             _active[_key(storage, pid, rid)] = process
+        editor_scope = (scope.pop_all(), claim.pop_all()) if prepared is not None else None
         timeout = {"build": BUILD_TIMEOUT_S, "test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
         try:
             worker = threading.Thread(target=_wait,
                                       args=(storage, pid, rid, process, None if playtest else uproject, timeout,
-                                            reservation, editor_baseline),
+                                            reservation, editor_baseline, editor_scope),
                                       daemon=True)
             worker.start()
         except RuntimeError:
             try:
-                process.close()
+                if editor_scope is None:
+                    process.close()
+                else:
+                    _close_editor_scope(process, editor_scope)
             except (OSError, TimeoutError, RuntimeError):
                 pass
             finally:
                 with _lock:
                     _active.pop(_key(storage, pid, rid), None)
-            failed = _finish(storage, pid, rid, None, "supervision_error")
-            return public_run(storage, pid, failed)
+            try:
+                failed = _finish(storage, pid, rid, None, "supervision_error", contained=editor_scope is not None)
+                return public_run(storage, pid, failed)
+            finally:
+                if editor_scope is not None:
+                    editor_scope[1].close()
         reservation.retain()
     return {k: record[k] for k in _FIELDS if k != "result"} | {"status": "running"}
 

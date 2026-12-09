@@ -31,8 +31,12 @@ class ResourceAdmissionTest(unittest.TestCase):
     def test_settled_processes_are_counted_by_host_memory_and_unknown_is_exposed(self):
         with (patch.object(admission, "_sample", return_value=admission.Sample(16 * GIB, 4 * GIB, 12)),
               patch.object(admission, "monotonic", return_value=100) as clock):
-            with admission.reserve("editor"):
+            with admission.reserve("editor") as editor:
+                self.assertEqual(editor.memory_budget_bytes, 4 * GIB - 16 * GIB // 12)
                 self.assertEqual(admission.status()["memory_startup_reserved_bytes"], 2 * GIB)
+                with (patch.object(admission, "_sample", return_value=admission.Sample(16 * GIB, 8 * GIB, 12)),
+                      admission.reserve("test") as test):
+                    self.assertEqual(test.memory_budget_bytes, 6 * GIB - 16 * GIB // 12)
                 clock.return_value += admission.SETTLE_SECONDS
                 self.assertEqual(admission.status()["memory_startup_reserved_bytes"], 0)
                 with patch.object(admission, "_sample", return_value=admission.Sample()):

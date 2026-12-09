@@ -3,17 +3,21 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, engine_process, planning, resource_admission, run_history, unreal_adapter as ua
+from app.lia import editor_runs, engine_process, planning, resource_admission, run_history, windows_appcontainer
+from app.lia import unreal_adapter as ua
 from app.lia.storage import Storage, StorageError
 
 
@@ -138,6 +142,207 @@ class UnrealAdapterTest(unittest.TestCase):
     def editor_worker(self):
         return {"agent_run_id": "aa0000000000", "technical_approval": "bb0000000000",
                 "approved_worktree": self.game, "worker_editor_evidence": True}
+
+    def prepared_automation(self, label="prepared"):
+        root = self.root / label
+        engine = shutil.copytree(Path(self.installs[0]["root"]), root / "ue")
+        game = shutil.copytree(self.game, root / "work" / "game")
+        (game / ua.DISPOSABLE_MARKER).touch()
+        payload = self.payload(action="test", uproject=str(game / self.uproject.name), test_filter="Project")
+        payload.pop("target")
+        return root, [ua.read_install(engine)], payload
+
+    @contextmanager
+    def trace_prepared_automation(self, events, process, *, start_error=False):
+        process.snapshot.return_value = {"stdout": "", "stderr": "", "truncated": False}
+        profile = MagicMock()
+
+        def open_profile(*_):
+            events.append("profile_opened")
+            return profile
+
+        profile.__enter__.side_effect = open_profile
+        profile.__exit__.side_effect = lambda *_: profile.close()
+        profile.close.side_effect = lambda: events.append("profile_closed")
+        storage_write = self.store.write_history
+
+        def write_history(pid, name, records, *args, **kwargs):
+            if name == ua.NAME and records[-1]["finished_at"] is not None:
+                with ua._lock:
+                    self.assertIn(Path(records[-1]["uproject"]).parents[2], ua._prepared_roots)
+                events.append("terminal_published")
+            return storage_write(pid, name, records, *args, **kwargs)
+
+        def prepare(_profile, _root, _work, home, *_read_only):
+            events.append("workspace_prepared")
+            return home / "Packages" / "fixture" / "AC" / "Temp"
+
+        def launch(*_, **__):
+            events.append("start")
+            if start_error:
+                raise OSError("fixture: failed to launch")
+            return process
+
+        with (patch.object(windows_appcontainer, "Profile", return_value=profile) as profile_factory,
+              patch.object(windows_appcontainer, "prepare_workspace", side_effect=prepare, create=True) as preparation,
+              patch.object(engine_process, "start", side_effect=launch) as start,
+              patch.object(self.store, "write_history", side_effect=write_history)):
+            yield profile, profile_factory, preparation, start
+
+    def test_prepared_automation_resolves_scope_and_closes_after_job_before_publication(self):
+        root, installs, payload = self.prepared_automation()
+        descriptor = Path(payload["uproject"])
+        events = []
+        process = Mock()
+        permit_wait = threading.Event()
+        self.addCleanup(permit_wait.set)
+
+        def wait(*, timeout):
+            self.assertEqual(timeout, ua.AUTOMATION_TIMEOUT_S)
+            if not permit_wait.wait(10):
+                raise TimeoutError("fixture wait gate")
+            events.append("job_closed")
+            return {"exit_code": 0, **process.snapshot.return_value}
+
+        process.wait.side_effect = wait
+        process.close.side_effect = lambda: events.append("job_closed") if "job_closed" not in events else None
+        with (self.trace_prepared_automation(events, process) as (profile, factory, preparation, start),
+              patch.dict(os.environ, {"LIA_FIXTURE_SECRET": "synthetic fixture secret"})):
+            started = ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+            factory.assert_called_once_with(least_privileged=False)
+            profile.__enter__.assert_called_once()
+            profile.close.assert_not_called()
+            preparation.assert_called_once()
+            selected_profile, checked_root, work, home, engine = preparation.call_args.args
+            self.assertIs(selected_profile, profile)
+            self.assertEqual((checked_root, work, engine), (root, root / "work", root / "ue"))
+            self.assertTrue(home.is_relative_to(work))
+            self.assertFalse(home.is_relative_to(descriptor.parent))
+            start.assert_called_once()
+            argv, cwd, env = start.call_args.args
+            self.assertEqual(argv[:2], [str(root / "ue" / ua.CMD_REL), str(descriptor)])
+            self.assertEqual(cwd, descriptor.parent)
+            self.assertIs(start.call_args.kwargs["appcontainer"], profile)
+            memory_limit = start.call_args.kwargs["memory_limit_bytes"]
+            self.assertIs(type(memory_limit), int)
+            self.assertGreater(memory_limit, 0)
+            for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+                self.assertTrue(Path(env[name]).is_relative_to(home), (name, env[name], home))
+            self.assertNotIn("LIA_FIXTURE_SECRET", env)
+            report = ua.report_dir(descriptor, started["id"])
+            report.mkdir(parents=True)
+            (report / "index.json").write_text('{"succeeded":1,"tests":[{"state":"Success"}]}', encoding="utf-8")
+            permit_wait.set()
+            done = ua.wait_for(self.store, self.pid, started["id"], 10)
+            profile.close.assert_called_once()
+        self.assertEqual(done["status"], "completed")
+        self.assertEqual(done["result"]["validation_status"], "passed")
+        self.assertEqual(done["result"]["containment"], "appcontainer")
+        self.assertEqual(events, ["profile_opened", "workspace_prepared", "start", "job_closed",
+                                  "profile_closed", "terminal_published"])
+
+    def test_prepared_automation_closes_profile_on_start_or_thread_start_error(self):
+        for failure in ("start_error", "supervision_error"):
+            with self.subTest(failure=failure):
+                root, installs, payload = self.prepared_automation(failure)
+                events = []
+                process = Mock()
+                process.close.side_effect = lambda: events.append("job_closed")
+                with (self.trace_prepared_automation(events, process, start_error=failure == "start_error")
+                      as (profile, factory, preparation, start),
+                      patch.object(ua, "threading") as threading_api):
+                    threading_api.Thread.return_value.start.side_effect = RuntimeError("fixture thread error")
+                    done = ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+                    factory.assert_called_once_with(least_privileged=False)
+                    preparation.assert_called_once()
+                    profile.close.assert_called_once()
+                    start.assert_called_once()
+                    self.assertIs(start.call_args.kwargs["appcontainer"], profile)
+                self.assertEqual(done["status"], "failed")
+                self.assertEqual(done["result"]["code"], failure)
+                self.assertFalse(ua.has_active(self.store, self.pid))
+                self.assertEqual(events, ["profile_opened", "workspace_prepared", "start"]
+                                 + (["job_closed"] if failure == "supervision_error" else [])
+                                 + ["profile_closed", "terminal_published"])
+
+    def test_prepared_automation_timeout_closes_profile_after_job(self):
+        root, installs, payload = self.prepared_automation()
+        events = []
+        process = Mock()
+
+        def timed_out(**_):
+            events.append("job_closed")
+            raise TimeoutError("fixture timeout")
+
+        process.wait.side_effect = timed_out
+        with self.trace_prepared_automation(events, process) as (profile, _, _, _):
+            started = ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+            done = ua.wait_for(self.store, self.pid, started["id"], 10)
+            profile.close.assert_called_once()
+        self.assertEqual(done["result"]["code"], "timeout")
+        self.assertEqual(done["result"]["validation_status"], "not_run")
+        self.assertEqual(events, ["profile_opened", "workspace_prepared", "start", "job_closed",
+                                  "profile_closed", "terminal_published"])
+
+    def test_prepared_automation_blocks_reuse_after_unconfirmed_job_cleanup(self):
+        root, installs, payload = self.prepared_automation()
+        self.addCleanup(ua._prepared_roots.discard, root)
+        process = Mock()
+        process.wait.return_value = {"exit_code": 0, "stdout": "", "stderr": "", "truncated": False}
+        process.close.side_effect = OSError("fixture: incomplete Job cleanup")
+        other = self.store.create_project("Outro projeto")["id"]
+        with self.trace_prepared_automation([], process) as (profile, _, _, start):
+            started = ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+            done = ua.wait_for(self.store, self.pid, started["id"], 10)
+            self.assertEqual((done["status"], done["result"]["code"]), ("failed", "supervision_error"))
+            with self.assertRaisesRegex(StorageError, "já está em uso"):
+                ua.run(self.store, other, {"action": "test", "uproject": payload["uproject"],
+                                          "test_filter": "Project", "confirm": True},
+                       installs=installs, prepared_root=root)
+            start.assert_called_once()
+            profile.close.assert_called_once()
+
+    def test_prepared_automation_rejects_out_of_scope_inputs_without_starting(self):
+        root, installs, payload = self.prepared_automation()
+        (self.game / ua.DISPOSABLE_MARKER).touch()
+        process = Mock()
+        with self.trace_prepared_automation([], process) as (_, factory, preparation, start):
+            for name, candidate, selected in (
+                    ("build", {**payload, "action": "build", "target": "GameEditor"}, installs),
+                    ("outside_project", {**payload, "uproject": str(self.uproject)}, installs),
+                    ("outside_engine", payload, self.installs)):
+                with self.subTest(name=name), self.assertRaises(StorageError):
+                    ua.run(self.store, self.pid, candidate, installs=selected, prepared_root=root)
+            marker = Path(payload["uproject"]).with_name(ua.DISPOSABLE_MARKER)
+            marker.unlink()
+            with self.assertRaises(StorageError):
+                ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+            with self.assertRaises(StorageError):
+                ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root,
+                       approved_worktree=marker.parent, agent_run_id="aa0000000000", technical_approval="bb0000000000")
+            with self.assertRaises(StorageError):
+                ua.run(self.store, self.pid, {**payload, "prepared_root": str(root)}, installs=installs)
+            factory.assert_not_called()
+            preparation.assert_not_called()
+            start.assert_not_called()
+        self.assertEqual(ua.list_runs(self.store, self.pid), [])
+
+    def test_prepared_automation_rejects_junction_engine(self):
+        root, installs, payload = self.prepared_automation()
+        normal_lstat = Path.lstat
+
+        def lstat(path):
+            if path == root / "ue":
+                return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            return normal_lstat(path)
+
+        with (patch.object(Path, "lstat", lstat),
+              self.trace_prepared_automation([], Mock()) as (_, factory, preparation, start),
+              self.assertRaises(StorageError)):
+            ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+        factory.assert_not_called()
+        preparation.assert_not_called()
+        start.assert_not_called()
 
     def test_discovery_reads_real_version_file_and_rejects_incomplete(self):
         self.assertTrue(self.installs[0]["verified"])
