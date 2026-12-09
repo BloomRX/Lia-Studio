@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import editor_runs, engine_process, planning, resource_admission, run_history, windows_appcontainer
 from app.lia import unreal_adapter as ua
 from app.lia.storage import Storage, StorageError
+from app.lia.unreal_build_plan import _BuildPlanScope
 
 
 def editor_dll_bytes(payload=b"fixture Editor", *, machine=0x8664, characteristics=0x2002):
@@ -151,6 +152,20 @@ class UnrealAdapterTest(unittest.TestCase):
         payload = self.payload(action="test", uproject=str(game / self.uproject.name), test_filter="Project")
         payload.pop("target")
         return root, [ua.read_install(engine)], payload
+
+    def prepared_build(self):
+        root, installs, payload = self.prepared_automation()
+        project = Path(payload["uproject"])
+        self.game = project.parent
+        self.git_fixture()
+        engine, work, sdk = root / "ue", root / "work", root / "sdk"
+        sdk.mkdir()
+        paths = _BuildPlanScope(engine, work, self.game, sdk, sdk / "cl.exe", sdk / "link.exe", sdk / "rc.exe",
+                                engine / "dotnet.exe", engine / "UnrealBuildTool.dll", engine / "Default.rc2")
+        inputs = ua._PreparedBuildInputs(paths, "14.44.35228", "10.0.22621.0")
+        build = {**payload, "action": "build", "target": "GameEditor"}
+        build.pop("test_filter")
+        return root, installs, project, inputs, build, payload
 
     @contextmanager
     def trace_prepared_automation(self, events, process, *, start_error=False):
@@ -301,6 +316,90 @@ class UnrealAdapterTest(unittest.TestCase):
                        installs=installs, prepared_root=root)
             start.assert_called_once()
             profile.close.assert_called_once()
+
+    def test_prepared_build_qualifies_git_snapshot_and_links_contained_automation(self):
+        root, installs, project, inputs, build, test = self.prepared_build()
+        composed, editor = Mock(), Mock()
+        composed.snapshot.return_value = {"stdout": "", "stderr": "", "truncated": False}
+        composed.resource_usage.return_value = {"job_process_count": 7}
+
+        def compile_fixture(**_):
+            write_editor_artifacts(project)
+            return {"exit_code": 0, "stdout": "Build ok", "stderr": "", "truncated": False}
+
+        editor_ready = threading.Event()
+        self.addCleanup(editor_ready.set)
+
+        def run_fixture(**_):
+            if not editor_ready.wait(10):
+                raise TimeoutError("fixture de Automation")
+            return {"exit_code": 0, **editor.snapshot.return_value}
+
+        composed.wait.side_effect = compile_fixture
+        editor.wait.side_effect = run_fixture
+        with (self.trace_prepared_automation([], editor) as (profile, _, preparation, launch),
+              patch("app.lia.unreal_build_execution.UnrealBuildExecution", return_value=composed) as create):
+            run = ua.run(self.store, self.pid, build, installs=installs, prepared_root=root, prepared_build=inputs)
+            compiled = ua.wait_for(self.store, self.pid, run["id"], 10)
+            self.assertEqual(compiled["status"], "completed", compiled)
+            result = compiled["result"]
+            self.assertEqual((result["containment"], result["source_provenance"]["comparison"]),
+                             ("appcontainer", "matching_clean_checkpoints"))
+            self.assertNotIn("worker_editor_evidence", result)
+            self.assertEqual(ua.run_evidence(compiled, self.root)["integrity"], "intact")
+            _, _, _, home, engine, sdk = preparation.call_args.args
+            argv, plan, scope = create.call_args.args
+            self.assertEqual((home.parent, engine, sdk, plan.parent, scope), (root / "work", root / "ue", root / "sdk",
+                                                                               home, inputs.scope))
+            self.assertEqual(argv[:2], [str(scope.dotnet), str(scope.ubt)])
+            self.assertIn(f"-WriteOutdatedActions={plan}", argv)
+            self.assertEqual(create.call_args.kwargs["env"]["UE_SDKS_ROOT"], str(sdk))
+            self.assertIs(create.call_args.kwargs["profile"], profile)
+            launch.assert_not_called()
+            test["build_run_id"] = compiled["id"]
+            with self.assertRaisesRegex(StorageError, "mesma política de contenção"):
+                ua.run(self.store, self.pid, test, installs=installs)
+            started = ua.run(self.store, self.pid, test, installs=installs, prepared_root=root)
+            report = ua.report_dir(project, started["id"])
+            report.mkdir(parents=True)
+            (report / "index.json").write_text('{"succeeded":1,"tests":[{"state":"Success"}]}', encoding="utf-8")
+            editor_ready.set()
+            done = ua.wait_for(self.store, self.pid, started["id"], 10)
+            self.assertEqual(done["status"], "completed", done)
+            prerequisite = done["result"]["build_prerequisite"]
+            self.assertEqual(prerequisite["editor_artifacts_sha256"], result["editor_artifacts"]["sha256"])
+            self.assertEqual(prerequisite["id"], compiled["id"])
+            self.assertEqual(done, ua.get_run(Storage(self.store.projects_dir), self.pid, done["id"]))
+            (project.parent / "Binaries/Win64/UnrealEditor-Game.dll").write_bytes(editor_dll_bytes(b"modified"))
+            self.assertEqual(ua.run_evidence(done, self.root)["integrity"], "changed")
+            with self.assertRaisesRegex(StorageError, "binários Editor"):
+                ua.run(self.store, self.pid, test, installs=installs, prepared_root=root)
+            launch.assert_called_once()
+
+    def test_prepared_build_preserves_timeout_logs_and_rejects_json_scope(self):
+        root, installs, _, inputs, build, _ = self.prepared_build()
+        composed = Mock()
+        composed.wait.side_effect = TimeoutError("fixture timeout")
+        composed.snapshot.return_value = {"stdout": "Build iniciou", "stderr": "Diagnóstico parcial", "truncated": True}
+        composed.resource_usage.return_value = {"job_process_count": 1}
+        with (self.trace_prepared_automation([], Mock()) as (_, factory, _, launch),
+              patch("app.lia.unreal_build_execution.UnrealBuildExecution", return_value=composed) as create):
+            with self.assertRaises(StorageError):
+                ua.run(self.store, self.pid, {**build, "prepared_build": "scope"}, installs=installs, prepared_root=root)
+            with self.assertRaisesRegex(StorageError, "mesma área Unreal preparada"):
+                other = ua._PreparedBuildInputs(ua._BuildPlanScope(
+                    **{**vars(inputs.scope), "sdk": root / "outside"}), "14.44.35228", "10.0.22621.0")
+                ua.run(self.store, self.pid, build, installs=installs, prepared_root=root, prepared_build=other)
+            factory.assert_not_called()
+            create.assert_not_called()
+            started = ua.run(self.store, self.pid, build, installs=installs, prepared_root=root, prepared_build=inputs)
+            done = ua.wait_for(self.store, self.pid, started["id"], 10)
+            result = done["result"]
+            self.assertEqual((done["status"], result["code"], result["validation_status"]),
+                             ("failed", "timeout", "not_run"))
+            self.assertEqual(result["stderr"], "Diagnóstico parcial")
+            self.assertTrue(result["truncated"])
+            launch.assert_not_called()
 
     def test_prepared_automation_rejects_out_of_scope_inputs_without_starting(self):
         root, installs, payload = self.prepared_automation()

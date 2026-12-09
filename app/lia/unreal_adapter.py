@@ -22,11 +22,13 @@ import subprocess
 import threading
 import uuid
 from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import editor_runs, engine_process, godot, godot_runs, validation_sessions
 from .editor_runs import UNREAL_FIXTURE_MARKER as DISPOSABLE_MARKER
 from .storage import StorageError
+from .unreal_build_plan import _BuildPlanScope
 
 NAME = "unreal_runs.json"
 ACTIONS = ("build", "test", "package", "playtest")
@@ -55,6 +57,13 @@ STATES = godot_runs.STATES
 _active: dict[tuple, object] = {}
 _lock = threading.Lock()
 _prepared_roots: set[Path] = set()
+
+
+@dataclass(frozen=True)
+class _PreparedBuildInputs:
+    scope: _BuildPlanScope
+    compiler_version: str
+    windows_sdk_version: str
 
 UAT_REL = Path("Engine/Binaries/DotNET/AutomationTool/AutomationTool.exe")
 UBT_REL = Path("Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.exe")
@@ -836,7 +845,7 @@ def run_evidence(record, project_root):
         expected = result.get("automation") or {}
         path = report_dir(Path(record["uproject"]), record["id"]) / "index.json"
         origin, limit = "unreal-automation-report", 8 * 1024 * 1024
-    elif record["action"] == "build" and result.get("worker_editor_evidence"):
+    elif record["action"] == "build" and (result.get("worker_editor_evidence") or result.get("editor_artifacts")):
         expected = result.get("editor_artifacts") or {}
         receipt = next((item for item in expected.get("files", []) if item["path"] == expected.get("receipt")), {})
         path = _editor_receipt(Path(record["uproject"]), record["target"])
@@ -880,8 +889,9 @@ def run_evidence(record, project_root):
         raw = _evidence_bytes(path, limit)
         if raw is not None:
             integrity = "intact" if (hashlib.sha256(raw).hexdigest(), len(raw)) == (digest, size) else "changed"
-    if integrity == "intact" and record["action"] == "test" and result.get("worker_editor_evidence"):
-        integrity = _test_editor_integrity(record["uproject"], result.get("build_prerequisite") or {})
+    prerequisite = result.get("build_prerequisite") or {}
+    if integrity == "intact" and record["action"] == "test" and prerequisite.get("editor_artifacts"):
+        integrity = _test_editor_integrity(record["uproject"], prerequisite)
     return {"id": f"source-{record['id']}", "path": str(path),
             "kind": "log" if record["action"] == "playtest" else "file",
             "origin": origin, "integrity": integrity, "sha256": digest, "bytes": size,
@@ -889,7 +899,8 @@ def run_evidence(record, project_root):
 
 
 def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor, current_source, *,
-                        worker_editor_evidence=False, agent_run_id=None, technical_approval=None, editor_engine=None):
+                        worker_editor_evidence=False, agent_run_id=None, technical_approval=None, editor_engine=None,
+                        require_contained=False):
     build = next((item for item in records if item["id"] == run_id), None)
     if (not build or build["action"] != "build" or build["state"] != "completed"
         or not build["finished_at"] or (build["result"] or {}).get("exit_code") != 0):
@@ -913,10 +924,13 @@ def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor, c
     if worker_editor_evidence or result.get("worker_editor_evidence"):
         if (not worker_editor_evidence or not result.get("worker_editor_evidence")
                 or result.get("agent_run_id") != agent_run_id
-                or result.get("technical_approval") != technical_approval
-                or build_source.get("comparison") != "matching_clean_checkpoints"
-                or (build_source.get("finish") or {}).get("git") != current_source["git"]):
+                or result.get("technical_approval") != technical_approval):
             raise StorageError("a Automation exige um build Editor do mesmo worker e autorização técnica")
+    if require_contained != (result.get("containment") == "appcontainer"):
+        raise StorageError("use um build Editor com a mesma política de contenção da Automation")
+    if editor_engine is not None:
+        if build_source.get("comparison") != "matching_clean_checkpoints" or checked_git != current_git:
+            raise StorageError("a Automation exige o mesmo checkpoint Git limpo do build Editor")
         if (build_source.get("engine_root") != editor_engine["root"]
                 or build_source.get("engine_changelist") != editor_engine["changelist"]):
             raise StorageError("a Automation exige a mesma instalação Unreal e changelist do build Editor")
@@ -964,7 +978,7 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, edit
         source = initial.get("source_provenance")
         comparison = _source_comparison(source["start"], source_finish) if source and source_finish else "unavailable"
         if failure:
-            state, result = "failed", godot_runs._result(failure)
+            state, result = "failed", godot_runs._result(failure, **(output or {}))
         else:
             code_ = output["exit_code"]
             cancelled = (current["state"] == "cancellation_pending"
@@ -985,11 +999,12 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, edit
                                           "no_tests_ran" if not report["total"] else "tests_incomplete")
                     else:
                         result["validation_status"] = "passed"
-                if initial.get("worker_editor_evidence") and _test_editor_integrity(
-                        current["uproject"], initial["build_prerequisite"]) != "intact":
+                prerequisite = initial.get("build_prerequisite") or {}
+                if prerequisite.get("editor_artifacts") and _test_editor_integrity(
+                        current["uproject"], prerequisite) != "intact":
                     state = "failed"
                     result.update(code="editor_artifacts_changed", validation_status="failed")
-            if current["action"] == "build" and state == "completed" and initial.get("worker_editor_evidence"):
+            if current["action"] == "build" and state == "completed" and source and source.get("editor_engine"):
                 engine = _editor_engine_evidence(source["engine_root"])
                 if comparison != "matching_clean_checkpoints":
                     state = "failed"
@@ -1053,7 +1068,8 @@ def _close_editor_scope(process, scope):
         profile.close()
 
 
-def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, editor_baseline=None, editor_scope=None):
+def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, editor_baseline=None, editor_scope=None,
+          composed=False):
     output, failure = None, None
     try:
         output = process.wait(timeout=timeout)
@@ -1071,9 +1087,11 @@ def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, ed
             except (OSError, RuntimeError):
                 failure = "supervision_error"
         finish = _source_checkpoint(source_path) if source_path is not None else None
-        usage = process.resource_usage() if isinstance(process, engine_process.EngineProcess) else None
+        if failure and composed:
+            output = process.snapshot()
+        usage = process.resource_usage() if composed or isinstance(process, engine_process.EngineProcess) else None
         _finish(storage, pid, rid, output, failure, source_finish=finish, editor_baseline=editor_baseline,
-                resource_usage=usage, contained=editor_scope is not None)
+                resource_usage=usage, contained=editor_scope is not None and (not composed or usage is not None))
     except (OSError, StorageError):
         pass
     finally:
@@ -1099,7 +1117,7 @@ def _is_game_target(info, target):
 
 
 @contextmanager
-def _prepared_editor_scope(root, installation, uproject, rid):
+def _prepared_editor_scope(root, installation, uproject, rid, build=None):
     from . import windows_appcontainer
 
     root = godot._local_path(Path(root))
@@ -1109,6 +1127,13 @@ def _prepared_editor_scope(root, installation, uproject, rid):
         raise StorageError("o Editor e o projeto precisam pertencer à mesma área Unreal preparada")
     if not installation["version"].startswith("5.9."):
         raise StorageError("a área contida do Editor exige uma instalação Unreal 5.9 verificada")
+    inputs = (engine,)
+    if build is not None:
+        sdk = godot._local_path(root / "sdk")
+        if (build.scope.engine, build.scope.work, build.scope.project, build.scope.sdk) != (
+                engine, work, uproject.parent, sdk):
+            raise StorageError("o build e o SDK devem pertencer à mesma área Unreal preparada")
+        inputs += (sdk,)
 
     def release_root():
         with _lock:
@@ -1120,16 +1145,45 @@ def _prepared_editor_scope(root, installation, uproject, rid):
                 raise StorageError("a área Unreal preparada já está em uso")
             _prepared_roots.add(root)
         claim.callback(release_root)
-        home = work / f".editor-home-{rid}"
+        role = "editor" if build is None else "build"
+        home = work / f".{role}-home-{rid}"
         home.mkdir()
         profile = scope.enter_context(windows_appcontainer.Profile(least_privileged=False))
-        windows_appcontainer.prepare_workspace(profile, root, work, home, engine)
+        windows_appcontainer.prepare_workspace(profile, root, work, home, *inputs)
         yield profile, home, scope, claim
+
+
+def _prepared_build_operation(build, profile, home, uproject, target, memory):
+    from .unreal_build_execution import UnrealBuildExecution
+
+    scope = build.scope
+    plan = home / "Actions.json"
+    config = home / "XmlConfigCache.bin"
+    # Empty UBT 5.9 configuration cache, kept in the fixture's writable area.
+    config.write_bytes(struct.pack("<iii", 2, 0, 0))
+    uba = home / "uba"
+    uba.mkdir()
+    argv = [str(scope.dotnet), str(scope.ubt), target, "Win64", "Development",
+            f"-Project={uproject}", "-UsePrecompiled", "-SkipPreBuildTargets", "-NoSharedPCH",
+            "-MaxParallelActions=1", "-NoUBA", f"-UBARootDir={uba}", "-UBADisableRemote", "-nocache",
+            "-UBAStoreCapacityGb=1", "-NoXGE", "-NoFASTBuild", "-NoSNDBS", "-Compiler=VisualStudio2022",
+            f"-CompilerVersion={build.compiler_version}", f"-WindowsSDKVersion={build.windows_sdk_version}",
+            f"-XmlConfigCache={config}", f"-Log={home / 'Build.log'}", "-NoVFS", f"-WriteOutdatedActions={plan}"]
+    env = {**engine_process.build_env(),
+           **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
+           "HOMEDRIVE": home.drive, "HOMEPATH": str(home)[len(home.drive):],
+           "DOTNET_ROOT": str(scope.dotnet.parent), "DOTNET_CLI_HOME": str(home),
+           "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+           "UE_SDKS_ROOT": str(scope.sdk),
+           "PATH": os.pathsep.join(map(str, (scope.compiler.parent, scope.resource_compiler.parent, scope.dotnet.parent,
+                                           Path(os.environ["SystemRoot"]) / "System32")))}
+    return UnrealBuildExecution(argv, plan, scope, profile=profile, env=env, memory_limit_bytes=memory)
 
 
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None,
         approved_worktree: Path | None = None, technical_approval: str | None = None,
-        worker_editor_evidence: bool = False, prepared_root: Path | None = None) -> dict:
+        worker_editor_evidence: bool = False, prepared_root: Path | None = None,
+        prepared_build: _PreparedBuildInputs | None = None) -> dict:
     """Start supervised Unreal. Only an internal caller may supply its own disposable prepared tree."""
     from . import agent_runtime, resource_admission
     if os.name != "nt":
@@ -1141,7 +1195,14 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             or any(type(data.get(k, "")) is not str for k in allowed - {"confirm"})):
         raise StorageError("confirme a ação Unreal e informe campos válidos")
     action = data["action"]
-    if prepared_root is not None and action != "test":
+    if prepared_build is not None and (
+            action != "build" or prepared_root is None or type(prepared_build) is not _PreparedBuildInputs
+            or type(prepared_build.scope) is not _BuildPlanScope
+            or type(prepared_build.compiler_version) is not str or type(prepared_build.windows_sdk_version) is not str
+            or not re.fullmatch(r"\d+(?:\.\d+){2}", prepared_build.compiler_version)
+            or not re.fullmatch(r"\d+(?:\.\d+){3}", prepared_build.windows_sdk_version)):
+        raise StorageError("o build contido exige o escopo interno e as versões MSVC e Windows SDK")
+    if prepared_root is not None and action != "test" and prepared_build is None:
         raise StorageError("a área Unreal preparada é exclusiva da Automation")
     if agent_run_id is not None and (action not in ("build", "test") or not validation_sessions.ID.fullmatch(agent_run_id)):
         raise StorageError("origem da execução de agente inválida")
@@ -1174,6 +1235,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     uproject = Path(info["uproject"])
     rid = uuid.uuid4().hex[:12]
     target, configuration = data.get("target", ""), data.get("configuration") or "Development"
+    if prepared_build is not None and (not target.endswith("Editor") or configuration != "Development"):
+        raise StorageError("o build contido exige um target Editor em Development")
     if worker_editor_evidence and ((action == "build" and (not target.endswith("Editor") or configuration != "Development"))
                                    or (action == "test" and not build_run_id)):
         raise StorageError("escolha um target Editor em Development ou vincule seu build para a Automation")
@@ -1185,7 +1248,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         argv = build_argv(info["engine"], uproject, action, target=target, configuration=configuration,
                           test_filter=data.get("test_filter", ""), rid=rid)
     prepared_context = (nullcontext() if prepared_root is None
-                        else _prepared_editor_scope(prepared_root, info["engine"], uproject, rid))
+                        else _prepared_editor_scope(prepared_root, info["engine"], uproject, rid, prepared_build))
     with prepared_context as prepared, storage.stage_lock, resource_admission.reserve(action) as reservation:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
@@ -1204,12 +1267,13 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             if reservation.memory_budget_bytes is None:
                 raise resource_admission.Busy("a execução contida exige uma medição de memória do host",
                                               resource_admission.status())
-            launch_options = {"appcontainer": profile, "memory_limit_bytes": reservation.memory_budget_bytes}
-            env = {**engine_process.minimal_env(),
-                   **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
-                   "UE_SKIP_UBT_SDK_SETUP": "1"}
-            argv.extend(("-NoCrashDialog", "-nop4", "-culture=en", "-DDC=(Memory=(Type=Memory))",
-                         "-DDC-NoDefaultGraph", f"-UserDir={home}", f"-ABSLOG={home / 'Editor.log'}"))
+            if action == "test":
+                launch_options = {"appcontainer": profile, "memory_limit_bytes": reservation.memory_budget_bytes}
+                env = {**engine_process.minimal_env(),
+                       **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
+                       "UE_SKIP_UBT_SDK_SETUP": "1"}
+                argv.extend(("-NoCrashDialog", "-nop4", "-culture=en", "-DDC=(Memory=(Type=Memory))",
+                             "-DDC-NoDefaultGraph", f"-UserDir={home}", f"-ABSLOG={home / 'Editor.log'}"))
         if action == "package":
             output = package_dir(uproject, rid)
             for parent in (output.parent.parent, output.parent):
@@ -1245,7 +1309,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                 "schema_version": 1, "start": checkpoint, "finish": None, "comparison": "pending",
                 "engine_changelist": info["engine"].get("changelist"),
             }}
-            if worker_editor_evidence:
+            if worker_editor_evidence or (prepared is not None and (prepared_build is not None or build_run_id)):
                 editor_engine = _editor_engine_evidence(info["engine"]["root"])
                 if (editor_engine is None or editor_engine["version"] != info["engine"]["version"]
                         or editor_engine["changelist"] != info["engine"].get("changelist")):
@@ -1256,13 +1320,15 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                                                                             worker_editor_evidence=worker_editor_evidence,
                                                                             agent_run_id=agent_run_id,
                                                                             technical_approval=technical_approval,
-                                                                            editor_engine=editor_engine)
+                                                                            editor_engine=editor_engine,
+                                                                            require_contained=prepared is not None)
             if agent_run_id:
                 initial_result["agent_run_id"] = agent_run_id
             if technical_approval:
                 initial_result["technical_approval"] = technical_approval
             if worker_editor_evidence:
                 initial_result["worker_editor_evidence"] = True
+            if editor_engine is not None:
                 initial_result["source_provenance"].update(engine_root=editor_engine["root"], editor_engine=editor_engine)
                 if action == "build":
                     try:
@@ -1279,8 +1345,12 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
-            process = engine_process.start(argv, cwd, env, **launch_options)
-        except OSError:
+            if prepared_build is not None:
+                process = _prepared_build_operation(prepared_build, profile, home, uproject, target,
+                                                    reservation.memory_budget_bytes)
+            else:
+                process = engine_process.start(argv, cwd, env, **launch_options)
+        except (OSError, ValueError):
             failure = "start_error"
             if prepared is not None:
                 try:
@@ -1296,7 +1366,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         try:
             worker = threading.Thread(target=_wait,
                                       args=(storage, pid, rid, process, None if playtest else uproject, timeout,
-                                            reservation, editor_baseline, editor_scope),
+                                            reservation, editor_baseline, editor_scope, prepared_build is not None),
                                       daemon=True)
             worker.start()
         except RuntimeError:

@@ -18,9 +18,9 @@ from test_unreal_toolchain_containment import (
 )
 from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
 
-from app.lia import engine_process, godot, resource_admission, unreal_adapter
+from app.lia import engine_process, godot, planning, resource_admission, unreal_adapter
 from app.lia.storage import Storage, StorageError
-from app.lia.unreal_build_plan import _BuildAction, _BuildPlanScope, _exported_actions, _prepare_replay, _replay_argv
+from app.lia.unreal_build_plan import _BuildAction, _BuildPlanScope, _exported_actions, _replay_argv
 from app.lia.windows_appcontainer import Profile, prepare_workspace
 
 
@@ -50,6 +50,7 @@ _MISSING_EDITOR_CONTENT = re.compile(r"The uncooked file would be expected on di
 
 _ENGINE_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.exe",
+    "Engine/Binaries/Win64/UnrealEditor-Cmd.exe",
     "Engine/Binaries/Win64/UnrealEditor.target",
     "Engine/Binaries/Win64/UnrealEditor.modules",
     "Engine/Binaries/Win64/UnrealEditor.version",
@@ -504,37 +505,58 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         actions_file = work / "Actions.json"
         if export_actions:
             command.extend(("-NoVFS", f"-WriteOutdatedActions={actions_file}"))
-        with Profile(least_privileged=False) as profile:
-            prepare_workspace(profile, root, work, home, engine, autosdk)
-            deadline = time.monotonic() + 360
-            while True:
-                free, budget = self.job_memory(minimum=minimum)
-                process = engine_process.start(
-                    [str(value) for value in command], work, _private_environment(home, dotnet, autosdk),
-                    appcontainer=profile, memory_limit_bytes=budget,
-                )
-                try:
-                    print(f"UBT: PID {process.pid}; free physical memory {free:,} bytes; Job limit {budget:,} bytes", flush=True)
-                    result = process.wait(max(0, deadline - time.monotonic()))
-                finally:
-                    process.close()
-                    print(f"UBT: métricas do Job {process.resource_usage()}", flush=True)
-                log = _log_tail(logfile)
-                if result["exit_code"] != 6 or time.monotonic() >= deadline:
-                    break
-                output = "\n".join((result["stdout"], result["stderr"], log))
-                missing = _missing_runtime_files(output, source, engine)
-                if not missing:
-                    break
-                copied = _copy_build_inputs(missing, root, copied)
-                if time.monotonic() >= deadline:
-                    break
-        diagnostic = result["stdout"][-4000:] + result["stderr"][-4000:] + log[-6000:]
         expected_paths = {
             "Compiler:": toolchain / "bin/Hostx64/x64/cl.exe",
             "Linker:": toolchain / "bin/Hostx64/x64/link.exe",
             "Resource Compiler:": sdk / "bin" / _SDK_VERSION / "x64/rc.exe",
         }
+        scope = _BuildPlanScope(
+            engine, work, descriptor.parent, autosdk, expected_paths["Compiler:"], expected_paths["Linker:"],
+            expected_paths["Resource Compiler:"], dotnet, engine / _UBT / "UnrealBuildTool.dll",
+            engine / "Engine/Build/Windows/Resources/Default.rc2",
+        )
+        binaries = descriptor.parent / "Binaries/Win64"
+        artifact = binaries / f"UnrealEditor-{PROJECT}.dll"
+        self.assertFalse(artifact.exists())
+        env = _private_environment(home, dotnet, autosdk)
+        command = [str(value) for value in command]
+        stored_build = None
+        if replay_actions:
+            stored_build = self._build_in_adapter(root, descriptor, scope)
+            _, _, record = stored_build
+            result = record["result"]
+            home = work / f".build-home-{record['id']}"
+            actions_file = home / "Actions.json"
+            log = _log_tail(home / "Build.log")
+            self.assertEqual(record["status"], "completed", result["code"] + "\n" + result["stderr"][-4000:] + log[-6000:])
+            self.assertEqual(result["containment"], "appcontainer")
+            self.assertGreaterEqual(result["resource_usage"]["job_process_count"], 7)
+            print(f"UBT: adapter {record['id']}, métricas da execução composta {result['resource_usage']}", flush=True)
+        else:
+            with Profile(least_privileged=False) as profile:
+                prepare_workspace(profile, root, work, home, engine, autosdk)
+                deadline = time.monotonic() + 360
+                while True:
+                    free, budget = self.job_memory(minimum=minimum)
+                    process = engine_process.start(command, work, env, appcontainer=profile, memory_limit_bytes=budget)
+                    try:
+                        print(f"UBT: PID {process.pid}; free physical memory {free:,} bytes; Job limit {budget:,} bytes",
+                              flush=True)
+                        result = process.wait(max(0, deadline - time.monotonic()))
+                    finally:
+                        process.close()
+                        print(f"UBT: métricas do Job {process.resource_usage()}", flush=True)
+                    log = _log_tail(logfile)
+                    if result["exit_code"] != 6 or time.monotonic() >= deadline:
+                        break
+                    output = "\n".join((result["stdout"], result["stderr"], log))
+                    missing = _missing_runtime_files(output, source, engine)
+                    if not missing:
+                        break
+                    copied = _copy_build_inputs(missing, root, copied)
+                    if time.monotonic() >= deadline:
+                        break
+        diagnostic = result["stdout"][-4000:] + result["stderr"][-4000:] + log[-6000:]
         if not export_actions:
             expected_paths["UBA RootDir"] = uba
         missing = []
@@ -547,71 +569,76 @@ class UnrealBuildContainmentTest(unittest.TestCase):
                 missing.append(label)
         self.assertEqual(result["exit_code"], 0, diagnostic)
         self.assertFalse(missing, f"caminhos privados sem evidência no log: {', '.join(missing)}\n{diagnostic}")
-        binaries = descriptor.parent / "Binaries/Win64"
-        artifact = binaries / f"UnrealEditor-{PROJECT}.dll"
         if export_actions:
-            compiler = expected_paths["Compiler:"]
-            scope = _BuildPlanScope(engine, work, descriptor.parent, autosdk, compiler, expected_paths["Linker:"],
-                                    expected_paths["Resource Compiler:"], dotnet, engine / _UBT / "UnrealBuildTool.dll",
-                                    engine / "Engine/Build/Windows/Resources/Default.rc2")
-            # Authorize every action before starting the first tool. The plan's environment is ignored.
-            prepared = _prepare_replay(actions_file, scope) if replay_actions else []
-            steps = [step for step, _ in prepared] if replay_actions else _exported_actions(actions_file, scope)
+            steps = _exported_actions(actions_file, scope)
             self.assertTrue(any(step.kind == "Link" and artifact in step.outputs for step in steps))
-            self.assertFalse(artifact.exists(), "exportar o grafo não deve compilar a DLL")
-            print(f"UBT: exportou {len(steps)} ações sem executar compilação: "
+            print(f"UBT: exportou {len(steps)} ações: "
                   + ", ".join(f"{step.kind}/{step.tool.name}" for step in steps), flush=True)
             if not replay_actions:
+                self.assertFalse(artifact.exists(), "exportar o grafo não deve compilar a DLL")
                 return
-
             self.assertEqual(sorted(step.tool.name.casefold() for step in steps),
                              ["cl.exe", "cl.exe", "dotnet.exe", "link.exe", "link.exe", "rc.exe"])
-            env = _private_environment(home, dotnet, autosdk)
-            env["PATH"] = os.pathsep.join((str(compiler.parent), str(expected_paths["Resource Compiler:"].parent),
-                                          env["PATH"]))
-            with Profile(least_privileged=False) as profile:
-                prepare_workspace(profile, root, work, home, engine, autosdk)
-                deadline = time.monotonic() + 180
-                for step, argv in prepared:
-                    remaining = deadline - time.monotonic()
-                    self.assertGreater(remaining, 0, "prazo operacional de replay excedido")
-                    _, budget = self.job_memory(minimum=_EXPORT_MIN_MEMORY)
-                    print(f"UBT replay: {step.kind}/{step.tool.name} com limite de {budget:,} bytes", flush=True)
-                    process = engine_process.start(argv, step.directory, env,
-                                                   appcontainer=profile, memory_limit_bytes=budget)
-                    try:
-                        step_result = process.wait(remaining)
-                    finally:
-                        process.close()
-                        print(f"UBT replay: métricas do Job {process.resource_usage()}", flush=True)
-                    self.assertEqual(step_result["exit_code"], 0,
-                                     step_result["stdout"][-4000:] + step_result["stderr"][-4000:])
-                    if step.kind == "WriteMetadata":
-                        self.assertTrue(all(godot._local_path(output).is_file() for output in step.outputs),
-                                        "WriteMetadata não produziu todos os metadados declarados")
+            for step in steps:
+                if step.kind == "WriteMetadata":
+                    self.assertTrue(all(godot._local_path(output).is_file() for output in step.outputs),
+                                    "WriteMetadata não produziu todos os metadados declarados")
         engine_evidence = unreal_adapter._editor_engine_evidence(engine)
         self.assertIsNotNone(engine_evidence)
         evidence = unreal_adapter._editor_artifacts(descriptor, PROJECT + "Editor", "Development", engine_evidence)
         self.assertIsNotNone(evidence, "recibo e mapa de módulos não qualificam a DLL da fixture")
+        if stored_build is not None:
+            self.assertEqual(stored_build[2]["result"]["editor_artifacts"], evidence)
         sha256, size = unreal_adapter._binary_digest(artifact, editor_dll=True)
         print(f"UBT: comprovou compilação e link de {artifact.name} ({size:,} bytes), "
               f"SHA-256 {sha256}, MSVC {_MSVC_VERSION}, Windows SDK {_SDK_VERSION}", flush=True)
         if automation:
-            self._verify_pie(source, engine, descriptor, engine_evidence, evidence, previous_bytes=copied)
+            self._verify_pie(source, engine, descriptor, engine_evidence, evidence, previous_bytes=copied,
+                             stored_build=stored_build)
 
-    def _verify_pie(self, source, engine, descriptor, engine_evidence, evidence, *, previous_bytes):
+    def _build_in_adapter(self, root, descriptor, scope):
+        (descriptor.parent / ".gitignore").write_text("/Binaries/\n/Intermediate/\n/Saved/\n/DerivedDataCache/\n",
+                                                       encoding="utf-8")
+        for args in (("init", "-q"), ("add", "--", "."),
+                     ("-c", "user.name=Lia Fixture", "-c", "user.email=fixture@example.invalid",
+                      "commit", "-qm", "Fonte descartável")):
+            step = engine_process.run_command(["git", "-c", "core.fsmonitor=false", *args], cwd=descriptor.parent,
+                                              env=engine_process.build_env(), timeout=30)
+            self.assertEqual(step.returncode, 0, step.stderr)
+        store = Storage(root / "state")
+        pid = store.create_project(PROJECT)["id"]
+        mid = planning.create_module(store, pid, {"name": "Runtime"})["id"]
+        tid = planning.create_task(store, pid, mid, {"name": "PIE da fixture"})["id"]
+        inputs = unreal_adapter._PreparedBuildInputs(scope, _MSVC_VERSION, _SDK_VERSION)
+        started = unreal_adapter.run(
+            store, pid, {"action": "build", "uproject": str(descriptor), "target": PROJECT + "Editor",
+                         "module_id": mid, "task_id": tid, "confirm": True},
+            installs=[unreal_adapter.read_install(scope.engine)], prepared_root=root, prepared_build=inputs,
+        )
+        try:
+            done = unreal_adapter.wait_for(store, pid, started["id"], timeout=540)
+        except TimeoutError:
+            unreal_adapter.cancel(store, pid, started["id"], {"confirm": True})
+            unreal_adapter.wait_for(store, pid, started["id"], timeout=15)
+            raise
+        return store, pid, done
+
+    def _verify_pie(self, source, engine, descriptor, engine_evidence, evidence, *, previous_bytes, stored_build=None):
         self._prepare_editor_target_info(engine, descriptor)
         copied = self._stage_editor(source, engine, previous_bytes)
         root = engine.parent
         artifact = descriptor.parent / "Binaries/Win64" / f"UnrealEditor-{PROJECT}.dll"
         sha256, _ = unreal_adapter._binary_digest(artifact, editor_dll=True)
-        store = Storage(root / "state")
-        pid = store.create_project(PROJECT)["id"]
+        payload = {"action": "test", "uproject": str(descriptor), "test_filter": PIE_TEST, "confirm": True}
+        if stored_build is None:
+            store = Storage(root / "state")
+            pid = store.create_project(PROJECT)["id"]
+        else:
+            store, pid, build = stored_build
+            payload.update(build_run_id=build["id"], module_id=build["module_id"], task_id=build["task_id"])
         installs = [unreal_adapter.read_install(engine)]
         self.assertTrue(installs[0]["verified"], installs)
-        started = unreal_adapter.run(store, pid, {"action": "test", "uproject": str(descriptor),
-                                                "test_filter": PIE_TEST, "confirm": True}, installs=installs,
-                                     prepared_root=root)
+        started = unreal_adapter.run(store, pid, payload, installs=installs, prepared_root=root)
         rid = started["id"]
         logfile = root / "work" / f".editor-home-{rid}" / "Editor.log"
         try:
@@ -620,13 +647,18 @@ class UnrealBuildContainmentTest(unittest.TestCase):
             unreal_adapter.cancel(store, pid, rid, {"confirm": True})
             unreal_adapter.wait_for(store, pid, rid, timeout=15)
             raise
-        self.assertEqual(done, unreal_adapter.get_run(Storage(root / "state"), pid, rid))
+        reopened = Storage(root / "state")
+        self.assertEqual(done, unreal_adapter.get_run(reopened, pid, rid))
         result, log = done["result"], _log_tail(logfile)
         diagnostic = result["stdout"][-3000:] + result["stderr"][-3000:] + log[-8000:]
         self.assertEqual(result["exit_code"], 0, diagnostic)
         self.assertEqual(done["status"], "completed", diagnostic)
         self.assertEqual(result["validation_status"], "passed")
         self.assertEqual(result["containment"], "appcontainer")
+        if stored_build is not None:
+            self.assertEqual(build, unreal_adapter.get_run(reopened, pid, build["id"]))
+            self.assertEqual(result["build_prerequisite"]["id"], build["id"])
+            self.assertEqual(result["build_prerequisite"]["editor_artifacts_sha256"], evidence["sha256"])
         self.assertGreaterEqual(result["resource_usage"]["job_process_count"], 1)
         directory = unreal_adapter.report_dir(descriptor, rid)
         report = result["automation"]
