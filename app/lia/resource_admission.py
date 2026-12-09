@@ -112,6 +112,12 @@ def check(kind):
         raise Busy(reason, pressure)
 
 
+def can_wait(kind, pressure):
+    total, headroom = pressure.get("memory_total_bytes"), pressure.get("memory_headroom_bytes")
+    return (pressure.get("memory_available_bytes") is not None and total is not None and headroom is not None
+            and total >= headroom + STARTUP_MIB[kind] * MIB)
+
+
 class _Reservation:
     def __init__(self, memory_budget_bytes):
         self.retained = False

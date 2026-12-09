@@ -1,4 +1,5 @@
 """A controlled provider turn compiles, reads a diagnostic, fixes it and runs Automation."""
+import hashlib
 import json
 import os
 import sys
@@ -178,6 +179,39 @@ class WorkerEngineTest(unittest.TestCase):
         self.assertEqual(snapshot_git.output(repo, "write-tree"), tree)
         self.assertFalse(agent_runtime._check_technical_checkout(record, repo, diff["diff_sha256"]))
 
+    def test_contained_build_history_matches_old_and_compact_paths_only_for_the_same_delivery(self):
+        worker = self.fixture_worker()
+        repo, record = worker.cwd, worker.record
+        fixture_git(repo, "init", "-q")
+        fixture_git(repo, "add", "--all")
+        fixture_git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "fixture")
+        commit = fixture_git(repo, "rev-parse", "HEAD")
+        tree = fixture_git(repo, "rev-parse", "HEAD^{tree}")
+        record.update(id="abcd1234ef56", module_id="combat", task_id="review")
+        record["execution_policy"].update(unreal_contained=True, engine_actions=["build"], authority_id="fixture")
+        inputs = worker.dir / "unreal_worker" / "inputs"
+        checkpoint = {"git": {"commit": commit, "branch": None, "dirty": False}}
+        build = {"id": "123456abcdef", "action": "build", "target": "FixtureEditor", "configuration": "Development",
+                 "module_id": "combat", "task_id": "review", "finished_at": "fixture", "status": "completed",
+                 "result": {"exit_code": 0, "worker_editor_evidence": True, "containment": "appcontainer",
+                            "agent_run_id": record["id"], "technical_approval": "fixture",
+                            "editor_artifacts": {"sha256": "a" * 64},
+                            "source_provenance": {"engine_root": str(inputs / "ue"), "start": checkpoint,
+                                                  "finish": checkpoint, "comparison": "matching_clean_checkpoints"}}}
+        paths = ((inputs / "work" / record["id"] / tree / "project", True),
+                 (unreal_adapter.worker_snapshot(inputs, record["id"], tree), True),
+                 (unreal_adapter.worker_snapshot(inputs, "999999999999", tree), False))
+        for snapshot, expected in paths:
+            with self.subTest(snapshot=snapshot):
+                snapshot.parent.mkdir(parents=True)
+                fixture_git(repo, "worktree", "add", "-q", "--detach", str(snapshot), commit)
+                with (patch.object(unreal_adapter, "list_runs", return_value=[dict(build, uproject=str(snapshot / "Fixture.uproject"))]),
+                      patch.object(unreal_adapter, "run_evidence", return_value={"integrity": "intact"})):
+                    result = worker_engine.final_evidence(worker.storage, worker.pid, record, repo)
+                self.assertEqual(result["evidence"], {"build": build["id"]} if expected else {})
+                self.assertEqual(result["missing"], [] if expected else ["build"])
+
     @unittest.skipUnless(os.environ.get("LIA_TEST_UNREAL_WORKER_ROOT") and os.environ.get("LIA_TEST_UNREAL_TEMP"),
                          "Unreal instalada no turno via LIA_TEST_UNREAL_WORKER_ROOT e LIA_TEST_UNREAL_TEMP")
     def test_native_unreal_worker_diagnoses_corrects_and_runs_pie(self):
@@ -238,6 +272,45 @@ class WorkerEngineTest(unittest.TestCase):
 
     def test_validation_of_previous_tree_does_not_accept_changed_delivery(self):
         self.exercise_worker(changed=True)
+
+    def test_transient_pressure_waits_in_the_same_tool_call_then_builds_the_same_snapshot(self):
+        original = resource_admission.reserve
+        attempts = []
+        def reserve(kind):
+            if kind == "build":
+                attempts.append(kind)
+                if len(attempts) == 1:
+                    raise resource_admission.Busy("memória em uso", resource_admission.status())
+            return original(kind)
+
+        with patch.object(resource_admission, "reserve", side_effect=reserve):
+            self.exercise_worker(changed=False)
+        self.assertEqual(attempts, ["build", "build", "build"])
+
+    def test_admission_wait_observes_revocation_cancel_and_unknown_memory(self):
+        worker = self.fixture_worker()
+        pressure = {"memory_total_bytes": 16 * 1024**3, "memory_available_bytes": 1024**3,
+                    "memory_headroom_bytes": 1024**3}
+        busy = resource_admission.Busy("memória em uso", pressure)
+        cancel = Event()
+        def cancel_while_waiting(_):
+            self.assertTrue(worker.admission_observation()["waiting"])
+            cancel.set()
+
+        with (patch.object(agent_runtime, "_process_for", return_value=object()),
+              patch.object(agent_runtime, "_load_config", return_value={}),
+              patch.object(worker_engine, "sleep", side_effect=cancel_while_waiting),
+              patch.object(resource_admission, "check") as check):
+            with self.assertRaisesRegex(StorageError, "turno do worker encerrou"):
+                worker._wait_for_admission("build", cancel.is_set, busy)
+            self.assertFalse(worker.admission_observation()["waiting"])
+            self.assertEqual(worker.admission_observation()["reason"], "memória em uso")
+            worker.authorize = Mock(side_effect=StorageError("escopo revogado"))
+            with self.assertRaisesRegex(StorageError, "escopo revogado"):
+                worker._wait_for_admission("build", lambda: False, busy)
+            with self.assertRaises(resource_admission.Busy):
+                worker._wait_for_admission("build", lambda: False, resource_admission.Busy("desconhecida", {}))
+            check.assert_not_called()
 
     def test_changed_report_is_reverified_by_new_automation(self):
         self.exercise_worker(changed=False, damage_report=True)
@@ -444,6 +517,7 @@ class WorkerEngineTest(unittest.TestCase):
                     return reply
 
                 report_tool.input_observation = handler.input_observation
+                report_tool.admission_observation = handler.admission_observation
                 options["tool_handler"] = report_tool
             process = system_start([sys.executable, "-I", "-S", "-B", "-c", PROVIDER, str(cwd), flags], cwd, stdin_pipe=True)
             provider_processes.append(process)
@@ -532,6 +606,7 @@ class WorkerEngineTest(unittest.TestCase):
             self.assertEqual(len(preparation_ms), 1)
             print(json.dumps({"worker": run["id"], "failed": failed["id"], "build": build["id"], "PIE": pie["id"],
                               "input_preparation_ms": preparation_ms[0], "observation": run["result"]["observation"],
+                              "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
                               "manifest": build["result"]["editor_artifacts"]["sha256"],
                               "automation": pie["result"]["automation"],
                               "jobs": {entry["id"]: entry["result"]["resource_usage"] for entry in (failed, build, pie)}}),

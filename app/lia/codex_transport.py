@@ -573,6 +573,8 @@ class Session:
         with self._lock:
             measure_inputs = getattr(self._tool_handler, "input_observation", None)
             input_sample = measure_inputs() if callable(measure_inputs) else None
+            measure_wait = getattr(self._tool_handler, "admission_observation", None)
+            admission = measure_wait() if callable(measure_wait) else None
             raw, complete = self._usage()
             usage = agent_observation.normalize_usage(raw, "codex")
             counted = None if usage is None else usage["fresh_input_tokens"] + (usage["cache_write_tokens"] or 0) + usage["output_tokens"]
@@ -588,6 +590,7 @@ class Session:
                     "reported_command_duration_ms": sum(self._command_durations.values()) if self._command_durations else None,
                     "studio_tool_duration_ms": self._studio_tool_duration_ms,
                     "studio_engine_inputs": input_sample if isinstance(input_sample, dict) else None,
+                    "studio_engine_admission": admission if isinstance(admission, dict) else None,
                     "studio_tool_active_ms": (round((time.monotonic() - self._tool_started) * 1000)
                                               if self._tool_started is not None else None),
                     "idle_duration_ms": None, "compactions_observed": self._compactions,

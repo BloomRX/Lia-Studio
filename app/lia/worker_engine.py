@@ -244,6 +244,43 @@ class WorkerEngine:
         self._input_lock = Lock()
         self._input_sample = None
         self._input_started = None
+        self._admission_wait_ms = 0
+        self._admission_started = None
+        self._admission_reason = None
+
+    def admission_observation(self):
+        with self._input_lock:
+            elapsed = self._admission_wait_ms
+            if self._admission_started is not None:
+                elapsed += round((monotonic() - self._admission_started) * 1000)
+            return {"waiting": self._admission_started is not None, "elapsed_ms": elapsed,
+                    "reason": self._admission_reason}
+
+    def _wait_for_admission(self, action, is_cancelled, busy):
+        # The provider tool remains pending. Its existing cancellation and turn deadline apply.
+        started = monotonic()
+        try:
+            while True:
+                if not resource_admission.can_wait(action, busy.pressure):
+                    raise busy
+                with self._input_lock:
+                    self._admission_started = started
+                    self._admission_reason = str(busy)
+                with self.storage.stage_lock:
+                    self._check_active(is_cancelled)
+                    self.authorize(runtime._load_config(self.storage, self.pid))
+                sleep(1)
+                self._check_active(is_cancelled)
+                try:
+                    resource_admission.check(action)
+                    return
+                except resource_admission.Busy as exc:
+                    busy = exc
+        finally:
+            with self._input_lock:
+                if self._admission_started is not None:
+                    self._admission_wait_ms += round((monotonic() - started) * 1000)
+                    self._admission_started = None
 
     def input_observation(self):
         with self._input_lock:
@@ -452,11 +489,17 @@ class WorkerEngine:
             if self._prepared_root is None:
                 unreal_preflight.check(action)
 
-        run = unreal_adapter.run(self.storage, self.pid, {**arguments, **extra, "action": action, "confirm": True,
-                "uproject": str(descriptor), "module_id": self.record["module_id"], "task_id": self.record["task_id"]},
-                installs=[install], agent_run_id=self.record["id"], approved_worktree=snapshot,
-                technical_approval=self.authority["id"], worker_editor_evidence=True,
-                authorize_launch=authorize_launch, **prepared)
+        while True:
+            try:
+                resource_admission.check(action)
+                run = unreal_adapter.run(self.storage, self.pid, {**arguments, **extra, "action": action, "confirm": True,
+                        "uproject": str(descriptor), "module_id": self.record["module_id"], "task_id": self.record["task_id"]},
+                        installs=[install], agent_run_id=self.record["id"], approved_worktree=snapshot,
+                        technical_approval=self.authority["id"], worker_editor_evidence=True,
+                        authorize_launch=authorize_launch, **prepared)
+                break
+            except resource_admission.Busy as busy:
+                self._wait_for_admission(action, is_cancelled, busy)
         return None, (run["id"], snapshot, descriptor, commit)
 
     def __call__(self, name, arguments, is_cancelled):
