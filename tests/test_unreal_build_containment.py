@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_unreal_toolchain_containment import _DOTNET, _SOURCE, _TEMP, _UBT, _copy_inputs, _permissions
+from test_unreal_toolchain_containment import _DOTNET, _SOURCE, _TEMP, _UBT, _command_output, _copy_inputs, _permissions
 from test_unreal_pie import PROJECT, create_fixture
 
 from app.lia import engine_process, godot, resource_admission
@@ -27,16 +27,19 @@ _MAX_COPY_BYTES = 7 * 1024**3
 _MEMORY_LIMIT = 2304 * 1024**2
 _MIN_MEMORY = 1792 * 1024**2
 _OUTPUT_RESERVE = 1024**3
+_UHT_CONFIG = "Engine/Programs/UnrealHeaderTool/Config"
 
 _ENGINE_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.exe",
     "Engine/Binaries/Win64/UnrealEditor.target",
     "Engine/Binaries/Win64/UnrealEditor.modules",
+    "Engine/Binaries/Win64/UnrealEditor.version",
     "Engine/Binaries/Win64/UnrealBuildAccelerator/x64/UbaHost.toml",
     "Engine/Build/Windows",
     "Engine/Intermediate/Build/Win64/UnrealEditor",
     "Engine/Intermediate/Build/Win64/x64/UnrealEditor/Development",
     "Engine/Platforms/Windows",
+    _UHT_CONFIG,
     "Engine/Shaders/Shaders.Build.cs",
     "Engine/Shaders/Public",
     "Engine/Shaders/Shared",
@@ -104,6 +107,52 @@ def _private_environment(home, dotnet, autosdk):
     f"Build UBT local opt-in via {_OPT_IN}=1",
 )
 class UnrealBuildContainmentTest(unittest.TestCase):
+    def test_uht_requires_delegate_config_in_appcontainer(self):
+        from app.lia.windows_appcontainer import Profile
+
+        source = godot._local_path(Path(os.environ[_SOURCE]))
+        fixtures = godot._local_path(Path(os.environ[_TEMP]))
+        self.assertNotIn(source, (fixtures, *fixtures.parents))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="uht-", dir=fixtures)))
+        engine, work = root / "ue", root / "work"
+        engine.mkdir()
+        work.mkdir()
+        _copy_inputs(source, engine)
+        project = work / "DelegateSmoke.uproject"
+        project.write_text('{"FileVersion":3}', encoding="utf-8")
+        header = work / "DelegateSmoke.h"
+        # Stop after recognizing the macro, before UHT needs engine reflection types.
+        header.write_text('#pragma once\n#include "DelegateSmoke.generated.h"\n'
+                          'DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam;\n', encoding="utf-8")
+        manifest = work / "DelegateSmoke.uhtmanifest"
+        manifest.write_text(json.dumps({
+            "RootLocalPath": str(engine), "TargetName": "DelegateSmoke", "IsGameTarget": True,
+            "Modules": [{"Name": "DelegateSmoke", "ModuleType": "GameRuntime", "BaseDirectory": str(work),
+                         "IncludePaths": [str(work)], "OutputDirectory": str(work), "PublicHeaders": [str(header)],
+                         "UHTGeneratedCodeVersion": "V2"}],
+        }), encoding="utf-8")
+        dotnet = engine / _DOTNET / "dotnet.exe"
+        command = [dotnet, engine / _UBT / "UnrealBuildTool.dll", "-Mode=UnrealHeaderTool", project, manifest,
+                   "-NoOutput", "-NoDefaultExporters", "-NoGoWide", "-ReportEmptyHeaders", f"-Log={work / 'Uht.log'}"]
+        with Profile(least_privileged=False) as profile:
+            sid = "*" + profile.sid
+            _permissions(root, "/grant:r", f"{sid}:(RX)")
+            _permissions(engine, "/grant:r", f"{sid}:(OI)(CI)(RX)")
+            _permissions(work, "/grant:r", f"{sid}:(OI)(CI)(M)")
+            _permissions(work, "/setintegritylevel", "(OI)(CI)L")
+            env = _private_environment(work, dotnet, work)
+            negative = _command_output(command, work, env, appcontainer=profile)
+            self.assertEqual(negative["exit_code"], 6, negative)
+            missing_suffix = ("expected 'DECLARE_DYNAMIC_MULTICAST_DELEGATE' but found "
+                              "'DECLARE_DYNAMIC_MULTICAST_DELEGATE_OneParam'")
+            self.assertIn(missing_suffix, negative["stdout"] + negative["stderr"], negative)
+            _copy_build_inputs([(source / _UHT_CONFIG, engine / _UHT_CONFIG)], root, 0)
+            positive = _command_output(command, work, env, appcontainer=profile)
+        self.assertEqual(positive["exit_code"], 6, positive)
+        output = positive["stdout"] + positive["stderr"]
+        self.assertNotIn(missing_suffix, output, positive)
+        self.assertIn("Found ';' when expecting '('", output, positive)
+
     def test_ubt_builds_project_dll_using_private_toolchain_in_appcontainer(self):
         from app.lia.windows_appcontainer import Profile
 

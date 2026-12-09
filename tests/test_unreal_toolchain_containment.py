@@ -6,7 +6,6 @@ import os
 import shutil
 import stat
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -76,8 +75,7 @@ def _command_output(argv, cwd, environment, *, appcontainer=None):
 
 def _permissions(path, *arguments):
     icacls = Path(os.environ["SystemRoot"]) / "System32/icacls.exe"
-    completed = subprocess.run([str(icacls), str(path), *arguments], capture_output=True,
-                               timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+    completed = engine_process.run_command([str(icacls), str(path), *arguments], timeout=30)
     if completed.returncode != 0:
         raise OSError(f"não foi possível preparar a ACL da fixture (icacls {completed.returncode})")
 

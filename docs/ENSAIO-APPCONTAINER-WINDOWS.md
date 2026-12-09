@@ -65,6 +65,10 @@ O processo retornou código 6 (`OtherCompilationError`) antes de comprovar a com
 
 A repetição prepara os insumos em grupos e registra o caminho da fixture, o PID do UBT, o limite do Job e o SHA-256 da DLL se todas as verificações passarem. A fixture reserva a folga publicada pelo amostrador do Studio, limita o UBT a uma ação simultânea e prepara no máximo 7 GiB de cópias. Requer Windows com criação de AppContainer e os caminhos da instalação local. O isolamento externo do Codex altera o token de processo nesta máquina e não permite homologar o token da fixture.
 
+Em 8 de dezembro, a repetição atravessou a inicialização do UBA e chegou ao UHT com `cl.exe`, `link.exe` e `rc.exe` privados confirmados no log. Preparou 4.757.900.523 bytes e terminou em 1.000,245 segundos, incluindo a cópia. O processo retornou código 6 porque faltava `Engine/Programs/UnrealHeaderTool/Config/DefaultEngine.ini`, que declara os sufixos de parâmetros de delegates. O runner terminou, o PID do UBT saiu e a fixture foi removida. [Documentação do UHT](https://dev.epicgames.com/documentation/en-us/unreal-engine/unreal-header-tool-for-unreal-engine)
+
+O probe gerenciado isolou o problema em 5,255 segundos. Sem o arquivo de 4.556 bytes, o UHT rejeitou `_OneParam`. Com o arquivo, reconheceu a macro e chegou ao erro de sintaxe colocado deliberadamente no corpo. A fixture completa agora inclui essa configuração e a versão do Editor, que permite reutilizar o `BuildId` da instalação. A confirmação do link e do carregamento pela Automation exige o ensaio completo.
+
 ```powershell
 $env:LIA_TEST_UNREAL_BUILD_CONTAINMENT = '1'
 $env:LIA_TEST_UNREAL_CONTAINMENT_ROOT = 'F:\UE_5.9'
@@ -73,3 +77,5 @@ $env:LIA_TEST_UNREAL_MSVC_ROOT = 'C:\Program Files (x86)\Microsoft Visual Studio
 $env:LIA_TEST_UNREAL_WINDOWS_KITS = 'C:\Program Files (x86)\Windows Kits\10'
 python -B -u tests/test_unreal_build_containment.py -v
 ```
+
+Para reproduzir apenas o probe gerenciado, execute `python -B -u tests/test_unreal_build_containment.py UnrealBuildContainmentTest.test_uht_requires_delegate_config_in_appcontainer -v`. Esse caso usa as variáveis de opt-in, raiz da Unreal e pasta de fixtures. Dispensa MSVC e Windows SDK.
