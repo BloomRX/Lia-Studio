@@ -330,6 +330,8 @@ class CodexTransportTest(unittest.TestCase):
                 self.assertIn("dynamic_tool_call", result["stdout"])
                 self.assertNotIn("private-fixture", result["stdout"])
                 self.assertEqual(run.observation()["tool_calls_observed"], 1)
+                self.assertGreaterEqual(run.observation()["studio_tool_duration_ms"], 0)
+                self.assertIsNone(run.observation()["studio_tool_active_ms"])
 
     def test_unscoped_registered_lookalike_and_mismatched_calls_stop(self):
         for mode in ("dynamic-unscoped", "dynamic-wrong-thread", "dynamic-wrong-turn", "dynamic-other-tool",
@@ -365,6 +367,8 @@ class CodexTransportTest(unittest.TestCase):
             future = executor.submit(run.wait, 10)
             self.assertTrue(started.wait(5))
             self.assertEqual(run.observation()["phase"], "tool_active")
+            self.assertGreaterEqual(run.observation()["studio_tool_active_ms"], 0)
+            self.assertIsNone(run.observation()["studio_tool_duration_ms"])
             self.assertTrue(run.cancel())
             result = future.result(6)
         self.assertTrue(stopped.is_set())

@@ -118,6 +118,8 @@ class Session:
         self._tool_handler = tool_handler
         self._tool_thread = None
         self._active_call = None
+        self._tool_started = None
+        self._studio_tool_duration_ms = None
         self._served_calls = set()
         self._write_failed = threading.Event()
         self._input = bytearray()
@@ -295,6 +297,7 @@ class Session:
             self._send(self._tool_result(ident, json.dumps({"ok": False, "error": reason}), success=False))
             return
         self._active_call = call
+        self._tool_started = time.monotonic()
         self._tool_thread = threading.Thread(target=self._execute_tool, args=(ident, name, args), daemon=True)
         self._tool_thread.start()
 
@@ -310,6 +313,9 @@ class Session:
         except Exception:
             text, success = '{"ok":false,"error":"tool_result_unavailable"}', False
         with self._lock:
+            elapsed = round((time.monotonic() - self._tool_started) * 1000)
+            self._studio_tool_duration_ms = (self._studio_tool_duration_ms or 0) + elapsed
+            self._tool_started = None
             self._active_call = None
             if not self._tool_cancelled() and not self._closed_input:
                 self._send(self._tool_result(ident, text, success=success))
@@ -569,6 +575,9 @@ class Session:
                     "context_sample_precedes_compaction": self._context_sample_precedes_compaction,
                     "provider_turn_duration_ms": self._turn_duration, "provider_api_duration_ms": None,
                     "reported_command_duration_ms": sum(self._command_durations.values()) if self._command_durations else None,
+                    "studio_tool_duration_ms": self._studio_tool_duration_ms,
+                    "studio_tool_active_ms": (round((time.monotonic() - self._tool_started) * 1000)
+                                              if self._tool_started is not None else None),
                     "idle_duration_ms": None, "compactions_observed": self._compactions,
                     "quota_windows": self._quota_windows, "pause_reason": self._pause_reason,
                     "reported_token_pause_at": self._pause_at,
