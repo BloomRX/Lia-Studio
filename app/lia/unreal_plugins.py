@@ -375,12 +375,24 @@ def inventory(storage, pid):
     return _snapshot(storage, pid)[0]
 
 
-def associated_inventory(descriptor, installation):
-    """Read plugin states from a detected association without storing an editor binding."""
+def _associated_snapshot(descriptor, installation):
     base = Path(installation["root"])
     return _inspect_configuration({"executable": str(base / unreal_adapter.EDITOR_REL),
                                    "project_path": str(descriptor), "revision": None,
-                                   "disposable": editor_runs.is_unreal_fixture(descriptor.parent)})[0]
+                                   "disposable": editor_runs.is_unreal_fixture(descriptor.parent)})
+
+
+def associated_inventory(descriptor, installation):
+    """Read plugin states from a detected association without storing an editor binding."""
+    return _associated_snapshot(descriptor, installation)[0]
+
+
+def associated_profile(descriptor, installation):
+    snapshot = _associated_snapshot(descriptor, installation)
+    inventory = snapshot[0]
+    request = {"binding_revision": inventory["binding_revision"], "inventory_revision": inventory["inventory_revision"],
+               "profile": PROFILE["id"]}
+    return _plan(None, None, request, snapshot=snapshot)[0]
 
 
 def compare_editor(snapshot, enabled):
@@ -422,7 +434,7 @@ def plan(storage, pid, data):
     return _plan(storage, pid, data)[0]
 
 
-def _plan(storage, pid, data):
+def _plan(storage, pid, data, *, snapshot=None):
     if type(data) is not dict or set(data) not in (
         {"binding_revision", "inventory_revision", "profile"}, {"binding_revision", "inventory_revision", "plugin_ids"},
     ):
@@ -435,7 +447,7 @@ def _plan(storage, pid, data):
             or any(type(item) is not str or not ID.fullmatch(item) for item in values)
             or len({item.casefold() for item in values}) != len(values)):
         raise StorageError("selecione de 1 a 20 identificadores de plugins distintos")
-    snapshot, model = _snapshot(storage, pid)
+    snapshot, model = snapshot or _snapshot(storage, pid)
     if (snapshot["status"] != "available" or data["binding_revision"] != snapshot["binding_revision"]
             or data["inventory_revision"] != snapshot["inventory_revision"]):
         raise StorageError("inventário ou vínculo mudou; atualize antes de preparar a prévia")

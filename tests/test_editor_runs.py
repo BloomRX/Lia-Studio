@@ -100,6 +100,20 @@ class EditorRunsTest(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual(editor_runs._load(self.store, self.pid), [])
 
+    def test_unattended_flags_are_scoped_to_the_editor_launch(self):
+        for engine, flags in (("unity", ("-batchmode", "-nographics", "-quit")),
+                              ("unreal", ("-unattended", "-NoCrashDialog", "-NoTraceServer", "-UDPMESSAGING_TRANSPORT_ENABLE=false"))):
+            with self.subTest(engine=engine):
+                config = self.config(engine)
+                process = FakeProcess()
+                process.done.set()
+                with (patch.object(editor_runs, "_platform", return_value=True),
+                      patch.object(engine_process, "start", return_value=process) as start):
+                    run = editor_runs.launch(self.store, self.pid, engine, dict(self.payload(config), unattended=True))
+                    self.terminal(run["id"])
+                self.assertTrue(start.call_args.kwargs["unattended"])
+                self.assertTrue(set(flags) <= set(start.call_args.args[0]))
+
     def test_unreal_launch_requires_a_current_disposable_fixture_marker(self):
         config = self.config('unreal')
         self.assertTrue(config['disposable'])
@@ -136,7 +150,7 @@ class EditorRunsTest(unittest.TestCase):
                 start.assert_not_called()
                 launched = editor_runs.launch(self.store, self.pid, engine, self.payload(configs[engine]))
                 rid = launched['id']
-                start.assert_called_once_with(argv, self.game)
+                start.assert_called_once_with(argv, self.game, unattended=False)
                 self.assertEqual(launched['kind'], engine)
                 self.assertIsNone(launched['result'])
                 with self.assertRaises(StorageError):

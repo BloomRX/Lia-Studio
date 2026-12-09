@@ -21,6 +21,37 @@ class UnrealMCPTest(unittest.TestCase):
     def setUp(self):
         self.process = SimpleNamespace(pid=os.getpid(), is_running=lambda: True)
 
+    def test_client_readiness_records_divergence_without_credentials_or_writes(self):
+        from app.lia import codex_transport
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        main, work, profile = root / "main", root / "work", root / "profile"
+        for folder in (main, work):
+            folder.mkdir()
+            (folder / "Game.uproject").write_text('{"FileVersion":3}', encoding="utf-8")
+        profile.mkdir()
+        config = work / ".codex/config.toml"
+        config.parent.mkdir()
+        config.write_text('[mcp_servers.unreal-mcp]\nurl="http://127.0.0.1:7322/mcp"\n', encoding="utf-8")
+        stamp = config.read_bytes()
+        (work / ".mcp.json").write_text(json.dumps({"mcpServers": {"unreal-mcp": {"url": "http://127.0.0.1:7333/mcp",
+                                                    "headers": {"X-Test": "private-fixture-text"}}}}), encoding="utf-8")
+        report = unreal_mcp.project_readiness(work / "Game.uproject", None, source_descriptor=main / "Game.uproject")
+        self.assertEqual(report["clients"]["claude"]["state"], "custom_configuration")
+        self.assertEqual(report["clients"]["codex"]["port"], 7322)
+        self.assertEqual(set(report["different_from_source"]), {".mcp.json", ".codex/config.toml"})
+        self.assertNotIn("private-fixture-text", json.dumps(report))
+        self.assertEqual(config.read_bytes(), stamp)
+        self.assertEqual(codex_transport.check_local_config(main, work, profile), 7322)
+        config.write_bytes(stamp + b"enabled=false\n")
+        self.assertEqual(unreal_mcp._project_client(work, "codex")["state"], "disabled")
+        self.assertEqual(codex_transport.check_local_config(main, work, profile), 7322)
+        with patch.object(unreal_mcp, "tomllib", None):
+            self.assertEqual(unreal_mcp._project_client(work, "codex")["state"], "toml_parser_unavailable")
+        config.write_bytes(stamp)
+        (work / ".codex/hooks.json").touch()
+        with self.assertRaises(codex_transport.LocalConfigBlocked):
+            codex_transport.check_local_config(main, work, profile)
+
     def test_listener_must_belong_to_supervised_process_and_be_loopback_only(self):
         for bad in ([("127.0.0.1", 8000, self.process.pid + 1)],
                     [("0.0.0.0", 8000, self.process.pid)],
@@ -194,7 +225,7 @@ class UnrealMCPTest(unittest.TestCase):
                     "initialize": {"protocolVersion": "2025-03-26", "serverInfo": {"name": "unreal-mcp"},
                                    "instructions": "mensagem privada",
                                    "_meta": {"com.epicgames.unrealengine/instance": {
-                                       "projectName": "LiaFixture", "processId": expected_pid}}},
+                                       "projectName": "LiaFixture", "projectDirectory": str(Path.cwd()), "processId": expected_pid}}},
                     "tools/list": {"tools": [{"name": "list_toolsets", "description": "schema privado"},
                                               {"name": "call_tool"}, {"name": "<script>"}],
                                    "nextCursor": "cursor privado"},
@@ -221,7 +252,8 @@ class UnrealMCPTest(unittest.TestCase):
             worker.start()
             payload = {"revision": "selected", "port": server.server_address[1], "confirm": True}
             try:
-                with patch.object(unreal_mcp.editor_runs, "active_unreal_editor", return_value=("aabbcc112233", "LiaFixture", self.process)):
+                with patch.object(unreal_mcp.editor_runs, "active_unreal_editor",
+                                  return_value=("aabbcc112233", Path.cwd() / "LiaFixture.uproject", self.process)):
                     with self.assertRaises(StorageError):
                         unreal_mcp.discover(None, "p", {**payload, "url": "https://example.invalid"})
                     self.assertEqual(calls, [])
@@ -234,10 +266,13 @@ class UnrealMCPTest(unittest.TestCase):
                     self.assertEqual(calls[3][2], {"name": "list_toolsets", "arguments": {}})
                     self.assertTrue(all(item[0] == "/mcp" for item in calls))
                 calls.clear()
-                with patch.object(unreal_mcp.editor_runs, "active_unreal_editor", return_value=("aabbcc112233", "OutroProjeto", self.process)):
-                    with self.assertRaisesRegex(StorageError, "identidade"):
-                        unreal_mcp.discover(None, "p", payload)
-                    self.assertEqual([item[1] for item in calls], ["initialize", "close"])
+                for other in (Path.cwd() / "OutroProjeto.uproject", Path.cwd() / "worktree" / "LiaFixture.uproject"):
+                    with patch.object(unreal_mcp.editor_runs, "active_unreal_editor",
+                                      return_value=("aabbcc112233", other, self.process)):
+                        with self.assertRaisesRegex(StorageError, "identidade"):
+                            unreal_mcp.discover(None, "p", payload)
+                        self.assertEqual([item[1] for item in calls], ["initialize", "close"])
+                        calls.clear()
             finally:
                 server.shutdown()
                 worker.join(3)

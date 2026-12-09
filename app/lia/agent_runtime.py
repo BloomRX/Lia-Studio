@@ -617,7 +617,7 @@ def validate_entries(records) -> None:
         if "execution_policy" in r:
             policy = r["execution_policy"]
             optional = {"write_paths", "base_commit", "authority_id", "engine_actions", "specs", "session_strategy",
-                        "dynamic_tools", "unreal_contained"}
+                        "dynamic_tools", "unreal_contained", "editor_operations"}
             if (not isinstance(policy, dict) or policy.keys() - optional != {"estimated_prompt_tokens", "tier", "effort", "budget"}
                     or type(policy["estimated_prompt_tokens"]) is not int or policy["estimated_prompt_tokens"] < 0
                     or policy["tier"] not in agent_brief.TIERS
@@ -645,9 +645,14 @@ def validate_entries(records) -> None:
                     raise StorageError("autoridade técnica da execução inválida")
             if "dynamic_tools" in policy:
                 tools = policy["dynamic_tools"]
-                if (r.get("transport") != "app_server" or not policy.get("engine_actions") or type(tools) is not list
-                        or not 1 <= len(tools) <= 3 or any(type(tool) is not dict for tool in tools)):
+                if (r.get("transport") != "app_server" or not (policy.get("engine_actions") or policy.get("editor_operations"))
+                        or type(tools) is not list or not 1 <= len(tools) <= 5 or any(type(tool) is not dict for tool in tools)):
                     raise StorageError("registro de ferramentas do worker inválido")
+            if "editor_operations" in policy:
+                ops = policy["editor_operations"]
+                if (not policy.get("authority_id") or not isinstance(ops, list) or not ops or len(ops) > 2
+                        or any(op not in ("list_tags", "list_plugins") for op in ops) or len(ops) != len(set(ops))):
+                    raise StorageError("registro de operações do Editor inválido")
             if "unreal_contained" in policy and (policy["unreal_contained"] is not True or not policy.get("dynamic_tools")
                                                   or not policy.get("authority_id")):
                 raise StorageError("escopo Unreal contido inválido no registro do worker")
@@ -1004,6 +1009,11 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, started,
             bill = billing_record(auth)
             bill["equivalent_cost_estimate_usd"] = summary.get("reported_cost_usd")
             result["billing"] = bill
+        except engine_process.InteractionRequired as exc:
+            elapsed = round((monotonic() - started) * 1000)
+            snapshot, tail = process.snapshot(), process.tail_text()
+            result = {**summarize_stream(agent, snapshot["stdout"], tail), "code": exc.code,
+                      "verified_result": False, "billing": billing_record(auth)}
         except TimeoutError:
             process.cancel()
             try:
@@ -1028,7 +1038,7 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, started,
             native=bool(native_session), elapsed_ms=elapsed)
         if observe:
             observation = result["observation"]
-            if observation.get("protocol_problem") and result["code"] != "timeout":
+            if observation.get("protocol_problem") and result["code"] not in ("timeout", "windows_dialog_required"):
                 state, result["code"] = "failed", observation["protocol_problem"]
             elif (observation.get("interrupt_confirmed") or
                     (result.get("exit_code") == engine_process.CANCEL_EXIT_CODE and observation.get("pause_reason"))):
@@ -1102,6 +1112,8 @@ def _check_budget(budget, records, mid, tid, estimate):
 
 def _run(storage, pid, data, account, *, authority=None, authorize_start=None, extend_scope=False, new_session=False):
     from . import resource_admission, worker_engine
+    if os.name == "nt" and engine_process.windows_process_launch.elevated():
+        raise StorageError("o Agent Runtime exige iniciar o Studio em uma sessão Windows sem elevação")
     agent, mode = data["agent"], data["mode"]
     paths = write_paths(data["write_paths"]) if "write_paths" in data else []
     specs = spec_references(data["specs"]) if "specs" in data else []
@@ -1194,15 +1206,29 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         base = prior["execution_policy"]["base_commit"] if prior else _git_out(workspace, "rev-parse", "HEAD")
         if specs:
             _check_specs(workspace, base, specs, paths, cwd=cwd if prior else None)
-    actions = authority["scope"]["engine_actions"] if authority and mode == "edit" else []
+    grants = authority["scope"]["engine_actions"] if authority else ()
+    actions = [item for item in grants if item in ("build", "test") and mode == "edit"]
     app_server = data.get("transport") == "app_server" or bool(prior and prior.get("transport") == "app_server")
     dynamic_tools = []
+    editor_ops, editor_note = [], ""
     prepared_inputs = None
     prior_tools = prior.get("execution_policy", {}).get("dynamic_tools", []) if resume and prior else []
-    if app_server and authority and authorize_start and actions:
-        if not prior_tools or prior["execution_policy"].get("unreal_contained"):
+    if app_server and authority and authorize_start and grants:
+        from . import project_source, unreal_mcp
+        if actions and (not prior_tools or prior["execution_policy"].get("unreal_contained")):
             prepared_inputs = worker_engine.discover_prepared_inputs(workspace, base)
-        enabled_tools = worker_engine.definitions(actions, prepared_inputs)
+        enabled_tools = worker_engine.definitions(actions, prepared_inputs) if actions else []
+        if unreal_mcp.POLICY_READ in grants:
+            try:
+                _, source, kind, _ = project_source.source_of(storage, pid)
+                if kind != "unreal":
+                    raise StorageError("o projeto vinculado exige outro adapter")
+                descriptor = cwd / source.relative_to(workspace)
+                endpoint = unreal_mcp.bound_endpoint(storage, pid, descriptor, agent)
+                editor_ops = unreal_mcp.verified_reads(storage, pid, endpoint)
+            except (StorageError, OSError, ValueError):
+                editor_note = "\nA leitura do Editor aguarda um endpoint local confirmado para este worktree.\n"
+            enabled_tools.extend(unreal_mcp.read_definitions(editor_ops))
         if prior_tools and prior_tools != enabled_tools:
             raise StorageError("as ferramentas autorizadas mudaram; use uma nova sessão a partir do checkpoint")
         dynamic_tools = prior_tools if resume else enabled_tools
@@ -1217,7 +1243,8 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
     if specs:
         scope += "\nLeia as especificações no worktree antes de editar:\n" + "\n".join(
             f"- {spec['path']} @ {spec['revision']}" for spec in specs) + "\n"
-    if dynamic_tools:
+    scope += editor_note
+    if any(tool["name"] == "lia_unreal_status" for tool in dynamic_tools):
         scope += "\nConsulte lia_unreal_status para identificar a instalação e os targets.\n"
     if any(tool["name"] == "lia_unreal_build" for tool in dynamic_tools):
         scope += ("Use as ferramentas Unreal expostas nesta sessão para compilar a edição, "
@@ -1348,6 +1375,8 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             record["execution_policy"].update(authority_id=authority["id"], engine_actions=actions)
         if dynamic_tools:
             record["execution_policy"]["dynamic_tools"] = dynamic_tools
+        if editor_ops:
+            record["execution_policy"]["editor_operations"] = editor_ops
         if prepared_inputs is not None:
             record["execution_policy"]["unreal_contained"] = True
         if new_session:
@@ -1366,8 +1395,9 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                                                 tool_handler=live_engine, resume_dynamic_tools=prior_tools)
             else:
                 process = engine_process.start(argv, cwd, env, console=True) if native_session else engine_process.start(argv, cwd, env)
-        except (OSError, RuntimeError, StorageError):
-            _update(storage, pid, rid, state="failed", result={"code": "start_error"},
+        except (OSError, RuntimeError, StorageError) as exc:
+            code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
+            _update(storage, pid, rid, state="failed", result={"code": code},
                     finished_at=godot_runs._now())
             process = None
         else:

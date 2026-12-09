@@ -10,6 +10,13 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 
 ## Frentes delegadas e integração
 
+### Execução não assistida e Unreal em 9 de dezembro
+
+- O Windows registrou 18 bloqueios de escuta TCP 1985 em cópias privadas do Editor. Duas regras do fluxo de notificação apontavam para um UBA de fixture. A preparação em lote verifica dependências e regras específicas. Uma regressão de política em memória cobriu recusa sem elevação, falha parcial, repetição, conflito e remoção. A consulta de regras usou o Firewall real em modo de leitura. Aplicar ou remover regras no host elevado permanece sem homologação. [Procedimento do proprietário](SUPERVISAO-PROCESSOS-WINDOWS.md)
+- O supervisor Windows distingue uma decisão Win32 persistente de um diálogo de progresso com apenas Cancelar. A regressão conferiu o término do descendente por handle, a preservação do checkpoint e a conclusão de outra execução simultânea. O ensaio integrado executou 94 testes em 137,232 s, com 91 aprovados e três opt-ins pulados. A suíte de 21 casos do supervisor e a regressão adicional da preparação em lote passaram no Windows. O CLI oficial Codex foi inicializado com perfil descartável sem turno de inferência.
+- O adapter verifica o perfil `unreal-ai-editor`, divergências de configuração e a identidade do Editor. O novo direito `mcp_read` só fornece leituras tipadas se o servidor comprovar que oferece a operação no checkout correto. A configuração local do cliente é preservada. Continuam abertas a preparação automática do Editor do worker e a escrita autorizada com verificação em disco.
+- No turno de fixture `795980dee081`, o MSVC real devolveu C4458 no build `e8455e978184`. A correção passou no build `4067817f6941`, com recibo e hashes dos módulos. O pedido repetido reutilizou esse mesmo build. A preparação dos insumos levou 262,131 s e a admissão por memória acumulou 1.022,391 s. O turno terminou no teto operacional durante a ferramenta seguinte, com diff e sessão preservados. Validação PIE desse turno pendente. Próxima ação: recuperar o checkpoint corrigido e validar seu snapshot sem refazer o build.
+
 | Frente | Responsabilidade | Estado e evidência |
 | --- | --- | --- |
 | Recuperação | Validar trabalho parcial e reconciliar entregas legadas com o Git do projeto | Sete testes focados passaram, incluindo retomada com nova sessão, orçamento acumulado, ampliação de escopo autorizada e reconciliação com aprovação vinculada ao SHA. |

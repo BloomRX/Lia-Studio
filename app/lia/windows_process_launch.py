@@ -75,6 +75,26 @@ def _environment(env):
     return C.create_unicode_buffer("\0".join(sorted(entries, key=str.casefold)) + "\0\0")
 
 
+def elevated():
+    """Read TOKEN_ELEVATION on the Studio process. Never request a new token."""
+    kernel = C.WinDLL("kernel32", use_last_error=True, winmode=0x800)
+    advapi = C.WinDLL("advapi32", use_last_error=True, winmode=0x800)
+    handle = W.HANDLE()
+    current = bind(kernel, "GetCurrentProcess", W.HANDLE)
+    open_token = bind(advapi, "OpenProcessToken", W.BOOL, W.HANDLE, W.DWORD, C.POINTER(W.HANDLE))
+    query = bind(advapi, "GetTokenInformation", W.BOOL, W.HANDLE, C.c_int, C.c_void_p, W.DWORD, C.POINTER(W.DWORD))
+    close = bind(kernel, "CloseHandle", W.BOOL, W.HANDLE)
+    check_win32(open_token(current(), 0x0008, C.byref(handle)))
+    try:
+        elevation, returned = W.DWORD(), W.DWORD()
+        check_win32(query(handle, 20, C.byref(elevation), C.sizeof(elevation), C.byref(returned)))
+        if returned.value != C.sizeof(elevation):
+            raise OSError("não foi possível confirmar os privilégios do processo")
+        return bool(elevation.value)
+    finally:
+        close(handle)
+
+
 def create_suspended(argv, cwd, env, *, job, window, stdio=None, security=()):
     if any("\0" in argument for argument in argv) or "\0" in str(cwd):
         raise ValueError("caractere nulo em argumento ou pasta do processo")

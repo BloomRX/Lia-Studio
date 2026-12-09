@@ -29,6 +29,8 @@ Na execução `fdf979df0b61`, a preparação dos insumos levou 268,272 segundos.
 
 ## Decisões que continuam no fluxo
 
+No ensaio de 9 de dezembro, o worker recebeu o C4458 do MSVC, corrigiu o arquivo e obteve um build real. A repetição devolveu o recibo existente. O prazo operacional interrompeu o ensaio antes da evidência do PIE. Durante a preparação Windows, o coordenador pode conferir várias pastas em um comando e o proprietário pode aplicar o lote de bloqueios específicos de uma vez. Os 18 eventos de Firewall identificam bloqueios de escuta. A quantidade de confirmações humanas e a economia de tempo permanecem sem medição. [Checkpoint e evidências](CHECKPOINT-MISSAO-STUDIO.md)
+
 - **Proteções essenciais** Vínculo do projeto, identidade da conta, autorização revogável de escrita, orçamento adicional zero e revisão de ações sensíveis. O fluxo mantém verificação de arquivos, sessão, proveniência e evidências.
 - **Decisões automatizáveis** Seleção de uma concessão inequívoca, criação de Tasks, verificação de dependências, admissão, consulta de referências e comparação Git de uma integração observada. O coordenador trata exceções dentro da política vigente.
 - **Preferências avançadas** Serialização explícita, conta ou esforço selecionado e teto operacional de espera. Projetos com preferência gravada continuam respeitando a configuração.

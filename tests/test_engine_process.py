@@ -1,6 +1,7 @@
 """Exercise process supervision with local Python fixtures only."""
 from pathlib import Path
 import os
+import json
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,8 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import engine_process
+from app.lia import windows_unattended
+from app.lia.storage import StorageError
 
 
 @unittest.skipUnless(os.name == "nt", "Job Objects are Windows-specific")
@@ -20,6 +23,37 @@ class TestEngineProcess(unittest.TestCase):
 
     def start(self, code):
         return engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.folder)
+
+    def test_firewall_preparation_checks_only_dedicated_binary_and_preserves_existing_files(self):
+        source = self.folder / "engine"
+        uba = source / "Engine/Binaries/Win64/UnrealBuildAccelerator/x64"
+        uba.mkdir(parents=True)
+        for filename in windows_unattended.UBA_FILES:
+            (uba / filename).write_bytes(filename.encode())
+        with patch.dict(os.environ, LOCALAPPDATA=str(self.folder)):
+            expected = windows_unattended.diagnostic_uba(source)
+            self.assertFalse(expected.exists())
+            self.assertEqual(windows_unattended.diagnostic_uba(source, prepare=True), expected)
+            self.assertEqual(windows_unattended.diagnostic_uba(source, prepare=True), expected)
+            self.assertEqual(windows_unattended.firewall_state(expected), "missing")
+            self.assertEqual(windows_unattended.firewall_state(uba / "UbaCli.exe"), "unavailable")
+            expected.with_name("UbaHost.dll").write_bytes(b"owner-change")
+            with self.assertRaisesRegex(StorageError, "diverge"):
+                windows_unattended.diagnostic_uba(source, prepare=True)
+            self.assertEqual(expected.with_name("UbaHost.dll").read_bytes(), b"owner-change")
+
+    def test_firewall_batch_recovers_partial_preparation_and_refuses_conflicts(self):
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        command = [str(shell), "-NoProfile", "-NonInteractive", "-File"]
+        fixture = Path(__file__).parent / "fixtures/firewall_policy.ps1"
+        result = engine_process.run_command([*command, str(fixture), str(windows_unattended.SCRIPT)], timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"fixture verified", result.stdout)
+        report = self.folder / "report.json"
+        report.write_text(json.dumps({"schema": 1, "coordinator_bind": "127.0.0.1", "firewall": []}), encoding="utf-8-sig")
+        result = engine_process.run_command([*command, str(windows_unattended.SCRIPT), "-PlanFile", str(report)], timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), [])
 
     def test_exit_pipes_minimal_environment_and_no_stdin(self):
         with patch.dict(os.environ, {"LIA_TEST_SECRET": "synthetic"}):
@@ -34,6 +68,49 @@ class TestEngineProcess(unittest.TestCase):
         self.assertFalse(result["truncated"])
         self.assertEqual(process.wait(), result)
         self.assertFalse(process.cancel())
+
+    def _dialog_fixture(self, button_id):
+        # Offscreen and non-activating, including the child button.
+        return (
+            "import ctypes,time\nfrom pathlib import Path\nfrom ctypes import wintypes as W\n"
+            "u=ctypes.windll.user32\ncreate=u.CreateWindowExW\ncreate.restype=W.HWND\n"
+            "create.argtypes=[W.DWORD,W.LPCWSTR,W.LPCWSTR,W.DWORD,ctypes.c_int,ctypes.c_int,"
+            "ctypes.c_int,ctypes.c_int,W.HWND,W.HMENU,W.HINSTANCE,ctypes.c_void_p]\n"
+            "hwnd=create(0x08000080,'#32770','',0x90000000,-32000,-32000,4,4,None,None,None,None)\n"
+            f"assert hwnd and create(0,'Button','',0x50000000,0,0,1,1,hwnd,{button_id},None,None)\n"
+        )
+
+    def test_cancel_only_progress_dialog_does_not_interrupt_work(self):
+        program = self._dialog_fixture(2) + "time.sleep(2.8); print('completed')"
+        self.assertEqual(self.start(program).wait(8)["stdout"].strip(), "completed")
+
+    def test_unattended_job_detects_descendant_dialog_preserves_checkpoint_and_allows_resume(self):
+        dialog = self._dialog_fixture(6) + (
+            "import os\nPath('child-pid.txt').write_text(str(os.getpid()))\nPath('checkpoint').write_text('partial')\ntime.sleep(30)"
+        )
+        parent = ("import subprocess,sys; print('started',flush=True); "
+                  f"subprocess.run([sys.executable,'-I','-S','-B','-c',{dialog!r}],"
+                  "creationflags=subprocess.CREATE_NO_WINDOW)")
+        blocked = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", parent], self.folder, unattended=True)
+        self.addCleanup(blocked.close)
+        deadline = time.monotonic() + 8
+        while not (self.folder / "checkpoint").exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue((self.folder / "checkpoint").exists())
+        independent = engine_process.start([sys.executable, "-c", "import time;time.sleep(1.4)"],
+                                           self.folder, unattended=True)
+        self.addCleanup(independent.close)
+        self.assertEqual(independent.wait(5)["exit_code"], 0)
+        with self.child_handle(self.read_child_pid()) as child:
+            with self.assertRaises(engine_process.InteractionRequired) as captured:
+                blocked.wait(6)
+            self.assertTrue(child.finished(1000))
+        self.assertEqual(captured.exception.code, "windows_dialog_required")
+        self.assertIn("started", blocked.snapshot()["stdout"])
+        self.assertFalse(blocked.is_running())
+        self.assertGreaterEqual(blocked.resource_usage()["job_process_count"], 2)
+        resume = self.start("from pathlib import Path; assert Path('checkpoint').read_text() == 'partial'; print('resumed')")
+        self.assertEqual(resume.wait(5)["stdout"].strip(), "resumed")
 
     def test_job_usage_counts_completed_descendant_and_peak_memory(self):
         child = ("allocation = bytearray(16 * 1024 ** 2); "

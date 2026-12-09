@@ -43,18 +43,19 @@ for line in sys.stdin:
     request = json.loads(line)
     method, ident = request.get("method"), request.get("id")
     if method is None:
-        assert mode in ("dynamic", "dynamic-resume", "dynamic-failure", "dynamic-replayed", "dynamic-budget"), mode
+        assert mode in ("dynamic", "dynamic-resume", "dynamic-failure", "dynamic-replayed", "dynamic-budget", "dynamic-dialog"), mode
         assert ident == 400
         reply = request["result"]
-        assert reply["success"] == (mode != "dynamic-failure")
+        assert reply["success"] == (mode not in ("dynamic-failure", "dynamic-dialog"))
         assert reply["contentItems"][0]["type"] == "inputText"
         assert json.loads(reply["contentItems"][0]["text"]) == (
             {"ok":False,"error":"tool_result_unavailable"} if mode == "dynamic-failure"
+            else {"ok":False,"code":"windows_dialog_required"} if mode == "dynamic-dialog"
             else {"ok":True,"evidence":"private-fixture-evidence"})
         notify("item/completed", {"turnId":turn_id,"item":tool_item})
         if mode == "dynamic-replayed":
             tool_call()
-        elif mode != "dynamic-budget":
+        elif mode not in ("dynamic-budget", "dynamic-dialog"):
             notify("turn/completed", {"turn":{"id":turn_id,"status":"completed","durationMs":50}})
         continue
     if ident is None:
@@ -438,6 +439,19 @@ class CodexTransportTest(unittest.TestCase):
         self.assertEqual(result["exit_code"], 0, run.observation())
         self.assertNotIn("private-fixture-exception", result["stdout"])
 
+    def test_tool_dialog_interrupts_only_this_turn_without_repeating_tool(self):
+        calls = []
+        def blocked(name, _args, _cancelled):
+            calls.append(name)
+            return {"ok": False, "code": "windows_dialog_required"}
+
+        run = self.session("dynamic-dialog", dynamic_tools=TOOLS, tool_handler=blocked)
+        self.assertEqual(run.wait(10)["exit_code"], engine_process.CANCEL_EXIT_CODE)
+        observation = run.observation()
+        self.assertEqual(observation["pause_reason"], "windows_dialog_required")
+        self.assertTrue(observation["interrupt_confirmed"])
+        self.assertEqual(calls, ["lia_engine_check"])
+
     def test_resume_cannot_change_tools_or_inherit_them_without_a_handler(self):
         profile = self.cwd / "profile"
         profile.mkdir()
@@ -460,6 +474,9 @@ class CodexTransportTest(unittest.TestCase):
         exe = agent_runtime.discover_clis()["codex"]
         profile = self.cwd / "profile"
         profile.mkdir()
+        project_config = self.cwd / ".codex/config.toml"
+        project_config.parent.mkdir()
+        project_config.write_text('[mcp_servers.unreal-mcp]\nurl="http://127.0.0.1:18413/mcp"\n', encoding="utf-8")
         for mode in ("read_only", "edit"):
             with self.subTest(mode=mode):
                 env = {**engine_process.build_env(), "CODEX_HOME": str(profile)}

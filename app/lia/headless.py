@@ -69,7 +69,7 @@ def coordinator_route(method, parts):
                 or (method == "POST" and len(sub) == 5 and sub[2] == "links" and sub[4] == "materialize"
                     and bool(validation_sessions.ID.fullmatch(sub[3]))))
     if method == "GET":
-        if sub in (["context"], ["capabilities"], ["knowledge"], ["agent-runs"], ["runs"],
+        if sub in (["context"], ["capabilities"], ["engine-readiness"], ["knowledge"], ["agent-runs"], ["runs"],
                    ["unreal", "runs"], ["unreal", "plugins"], ["unreal", "development-resources"]):
             return True
         if len(sub) == 2 and sub[0] in ("runs", "agent-runs"):
@@ -81,7 +81,7 @@ def coordinator_route(method, parts):
     if method == "POST":
         if sub == ["delegate"]:
             return True
-        if len(sub) == 3 and sub[0] == "agent-runs" and sub[2] in ("continue", "cancel", "unreal", "review", "reconcile"):
+        if len(sub) == 3 and sub[0] == "agent-runs" and sub[2] in ("continue", "cancel", "unreal", "editor", "review", "reconcile"):
             return bool(validation_sessions.ID.fullmatch(sub[1]))
         return (len(sub) == 3 and sub[:2] == ["unreal", "cancel"]
                 and bool(validation_sessions.ID.fullmatch(sub[2])))
@@ -149,8 +149,8 @@ def capabilities(storage, pid):
              "route": "unreal/plugins", "verification": "descriptor_inventory"},
             {"tool": "development_resources", "access": "coordinator_read", "binding_matches": bound,
              "route": "unreal/development-resources", "verification": "local_installation_inventory"},
-            {"tool": "unreal_mcp", "access": "owner", "binding_matches": bound,
-             "route": "unreal/mcp/discover", "verification": "requires_live_editor_query"},
+            {"tool": "unreal_mcp", "access": "development_scope", "binding_matches": bound,
+             "route": "agent-runs/<id>/editor", "preflight": "engine-readiness", "verification": "supervised_editor_per_operation"},
             {"tool": "unreal_python", "access": "official_editor", "binding_matches": bound,
              "plugin": "PythonScriptPlugin", "verification": "requires_editor_plugin"},
         ]
@@ -197,7 +197,7 @@ def unreal_plugin_status(storage, pid, query):
 def _fields(body):
     required = {"request_id", "title", "agent", "mode"}
     optional = {"verify", "account_id", "model", "effort", "skills", "tier", "tier_reason", "budget", "transport",
-                "write_paths", "authority_id", "instruction", "specs"}
+                "write_paths", "authority_id", "instruction", "specs", "unattended"}
     if type(body) is not dict or not required <= body.keys() or body.keys() - (required | optional):
         raise StorageError("informe request_id, title, agent, mode e instrução ou especificação")
     for key, limit in (("title", 120), ("instruction", 600), ("verify", 500)):
@@ -209,6 +209,8 @@ def _fields(body):
         raise StorageError("identificador, agente ou modo inválido")
     if "account_id" in body and not agent_accounts.valid_id(body["account_id"]):
         raise agent_accounts.account_error("identificador inválido")
+    if type(body.get("unattended", False)) is not bool:
+        raise StorageError("unattended exige true ou false")
     if ("model" in body and (type(body["model"]) is not str or not runtime.MODEL.fullmatch(body["model"]))
             or not agent_accounts.valid_effort(body["agent"], body.get("effort", ""))):
         raise StorageError("modelo ou esforço inválido")
@@ -304,9 +306,23 @@ def _delegate(storage, pid, entry, root, body):
     previous = runtime.initial_task_run(storage, pid, mid, tid)
     if previous:
         return {"module_id": mid, "task_id": tid, "run_id": previous, "reused": True}
-    execution = _start(storage, pid, config, workspace, agent, body["mode"], mid, tid,
-                       body.get("instruction") or "Implemente conforme as referências versionadas.", selection,
-                       approval=approval, authorize=authorize)
+    try:
+        if body.get("unattended") and agent == "claude" and approved["billing"] == "subscription":
+            raise Blocked("interactive_client_required", "dependency", "o transporte Claude desta assinatura exige um console interativo",
+                          "abra a conversa no cliente oficial com a mesma conta quando houver uma pessoa disponível")
+        execution = _start(storage, pid, config, workspace, agent, body["mode"], mid, tid,
+                           body.get("instruction") or "Implemente conforme as referências versionadas.", selection,
+                           approval=approval, authorize=authorize)
+    except Blocked as exc:
+        with storage.stage_lock:
+            modules = planning.get_modules(storage, pid)
+            request = next(task["operational_request"] for module in modules if module["id"] == mid
+                           for task in module["tasks"] if task["id"] == tid)
+            blocker = exc.payload()["blocker"]
+            if request.get("last_blocker") != blocker:
+                request.update(last_blocker=blocker, blocked_at=godot_runs._now())
+                planning.save_modules(storage, pid, modules)
+        raise
     return {"module_id": mid, "task_id": tid, "run_id": execution["id"], "reused": False,
             **({"handoff": execution["handoff"]} if "handoff" in execution else {})}
 
@@ -327,6 +343,70 @@ def _approved_workspace(storage, pid, root, agent, mode):
         raise Blocked("workspace_not_approved", "authorization", "a raiz Git não consta no contrato para este modo",
                       "peça ao proprietário para aprovar a raiz e o modo no contrato existente")
     return config, approved, workspace
+
+
+def engine_readiness(storage, pid, *, worktree=None, workspace=None):
+    from . import unreal_mcp
+
+    context = project_source.context(storage, pid)
+    engine = context["engine"]
+    source = Path(engine["descriptor"])
+    descriptor = source if worktree is None else worktree / source.relative_to(workspace)
+    if engine["id"] == "unreal":
+        return {"engine": "unreal", **unreal_mcp.project_readiness(descriptor, engine.get("installation"),
+                                                                 source_descriptor=source)}
+    if engine["id"] == "godot":
+        binding = godot_runs.get_config(storage, pid)["config"]
+    else:
+        binding = editor_runs.get_config(storage, pid).get(engine["id"])
+    bound = storage.project_path(pid) / binding["project_path"] if binding else None
+    return {"engine": engine["id"], "candidates": engine.get("candidates", []),
+            "binding_matches": bound == descriptor,
+            "editor_operations": [], "server": "no_mcp_adapter"}
+
+
+def editor_operation(storage, pid, rid, body):
+    from . import unreal_mcp
+
+    operation = body.get("operation") if isinstance(body, dict) else None
+    if operation not in ("discover", "list_tags", "list_plugins") or set(body) != (
+            {"operation", "parent_tag"} if operation == "list_tags" else {"operation"}):
+        raise StorageError("selecione uma operação MCP de leitura e informe somente seus campos")
+    def authorize():
+        with storage.stage_lock:
+            return _editor_scope(storage, pid, rid)
+
+    record, descriptor = authorize()
+    endpoint = unreal_mcp.bound_endpoint(storage, pid, descriptor, record["agent"])
+    if operation == "discover":
+        available = unreal_mcp.verified_reads(storage, pid, endpoint)
+        authorize()
+        return {"operations": available, "editor_run_id": endpoint["editor_run_id"]}
+    request = dict(endpoint, module_id=record["module_id"], task_id=record["task_id"])
+    if operation == "list_tags":
+        return unreal_mcp.read_tags(storage, pid, dict(request, parent_tag=body["parent_tag"]), authorize=authorize)
+    return unreal_mcp.read_plugins(storage, pid, request, authorize=authorize)
+
+
+def _editor_scope(storage, pid, rid):
+    from . import unreal_mcp
+    record = next((item for item in runtime._load(storage, pid) if item["id"] == rid), None)
+    if record is None:
+        raise StorageError("execução do agente não encontrada")
+    policy = record.get("execution_policy", {})
+    if (record["finished_at"] or record["state"] != "running" or not policy.get("authority_id")
+            or runtime._process_for(storage, pid, record) is None):
+        raise Blocked("editor_scope_denied", "authorization", "a execução do agente não está autorizada e ativa",
+                      "use uma delegação ativa sob política do projeto")
+    grant = _run_authority(storage, pid, record)
+    if unreal_mcp.POLICY_READ not in grant["scope"]["engine_actions"]:
+        raise Blocked("editor_scope_denied", "authorization", "a política não concede leitura do Editor",
+                      "selecione uma autorização de desenvolvimento com mcp_read")
+    _, source, kind, _ = project_source.source_of(storage, pid)
+    if kind != "unreal":
+        raise StorageError("esta operação exige um projeto Unreal")
+    descriptor = Path(record["cwd"]) / source.relative_to(record["workspace"])
+    return record, descriptor
 
 
 def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, options, *, approval=None, authorize=None,
@@ -402,7 +482,7 @@ def _development_scope(scope):
     if type(scope) is not dict or not required <= scope.keys() or scope.keys() - (required | {"request_id"}):
         raise StorageError("informe agents, account_ids, write_roots e engine_actions no escopo de desenvolvimento")
     for field, allowed, minimum, maximum in (("agents", tuple(runtime.AGENTS), 1, len(runtime.AGENTS)),
-                                              ("engine_actions", ("build", "test"), 0, 2)):
+                                              ("engine_actions", ("build", "test", "mcp_read"), 0, 3)):
         values = scope[field]
         if (type(values) is not list or not minimum <= len(values) <= maximum
                 or any(value not in allowed for value in values) or len(set(values)) != len(values)):

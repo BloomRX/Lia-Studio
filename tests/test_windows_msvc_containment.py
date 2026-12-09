@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import engine_process, godot, unreal_adapter, windows_appcontainer
+from app.lia import engine_process, godot, unreal_adapter, windows_appcontainer, windows_unattended
 from test_unreal_toolchain_containment import _command_output, _permissions, _prepare_private_package_temp
 
 
@@ -213,7 +213,7 @@ class WindowsResourceCompilerContainmentTest(unittest.TestCase):
     def test_uba_local_scheduler_reports_missing_standard_pipes_in_appcontainer(self):
         engine = godot._local_path(Path(os.environ["LIA_TEST_UNREAL_CONTAINMENT_ROOT"]))
         uba = engine / "Engine/Binaries/Win64/UnrealBuildAccelerator/x64"
-        for filename in ("UbaCli.exe", "UbaHost.dll", "UbaDetours.dll", "UbaHost.toml"):
+        for filename in windows_unattended.UBA_FILES:
             shutil.copyfile(godot._local_path(uba / filename), self.tools / filename)
         profile = self._appcontainer()
         for mode, container in (("uba-control", None), ("uba-appcontainer", profile)):
@@ -225,7 +225,12 @@ class WindowsResourceCompilerContainmentTest(unittest.TestCase):
                                    f"    app: {self.tools / 'rc.exe'}\n    arg: {arguments}\n"
                                    f"    dir: {self.inputs}\n    desc: Compile resource fixture\n"
                                    "    detour: false\n    remote: false\n", encoding="utf-8")
-                command = [self.tools / "UbaCli.exe", f"-dir={self.output / mode}", "-maxcpu=1", "-capacity=1",
+                program = self.tools / "UbaCli.exe"
+                if container is None:
+                    program = windows_unattended.diagnostic_uba(engine, prepare=True)
+                    if windows_unattended.firewall_state(program) != "prepared":
+                        self.skipTest(f"controle UBA aguarda bloqueio de entrada para a cópia privada {program}")
+                command = [program, f"-dir={self.output / mode}", "-maxcpu=1", "-capacity=1",
                            "-port=127.0.0.1:0",
                            f"-config={self.tools / 'UbaHost.toml'}", "-summary", "local", actions]
                 result = _command_output(command, self.inputs, self.env, appcontainer=container)

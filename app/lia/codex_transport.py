@@ -73,17 +73,27 @@ def _dynamic_configuration(specs, handler, resume, prior):
 
 
 def check_local_config(workspace: Path, cwd: Path, profile: Path):
-    """The app-server command cannot ignore unmanaged local settings like exec."""
+    """Allow a single static Unreal URL only when native MCP can be disabled."""
+    from . import unreal_mcp
     paths = {profile / name for name in ("config.toml", "hooks.json", "rules")}
-    paths.update(target / ".codex" for target in (workspace, cwd))
     if any(os.path.lexists(path) for path in paths):
         raise LocalConfigBlocked("App Server exige um workspace e perfil sem camadas Codex locais. Use a execução CLI existente neste projeto.")
+    ports = set()
+    for target in {workspace, cwd}:
+        if os.path.lexists(target / ".codex"):
+            config = unreal_mcp._project_client(target, "codex", standalone=True)
+            if config["state"] not in ("configured", "disabled"):
+                raise LocalConfigBlocked("O App Server encontrou camadas Codex locais que exigem revisão do proprietário.")
+            ports.add(config["port"])
+    if len(ports) > 1:
+        raise LocalConfigBlocked("O endpoint Codex do projeto diverge do worktree.")
+    return next(iter(ports), None)
 
 
 def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="", resume=None, remaining=None,
           reserve_tokens=0, dynamic_tools=None, tool_handler=None, resume_dynamic_tools=None):
     profile = Path(env["CODEX_HOME"])
-    check_local_config(workspace, cwd, profile)
+    port = check_local_config(workspace, cwd, profile)
     specs = _dynamic_configuration(dynamic_tools, tool_handler, resume, resume_dynamic_tools)
     sandbox = "workspace-write" if mode == "edit" else "read-only"
     argv = [executable, *agent_accounts.codex_config(), "app-server", "--listen", "stdio://",
@@ -92,11 +102,15 @@ def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="",
             "-c", 'web_search="disabled"', "-c", "features.hooks=false",
             "-c", "features.plugins=false", "-c", "features.apps=false",
             "-c", "sandbox_workspace_write.network_access=false"]
+    if port:
+        argv.extend(["-c", f'mcp_servers.unreal-mcp={{url="http://127.0.0.1:{port}/mcp",enabled=false}}'])
     process = engine_process.start(argv, profile, env, stdin_pipe=True)
     try:
-        return Session(process, cwd, mode, prompt, model=model, effort=effort, resume=resume, remaining=remaining,
+        session = Session(process, cwd, mode, prompt, model=model, effort=effort, resume=resume, remaining=remaining,
                        reserve_tokens=reserve_tokens, dynamic_tools=specs, tool_handler=tool_handler,
                        resume_dynamic_tools=specs if resume else None)
+        session.disabled_editor_port = port
+        return session
     except BaseException:
         process.close()
         raise
@@ -200,10 +214,17 @@ class Session:
     def _configured(self, result):
         config = result.get("config")
         features = config.get("features") if isinstance(config, dict) else None
+        servers = config.get("mcp_servers") if isinstance(config, dict) else None
+        port = getattr(self, "disabled_editor_port", None)
+        native_disabled = servers == {}
+        if port and isinstance(servers, dict) and set(servers) == {"unreal-mcp"}:
+            entry = servers["unreal-mcp"]
+            native_disabled = (isinstance(entry, dict) and entry.get("enabled") is False
+                               and entry.get("url") == f"http://127.0.0.1:{port}/mcp")
         if (not isinstance(features, dict) or any(features.get(key) is not False for key in ("hooks", "plugins", "apps"))
                 or config.get("approval_policy") != "never" or config.get("model_provider") != "openai"
                 or config.get("forced_login_method") != "chatgpt" or config.get("service_tier") != "default"
-                or config.get("web_search") != "disabled" or config.get("mcp_servers") != {}
+                or config.get("web_search") != "disabled" or not native_disabled
                 or config.get("chatgpt_base_url") not in (None, "https://chatgpt.com/backend-api/")
                 or any(config.get(key) for key in ("hooks", "plugins", "notify", "model_providers", "openai_base_url"))):
             self._fail("app_server_config_unconfirmed")
@@ -303,6 +324,7 @@ class Session:
         self._tool_thread.start()
 
     def _execute_tool(self, ident, name, args):
+        blocker = None
         try:
             result = self._tool_handler(name, args, self._tool_cancelled) if not self._tool_cancelled() else None
             if not isinstance(result, dict):
@@ -311,6 +333,9 @@ class Session:
             if len(text.encode("utf-8")) > MAX_DYNAMIC_PAYLOAD:
                 raise ValueError("oversized tool result")
             success = result.get("ok") is not False
+            if not success and result.get("code") in ("windows_dialog_required", "windows_elevation_required",
+                                                      "windows_firewall_preparation_required"):
+                blocker = result["code"]
         except Exception:
             text, success = '{"ok":false,"error":"tool_result_unavailable"}', False
         with self._lock:
@@ -320,6 +345,9 @@ class Session:
             self._active_call = None
             if not self._tool_cancelled() and not self._closed_input:
                 self._send(self._tool_result(ident, text, success=success))
+                if blocker:
+                    self._pause_reason = blocker
+                    self._cancelled.set()
 
     def _handle(self, message):
         if not isinstance(message, dict) or self._problem:

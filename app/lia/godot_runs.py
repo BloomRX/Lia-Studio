@@ -19,7 +19,7 @@ ACTIONS = ("run", "editor")
 STATES = ("running", "cancellation_pending", "completed", "failed", "cancelled")
 OUTCOMES = {
     "completed": ("exit_zero",),
-    "failed": ("exit_nonzero", "start_error", "supervision_error"),
+    "failed": ("exit_nonzero", "start_error", "supervision_error", "windows_dialog_required", "windows_elevation_required"),
     "cancelled": ("cancelled",),
 }
 LOG_LIMIT = 65536
@@ -131,7 +131,8 @@ def validate_entries(records):
         if ((code == "exit_zero" and exit_code != 0)
             or (code == "exit_nonzero" and (exit_code is None or exit_code == 0))
             or (code == "cancelled" and exit_code != engine_process.CANCEL_EXIT_CODE)
-            or (code in ("start_error", "supervision_error") and exit_code is not None)):
+            or (code in ("start_error", "supervision_error", "windows_dialog_required", "windows_elevation_required")
+                and exit_code is not None)):
             raise StorageError("código de saída Godot incompatível com o resultado")
 
 
@@ -214,7 +215,7 @@ def _finish(storage, pid, rid, output, failure=None):
         if not current or current["finished_at"] is not None:
             raise StorageError("estado terminal Godot não pode ser substituído")
         if failure:
-            state, result = "failed", _result(failure)
+            state, result = "failed", _result(failure, **(output or {}))
         else:
             exit_code = output["exit_code"]
             cancelled = current["state"] == "cancellation_pending" and exit_code == engine_process.CANCEL_EXIT_CODE
@@ -231,6 +232,8 @@ def _wait(storage, pid, rid, process, reservation=None):
     failure = None
     try:
         output = process.wait()
+    except engine_process.InteractionRequired as exc:
+        output, failure = process.snapshot(), exc.code
     except Exception:
         output, failure = None, "supervision_error"
         try:
@@ -252,7 +255,8 @@ def _wait(storage, pid, rid, process, reservation=None):
 
 def launch(storage, pid, data):
     from . import agent_runtime, editor_runs, resource_admission
-    if (type(data) is not dict or set(data) != {"action", "module_id", "task_id", "confirm", "revision"}
+    if (type(data) is not dict or set(data) - {"unattended"} != {"action", "module_id", "task_id", "confirm", "revision"}
+        or type(data.get("unattended", False)) is not bool
         or data["confirm"] is not True or data["action"] not in ACTIONS
         or any(type(data[k]) is not str for k in ("module_id", "task_id", "revision"))):
         raise StorageError("confirme abrir ou executar a Godot com a configuração exibida")
@@ -267,6 +271,10 @@ def launch(storage, pid, data):
             raise StorageError("já existe uma engine ativa neste projeto")
     prepared = godot.prepare(storage, pid, config["executable"], config["project_path"])
     argv = [prepared["executable"], "--path", prepared["project_dir"]]
+    if data.get("unattended"):
+        if not prepared["version"].startswith("4."):
+            raise StorageError("a execução Godot sem interface exige Godot 4.x")
+        argv.append("--headless")
     if data["action"] == "editor":
         argv.append("--editor")
     kind = "editor" if data["action"] == "editor" else "game"
@@ -293,9 +301,10 @@ def launch(storage, pid, data):
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
-            process = engine_process.start(argv, Path(prepared["project_dir"]))
-        except (OSError, StorageError):
-            return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
+            process = engine_process.start(argv, Path(prepared["project_dir"]), unattended=data.get("unattended", False))
+        except (OSError, StorageError) as exc:
+            code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
+            return public_run(storage, pid, _finish(storage, pid, rid, None, code))
         with _active_lock:
             _active[_key(storage, pid, rid)] = process
         try:

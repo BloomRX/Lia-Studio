@@ -208,12 +208,18 @@ def perform(root, port, folder, name, body, *, label, specs, submit, confirm_ser
     if not submit:
         if task is None:
             raise ValueError("nenhum pedido correspondente neste projeto; confira a conta, o objetivo, o escopo e o rótulo")
+        mid, tid = task
+        module = next(item for item in planning.get_modules(storage, pid) if item["id"] == mid)
+        request = next(item["operational_request"] for item in module["tasks"] if item["id"] == tid)
+        if request.get("last_blocker"):
+            return {"status": "blocked", "blocker": request["last_blocker"], "quando": request["blocked_at"]}, 1
         return {"status": "pending", "mensagem": "O pedido ainda não iniciou. Repita --delegate com os mesmos argumentos para tentar de novo."}, 0
     if selected is None or selected.get("enabled") is not True:
         raise ValueError("a conta informada não está cadastrada e habilitada; confira o nome em Contas e agentes")
     options = _submit_options(port, base, selected, capabilities, body, specs)
     confirm_service()
-    proposal = {**body, **options, "request_id": request_id, "agent": selected["agent"], "account_id": selected["id"]}
+    proposal = {**body, **options, "request_id": request_id, "agent": selected["agent"], "account_id": selected["id"],
+                "unattended": True}
     response = _json_request(port, "POST", base + "/delegate", proposal)
     rid = response.get("run_id")
     if not isinstance(rid, str) or not validation_sessions.ID.fullmatch(rid):

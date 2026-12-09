@@ -147,7 +147,9 @@ def check(label: str, command: list[str]) -> bool:
 
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     try:
-        process = engine_process.start(command, ROOT, env)
+        # Individual supervisors own interaction handling. The enclosing test Job
+        # also contains the intentional offscreen dialog in the Windows regression.
+        process = engine_process.start(command, ROOT, env, unattended=False)
         try:
             result = process.wait()
         finally:

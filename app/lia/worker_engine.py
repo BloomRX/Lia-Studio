@@ -236,7 +236,7 @@ class WorkerEngine:
         self.cwd = Path(record["cwd"])
         self.dir = storage.project_path(pid)
         self.snapshot_root = self.dir / "agent_validation_worktrees" / record["id"]
-        self.actions = tuple(authority["scope"]["engine_actions"])
+        self.actions = tuple(action for action in authority["scope"]["engine_actions"] if action in ("build", "test"))
         self.prepared_inputs = prepared_inputs
         self._prepared_root = None
         self._snapshots = {}
@@ -504,6 +504,18 @@ class WorkerEngine:
 
     def __call__(self, name, arguments, is_cancelled):
         try:
+            operation = name.removeprefix("lia_unreal_")
+            if operation in ("list_tags", "list_plugins"):
+                from . import headless
+                self._check_active(is_cancelled)
+                if (operation not in self.record["execution_policy"].get("editor_operations", [])
+                        or not isinstance(arguments, dict) or "operation" in arguments):
+                    raise StorageError("a ferramenta MCP não foi concedida nesta execução")
+                run = headless.editor_operation(self.storage, self.pid, self.record["id"], dict(arguments, operation=operation))
+                report = run["result"]["tag_read" if operation == "list_tags" else "plugin_observation"]
+                entries = report["tags" if operation == "list_tags" else "enabled"]
+                return {"ok": True, "run_id": run["id"], "count": report["count"], "items": entries[:64],
+                        "truncated": report["count"] > len(entries[:64])}
             immediate, operation = self._start(name, arguments, is_cancelled)
             if immediate is not None:
                 return immediate

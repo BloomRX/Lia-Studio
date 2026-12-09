@@ -126,6 +126,15 @@ class HeadlessTests(unittest.TestCase):
             self.assertEqual(code, 201, result)
             self.assertIn(run_agent.call_args.args[2]["account_id"], authority["scope"]["account_ids"])
             self.assertEqual(run_agent.call_args.kwargs["authority"]["id"], authority["id"])
+            manual = {**intent, "agent": "claude", "request_id": "claude-manual", "unattended": True,
+                      "write_paths": ["Source/Other.cpp"]}
+            for _ in range(2):
+                code, response = self.request("POST", delegate, manual)
+                self.assertEqual((code, response["blocker"]["code"]), (409, "interactive_client_required"), response)
+            self.assertEqual(run_agent.call_count, 1)
+            matching = [task for module in planning.get_modules(Storage(self.store.projects_dir), pid)
+                        for task in module["tasks"] if task.get("operational_request", {}).get("id") == "claude-manual"]
+            self.assertEqual(len(matching), 1)
 
     def test_development_policy_conflicts_on_stale_review_and_preserves_existing_contract(self):
         owner, request = self.policy_fixture(coordinator=False)
@@ -797,7 +806,12 @@ class HeadlessTests(unittest.TestCase):
         self.assertEqual((operations["build"]["tool"], operations["build"]["access"]), ("ubt", "coordinator_worktree"))
         self.assertEqual((operations["package"]["available"], operations["package"]["access"]), (True, "owner"))
         mcp = next(item for item in caps["engine_tools"] if item["tool"] == "unreal_mcp")
-        self.assertEqual((mcp["access"], mcp["verification"]), ("owner", "requires_live_editor_query"))
+        self.assertEqual((mcp["access"], mcp["verification"]), ("development_scope", "supervised_editor_per_operation"))
+        with patch.object(unreal_adapter, "discover_installs", return_value=[engine]):
+            code, readiness = self.request("GET", project + "/engine-readiness")
+        self.assertEqual(code, 200, readiness)
+        self.assertEqual(readiness["server"], "unchecked")
+        self.assertEqual(readiness["clients"]["codex"]["state"], "absent")
         self.assertEqual(self.request("GET", inventory)[0], 400)
         code, selected = self.request("GET", inventory + "?plugin=acquired&plugin=Missing")
         self.assertEqual(code, 200, selected)

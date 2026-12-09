@@ -348,9 +348,11 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if not _local_engine_access(handler):
             return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
         raise StorageError("use a descoberta Unreal MCP no editor vinculado; chamadas diretas aguardam autorização por ferramenta")
-    if (sub, method) in ((["capabilities"], "GET"), (["delegate"], "POST")):
+    if (sub, method) in ((["capabilities"], "GET"), (["engine-readiness"], "GET"), (["delegate"], "POST")):
         if not _local_engine_access(handler):
             return {"error": "as operações headless exigem o Studio em loopback"}, 403
+        if sub == ["engine-readiness"]:
+            return headless.engine_readiness(storage, pid)
         if method == "GET":
             return headless.capabilities(storage, pid)
         result = headless.delegate(storage, pid, body)
@@ -426,6 +428,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "GET" and len(sub) == 2 and sub[0] == "agent-chains":
             return agent_runtime.get_chain(storage, pid, sub[1])
         if sub[0] == "agent-runs" and len(sub) >= 2:
+            if method == "POST" and sub[2:] == ["editor"]:
+                return headless.editor_operation(storage, pid, sub[1], body)
             if method == "PUT" and sub[2:] == ["owner-review"]:
                 _require_local_owner(handler)
                 return headless.accept_as_owner(storage, pid, sub[1], body)

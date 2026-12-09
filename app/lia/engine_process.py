@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from contextlib import ExitStack
+from functools import lru_cache
 from pathlib import Path
 
 from . import windows_process_launch
@@ -75,6 +76,63 @@ _OUTPUT_LIMIT = 256 * 1024  # bytes per stream, including output from descendant
 _READ_SIZE = 64 * 1024
 _TAIL_LIMIT = 64 * 1024
 _LAUNCH_LOCK = threading.Lock()
+
+
+class InteractionRequired(OSError):
+    """A supervised unattended operation needs an owner's action."""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+@lru_cache(maxsize=1)
+def _dialog_api():
+    user = ctypes.WinDLL("user32", use_last_error=True, winmode=0x800)
+    bind = windows_process_launch.bind
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    enumerate_windows = bind(user, "EnumWindows", wintypes.BOOL, callback_type, wintypes.LPARAM)
+    visible = bind(user, "IsWindowVisible", wintypes.BOOL, wintypes.HWND)
+    enabled = bind(user, "IsWindowEnabled", wintypes.BOOL, wintypes.HWND)
+    control = bind(user, "GetDlgItem", wintypes.HWND, wintypes.HWND, ctypes.c_int)
+    window_class = bind(user, "GetClassNameW", ctypes.c_int, wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
+    owner = bind(user, "GetWindowThreadProcessId", wintypes.DWORD, wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+    return callback_type, enumerate_windows, visible, enabled, control, window_class, owner
+
+
+def _job_prompts(job):
+    """Return identifiable decisions in this Job, without reading or operating the UI."""
+    callback_type, enumerate_windows, visible, enabled, control, window_class, owner = _dialog_api()
+    found = set()
+
+    @callback_type
+    def inspect(hwnd, _):
+        name = ctypes.create_unicode_buffer(32)
+        if not visible(hwnd) or not window_class(hwnd, name, len(name)) or name.value != "#32770":
+            return True
+        pid = wintypes.DWORD()
+        if owner(hwnd, ctypes.byref(pid)) and pid.value:
+            try:
+                handle = _winapi.OpenProcess(0x1000, False, pid.value)  # PROCESS_QUERY_LIMITED_INFORMATION
+            except OSError:
+                return True
+            try:
+                member = wintypes.BOOL()
+                if _kernel.IsProcessInJob(handle, job, ctypes.byref(member)) and member.value:
+                    # A progress dialog often offers Cancel alone. Standard Win32
+                    # answer buttons identify decisions without inspecting captions.
+                    for button_id in (1, 3, 4, 5, 6, 7, 10, 11):
+                        button = control(hwnd, button_id)
+                        if (button and visible(button) and enabled(button)
+                                and window_class(button, name, len(name)) and name.value.casefold() == "button"):
+                            found.add((pid.value, hwnd, button))
+                            break
+            finally:
+                _winapi.CloseHandle(handle)
+        return True
+
+    enumerate_windows(inspect, 0)
+    return found
 
 
 def minimal_env() -> dict[str, str]:
@@ -192,7 +250,7 @@ class _Capture:
 
 
 class EngineProcess:
-    def __init__(self, process, pid, job, stdout, stderr, stdin=None, *, handoff=False):
+    def __init__(self, process, pid, job, stdout, stderr, stdin=None, *, handoff=False, unattended=False):
         self._process = process
         self.pid = pid
         self._job = job
@@ -200,6 +258,7 @@ class EngineProcess:
         self._stderr = _Capture(stderr)
         self._stdin = stdin
         self._handoff = handoff
+        self._unattended = unattended
         self._stdin_lock = threading.Lock()
         self._job_lock = threading.Lock()
         self._wait_lock = threading.Lock()
@@ -353,8 +412,18 @@ class EngineProcess:
             if self._process is None:
                 raise RuntimeError("os recursos desta execução já foram encerrados")
             deadline = None if timeout is None else time.monotonic() + timeout
+            next_dialog_check = time.monotonic() + 1
+            previous_prompts = set()
             try:
                 while _winapi.WaitForSingleObject(self._process, 0) == _winapi.WAIT_TIMEOUT:
+                    if self._unattended and time.monotonic() >= next_dialog_check:
+                        with self._job_lock:
+                            prompts = _job_prompts(self._job) if self._job is not None else set()
+                        if previous_prompts & prompts:
+                            self._drain(on_stdout, on_stderr)
+                            raise InteractionRequired("windows_dialog_required")
+                        previous_prompts = prompts
+                        next_dialog_check = time.monotonic() + 1
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("tempo limite do processo da engine excedido")
                     if on_tick is not None:
@@ -376,7 +445,7 @@ class EngineProcess:
 
 
 def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False,
-           memory_limit_bytes: int | None = None, handoff=False, appcontainer=None) -> EngineProcess:
+           memory_limit_bytes: int | None = None, handoff=False, appcontainer=None, unattended=None) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
@@ -386,6 +455,10 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
 
     if console and stdin_pipe:
         raise ValueError("console interativo e entrada por pipe são exclusivos")
+    if unattended is None:
+        unattended = not console and not handoff
+    if unattended and (console or handoff):
+        raise ValueError("execução não assistida exige supervisão contínua e console fechado")
     if handoff and (console or stdin_pipe or memory_limit_bytes is not None):
         raise ValueError("o bootstrap persistente usa execução headless sem pipes ou limite de Job")
     if appcontainer is not None and (console or handoff or env is None):
@@ -447,7 +520,7 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
         _check_win32(_kernel.IsProcessInJob(process, job, ctypes.byref(member)))
         if not member.value:
             raise OSError("o processo não foi associado ao Job antes da execução")
-        result = EngineProcess(process, pid, job, stdout, stderr, stdin_writer, handoff=handoff)
+        result = EngineProcess(process, pid, job, stdout, stderr, stdin_writer, handoff=handoff, unattended=unattended)
         resume_count = _kernel.ResumeThread(thread)
         _check_win32(resume_count != 0xFFFFFFFF)
         if resume_count != 1:

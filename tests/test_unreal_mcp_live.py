@@ -108,7 +108,7 @@ class LiveUnrealMCP(unittest.TestCase):
         print(f"PluginToolset aplicado pela prévia {applied['plan_revision']}; "
               f"SHA-256 antes {applied['before_sha256']}; depois {applied['after_sha256']}", flush=True)
         run = editor_runs.launch(store, pid, "unreal", {
-            "revision": rev, "module_id": "", "task_id": "", "action": "editor", "confirm": True,
+            "revision": rev, "module_id": "", "task_id": "", "action": "editor", "confirm": True, "unattended": True,
         })
         self.assertEqual(run["status"], "running", run)
         rid, _, process = editor_runs.active_unreal_editor(store, pid, rev)

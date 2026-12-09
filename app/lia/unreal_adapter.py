@@ -285,7 +285,7 @@ def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
             raise StorageError("filtro de testes inválido")
         return [str(Path(engine["root"]) / CMD_REL), str(uproject),
                 f"-ExecCmds=Automation RunTests {test_filter}; Quit",
-                "-unattended", "-nullrhi", "-nosplash", "-NoSound", "-stdout", "-FullStdOutLogOutput",
+                *editor_runs.UNATTENDED_UNREAL, "-stdout", "-FullStdOutLogOutput",
                 f"-ReportExportPath={report_dir(uproject, rid)}"]
     if action == "package":
         if configuration != "Development" or not SAFE.fullmatch(target or ""):
@@ -1099,6 +1099,8 @@ def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, ed
         failure = "timeout"
     except BuildInputError:
         failure = "build_inputs_rejected"
+    except engine_process.InteractionRequired as exc:
+        failure, output = exc.code, process.snapshot()
     except Exception:
         failure = "supervision_error"
     with ExitStack() as publication:
@@ -1325,6 +1327,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     from . import agent_runtime, resource_admission
     if os.name != "nt":
         raise StorageError("build, testes e pacotes Unreal exigem Studio em Windows")
+    if agent_run_id and engine_process.windows_process_launch.elevated():
+        raise StorageError("inicie o Studio sem elevação para executar operações Unreal delegadas")
     allowed = {"action", "uproject", "module_id", "task_id", "target", "configuration",
                "test_filter", "confirm", "revision", "build_run_id", "package_run_id"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
@@ -1408,18 +1412,18 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         _require_disposable(info, approved_worktree)
         if prepared is not None and approved_worktree is not None and not live_snapshot:
             _require_disposable(info)
-        launch_options = {}
+        launch_options = {"unattended": False} if playtest else {}
         if prepared is not None:
             profile, home, scope, claim, quarantine = prepared
             if reservation.memory_budget_bytes is None:
                 raise resource_admission.Busy("a execução contida exige uma medição de memória do host",
                                               resource_admission.status())
             if action == "test":
-                launch_options = {"appcontainer": profile, "memory_limit_bytes": reservation.memory_budget_bytes}
+                launch_options.update(appcontainer=profile, memory_limit_bytes=reservation.memory_budget_bytes)
                 env = {**engine_process.minimal_env(),
                        **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
                        "UE_SKIP_UBT_SDK_SETUP": "1"}
-                argv.extend(("-NoCrashDialog", "-nop4", "-culture=en", "-DDC=(Memory=(Type=Memory))",
+                argv.extend(("-culture=en", "-DDC=(Memory=(Type=Memory))",
                              "-DDC-NoDefaultGraph", f"-UserDir={home}", f"-ABSLOG={home / 'Editor.log'}"))
         if action == "package":
             output = package_dir(uproject, rid)
@@ -1497,8 +1501,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                                                     reservation.memory_budget_bytes, cache_targets=worker_editor_evidence)
             else:
                 process = engine_process.start(argv, cwd, env, **launch_options)
-        except (OSError, ValueError):
-            failure = "start_error"
+        except (OSError, ValueError) as exc:
+            failure = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             if prepared is not None:
                 try:
                     scope.close()

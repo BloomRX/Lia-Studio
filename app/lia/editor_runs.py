@@ -22,6 +22,12 @@ ENGINES = ("unity", "unreal")
 # Names are a sanity check, not a signature or proof of vendor/compatibility.
 BINARIES = {"unity": ("unity.exe",), "unreal": ("unrealeditor.exe", "ue4editor.exe")}
 UNREAL_FIXTURE_MARKER = ".lia-disposable"
+# Overrides apply to this development process only. TraceLog's built-in TCP
+# control socket is separate from launching UnrealTraceServer.
+UNATTENDED_UNREAL = ("-unattended", "-nullrhi", "-nosplash", "-NoSound", "-NoCrashDialog", "-nop4",
+                     "-NoTraceServer", "-traceautostart=0", "-UDPMESSAGING_TRANSPORT_ENABLE=false",
+                     "-ini:Engine:[/Script/TcpMessaging.TcpMessagingSettings]:EnableTransport=False",
+                     "-ini:Engine:[HTTPServer.Listeners]:DefaultBindAddress=127.0.0.1")
 _active: dict[tuple, object] = {}
 _lock = threading.Lock()
 
@@ -177,7 +183,7 @@ def active_unreal_editor(storage, pid, revision):
                     continue
                 process = _active.get(_key(storage, pid, run["id"]))
                 if process is not None and process.is_running():
-                    return run["id"], descriptor.stem, process
+                    return run["id"], descriptor, process
         raise StorageError("abra o editor da fixture pelo Studio antes de consultar o Unreal MCP")
 
 
@@ -204,7 +210,7 @@ def _finish(storage, pid, rid, output, failure=None):
         if not current or current["finished_at"] is not None:
             raise StorageError("resultado terminal do editor não pode ser alterado")
         if failure:
-            state, result = "failed", godot_runs._result(failure)
+            state, result = "failed", godot_runs._result(failure, **(output or {}))
         else:
             exit_code = output["exit_code"]
             cancelled = (current["state"] == "cancellation_pending"
@@ -222,10 +228,13 @@ def _finish(storage, pid, rid, output, failure=None):
 def _wait(storage, pid, rid, process, reservation=None):
     try:
         output = process.wait()
+        failure = None
+    except engine_process.InteractionRequired as exc:
+        output, failure = process.snapshot(), exc.code
     except Exception:
-        output = None
+        output, failure = None, "supervision_error"
     try:
-        _finish(storage, pid, rid, output, None if output is not None else "supervision_error")
+        _finish(storage, pid, rid, output, failure)
     except (OSError, StorageError):
         pass  # leitura posterior exibe interrupted se resultado não persistiu
     finally:
@@ -240,7 +249,8 @@ def launch(storage, pid, engine, data):
     if not _platform():
         raise StorageError("abrir Unity/Unreal exige Studio em Windows com supervisão")
     if (engine not in ENGINES or type(engine) is not str or type(data) is not dict
-        or set(data) != {"revision", "module_id", "task_id", "action", "confirm"}
+        or set(data) - {"unattended"} != {"revision", "module_id", "task_id", "action", "confirm"}
+        or type(data.get("unattended", False)) is not bool
         or data["action"] != "editor" or data["confirm"] is not True
         or any(type(data[k]) is not str for k in ("revision", "module_id", "task_id"))):
         raise StorageError("confirme abrir o editor selecionado e a revisão atual")
@@ -287,9 +297,12 @@ def launch(storage, pid, engine, data):
         storage.write_history(pid, NAME, records)
         argv = [str(exe), "-projectPath", str(descriptor.parent.parent)] if engine == "unity" else [str(exe), str(descriptor)]
         try:
-            process = engine_process.start(argv, cwd)
-        except OSError:
-            return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
+            if data.get("unattended"):
+                argv.extend(UNATTENDED_UNREAL if engine == "unreal" else ("-batchmode", "-nographics", "-quit", "-logFile", "-"))
+            process = engine_process.start(argv, cwd, unattended=data.get("unattended", False))
+        except OSError as exc:
+            code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
+            return public_run(storage, pid, _finish(storage, pid, rid, None, code))
         with _lock:
             _active[_key(storage, pid, rid)] = process
         try:

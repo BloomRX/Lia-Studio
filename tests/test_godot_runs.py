@@ -89,6 +89,19 @@ class TestGodotRuns(unittest.TestCase):
         self.assertEqual(result["inspection"]["status"], "unavailable")
         self.assertEqual(result["config"], saved)
 
+    def test_unattended_godot_uses_headless_mode_and_records_an_unexpected_dialog(self):
+        config = self.configure()
+        process = FakeProcess()
+        with (patch.object(godot, "_probe", return_value="4.7.2"),
+              patch.object(process, "wait", side_effect=engine_process.InteractionRequired("windows_dialog_required")),
+              patch.object(engine_process, "start", return_value=process) as spawn):
+            run = self.launch(config, unattended=True)
+            details = self.wait_terminal(run["id"])
+        self.assertIn("--headless", spawn.call_args.args[0])
+        self.assertTrue(spawn.call_args.kwargs["unattended"])
+        self.assertEqual(details["run"]["result"]["code"], "windows_dialog_required")
+        self.assertEqual(run_history.run_detail(Storage(self.store.projects_dir), self.pid, run["id"])["run"]["status"], "failed")
+
     def test_lifecycle_logs_tasks_reviews_and_restart(self):
         config = self.configure()
         process = FakeProcess()
@@ -100,7 +113,7 @@ class TestGodotRuns(unittest.TestCase):
                     self.launch(config, **overrides)
             start.assert_not_called()
             rid = self.launch(config)["id"]
-            start.assert_called_once_with([str(self.fake_exe), "--path", str(self.game)], self.game)
+            start.assert_called_once_with([str(self.fake_exe), "--path", str(self.game)], self.game, unattended=False)
             detail = run_history.run_detail(self.store, self.pid, rid)
             self.assertIsNone(detail["run"]["result"])
             self.assertIn("game started", detail["run"]["live"]["stdout"])

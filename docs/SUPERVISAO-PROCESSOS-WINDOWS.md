@@ -1,5 +1,49 @@
 # Supervisão de processos no Windows
 
+## Execução não assistida em 9 de dezembro
+
+O registro operacional do Windows associou 18 eventos 2011 a cópias privadas de `UnrealEditor-Cmd.exe` nas fixtures, entre 02h06 e 13h50, horário de Brasília. Todos apontaram TCP 1985. O evento informa que o Firewall bloqueou a escuta e não conseguiu notificar o usuário. Os registros 25508 e 26236 delimitam essa amostra. Na fonte instalada da UE 5.9, `TraceLog/Private/Trace/Control.cpp` escolhe 1985 e tenta portas alternativas se a primeira estiver ocupada. `WindowsTrace.cpp` usa endereço IPv4 curinga. O MCP oficial usa outro listener. Desativar a inicialização do UnrealTraceServer, por si só, deixa o listener interno de TraceLog no binário.
+
+Também havia duas regras criadas pelo fluxo de consulta ao usuário para o `UbaCli.exe` de uma pasta `lia-rc-*` descartável. A regra pertence ao caminho completo do executável. Uma nova pasta representa outro aplicativo para esse mecanismo do Windows. Os três perfis consultados tinham Firewall ativo, entrada bloqueada por padrão e notificações habilitadas. Esses registros identificam as aplicações. O Windows não forneceu uma contagem confiável de cliques ou um vínculo de cada janela com uma Task. [Regras de aplicativo no Windows](https://learn.microsoft.com/en-us/windows/security/operating-system-security/network-security/windows-firewall/rules)
+
+### Preparação de uma rodada
+
+No terminal habitual, confira os projetos vinculados de uma vez. O exemplo guarda o relatório fora dos repositórios.
+
+```powershell
+$plano = Join-Path $env:TEMP 'lia-preparacao.json'
+python run.py --prepare-unattended 'J:\Jogos\ProjetoA' 'J:\Jogos\ProjetoB' | Set-Content -Encoding utf8 -LiteralPath $plano
+Get-Content -Raw -LiteralPath $plano
+```
+
+O relatório identifica CLIs do contrato, transportes interativos, cópias de engine já preparadas e a política efetiva por executável. O coordenador escuta em `127.0.0.1`. O App Server usa stdio. O MCP exige listener loopback, PID supervisionado e identidade do projeto e diretório. A compra de franquia, aceite de licença, login, Windows Hello e recuperação do proprietário continuam no cliente ou terminal apropriado. O runtime verifica a conta selecionada antes da delegação. Um pedido por `--delegate` que dependa do console Claude da assinatura registra a dependência na Task antes de abrir o cliente. Uma consulta com `--result` recupera o impedimento.
+
+Para build e PIE em AppContainer sem capacidades de rede, o Windows pode registrar um bloqueio de entrada e o teste pode produzir evidência normalmente. Nenhuma regra de liberação é necessária. A opção `optional_block_for_contained_editor` permite antecipar a negativa para aquela cópia privada. O diagnóstico histórico UBA tem um controle fora do AppContainer e exige uma negativa efetiva antes de iniciar esse controle. Com os opt-ins já documentados da Unreal e do Windows SDK, a preparação materializa esse pequeno conjunto de binários em uma pasta identificada pelo conteúdo. O teste reutiliza a mesma pasta e verifica o conteúdo antes de cada uso.
+
+Quando a rodada exigir essa preparação administrativa, o proprietário revisa o relatório e executa uma única operação em um terminal elevado, no checkout conferido. O script só cria regras **de bloqueio de entrada** para os executáveis privados reconhecidos. Ele verifica a política efetiva e recusa colisões. Uma aplicação parcial pode ser repetida. A remoção verifica a identidade das regras locais do Studio. Os workers continuam no terminal comum.
+
+```powershell
+.\tools\Prepare-Unattended.ps1 -PlanFile "$env:TEMP\lia-preparacao.json" -Action Inspect
+.\tools\Prepare-Unattended.ps1 -PlanFile "$env:TEMP\lia-preparacao.json" -Action Apply
+# Ao aposentar as cópias da rodada
+.\tools\Prepare-Unattended.ps1 -PlanFile "$env:TEMP\lia-preparacao.json" -Action Remove
+```
+
+### Durante a execução
+
+| Dependência | Tratamento do backend |
+| --- | --- |
+| UAC e elevação do executável | O runtime recusa delegação a partir de processo elevado. Uma criação recusada com Win32 740 fica no resultado. O Studio não solicita elevação ao worker. |
+| Console e diálogos Win32 | O supervisor usa entrada fechada ou o protocolo previsto. Duas observações do mesmo diálogo do Job, com um botão de decisão Win32 visível e habilitado, produzem `windows_dialog_required`. O supervisor encerra a árvore desse Job e guarda a saída disponível. Um diálogo de progresso com apenas Cancelar pode prosseguir. |
+| Falta de autenticação, franquia ou configuração | A verificação usa o perfil escolhido. O pedido operacional e o último bloqueio ficam na Task. Outra conta exige seleção explícita. |
+| SDKs, ferramentas e recursos do host | O adapter verifica executáveis e versões. O cenário contido usa cópias privadas e reserva de recursos. Falta transitória de memória usa a espera já existente e continua sujeita a cancelamento e revogação. |
+| Engine e diálogos do projeto | Godot 4 usa `--headless` no modo não assistido. Unity usa `-batchmode -nographics -quit`. Unreal usa `-unattended -NoCrashDialog`, desabilita transportes auxiliares e solicita HTTP em loopback. A inicialização manual do Editor continua disponível. |
+| Interrupção de uma ferramenta durante o turno | O App Server recebe o resultado da ferramenta e um pedido de interrupção do turno. A sessão, os arquivos e o histórico permitem revisão e retomada. Uma Task independente mantém sua própria admissão. |
+
+A sondagem de janelas cobre diálogos Win32 no desktop acessível ao supervisor. Uma interface personalizada, um consentimento do Windows no desktop seguro ou uma espera sem sinal inequívoco pode chegar ao prazo operacional. O código conserva a classificação observada. Mensagens 2011 podem ocorrer mesmo durante uma operação concluída com êxito. [Enumeração de janelas](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows)
+
+Os demais produtos Lia podem adotar o mesmo contrato de processo, resultado retomável e preparação administrativa específica ao executável. A identificação de dependências e os argumentos de cada ferramenta pertencem ao respectivo adapter.
+
 ## Incidente de 7 de dezembro de 2026
 
 A aba deixada aberta pelo Windows Terminal exibia `0x800700e8` e o comando Python que imprimia `terminal fixture`. O comando pertencia ao teste de console interativo em `tests/test_engine_process.py`. O teste passava `console=True` e acionava `CREATE_NEW_CONSOLE` dentro de uma suíte headless. O Windows Terminal foi iniciado como host delegado de console, fora da árvore da fixture. `0x800700e8` corresponde a `ERROR_NO_DATA` na API Win32, que indica um pipe em fechamento. O texto na aba e a chamada no teste identificam a origem da janela. A ordem interna em que o host fechou o pipe permanece desconhecida. [Códigos Win32](https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes--0-499-) · [Criação de processos](https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags)

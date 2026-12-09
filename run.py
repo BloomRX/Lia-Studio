@@ -216,7 +216,7 @@ def _policy_summary(policy, state):
             or any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
                    or item.get("agent") not in ("codex", "claude") for item in accounts)
             or not isinstance(roots, list) or not roots or any(not isinstance(path, str) for path in roots)
-            or not isinstance(actions, list) or any(action not in ("build", "test") for action in actions)
+            or not isinstance(actions, list) or any(action not in ("build", "test", "mcp_read") for action in actions)
             or type(policy.get("additional_budget_usd")) is not int or policy["additional_budget_usd"] != 0):
         raise ValueError("resposta inválida da política ou orçamento adicional diferente de zero")
     return {"workspace": workspace, "accounts": [{"name": item["name"], "agent": item["agent"]} for item in accounts],
@@ -286,6 +286,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Servidor local do Lia Studio")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--ensure", action="store_true", help="reutiliza ou inicia o serviço do coordenador")
+    modes.add_argument("--prepare-unattended", nargs="+", metavar="PASTA", help="confere em lote a preparação dos projetos para execução não assistida")
     modes.add_argument("--coordinator", action="store_true", help="roda somente a API do coordenador em primeiro plano")
     modes.add_argument("--stop", action="store_true", help="encerra o serviço do coordenador quando ocioso")
     modes.add_argument("--init-owner", action="store_true", help="gera a credencial local do proprietário antes de iniciar o serviço")
@@ -295,7 +296,7 @@ def main() -> int:
     modes.add_argument("--result", metavar="PASTA", help="consulta o resultado usando os mesmos argumentos da delegação")
     parser.add_argument("--account", action="append", metavar="NOME", help="nome exato de uma conta já cadastrada; pode ser repetido")
     parser.add_argument("--write-root", action="append", metavar="CAMINHO", help="escopo de edição relativo à raiz Git; pode ser repetido")
-    parser.add_argument("--engine-action", action="append", choices=("build", "test"), help="operação Unreal autorizada; pode ser repetida")
+    parser.add_argument("--engine-action", action="append", choices=("build", "test", "mcp_read"), help="operação Unreal autorizada; pode ser repetida")
     parser.add_argument("--objective", metavar="TEXTO", help="objetivo da solicitação")
     parser.add_argument("--verify", metavar="CRITÉRIO", help="critério de verificação opcional")
     parser.add_argument("--write-path", action="append", metavar="ARQUIVO", help="arquivo relativo à raiz Git; indica uma edição e pode ser repetido")
@@ -333,6 +334,18 @@ def main() -> int:
         return 1
     if args.account or args.write_root or args.engine_action:
         parser.error("use --account, --write-root e --engine-action com --development-policy")
+    if args.prepare_unattended:
+        from app.lia.storage import Storage
+        from app.lia.windows_unattended import preparation
+        try:
+            root = default_projects_dir()
+            if not root.is_dir():
+                raise StorageError("vincule o projeto ao Studio antes de conferir suas dependências")
+            print(json.dumps(preparation(Storage(root), args.prepare_unattended), ensure_ascii=False, indent=2))
+            return 0
+        except (OSError, ValueError, StorageError) as error:
+            print(str(error), file=sys.stderr)
+            return 1
     if args.init_owner or args.reset_owner:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             parser.error("execute a operação no terminal privado do proprietário")

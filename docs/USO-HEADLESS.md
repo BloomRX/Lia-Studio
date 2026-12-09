@@ -234,3 +234,7 @@ As partes 7 e 8 do gate passaram no Windows. Também passaram os dez testes da s
 Na regressão da edição com escopo explícito, uma fixture headless usou a Unreal 5.9 instalada. O UBT `4d27fb49c88f` compilou com código zero e a Automation `07a9e1072b9f` passou no PIE. A API recuperou a evidência íntegra de SHA-256 `0a5268e60d500fe333fc5f377dd6144782f63e3c4aec51f3e4a239756459d752` e a revisão `7db018c4c10a` depois de reabrir o armazenamento. O processo que editou `HANDOFF.md` foi controlado pela fixture. O checkout Git de origem ficou intacto.
 
 As partes 7 e 8 passaram novamente com a consulta seletiva de plugins, o controle de edições paralelas e a margem de pausa. A suíte App Server com o CLI oficial habilitado passou em 11 testes. A fixture de margem confirmou a interrupção com 35 tokens observados e saldo de 40, após a conclusão do comando ativo. As sessões oficiais de verificação foram inicializadas sem enviar um turno de inferência.
+
+## Preparação para execução não assistida no Windows
+
+Use `python run.py --prepare-unattended PASTA [PASTA ...]` para conferir as dependências dos projetos da rodada. Uma Task que exige intervenção mostra o bloqueio em `--result`. Os procedimentos de preparação em lote e remoção das regras específicas estão no [guia de supervisão do Windows](SUPERVISAO-PROCESSOS-WINDOWS.md).
