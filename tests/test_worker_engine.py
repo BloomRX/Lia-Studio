@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -13,9 +14,10 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import (agent_accounts, agent_runtime, codex_transport, engine_process, headless, local_server,
+from app.lia import (agent_accounts, agent_runtime, codex_transport, engine_process, godot, headless, local_server,
                      project_source, resource_admission, snapshot_git, unreal_adapter, unreal_worker_inputs, worker_engine)
 from app.lia.storage import Storage, StorageError
+from app.lia import windows_unattended
 from test_agent_runtime import FakeProcess
 from test_unreal_adapter import editor_dll_bytes, write_editor_artifacts, write_engine_editor_map
 from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
@@ -442,8 +444,24 @@ class WorkerEngineTest(unittest.TestCase):
             self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(
                 16 * 1024**3, 8 * 1024**3, 5,
             )))
-        temp = os.environ["LIA_TEST_UNREAL_TEMP"] if native else None
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-worker-", dir=temp))).resolve()
+        if native:
+            base = godot._local_path(Path(os.environ["LIA_TEST_UNREAL_TEMP"]).resolve(strict=True))
+            root = Path(tempfile.mkdtemp(prefix="lia-worker-", dir=base))
+            store = Storage(root / "store")
+            pid = None
+
+            def remove_fixture():
+                if pid and (agent_runtime.has_active(store, pid) or unreal_adapter.has_active(store, pid)):
+                    print(f"Fixture preservada enquanto a supervisão confirma a limpeza: {root}", flush=True)
+                    return
+                if godot._local_path(root).parent != base or not root.name.startswith("lia-worker-"):
+                    raise RuntimeError("a área descartável mudou antes da limpeza")
+                shutil.rmtree(root)
+
+            self.addCleanup(remove_fixture)
+        else:
+            root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-worker-"))).resolve()
+            store = Storage(root / "store")
         game = root / "game"
         write_path = "Source/Combat.cpp"
         if native:
@@ -462,12 +480,11 @@ class WorkerEngineTest(unittest.TestCase):
         fixture_git(game, "add", "--all")
         fixture_git(game, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
         original_head = fixture_git(game, "rev-parse", "HEAD")
-        store = Storage(root / "store")
         local_server.enroll_owner(store.projects_dir)
         pid = project_source.link(store, {"path": str(game)})["project_id"]
         exe = root / "codex.exe"
         exe.touch()
-        # Exercise the same cold first use and operational ceiling as the standard development policy.
+        # Match the production deadline. Initial copying runs in the preparation step.
         timeout_s = agent_runtime.TIMEOUT_CAP_S if native else 55
         config = agent_runtime.save_config(store, pid, {"enabled": True, "agents": {"codex": {
             "executable": str(exe), "max_budget_usd": .05, "timeout_s": timeout_s,
@@ -481,7 +498,12 @@ class WorkerEngineTest(unittest.TestCase):
             "scope": {"agents": ["codex"], "account_ids": [aid], "write_roots": ["Source"], "engine_actions": ["build", "test"]}})
         if native:
             engine = native_install
-            print(f"Unreal do worker: primeiro uso em {store.project_path(pid)}", flush=True)
+            print(f"Unreal do worker: preparando antes do turno em {store.project_path(pid)}", flush=True)
+            with patch.object(unreal_adapter, "discover_installs", return_value=[engine]):
+                began = time.monotonic()
+                report = windows_unattended.preparation(store, [str(descriptor)], warm_toolchain=True)
+                self.assertEqual(report["projects"][0]["worker_toolchain"], "prepared", report)
+                print(f"Preparação fora do turno: {round((time.monotonic() - began) * 1000)} ms", flush=True)
         else:
             engine_root = root / "UE"
             build_version = engine_root / unreal_adapter.VERSION_REL
@@ -563,6 +585,7 @@ class WorkerEngineTest(unittest.TestCase):
                 controlled.enter_context(patch.object(engine_process, "start", side_effect=engine_start))
             started = headless.delegate(store, pid, {"request_id": "live-engine-fixture", "title": "Corrigir C4458",
                 "instruction": "Implemente e valide", "agent": "codex", "mode": "edit", "transport": "app_server",
+                "unattended": native,
                 "authority_id": authority["id"], "account_id": aid, "write_paths": [write_path]})
             try:
                 deadline = time.monotonic() + (timeout_s + 20 if native else 30)
@@ -572,9 +595,20 @@ class WorkerEngineTest(unittest.TestCase):
                         break
                     time.sleep(.5 if native else .1)
             finally:
-                for proc in provider_processes:
-                    if proc.is_running():
-                        proc.cancel()
+                if native and agent_runtime.has_active(store, pid):
+                    try:
+                        agent_runtime.cancel(store, pid, started["run_id"], {"confirm": True})
+                    except StorageError:
+                        pass  # The provider may already be down while its tool is cleaning up.
+                    # Tool cleanup has its own observation window and can outlast the turn.
+                    cleanup_deadline = time.monotonic() + 180
+                    while agent_runtime.has_active(store, pid) and time.monotonic() < cleanup_deadline:
+                        time.sleep(.5)
+                    run = agent_runtime.get_run(store, pid, started["run_id"])
+                else:
+                    for proc in provider_processes:
+                        if proc.is_running():
+                            proc.cancel()
         engine_runs = unreal_adapter.list_runs(store, pid)
         self.assertEqual(run["status"], "completed", [run.get("result"), engine_runs])
         if repeat_error:

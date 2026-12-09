@@ -359,7 +359,7 @@ def main() -> int:
                 raise StorageError("vincule o projeto ao Studio antes de conferir suas dependências")
             report = preparation(Storage(root), args.prepare_unattended, warm_toolchain=args.prepare_toolchain,
                                  is_cancelled=cancelled.is_set, progress=progress)
-            print(json.dumps(report, ensure_ascii=False, indent=2))
+            print(json.dumps(report, ensure_ascii=True, indent=2))
             return 130 if cancelled.is_set() else 0
         except (OSError, ValueError, StorageError) as error:
             print(str(error), file=sys.stderr)
