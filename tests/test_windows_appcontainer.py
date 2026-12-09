@@ -150,6 +150,19 @@ class WindowsAppContainerTests(unittest.TestCase):
         self.assertNotEqual(result["exit_code"], 0)
         self.assertNotIn("all_packages", result["stdout"])
 
+    def test_ordinary_profile_keeps_the_previous_snapshot_outside_its_writable_tree(self):
+        selected = self.output / "snapshots" / "selected"
+        previous = selected.with_name("previous")
+        selected.mkdir(parents=True)
+        previous.mkdir()
+        profile = self.stack.enter_context(windows_appcontainer.Profile(least_privileged=False))
+        windows_appcontainer.prepare_workspace(profile, self.root, selected, selected, self.sources)
+        for target, allowed in ((selected, True), (previous, False)):
+            relative = target.relative_to(self.root) / "result.txt"
+            result = self._launch(profile, "cmd.exe", "/d", "/c", f"echo result> {relative}", home=selected).wait(10)
+            self.assertEqual(result["exit_code"] == 0, allowed, result["stderr"])
+            self.assertEqual((target / "result.txt").exists(), allowed)
+
     def test_appcontainer_with_no_capabilities_cannot_connect_to_fixture_loopback(self):
         profile = self._profile(least_privileged=False)
         with _Listener(("127.0.0.1", 0), _Handler) as listener:

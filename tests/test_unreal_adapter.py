@@ -184,7 +184,8 @@ class UnrealAdapterTest(unittest.TestCase):
         def write_history(pid, name, records, *args, **kwargs):
             if name == ua.NAME and records[-1]["finished_at"] is not None:
                 with ua._lock:
-                    self.assertIn(Path(records[-1]["uproject"]).parents[2], ua._prepared_roots)
+                    self.assertTrue(any(Path(records[-1]["uproject"]).is_relative_to(root)
+                                        for root in ua._prepared_roots))
                 events.append("terminal_published")
             return storage_write(pid, name, records, *args, **kwargs)
 
@@ -316,6 +317,26 @@ class UnrealAdapterTest(unittest.TestCase):
                        installs=installs, prepared_root=root)
             start.assert_called_once()
             profile.close.assert_called_once()
+
+    def test_prepared_automation_grants_write_only_to_selected_snapshot_tree(self):
+        root, installs, payload = self.prepared_automation()
+        original = Path(payload["uproject"])
+        work = root / "work" / "run" / "selected"
+        other = work.with_name("previous")
+        for folder in (work, other):
+            folder.mkdir(parents=True)
+            shutil.copytree(original.parent, folder / "game")
+        payload["uproject"] = str(work / "game" / original.name)
+        process = Mock()
+        process.wait.return_value = {"exit_code": 86, "stdout": "", "stderr": "", "truncated": False}
+        with self.trace_prepared_automation([], process) as (_, _, preparation, _):
+            started = ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+            done = ua.wait_for(self.store, self.pid, started["id"], 10)
+            self.assertEqual(done["result"]["exit_code"], 86)
+            _, _, writable, home, _ = preparation.call_args.args
+            self.assertEqual(writable, work)
+            self.assertEqual(home.parent, work)
+            self.assertFalse(other.is_relative_to(writable))
 
     def test_prepared_build_qualifies_git_snapshot_and_links_contained_automation(self):
         root, installs, project, inputs, build, test = self.prepared_build()

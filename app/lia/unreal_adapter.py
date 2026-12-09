@@ -1121,9 +1121,10 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None):
     from . import windows_appcontainer
 
     root = godot._local_path(Path(root))
-    work = godot._local_path(root / "work")
+    work_root = godot._local_path(root / "work")
+    work = godot._local_path(uproject.parent.parent)
     engine = godot._local_path(root / "ue")
-    if Path(installation["root"]) != engine or not uproject.is_relative_to(work):
+    if Path(installation["root"]) != engine or not work.is_relative_to(work_root):
         raise StorageError("o Editor e o projeto precisam pertencer à mesma área Unreal preparada")
     if not installation["version"].startswith("5.9."):
         raise StorageError("a área contida do Editor exige uma instalação Unreal 5.9 verificada")
