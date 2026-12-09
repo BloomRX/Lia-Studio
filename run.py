@@ -287,6 +287,8 @@ def main() -> int:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--ensure", action="store_true", help="reutiliza ou inicia o serviço do coordenador")
     modes.add_argument("--prepare-unattended", nargs="+", metavar="PASTA", help="confere em lote a preparação dos projetos para execução não assistida")
+    parser.add_argument("--prepare-toolchain", action="store_true",
+                        help="prepara a cópia privada da Unreal antes dos turnos de agente")
     modes.add_argument("--coordinator", action="store_true", help="roda somente a API do coordenador em primeiro plano")
     modes.add_argument("--stop", action="store_true", help="encerra o serviço do coordenador quando ocioso")
     modes.add_argument("--init-owner", action="store_true", help="gera a credencial local do proprietário antes de iniciar o serviço")
@@ -304,6 +306,8 @@ def main() -> int:
     parser.add_argument("--request-label", metavar="RÓTULO", help="distingue solicitações independentes para o mesmo objetivo")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8080"))
     args = parser.parse_args()
+    if args.prepare_toolchain and not args.prepare_unattended:
+        parser.error("use --prepare-toolchain com --prepare-unattended")
     if not 1 <= args.port <= 65535:
         parser.error("porta deve estar entre 1 e 65535")
     if args.delegate is not None or args.result is not None:
@@ -335,17 +339,34 @@ def main() -> int:
     if args.account or args.write_root or args.engine_action:
         parser.error("use --account, --write-root e --engine-action com --development-policy")
     if args.prepare_unattended:
+        import signal
+        from threading import Event
         from app.lia.storage import Storage
         from app.lia.windows_unattended import preparation
+        cancelled = Event()
+        last_stage = None
+
+        def progress(stage, _count, _files, _bytes, _total):
+            nonlocal last_stage
+            if stage != last_stage:
+                print(f"Preparação local da Unreal: {stage}", file=sys.stderr, flush=True)
+                last_stage = stage
+
+        handler = signal.signal(signal.SIGINT, lambda *_: cancelled.set()) if args.prepare_toolchain else None
         try:
             root = default_projects_dir()
             if not root.is_dir():
                 raise StorageError("vincule o projeto ao Studio antes de conferir suas dependências")
-            print(json.dumps(preparation(Storage(root), args.prepare_unattended), ensure_ascii=False, indent=2))
-            return 0
+            report = preparation(Storage(root), args.prepare_unattended, warm_toolchain=args.prepare_toolchain,
+                                 is_cancelled=cancelled.is_set, progress=progress)
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 130 if cancelled.is_set() else 0
         except (OSError, ValueError, StorageError) as error:
             print(str(error), file=sys.stderr)
             return 1
+        finally:
+            if handler is not None:
+                signal.signal(signal.SIGINT, handler)
     if args.init_owner or args.reset_owner:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             parser.error("execute a operação no terminal privado do proprietário")

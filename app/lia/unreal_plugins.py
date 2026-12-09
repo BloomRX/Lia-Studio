@@ -16,7 +16,7 @@ from .storage import StorageError
 
 PROFILE = {
     "id": "unreal-ai-editor",
-    "version": 1,
+    "version": 2,
     "name": "Desenvolvimento com IA no Unreal Editor",
     "plugins": ["ModelContextProtocol", "AllToolsets", "ToolsetRegistry", "PythonScriptPlugin"],
 }
@@ -462,11 +462,9 @@ def _plan(storage, pid, data, *, snapshot=None):
             continue
         selected.append(key)
         enabled_in_shipping = item["shipping"]["state"] == "enabled"
-        restrict_default = profile and enabled_in_shipping and key not in refs
-        if item["editor"]["state"] == "disabled" or restrict_default:
-            reason = ("Limitar ao Editor o padrão que também habilita o plugin em Shipping."
-                      if restrict_default else "Habilitar para o alvo Editor.")
-            changes.append({"id": item["id"], "reason": reason, "target_allow_list": ["Editor"]})
+        if item["editor"]["state"] == "disabled":
+            changes.append({"id": item["id"], "reason": "Habilitar para o alvo Editor.",
+                            "target_allow_list": ["Editor"]})
             planned_refs[key] = {**refs.get(key, {}), "Name": item["id"], "Enabled": True, "TargetAllowList": ["Editor"]}
         elif enabled_in_shipping:
             existing_shipping.append(item["id"])
@@ -496,7 +494,7 @@ def _plan(storage, pid, data, *, snapshot=None):
         "affected_files": [snapshot["project"]["descriptor"]] if changes else [],
         "restart_required": bool(changes),
         "can_apply": bool(changes and not blockers and not apply_blockers),
-        "apply_blockers": apply_blockers,
+        "apply_blockers": apply_blockers, "existing_shipping": sorted(existing_shipping, key=str.casefold),
         "risks": [
             "A prévia preserva as configurações existentes. Novas referências ficam limitadas ao alvo Editor.",
             "O inventário é estático. Overrides de target, caminhos externos e o editor podem mudar o resultado.",

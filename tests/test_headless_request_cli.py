@@ -16,7 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run
 from app import server
 from app.lia import agent_accounts, agent_runtime, engine_process, headless, headless_request_cli, local_server, planning
-from app.lia import resource_admission, windows_unattended
+from app.lia import project_source, resource_admission, unreal_adapter, unreal_worker_inputs, windows_unattended
 from app.lia.storage import Storage
 from test_agent_runtime import FakeProcess
 
@@ -58,7 +58,6 @@ class HeadlessRequestBodyTests(unittest.TestCase):
 @unittest.skipUnless(os.name == "nt", "o Agent Runtime exige Windows")
 class HeadlessRequestCLITests(unittest.TestCase):
     def test_unattended_preparation_reports_missing_project_without_skipping_next(self):
-        from app.lia import project_source
         pid = project_source.link(self.store, {"path": str(self.game)})["project_id"]
         result = windows_unattended.preparation(self.store, [str(self.game / "absent"), str(self.game)])
         failed, checked = result["projects"]
@@ -68,6 +67,30 @@ class HeadlessRequestCLITests(unittest.TestCase):
         self.assertEqual(result["coordinator_bind"], "127.0.0.1")
         self.assertEqual(result["firewall"], [])
         self.assertEqual([item["id"] for item in self.store.list_projects()], [pid])
+
+    def test_toolchain_preparation_uses_existing_owner_scope_without_starting_agent(self):
+        game = self.game / "unreal"
+        game.mkdir()
+        descriptor = game / "Game.uproject"
+        descriptor.write_text('{"FileVersion":3,"EngineAssociation":"5.9"}', encoding="utf-8")
+        pid = project_source.link(self.store, {"path": str(descriptor)})["project_id"]
+        install = {"verified": True, "version": "5.9.0", "label": "5.9", "root": str(game)}
+        matching = {"action": headless.DEVELOPMENT, "state": "approved", "contract_matches": True,
+                    "scope": {"engine_actions": ["build"]}}
+        with (patch.object(agent_runtime, "get_contract", return_value={"enabled": True, "agents": {}}),
+              patch.object(unreal_adapter, "discover_installs", return_value=[install]),
+              patch.object(unreal_worker_inputs, "discover") as inputs,
+              patch.object(headless, "approval_status", return_value={"requests": [{**matching, "state": "revoked"}]}) as policy,
+              patch.object(engine_process, "start") as process):
+            prepare = inputs.return_value.prepare
+            denied, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
+            self.assertEqual(denied["worker_toolchain"], "development_scope_required")
+            prepare.assert_not_called()
+            policy.return_value = {"requests": [matching]}
+            granted, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
+            self.assertEqual(granted["worker_toolchain"], "prepared")
+            self.assertEqual(prepare.call_args.args[0], self.store.project_path(pid))
+            process.assert_not_called()
 
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-cli-request-"))).resolve()

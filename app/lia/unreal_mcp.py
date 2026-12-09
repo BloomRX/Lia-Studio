@@ -106,7 +106,7 @@ def project_readiness(descriptor, installation, *, source_descriptor=None):
     plan = unreal_plugins.associated_profile(descriptor, installation) if installation else None
     profile = None if plan is None else {key: plan[key] for key in (
         "profile", "profile_version", "status", "changes", "dependencies", "blockers", "restart_required", "plan_revision",
-        "can_apply", "apply_blockers")}
+        "can_apply", "apply_blockers", "existing_shipping")}
     return {"profile": profile, "clients": clients, "different_from_source": differences,
             "server": "unchecked", "access": "studio_adapter"}
 

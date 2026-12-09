@@ -135,7 +135,7 @@ class UnrealPluginsTest(unittest.TestCase):
         with self.assertRaisesRegex(StorageError, "identificadores de plugins distintos"):
             unreal_plugins.plan(self.store, self.pid, {**self.revisions(), "plugin_ids": ["Common", "common"]})
 
-    def test_needed_editor_override_and_existing_shipping_conflict(self):
+    def test_editor_profile_preserves_existing_shipping_dependencies(self):
         plugins = self.engine / "Engine" / "Plugins"
         self.plugin(plugins, "ModelContextProtocol", EnabledByDefault=True)
         for plugin in ("AllToolsets", "ToolsetRegistry", "PythonScriptPlugin"):
@@ -143,9 +143,10 @@ class UnrealPluginsTest(unittest.TestCase):
         self.plugin(plugins, "GameplayRuntime", EnabledByDefault=True,
                     Plugins=[{"Name": "ModelContextProtocol", "Enabled": True}])
         preview = unreal_plugins.plan(self.store, self.pid, {**self.revisions(), "profile": "unreal-ai-editor"})
-        self.assertEqual(preview["status"], "blocked")
-        self.assertIn("GameplayRuntime", {item["id"] for item in preview["blockers"]})
-        self.assertIn("ModelContextProtocol", {item["id"] for item in preview["changes"]})
+        self.assertEqual(preview["status"], "ready")
+        self.assertEqual(preview["blockers"], [])
+        self.assertEqual(preview["existing_shipping"], ["ModelContextProtocol"])
+        self.assertNotIn("ModelContextProtocol", {item["id"] for item in preview["changes"]})
 
     def test_dependency_required_status_and_revision_are_independent_of_selection_order(self):
         plugins = self.engine / "Engine" / "Plugins"

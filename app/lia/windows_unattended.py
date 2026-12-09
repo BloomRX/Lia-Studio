@@ -76,12 +76,14 @@ def diagnostic_uba(engine, *, prepare=False):
     return folder / "UbaCli.exe"
 
 
-def preparation(storage, project_paths):
-    from . import (agent_runtime, editor_runs, godot_runs, headless_request_cli, project_source, unreal_adapter,
+def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=lambda: False, progress=None):
+    from . import (agent_runtime, editor_runs, godot_runs, headless, headless_request_cli, project_source, unreal_adapter,
                    unreal_plugins, unreal_worker_inputs)
 
     projects, programs = [], set()
     for path in project_paths:
+        if is_cancelled():
+            break
         try:
             pid = headless_request_cli._linked_project(storage, path)
             entry, descriptor, kind, _ = project_source.source_of(storage, pid)
@@ -122,6 +124,19 @@ def preparation(storage, project_paths):
             details["status"] = "checked"
         except (StorageError, OSError, ValueError):
             details.update(status="blocked", reason="não foi possível verificar a instalação ou o toolchain Unreal")
+            prepared = None
+        if warm_toolchain and prepared is not None and contract["enabled"]:
+            try:
+                grants = headless.approval_status(storage, pid)["requests"]
+                if any(grant["action"] == headless.DEVELOPMENT and grant["state"] == "approved"
+                       and grant["contract_matches"] and {"build", "test"}.intersection(grant["scope"]["engine_actions"])
+                       for grant in grants):
+                    prepared.prepare(storage.project_path(pid), is_cancelled, progress=progress)
+                    details["worker_toolchain"] = "prepared"
+                else:
+                    details["worker_toolchain"] = "development_scope_required"
+            except (StorageError, OSError):
+                details["worker_toolchain"] = "cancelled" if is_cancelled() else "preparation_blocked"
         try:
             parent = storage.project_path(pid) / "unreal_worker"
             if parent.is_dir():
@@ -132,12 +147,16 @@ def preparation(storage, project_paths):
                             programs.add(godot._local_path(exe))
         except (StorageError, OSError):
             details["private_copies"] = "unavailable"
-    rows = [{"program": str(path), "state": firewall_state(path), "purpose": "optional_block_for_contained_editor"}
-            for path in sorted(programs)]
+    rows = []
+    for path in sorted(programs):
+        if is_cancelled():
+            break
+        rows.append({"program": str(path), "state": firewall_state(path), "purpose": "optional_block_for_contained_editor"})
     if engine_root := os.environ.get("LIA_TEST_UNREAL_CONTAINMENT_ROOT"):
-        if os.environ.get("LIA_TEST_UNREAL_WINDOWS_KITS"):
+        if os.environ.get("LIA_TEST_UNREAL_WINDOWS_KITS") and not is_cancelled():
             diagnostic = diagnostic_uba(Path(engine_root), prepare=True)
             rows.append({"program": str(diagnostic), "state": firewall_state(diagnostic),
                          "purpose": "required_for_uncontained_uba_diagnostic"})
     return {"schema": 1, "projects": projects, "coordinator_bind": "127.0.0.1", "codex_app_server": "stdio",
+            "cancelled": is_cancelled(),
             "firewall": rows, "owner_script": str(SCRIPT), "elevated_workers": False}
