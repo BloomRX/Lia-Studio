@@ -10,6 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import engine_process, godot, windows_appcontainer
+from test_unreal_toolchain_containment import _command_output, _permissions
 
 
 @unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_MSVC_CONTAINMENT_ROOT"),
@@ -95,6 +96,84 @@ class WindowsMsvcContainmentTest(unittest.TestCase):
             self.assertFalse((output / "with-private-header.obj").exists())
             self.assertEqual(canary.read_bytes(), b"#define FIXTURE_PRIVATE 19\n")
             print(f"MSVC {version_root.name} {mode} C4458 -> COFF AMD64 SHA-256 {hashlib.sha256(binary).hexdigest()}")
+
+
+@unittest.skipUnless(os.name == "nt" and os.environ.get("LIA_TEST_UNREAL_WINDOWS_KITS"),
+                     "rc.exe real opt-in via LIA_TEST_UNREAL_WINDOWS_KITS")
+class WindowsResourceCompilerContainmentTest(unittest.TestCase):
+    def setUp(self):
+        kits = godot._local_path(Path(os.environ["LIA_TEST_UNREAL_WINDOWS_KITS"]))
+        sdk = godot._local_path(kits / "bin/10.0.22621.0/x64")
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-rc-", dir=os.environ.get(
+            "LIA_TEST_UNREAL_TEMP")))).resolve()
+        self.tools, self.inputs, self.output = (self.root / name for name in ("tools", "Source", "work"))
+        for path in (self.tools, self.inputs, self.output):
+            path.mkdir()
+        for filename in ("rc.exe", "rcdll.dll"):
+            shutil.copyfile(godot._local_path(sdk / filename), self.tools / filename)
+        self.source = self.inputs / "fixture.rc"
+        self.source.write_text('1 RCDATA\nBEGIN\n    "LIA_FIXTURE_RCDATA"\nEND\n', encoding="ascii")
+        self.env = engine_process.build_env()
+        self.env.update(dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(self.output)))
+        self.env["PATH"] = os.pathsep.join((str(self.tools), str(Path(os.environ["SystemRoot"]) / "System32")))
+
+    def _appcontainer(self):
+        profile = self.enterContext(windows_appcontainer.Profile(least_privileged=False))
+        sid = "*" + profile.sid
+        _permissions(self.root, "/grant:r", f"{sid}:(RX)")
+        for folder in (self.tools, self.inputs):
+            _permissions(folder, "/grant:r", f"{sid}:(OI)(CI)(RX)")
+        _permissions(self.output, "/grant:r", f"{sid}:(OI)(CI)(M)")
+        _permissions(self.output, "/setintegritylevel", "(OI)(CI)L")
+        return profile
+
+    def _assert_resource(self, result, artifact, mode):
+        self.assertEqual(result["exit_code"], 0, result)
+        binary = artifact.read_bytes()
+        self.assertIn(b"LIA_FIXTURE_RCDATA", binary)
+        print(f"RC {mode}: {len(binary):,} bytes, SHA-256 {hashlib.sha256(binary).hexdigest()}", flush=True)
+
+    def test_private_sdk_rc_writes_resource_with_and_without_appcontainer(self):
+        profile = self._appcontainer()
+        for mode, container in (("control", None), ("appcontainer", profile)):
+            with self.subTest(mode=mode):
+                artifact = self.output / f"{mode}.res"
+                command = [self.tools / "rc.exe", "/nologo", "/fo", artifact, self.source]
+                result = _command_output(command, self.inputs, self.env, appcontainer=container)
+                self._assert_resource(result, artifact, mode)
+
+    @unittest.skipUnless(os.environ.get("LIA_TEST_UNREAL_CONTAINMENT_ROOT"), "replay UBA requer a instalação Unreal local")
+    def test_uba_local_scheduler_reports_missing_standard_pipes_in_appcontainer(self):
+        engine = godot._local_path(Path(os.environ["LIA_TEST_UNREAL_CONTAINMENT_ROOT"]))
+        uba = engine / "Engine/Binaries/Win64/UnrealBuildAccelerator/x64"
+        for filename in ("UbaCli.exe", "UbaHost.dll", "UbaDetours.dll", "UbaHost.toml"):
+            shutil.copyfile(godot._local_path(uba / filename), self.tools / filename)
+        profile = self._appcontainer()
+        for mode, container in (("uba-control", None), ("uba-appcontainer", profile)):
+            with self.subTest(mode=mode):
+                artifact = self.output / f"{mode}.res"
+                actions = self.output / f"{mode}.yaml"
+                arguments = subprocess.list2cmdline(["/nologo", "/fo", str(artifact), str(self.source)])
+                actions.write_text(f"environment: {self.env['PATH']}\nprocesses:\n  - id: 0\n"
+                                   f"    app: {self.tools / 'rc.exe'}\n    arg: {arguments}\n"
+                                   f"    dir: {self.inputs}\n    desc: Compile resource fixture\n"
+                                   "    detour: false\n    remote: false\n", encoding="utf-8")
+                command = [self.tools / "UbaCli.exe", f"-dir={self.output / mode}", "-maxcpu=1", "-capacity=1",
+                           "-port=127.0.0.1:0",
+                           f"-config={self.tools / 'UbaHost.toml'}", "-summary", "local", actions]
+                result = _command_output(command, self.inputs, self.env, appcontainer=container)
+                for line in result["stdout"].splitlines():
+                    if "Listening on " in line:
+                        self.assertIn("Listening on 127.0.0.1:", line)
+                if container is None:
+                    self._assert_resource(result, artifact, mode)
+                else:
+                    diagnostic = result["stdout"] + result["stderr"]
+                    self.assertNotEqual(result["exit_code"], 0, result)
+                    self.assertIn("Failed to create standard pipes", diagnostic)
+                    self.assertIn("Error exit code: 9018", diagnostic)
+                    self.assertFalse(artifact.exists())
+                    print("UBA appcontainer: standard pipes refused (9018); no resource produced", flush=True)
 
 
 if __name__ == "__main__":

@@ -76,6 +76,8 @@ _EDITOR_INPUTS = (
     "Engine/Content/Slate", "Engine/Content/EngineFonts", "Engine/Content/EngineMaterials", "Engine/Content/EngineMeshes",
     "Engine/Content/EngineResources", "Engine/Content/Editor", "Engine/Content/EditorMaterials",
     "Engine/Content/EditorMeshes", "Engine/Content/EditorResources",
+    "Engine/Content/EngineDamageTypes", "Engine/Content/EngineDebugMaterials",
+    "Engine/Content/EditorLandscapeResources", "Engine/Content/VREditor",
 )
 
 
