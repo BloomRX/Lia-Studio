@@ -1,4 +1,4 @@
-"""Opt-in UBT compile and link against a disposable Unreal and AutoSDK copy."""
+"""Opt-in UBT, UHT and Editor probes against disposable Unreal and AutoSDK copies."""
 from __future__ import annotations
 
 import hashlib
@@ -18,6 +18,7 @@ from app.lia import engine_process, godot, resource_admission
 
 
 _OPT_IN = "LIA_TEST_UNREAL_BUILD_CONTAINMENT"
+_EDITOR_OPT_IN = "LIA_TEST_UNREAL_EDITOR_CONTAINMENT"
 _MSVC = "LIA_TEST_UNREAL_MSVC_ROOT"
 _WINDOWS_KITS = "LIA_TEST_UNREAL_WINDOWS_KITS"
 _MSVC_PACKAGE = "14.44.35207"
@@ -35,6 +36,7 @@ _ENGINE_INPUTS = (
     "Engine/Binaries/Win64/UnrealEditor.modules",
     "Engine/Binaries/Win64/UnrealEditor.version",
     "Engine/Binaries/Win64/UnrealBuildAccelerator/x64/UbaHost.toml",
+    "Engine/Binaries/ThirdParty/libsndfile/Win64",
     "Engine/Build/Windows",
     "Engine/Intermediate/Build/Win64/UnrealEditor",
     "Engine/Intermediate/Build/Win64/x64/UnrealEditor/Development",
@@ -45,6 +47,7 @@ _ENGINE_INPUTS = (
     "Engine/Shaders/Shared",
     "Engine/Source/UnrealEditor.Target.cs",
     "Engine/Source/UnrealGame.Target.cs",
+    "Engine/Source/Programs/UnrealLightmass/Public",
     "Engine/Source/Developer",
     "Engine/Source/Editor",
     "Engine/Source/Runtime",
@@ -52,7 +55,20 @@ _ENGINE_INPUTS = (
 )
 
 
-def _copy_build_inputs(inputs, fixture, previous_bytes):
+_EDITOR_INPUTS = (
+    "Engine/Binaries/Win64/UnrealEditor-Cmd.exe", "Engine/Binaries/Win64/UnrealEditor.modules",
+    "Engine/Binaries/Win64/UnrealEditor.version", "Engine/Binaries/Win64/UnrealEditor.uclasses",
+    # Native imports of UnrealEditor-UnrealEd and UnrealEditor-Core, outside the module map.
+    "Engine/Binaries/Win64/libfbxsdk.dll", "Engine/Binaries/Win64/tbbmalloc.dll",
+    "Engine/Binaries/Win64/UnrealEditor.target", "Engine/Build/Build.version", "Engine/Build/InstalledBuild.txt",
+    "Engine/Config", "Engine/Shaders", "Engine/Content/Internationalization/icudt78l", "Engine/Content/Maps/Entry.umap",
+    "Engine/Content/Slate", "Engine/Content/EngineFonts", "Engine/Content/EngineMaterials", "Engine/Content/EngineMeshes",
+    "Engine/Content/EngineResources", "Engine/Content/Editor", "Engine/Content/EditorMaterials",
+    "Engine/Content/EditorMeshes", "Engine/Content/EditorResources",
+)
+
+
+def _copy_build_inputs(inputs, fixture, previous_bytes, *, report_groups=True):
     """Inventory first, then make regular-file copies under the fixture."""
     groups = []
     total = previous_bytes
@@ -81,8 +97,9 @@ def _copy_build_inputs(inputs, fixture, previous_bytes):
         for original, copy in files:
             copy.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(original, copy)
-        print(f"UBT: {destination.relative_to(fixture)} copiado ({len(files):,} arquivos; {size:,} bytes)",
-              flush=True)
+        if report_groups:
+            print(f"UBT: {destination.relative_to(fixture)} copiado ({len(files):,} arquivos; {size:,} bytes)",
+                  flush=True)
     return total
 
 
@@ -102,11 +119,28 @@ def _private_environment(home, dotnet, autosdk):
     return environment
 
 
+def _fixture_permissions(profile, root, work, *read_only):
+    sid = "*" + profile.sid
+    _permissions(root, "/grant:r", f"{sid}:(RX)")
+    for folder in read_only:
+        _permissions(folder, "/grant:r", f"{sid}:(OI)(CI)(RX)")
+    _permissions(work, "/grant:r", f"{sid}:(OI)(CI)(M)")
+    _permissions(work, "/setintegritylevel", "(OI)(CI)L")
+
+
 @unittest.skipUnless(
     os.name == "nt" and os.environ.get(_OPT_IN) == "1",
     f"Build UBT local opt-in via {_OPT_IN}=1",
 )
 class UnrealBuildContainmentTest(unittest.TestCase):
+    def job_memory(self, maximum=_MEMORY_LIMIT, minimum=_MIN_MEMORY):
+        pressure = resource_admission.status()
+        free = pressure["memory_available_bytes"]
+        self.assertIsNotNone(free, "não foi possível medir a memória livre antes de iniciar a Unreal")
+        budget = min(free - pressure["memory_headroom_bytes"], maximum)
+        self.assertGreaterEqual(budget, minimum, "memória livre insuficiente para a execução isolada")
+        return free, budget
+
     def test_uht_requires_delegate_config_in_appcontainer(self):
         from app.lia.windows_appcontainer import Profile
 
@@ -135,11 +169,7 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         command = [dotnet, engine / _UBT / "UnrealBuildTool.dll", "-Mode=UnrealHeaderTool", project, manifest,
                    "-NoOutput", "-NoDefaultExporters", "-NoGoWide", "-ReportEmptyHeaders", f"-Log={work / 'Uht.log'}"]
         with Profile(least_privileged=False) as profile:
-            sid = "*" + profile.sid
-            _permissions(root, "/grant:r", f"{sid}:(RX)")
-            _permissions(engine, "/grant:r", f"{sid}:(OI)(CI)(RX)")
-            _permissions(work, "/grant:r", f"{sid}:(OI)(CI)(M)")
-            _permissions(work, "/setintegritylevel", "(OI)(CI)L")
+            _fixture_permissions(profile, root, work, engine)
             env = _private_environment(work, dotnet, work)
             negative = _command_output(command, work, env, appcontainer=profile)
             self.assertEqual(negative["exit_code"], 6, negative)
@@ -156,14 +186,6 @@ class UnrealBuildContainmentTest(unittest.TestCase):
     def test_ubt_builds_project_dll_using_private_toolchain_in_appcontainer(self):
         from app.lia.windows_appcontainer import Profile
 
-        def available_for_build():
-            pressure = resource_admission.status()
-            free = pressure["memory_available_bytes"]
-            self.assertIsNotNone(free, "não foi possível medir a memória livre antes de iniciar o build")
-            budget = min(free - pressure["memory_headroom_bytes"], _MEMORY_LIMIT)
-            self.assertGreaterEqual(budget, _MIN_MEMORY, "memória livre insuficiente para o build isolado")
-            return free, budget
-
         files = {name: godot._local_path(Path(os.environ[name])) for name in (_SOURCE, _TEMP, _MSVC, _WINDOWS_KITS)}
         source, fixtures, msvc, kits = (files[name] for name in (_SOURCE, _TEMP, _MSVC, _WINDOWS_KITS))
         for input_root in (source, msvc, kits):
@@ -172,7 +194,7 @@ class UnrealBuildContainmentTest(unittest.TestCase):
             self.assertNotIn(input_root, fixtures.parents)
             self.assertNotIn(fixtures, input_root.parents)
         self.assertEqual(msvc.name, _MSVC_PACKAGE, "informe a raiz versionada do pacote MSVC 2022")
-        available_for_build()
+        self.job_memory()
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ubt-", dir=fixtures)))
         print(f"UBT: preparando fixture em {root}", flush=True)
         engine, work, autosdk = (root / name for name in ("ue", "work", "sdk"))
@@ -212,16 +234,12 @@ class UnrealBuildContainmentTest(unittest.TestCase):
             "-NoUBA", f"-UBARootDir={uba}", "-UBADisableRemote", "-nocache", "-UBAStoreCapacityGb=1",
             "-NoXGE", "-NoFASTBuild", "-NoSNDBS",
             "-Compiler=VisualStudio2022", f"-CompilerVersion={_MSVC_VERSION}", f"-WindowsSDKVersion={_SDK_VERSION}",
-            f"-XmlConfigCache={config_cache}", f"-Log={logfile}", "-Session=LiaPrivateBuildFixture",
+            # UBT reserves -Session for nested invocations. Top-level UBA needs its own trace.
+            f"-XmlConfigCache={config_cache}", f"-Log={logfile}",
         ]
         with Profile(least_privileged=False) as profile:
-            sid = "*" + profile.sid
-            _permissions(root, "/grant:r", f"{sid}:(RX)")
-            for readonly in (engine, autosdk):
-                _permissions(readonly, "/grant:r", f"{sid}:(OI)(CI)(RX)")
-            _permissions(work, "/grant:r", f"{sid}:(OI)(CI)(M)")
-            _permissions(work, "/setintegritylevel", "(OI)(CI)L")
-            free, budget = available_for_build()
+            _fixture_permissions(profile, root, work, engine, autosdk)
+            free, budget = self.job_memory()
             process = engine_process.start(
                 [str(value) for value in command], work, _private_environment(home, dotnet, autosdk),
                 appcontainer=profile, memory_limit_bytes=budget,
@@ -264,6 +282,64 @@ class UnrealBuildContainmentTest(unittest.TestCase):
             sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
         print(f"UBT: comprovou compilação e link de {artifact.name} ({artifact.stat().st_size:,} bytes), "
               f"SHA-256 {sha256}, MSVC {_MSVC_VERSION}, Windows SDK {_SDK_VERSION}", flush=True)
+
+    @unittest.skipUnless(os.environ.get(_EDITOR_OPT_IN) == "1", f"Editor NullRHI opt-in via {_EDITOR_OPT_IN}=1")
+    def test_unreal_editor_dispatches_a_commandlet_in_appcontainer(self):
+        from ctypes import WinDLL
+        from app.lia.windows_appcontainer import Profile
+
+        source = godot._local_path(Path(os.environ[_SOURCE]))
+        fixtures = godot._local_path(Path(os.environ[_TEMP]))
+        self.assertNotIn(source, (fixtures, *fixtures.parents))
+        self.job_memory(3 * 1024**3, 2 * 1024**3)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ue-editor-", dir=fixtures)))
+        engine, work = root / "ue", root / "work"
+        engine.mkdir()
+        work.mkdir()
+        print(f"Editor: preparando fixture em {root}", flush=True)
+        binaries = Path("Engine/Binaries/Win64")
+        modules = godot._local_path(source / binaries / "UnrealEditor.modules")
+        module_names = set(json.loads(modules.read_bytes())["Modules"].values())
+        self.assertTrue(1 <= len(module_names) <= 1024, "mapa de módulos da engine fora do limite da fixture")
+        for name in module_names:
+            self.assertTrue(name == Path(name).name and name.lower().endswith(".dll"), name)
+        localization = source / "Engine/Content/Localization"
+        additional = [binaries / name for name in sorted(module_names)]
+        additional.extend(path.relative_to(source) for pattern in ("*/*.locmeta", "*/en/*.locres")
+                          for path in localization.glob(pattern))
+        copied = _copy_build_inputs(
+            [(source / path, engine / path) for path in (*_EDITOR_INPUTS, *additional)], root, 0, report_groups=False,
+        )
+        project = work / "EditorProbe.uproject"
+        project.write_text('{"FileVersion":3,"EngineAssociation":"5.9","DisableEnginePluginsByDefault":true}',
+                           encoding="utf-8")
+        logfile = work / "EditorProbe.log"
+        editor = engine / binaries / "UnrealEditor-Cmd.exe"
+        # The actual commandlet reports invalid usage without modifying assets.
+        command = [str(editor), str(project), "-run=AssetRegistryDump", "-NullRHI", "-Unattended", "-NoSound",
+                   "-NoSplash", "-NoCrashDialog", "-nop4", "-culture=en", "-stdout", "-FullStdOutLogOutput",
+                   "-DDC=(Memory=(Type=Memory))", "-DDC-NoDefaultGraph", f"-UserDir={work}", f"-ABSLOG={logfile}"]
+        env = {**engine_process.minimal_env(),
+               **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(work))}
+        with Profile(least_privileged=False) as profile:
+            _fixture_permissions(profile, root, work, engine)
+            free, budget = self.job_memory(3 * 1024**3, 2 * 1024**3)
+            kernel = WinDLL("kernel32", winmode=0x00000800)
+            # The child inherits this mode. Loader failures should reach the Job as exit codes.
+            previous_mode = kernel.SetErrorMode(kernel.GetErrorMode() | 0x0001 | 0x0002)
+            try:
+                process = engine_process.start(command, work, env, appcontainer=profile, memory_limit_bytes=budget)
+            finally:
+                kernel.SetErrorMode(previous_mode)
+            try:
+                print(f"Editor: PID {process.pid}, cópia de {copied:,} bytes, memória livre {free:,} bytes", flush=True)
+                result = process.wait(180)
+            finally:
+                process.close()
+        log = logfile.read_text(encoding="utf-8", errors="replace") if logfile.is_file() else ""
+        diagnostic = result["stdout"][-3000:] + result["stderr"][-3000:] + log[-8000:]
+        self.assertEqual(result["exit_code"], 1, diagnostic)
+        self.assertIn("Usage: -input <AssetRegistry.bin Filepath> -outdir", log, diagnostic)
 
 
 if __name__ == "__main__":

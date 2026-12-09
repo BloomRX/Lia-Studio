@@ -79,3 +79,14 @@ python -B -u tests/test_unreal_build_containment.py -v
 ```
 
 Para reproduzir apenas o probe gerenciado, execute `python -B -u tests/test_unreal_build_containment.py UnrealBuildContainmentTest.test_uht_requires_delegate_config_in_appcontainer -v`. Esse caso usa as variáveis de opt-in, raiz da Unreal e pasta de fixtures. Dispensa MSVC e Windows SDK.
+
+## Chamada principal do UBT e carregamento do Editor
+
+Com a configuração do UHT, o terceiro build chegou à população da tabela de símbolos. O UBT retornou código 6 em 604,478 segundos, incluindo a cópia. O argumento `-Session` da fixture classificava a chamada como recursiva e suprimia o trace que `UBAExecutor.Init` exige. A fixture removeu esse argumento da chamada principal e manteve o mutex por instalação. Os logs também apontaram dois insumos ausentes, agora copiados da instalação local, `UnrealLightmass/Public` e `libsndfile` Win64.
+
+Um ensaio independente preparou 1.071.891.267 bytes para `UnrealEditor-Cmd` com NullRHI. Em 102,929 segundos, incluindo a cópia, o processo saiu com `0xc0000135` antes de produzir log da engine. A inspeção das importações PE encontrou `libfbxsdk.dll` e `tbbmalloc.dll` fora do mapa de módulos. Elas foram acrescentadas à cópia seletiva. O ensaio verifica a chamada real de `AssetRegistryDump` pela mensagem de uso do commandlet, com parâmetros de entrada omitidos de propósito. Essa etapa antecede o PIE.
+
+```powershell
+$env:LIA_TEST_UNREAL_EDITOR_CONTAINMENT = '1'
+python -B -u tests/test_unreal_build_containment.py UnrealBuildContainmentTest.test_unreal_editor_dispatches_a_commandlet_in_appcontainer -v
+```
