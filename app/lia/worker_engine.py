@@ -14,6 +14,7 @@ from .storage import StorageError
 
 _ERROR = re.compile(r"\b(?:fatal|error|erro|failed|falhou)\b", re.IGNORECASE)
 _DIAGNOSTIC = re.compile(r"\b(?:warning|aviso|advertência|(?:C|LNK|MSB|CS|RC)\d{4,5})\b", re.IGNORECASE)
+_SOURCE_ERROR = re.compile(r"\b(?:error|erro)\s+C[24]\d{3}\s*:", re.IGNORECASE)
 _TOOLS = {
     "lia_unreal_status": (None, "Consulte a instalação e os targets Unreal do worktree.", {}),
     "lia_unreal_build": ("build", "Compile a edição em um snapshot local e consulte os diagnósticos.",
@@ -237,6 +238,43 @@ class WorkerEngine:
         self._prepared_root = None
         self._snapshots = {}
         self._snapshot_lock = Lock()
+        self._input_lock = Lock()
+        self._input_sample = None
+        self._input_started = None
+
+    def input_observation(self):
+        with self._input_lock:
+            if self._input_sample is None:
+                return None
+            sample = self._input_sample.copy()
+            if self._input_started is not None:
+                sample["elapsed_ms"] = round((monotonic() - self._input_started) * 1000)
+            return sample
+
+    def _prepare_inputs(self, is_cancelled):
+        started = monotonic()
+        with self._input_lock:
+            self._input_started = started
+            self._input_sample = {"stage": "locating_inputs", "state": "active"}
+
+        def progress(stage, count, total_files, processed_bytes, total_bytes):
+            with self._input_lock:
+                self._input_sample.update(stage=stage, files_processed=count, files_total=total_files,
+                                          bytes_processed=processed_bytes, bytes_total=total_bytes)
+
+        state = "failed"
+        try:
+            root = self.prepared_inputs.prepare(self.dir, is_cancelled, progress=progress)
+            if root.parent != self.dir / "unreal_worker":
+                raise StorageError("a cópia Unreal preparada está fora do armazenamento do projeto")
+            state = "ready"
+            return root
+        finally:
+            if state == "failed" and is_cancelled():
+                state = "cancelled"
+            with self._input_lock:
+                self._input_sample.update(state=state, elapsed_ms=round((monotonic() - started) * 1000))
+                self._input_started = None
 
     def _project_status(self):
         descriptor = _descriptor(self.cwd)
@@ -292,7 +330,28 @@ class WorkerEngine:
                     and source.get("engine_changelist") == installation.get("changelist")
                     and _same_attempt(run, self.record, descriptor, commit)):
                 eligible.append(run)
-        return [run for run in _latest_attempts(eligible) if _verified_run(run, self.record, self.dir, descriptor, commit)]
+        return eligible
+
+    def _repeated_compile_error(self, attempts, target, snapshot):
+        recent = [row for row in attempts if row["action"] == "build" and row["target"] == target
+                  and row["configuration"] == "Development"][-2:]
+        if len(recent) < 2:
+            return None
+        errors = []
+        for row in recent:
+            result = row.get("result") or {}
+            source = result.get("source_provenance") or {}
+            if (row["status"] != "failed" or not row["finished_at"] or result.get("code") != "exit_nonzero"
+                    or result.get("truncated") or source.get("comparison") != "matching_clean_checkpoints"):
+                return None
+            details = unreal_adapter.get_run(self.storage, self.pid, row["id"])
+            log = details["result"]["stdout"] + "\n" + details["result"]["stderr"]
+            errors.append(tuple(line.strip() for line in log.splitlines() if _SOURCE_ERROR.search(line)))
+        if errors[0] and errors[0] == errors[1]:
+            return {**_summary(details, snapshot, reused=True), "code": "unchanged_compiler_diagnostic",
+                    "previous_run_id": recent[0]["id"],
+                    "message": "Duas compilações desta revisão retornaram o mesmo diagnóstico. Corrija o código antes de repetir."}
+        return None
 
     def _check_active(self, is_cancelled):
         if is_cancelled() or runtime._process_for(self.storage, self.pid, self.record) is None:
@@ -325,9 +384,7 @@ class WorkerEngine:
         with self._snapshot_lock:
             self._check_active(is_cancelled)
             if self.prepared_inputs is not None and self._prepared_root is None:
-                root = self.prepared_inputs.prepare(self.dir, is_cancelled)
-                if root.parent != self.dir / "unreal_worker":
-                    raise StorageError("a cópia Unreal preparada está fora do armazenamento do projeto")
+                root = self._prepare_inputs(is_cancelled)
                 self._prepared_root = root
                 self.snapshot_root = root / "work" / self.record["id"]
                 self._check_active(is_cancelled)
@@ -350,7 +407,14 @@ class WorkerEngine:
             self._check_active(is_cancelled)
             self.authorize(runtime._load_config(self.storage, self.pid))
             extra = {}
-            runs = self._runs(commit, install, descriptor)
+            attempts = self._runs(commit, install, descriptor)
+            if action == "build":
+                previous = self._repeated_compile_error(attempts, arguments["target"], snapshot)
+                if previous is not None:
+                    self._check_active(is_cancelled)
+                    return previous, None
+            runs = [run for run in _latest_attempts(attempts)
+                    if _verified_run(run, self.record, self.dir, descriptor, commit)]
             if action == "build":
                 for item in reversed(runs):
                     if item["action"] == "build" and item["target"] == arguments["target"]:

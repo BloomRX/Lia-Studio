@@ -191,6 +191,8 @@ O App Server informa a capacidade da janela e o total da última requisição re
 
 [Alethe v19 no Lia Project](https://github.com/BloomRX/Lia-Project/blob/main/.agents/skills/alethe/references/operations.md) · [Codex não interativo](https://learn.chatgpt.com/docs/non-interactive-mode) · [Codex App Server](https://learn.chatgpt.com/docs/app-server) · [CLI Claude Code](https://code.claude.com/docs/en/cli-reference) · [Comandos Claude Code](https://code.claude.com/docs/en/commands)
 
+Durante a preparação local da Unreal, `progress.observation.studio_engine_inputs` informa a etapa, a duração e, durante a cópia ou verificação, o número de arquivos e bytes processados. Ao terminar, a amostra fica em `result.observation`. Uma espera pela preparação de outro worker tem etapa própria. O consumo de tokens depende dos dados do provedor. Quando o teto operacional vence durante um turno do App Server, o Studio solicita a interrupção pelo protocolo e registra `operational_timeout`. A janela de encerramento serve para receber a confirmação e recolher o Job. O campo `interrupt_confirmed` informa se o provedor confirmou.
+
 ### Validação no Windows
 
 `python run.py --ensure --port 18142` iniciou a API em um armazenamento temporário e a chamada seguinte reutilizou a mesma instância. Os testes locais cobrem o vínculo idempotente, a recuperação do vínculo de editor e seu planejamento, a seleção de contexto, os bloqueios de autorização, a retomada com o mesmo registro e a edição em worktree. As partes 8 e 10 de `verify_alpha.py` passaram nos incrementos da candidata. Os testes opt-in rodaram à parte.

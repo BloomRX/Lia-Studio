@@ -1,9 +1,11 @@
 """Provision the proven Win64 Unreal toolchain inside the Studio project store."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -11,7 +13,7 @@ import re
 import shutil
 import stat
 from tempfile import TemporaryDirectory
-from time import sleep
+from time import monotonic, sleep
 from uuid import uuid4
 
 from . import godot, local_server, unreal_adapter
@@ -110,6 +112,29 @@ def _file_hash(path, is_cancelled):
     return _stream(path, unreal_adapter._binary_identity(info), is_cancelled)
 
 
+@contextmanager
+def _file_results(files, visit, progress, stage):
+    # Keep only a small batch of independent streams in flight. Join every writer
+    # before publishing a manifest, discarding a failed copy or releasing the lock.
+    streams = min(4, os.cpu_count() or 1)
+    items = iter(files.items())
+    total = sum(signature[3] for _, signature in files.values())
+    with ThreadPoolExecutor(max_workers=streams) as pool:
+        def results():
+            count = copied = 0
+            last_sample = monotonic()
+            if progress:
+                progress(stage, 0, len(files), 0, total)
+            while batch := tuple(islice(items, streams * 4)):
+                yield from pool.map(visit, batch)
+                count += len(batch)
+                copied += sum(signature[3] for _, (_, signature) in batch)
+                if progress and (count == len(files) or monotonic() - last_sample >= 1):
+                    progress(stage, count, len(files), copied, total)
+                    last_sample = monotonic()
+        yield results()
+
+
 def _editor_files(engine):
     modules, _ = unreal_adapter._editor_metadata(engine / unreal_adapter.EDITOR_MODULES_REL)
     entries = modules.get("Modules")
@@ -151,7 +176,7 @@ def _inventory(plan, is_cancelled):
 
 
 @contextmanager
-def _publish_lock(parent, is_cancelled):
+def _publish_lock(parent, is_cancelled, progress=None):
     path = parent / ".inputs-lock"
     if os.path.lexists(path):
         godot._local_path(path)
@@ -160,10 +185,14 @@ def _publish_lock(parent, is_cancelled):
     with path.open("a+b", buffering=0) as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or os.fstat(stream.fileno()).st_nlink != 1:
             raise StorageError("arquivo de preparação Unreal inválido")
+        waiting = False
         while True:
             _check_cancelled(is_cancelled)
             if local_server._acquire(stream):
                 break
+            if not waiting and progress:
+                progress("waiting_for_input_lock", None, None, None, None)
+                waiting = True
             sleep(.15)
         try:
             yield
@@ -171,7 +200,7 @@ def _publish_lock(parent, is_cancelled):
             local_server._release(stream)
 
 
-def _cache_matches(root, identity, files, directories, is_cancelled):
+def _cache_matches(root, identity, files, directories, is_cancelled, progress):
     try:
         root = godot._local_path(root)
         if not godot._local_path(root / "work").is_dir():
@@ -190,15 +219,17 @@ def _cache_matches(root, identity, files, directories, is_cancelled):
         cached, folders, _ = _inventory(((root / name, Path(name)) for name in ("ue", "sdk")), is_cancelled)
         if files.keys() != cached.keys() or directories != folders:
             return False
-        for relative, (_, signature) in files.items():
+        def matches(item):
+            relative, (_, signature) = item
             _check_cancelled(is_cancelled)
             entry = recorded.get(relative.as_posix())
             if not isinstance(entry, list) or len(entry) != 2 or entry[0] != list(signature):
                 return False
             path, current = cached[relative]
-            if signature[3] != current[3] or entry[1] != _stream(path, current, is_cancelled):
-                return False
-        return True
+            return signature[3] == current[3] and entry[1] == _stream(path, current, is_cancelled)
+
+        with _file_results(files, matches, progress, "verifying_copy") as checked:
+            return all(checked)
     except (OSError, ValueError, StorageError, RecursionError):
         _check_cancelled(is_cancelled)
         return False
@@ -231,7 +262,7 @@ class WorkerInputs:
                 + [(self.msvc / path, Path("sdk") / _MSVC_DEST / path) for path in msvc_paths]
                 + [(self.kits / path, Path("sdk") / _SDK_DEST / path) for path in sdk_paths])
 
-    def prepare(self, project_dir: Path, is_cancelled) -> Path:
+    def prepare(self, project_dir: Path, is_cancelled, *, progress=None) -> Path:
         """Publish a ready tree atomically. Never reuse partial or damaged inputs."""
         try:
             project_dir = godot._local_path(project_dir)
@@ -243,12 +274,14 @@ class WorkerInputs:
             if not os.path.lexists(parent):
                 parent.mkdir(exist_ok=True)
             parent = godot._local_path(parent)
-            with _publish_lock(parent, is_cancelled):
+            with _publish_lock(parent, is_cancelled, progress):
+                if progress:
+                    progress("inspecting_installation", None, None, None, None)
                 identity = self._identity(is_cancelled)
                 key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
                 files, directories, size = _inventory(self._plan(), is_cancelled)
                 for cached in sorted(parent.glob(key + "-*")):
-                    if _cache_matches(cached, identity, files, directories, is_cancelled):
+                    if _cache_matches(cached, identity, files, directories, is_cancelled, progress):
                         return cached
                 if shutil.disk_usage(parent).free < size + _DISK_MARGIN:
                     raise StorageError("espaço local insuficiente para preparar a Unreal e guardar os artefatos")
@@ -258,12 +291,15 @@ class WorkerInputs:
                     (staging / "work").mkdir()
                     for folder in sorted(directories):
                         (staging / folder).mkdir(exist_ok=True)
-                    entries = {}
-                    for relative, (source, signature) in files.items():
+                    def copy(item):
+                        relative, (source, signature) = item
                         _check_cancelled(is_cancelled)
                         with (staging / relative).open("xb") as output:
                             digest = _stream(source, signature, is_cancelled, output)
-                        entries[relative.as_posix()] = signature, digest
+                        return relative.as_posix(), (signature, digest)
+
+                    with _file_results(files, copy, progress, "copying_inputs") as copied:
+                        entries = dict(copied)
                     if self._identity(is_cancelled) != identity:
                         raise StorageError("a instalação Unreal ou o compilador mudou durante a preparação")
                     (staging / _MANIFEST).write_text(json.dumps({"identity": identity, "files": entries}), encoding="utf-8")

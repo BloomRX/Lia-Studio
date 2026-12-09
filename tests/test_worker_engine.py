@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import (agent_accounts, agent_runtime, codex_transport, engine_process, headless, local_server,
@@ -55,6 +55,19 @@ for line in sys.stdin:
         reply = json.loads(message['result']['contentItems'][0]['text'])
         if ident == 101:
             assert reply['ok'] is False and 'C4458' in ' '.join(reply['diagnostics']), reply
+            if sys.argv[2] == 'repeat-error':
+                first_error = reply['run_id']
+                call(106, 'lia_unreal_build', {'target': target})
+                continue
+            edit('LocalController')
+            call(102, 'lia_unreal_build', {'target': target})
+        elif ident == 106:
+            assert not reply['ok'] and not reply['reused'] and reply['run_id'] != first_error, reply
+            second_error = reply['run_id']
+            call(107, 'lia_unreal_build', {'target': target})
+        elif ident == 107:
+            assert not reply['ok'] and reply['reused'] and reply['code'] == 'unchanged_compiler_diagnostic', reply
+            assert (reply['previous_run_id'], reply['run_id']) == (first_error, second_error), reply
             edit('LocalController')
             call(102, 'lia_unreal_build', {'target': target})
         elif ident == 102:
@@ -175,6 +188,9 @@ class WorkerEngineTest(unittest.TestCase):
     def test_engine_round_trip_finishes_in_one_provider_turn(self):
         self.exercise_worker(changed=False)
 
+    def test_repeated_compiler_diagnostic_stops_rebuilding_until_the_worker_changes_the_snapshot(self):
+        self.exercise_worker(changed=False, repeat_error=True)
+
     def test_diagnostic_reply_keeps_compiler_errors_after_warnings_and_long_paths(self):
         warnings = [f"warning: preflight {index}" for index in range(18)]
         error = "a" * 410 + "(3): error C4458: Controller hides class member"
@@ -185,6 +201,40 @@ class WorkerEngineTest(unittest.TestCase):
         self.assertEqual(sum("C4458" in item for item in reply["diagnostics"]), 1)
         self.assertEqual(len(reply["diagnostics"]), 10)
         self.assertTrue(all(len(item) <= 350 for item in reply["diagnostics"]))
+
+    def test_provider_observation_distinguishes_local_input_progress_and_preserves_cancellation(self):
+        worker = self.fixture_worker()
+        ready, cancel = Event(), Event()
+
+        def prepare(_folder, stopped, *, progress):
+            progress("copying_inputs", 2, 5, 320, 800)
+            ready.set()
+            if not cancel.wait(5) or not stopped():
+                raise AssertionError("a fixture deveria cancelar a preparação")
+            raise StorageError("preparação cancelada")
+
+        worker.prepared_inputs = Mock(prepare=prepare)
+        session = codex_transport.Session(Mock(), worker.cwd, "edit", "fixture",
+                                          dynamic_tools=worker_engine.definitions(["build"], worker.prepared_inputs),
+                                          tool_handler=worker)
+        self.assertIsNone(session.observation()["studio_engine_inputs"])
+        with ThreadPoolExecutor(1) as executor:
+            pending = executor.submit(worker._prepare_inputs, cancel.is_set)
+            try:
+                self.assertTrue(ready.wait(3))
+                sample = session.observation()["studio_engine_inputs"]
+                self.assertEqual((sample["stage"], sample["state"], sample["files_processed"], sample["bytes_processed"]),
+                                 ("copying_inputs", "active", 2, 320))
+            finally:
+                cancel.set()
+            with self.assertRaisesRegex(StorageError, "cancelada"):
+                pending.result(timeout=3)
+        observation = session.observation()
+        terminal = observation["studio_engine_inputs"]
+        self.assertEqual((terminal["state"], terminal["bytes_processed"], terminal["bytes_total"]),
+                         ("cancelled", 320, 800))
+        self.assertGreaterEqual(terminal["elapsed_ms"], sample["elapsed_ms"])
+        self.assertIsNone(observation["counted_tokens"])
 
     def test_validation_of_previous_tree_does_not_accept_changed_delivery(self):
         self.exercise_worker(changed=True)
@@ -313,7 +363,7 @@ class WorkerEngineTest(unittest.TestCase):
         grant = {"id": "fixture-grant", "scope": {"engine_actions": ["build", "test"]}}
         return worker_engine.WorkerEngine(store, pid, record, grant, lambda _: None)
 
-    def exercise_worker(self, *, changed, damage_report=False, later_failure=False, native_install=None):
+    def exercise_worker(self, *, changed, damage_report=False, later_failure=False, native_install=None, repeat_error=False):
         native = native_install is not None
         if not native:
             self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(
@@ -374,15 +424,17 @@ class WorkerEngineTest(unittest.TestCase):
         preparation_ms = []
         prepare_inputs = unreal_worker_inputs.WorkerInputs.prepare
 
-        def timed_prepare(inputs, folder, is_cancelled):
+        def timed_prepare(inputs, folder, is_cancelled, **kwargs):
             began = time.monotonic()
-            result = prepare_inputs(inputs, folder, is_cancelled)
+            result = prepare_inputs(inputs, folder, is_cancelled, **kwargs)
             preparation_ms.append(round((time.monotonic() - began) * 1000))
             print(f"Unreal do worker: insumos prontos em {preparation_ms[-1]} ms", flush=True)
             return result
 
         def provider(executable, workspace, cwd, env, mode, prompt, **options):
             flags = "native" if native else "damaged-report" if damage_report else "changed" if changed else "unchanged"
+            if repeat_error:
+                flags = "repeat-error"
             if native:
                 handler = options["tool_handler"]
 
@@ -391,6 +443,7 @@ class WorkerEngineTest(unittest.TestCase):
                     print(json.dumps({"tool": name, "reply": reply}, ensure_ascii=True), flush=True)
                     return reply
 
+                report_tool.input_observation = handler.input_observation
                 options["tool_handler"] = report_tool
             process = system_start([sys.executable, "-I", "-S", "-B", "-c", PROVIDER, str(cwd), flags], cwd, stdin_pipe=True)
             provider_processes.append(process)
@@ -450,6 +503,15 @@ class WorkerEngineTest(unittest.TestCase):
                         proc.cancel()
         engine_runs = unreal_adapter.list_runs(store, pid)
         self.assertEqual(run["status"], "completed", [run.get("result"), engine_runs])
+        if repeat_error:
+            self.assertEqual([row["status"] for row in engine_runs], ["failed", "failed", "completed", "completed"])
+            self.assertEqual(run["result"]["worker_engine_validation"]["evidence"],
+                             {"build": engine_runs[2]["id"], "test": engine_runs[3]["id"]})
+            self.assertEqual(len(launched), 4)
+            self.assertEqual(launched[0], launched[1])
+            self.assertNotEqual(launched[1], launched[2])
+            self.assertEqual(launched[2], launched[3])
+            return
         self.assertEqual([item["status"] for item in engine_runs], ["failed"] + ["completed"] * (3 if damage_report else 2))
         self.assertEqual(engine_runs[-1]["result"]["validation_status"], "passed")
         validation = run["result"]["worker_engine_validation"]

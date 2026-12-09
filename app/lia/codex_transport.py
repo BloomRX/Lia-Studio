@@ -129,6 +129,7 @@ class Session:
         self._replies = {}
         self._sequence = 0
         self._cancel_at = None
+        self._operational_deadline = None
         self._interrupt_sent = False
         self._closed_input = False
         self._thread = None
@@ -478,13 +479,17 @@ class Session:
             usage, _ = self._usage()
             spent = (usage["input_tokens"] - usage["cached_input_tokens"] + usage["output_tokens"]
                      + usage.get("cache_creation_input_tokens", 0)) if usage else None
-            if not self._terminal and not self._active_items and not self._active_call:
+            if not self._terminal and not self._cancelled.is_set() and not self._active_items and not self._active_call:
                 if self._quota_pause:
                     self._pause_reason = self._quota_pause
                 elif self._pause_at is not None and spent is not None and spent >= self._pause_at:
                     self._pause_reason = "reported_budget_reached" if spent >= self.remaining else "reported_budget_reserve"
                 if self._pause_reason:
                     self._cancelled.set()
+            if (not self._terminal and not self._cancelled.is_set() and self._operational_deadline is not None
+                    and time.monotonic() >= self._operational_deadline):
+                self._pause_reason = "operational_timeout"
+                self._cancelled.set()
             if self._terminal or not self._cancelled.is_set():
                 return
             if self._cancel_at is None:
@@ -513,6 +518,7 @@ class Session:
             if self._waited:
                 raise RuntimeError("a execução App Server já foi supervisionada")
             self._waited = True
+            self._operational_deadline = None if timeout is None else time.monotonic() + timeout
         writer = None
         try:
             with self._lock:
@@ -522,7 +528,10 @@ class Session:
                 self._request("initialize", params, self._initialize)
             writer = threading.Thread(target=self._writer, daemon=True)
             writer.start()
-            output = self.process.wait(timeout, on_stdout=self._feed, on_tick=self._tick)
+            # The operational deadline stops the turn. Keep the existing interrupt grace
+            # for acknowledgement and reaping, with a final independent process guard.
+            reap_deadline = None if timeout is None else timeout + GRACE_SECONDS + 1
+            output = self.process.wait(reap_deadline, on_stdout=self._feed, on_tick=self._tick)
         finally:
             try:
                 self.close()
@@ -562,6 +571,8 @@ class Session:
 
     def observation(self, elapsed_ms=None):
         with self._lock:
+            measure_inputs = getattr(self._tool_handler, "input_observation", None)
+            input_sample = measure_inputs() if callable(measure_inputs) else None
             raw, complete = self._usage()
             usage = agent_observation.normalize_usage(raw, "codex")
             counted = None if usage is None else usage["fresh_input_tokens"] + (usage["cache_write_tokens"] or 0) + usage["output_tokens"]
@@ -576,6 +587,7 @@ class Session:
                     "provider_turn_duration_ms": self._turn_duration, "provider_api_duration_ms": None,
                     "reported_command_duration_ms": sum(self._command_durations.values()) if self._command_durations else None,
                     "studio_tool_duration_ms": self._studio_tool_duration_ms,
+                    "studio_engine_inputs": input_sample if isinstance(input_sample, dict) else None,
                     "studio_tool_active_ms": (round((time.monotonic() - self._tool_started) * 1000)
                                               if self._tool_started is not None else None),
                     "idle_duration_ms": None, "compactions_observed": self._compactions,

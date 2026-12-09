@@ -120,6 +120,22 @@ class WorkerInputsTest(unittest.TestCase):
         self.assertEqual((old / header).read_bytes(), b"header")
         self.assertEqual((new / header).read_bytes(), b"new header")
 
+    def test_progress_counts_only_processed_input_files_and_bytes_for_copy_and_reuse(self):
+        samples = []
+        root = self.source.prepare(self.project_dir, lambda: False, progress=lambda *sample: samples.append(sample))
+        manifest = json.loads((root / inputs._MANIFEST).read_bytes())["files"]
+        files = len(manifest)
+        size = sum(signature[3] for signature, _ in manifest.values())
+        self.assertGreater(files, 0)
+        self.assertGreater(size, 0)
+        self.assertIn(("copying_inputs", 0, files, 0, size), samples)
+        self.assertEqual(samples[-1], ("copying_inputs", files, files, size, size))
+        samples.clear()
+        self.assertEqual(self.source.prepare(self.project_dir, lambda: False, progress=lambda *sample: samples.append(sample)),
+                         root)
+        self.assertEqual(samples[-1], ("verifying_copy", files, files, size, size))
+        self.assertFalse(any(sample[0] == "copying_inputs" for sample in samples))
+
     def test_cancelled_copy_never_publishes_and_is_retryable(self):
         cancelled = Event()
         original = inputs._stream

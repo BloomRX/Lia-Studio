@@ -248,6 +248,18 @@ class CodexTransportTest(unittest.TestCase):
         self.assertTrue(run.observation()["interrupt_confirmed"])
         self.assertIn("thread-fixture", result["stdout"])
 
+    def test_operational_deadline_interrupts_the_turn_and_preserves_session_with_or_without_ack(self):
+        for mode, acknowledged in (("manual", True), ("unresponsive", False)):
+            with self.subTest(mode=mode), patch.object(codex_transport, "GRACE_SECONDS", .6):
+                run = self.session(mode)
+                result = run.wait(1.5)
+                observation = run.observation()
+                self.assertEqual(result["exit_code"], engine_process.CANCEL_EXIT_CODE)
+                self.assertEqual(observation["pause_reason"], "operational_timeout")
+                self.assertEqual(observation["interrupt_confirmed"], acknowledged)
+                self.assertIn("thread-fixture", result["stdout"])
+                self.assertIsNone(observation["protocol_problem"])
+
     def test_reported_budget_waits_for_active_tool_then_requests_interrupt(self):
         run = self.session("budget", remaining=30)
         with ThreadPoolExecutor(1) as executor:
