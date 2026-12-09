@@ -267,7 +267,8 @@ def _delegate(storage, pid, entry, root, body):
         raise Blocked("project_archived", "dependency", "o projeto está arquivado", "reabra o projeto no Studio")
     agent = body["agent"]
     config, approved, workspace = _approved_workspace(storage, pid, root, agent, body["mode"])
-    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason", "transport", "write_paths", "specs")
+    selection = {k: body[k] for k in ("account_id", "model", "effort", "skills", "tier", "tier_reason", "transport",
+                                     "write_paths", "specs", "unattended")
                  if k in body}
     authority_id = body.get("authority_id")
     mode = body["mode"]

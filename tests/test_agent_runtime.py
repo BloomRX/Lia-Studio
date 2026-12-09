@@ -529,6 +529,29 @@ class AgentRuntimeTest(unittest.TestCase):
         self.assertNotIn("identity", account)
         self.assertNotIn("_identity", account)
 
+    def test_unattended_edit_materializes_worktree_without_repository_hook(self):
+        cfg = self.contract(edit_roots=[str(self.ws)])
+        hook = self.ws / ".git/hooks/post-checkout"
+        hook.write_bytes(b"#!/bin/sh\nprintf 'hook' > hook-marker\n")
+        hook.chmod(0o700)
+        git(self.ws, "checkout", "--quiet", "HEAD")
+        marker = self.ws / "hook-marker"
+        self.assertEqual(marker.read_bytes(), b"hook")
+        marker.unlink()
+
+        def edit(_argv, cwd, _env):
+            (cwd / "a.txt").write_text("editado pela fixture\n", encoding="utf-8")
+            return FakeProcess(stdout='{"type":"result","subtype":"success"}')
+
+        with patch.object(engine_process, "start", side_effect=edit):
+            started = ar.run(self.store, self.pid, self.payload(cfg, mode="edit", unattended=True))
+            completed = self.finish(started["id"])
+        self.assertEqual(completed["state"], "completed")
+        self.assertTrue(completed["execution_policy"]["unattended"])
+        self.assertEqual(completed["result"]["diff"]["files"], ["a.txt"])
+        self.assertFalse((Path(completed["cwd"]) / "hook-marker").exists())
+        self.assertEqual(hook.read_bytes(), b"#!/bin/sh\nprintf 'hook' > hook-marker\n")
+
     def test_edit_resume_rechecks_scope_and_review_refuses_unrecorded_staged_changes(self):
         cfg = self.contract(edit_roots=[str(self.ws)])
         with patch.object(engine_process, "start", side_effect=lambda _argv, cwd, _env: FakeProcess(

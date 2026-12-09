@@ -267,8 +267,9 @@ def billing_record(auth: dict) -> dict:
 # --------------------------------------------------------------------- Git
 def _git(cwd: Path, *args: str, timeout=60) -> subprocess.CompletedProcess:
     try:
-        return engine_process.run_command(["git", "-C", str(cwd), *args], timeout=timeout,
-                                          env={**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0"})
+        return engine_process.run_command(["git", "-C", str(cwd), "-c", "core.fsmonitor=false", *args], timeout=timeout,
+                                          env={**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0",
+                                               "GCM_INTERACTIVE": "Never", "SSH_ASKPASS_REQUIRE": "never"})
     except (OSError, subprocess.SubprocessError) as exc:
         raise StorageError("git indisponível ou excedeu o tempo") from exc
 
@@ -617,13 +618,15 @@ def validate_entries(records) -> None:
         if "execution_policy" in r:
             policy = r["execution_policy"]
             optional = {"write_paths", "base_commit", "authority_id", "engine_actions", "specs", "session_strategy",
-                        "dynamic_tools", "unreal_contained", "editor_operations"}
+                        "dynamic_tools", "unreal_contained", "editor_operations", "unattended"}
             if (not isinstance(policy, dict) or policy.keys() - optional != {"estimated_prompt_tokens", "tier", "effort", "budget"}
                     or type(policy["estimated_prompt_tokens"]) is not int or policy["estimated_prompt_tokens"] < 0
                     or policy["tier"] not in agent_brief.TIERS
                     or not agent_accounts.valid_effort(r["agent"], policy["effort"])):
                 raise StorageError("política de execução inválida")
             agent_budget.validate(policy["budget"])
+            if "unattended" in policy and policy["unattended"] is not True:
+                raise StorageError("regime não assistido inválido no histórico")
             if "write_paths" in policy:
                 base = policy.get("base_commit")
                 if r["mode"] != "edit" or type(base) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
@@ -868,7 +871,7 @@ def _matching_worktree(cwd, base, branch):
 
 def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | None]:
     policy = record.get("execution_policy", {})
-    git = snapshot_git.command if policy.get("unreal_contained") else _git
+    git = snapshot_git.command if policy.get("unreal_contained") or policy.get("unattended") else _git
     exclude = ["--", ".", f":(exclude,top,literal){ENGINE_REQUEST_FILE}"] if policy.get("engine_actions") else []
     staged = git(cwd, "add", "-A", *exclude)
     base = policy.get("base_commit")
@@ -1073,11 +1076,12 @@ def run(storage, pid, data: dict, *, expected_profile=None, authority=None, auth
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
                "resume_of", "skills", "tier", "tier_reason", "unreal_mcp_port", "mcp_toolsets", "confirm",
-               "account_id", "model", "effort", "transport", "write_paths", "specs"}
+               "account_id", "model", "effort", "transport", "write_paths", "specs", "unattended"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace"))
             or type(data.get("resume_of", "")) is not str
+            or type(data.get("unattended", False)) is not bool
             or type(data.get("model", "")) is not str or not MODEL.fullmatch(data.get("model", ""))
             or not agent_accounts.valid_effort(data["agent"], data.get("effort", ""))
             or "account_id" not in data and bool({"model", "effort", "transport"} & data.keys())
@@ -1115,6 +1119,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
     if os.name == "nt" and engine_process.windows_process_launch.elevated():
         raise StorageError("o Agent Runtime exige iniciar o Studio em uma sessão Windows sem elevação")
     agent, mode = data["agent"], data["mode"]
+    unattended = data.get("unattended", False)
     paths = write_paths(data["write_paths"]) if "write_paths" in data else []
     specs = spec_references(data["specs"]) if "specs" in data else []
     if new_session and (mode != "edit" or not data.get("resume_of") or not authority or authorize_start is None):
@@ -1167,6 +1172,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         if (prior is None or prior["agent"] != agent or prior["finished_at"] is None or prior["mode"] != mode
                 or (prior["module_id"], prior["task_id"]) != (mid, tid) or _norm(prior["workspace"]) != _norm(workspace)):
             raise StorageError("execução anterior inválida para retomada")
+        unattended = unattended or prior.get("execution_policy", {}).get("unattended", False)
         identity_fields = ("id", "profile", "identity")
         identity = {"id": data["account_id"], "profile": account["profile"], "identity": account["identity"]} if account else {}
         previous_identity = prior.get("account", {})
@@ -1267,6 +1273,9 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
 
     env = engine_process.build_env()
     if account:
+        if unattended and agent == "claude":
+            raise agent_accounts.ExecutionBlocked("interactive_client_required",
+                                                  "o transporte Claude desta assinatura exige um console interativo")
         if agent_cfg["billing"] != "subscription":
             raise StorageError("selecione assinatura como forma de cobrança no contrato do agente")
         status = agent_accounts.check_execution(storage, data["account_id"], account, str(exe))
@@ -1333,6 +1342,8 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
               "state": "running", "review": None, "started_at": godot_runs._now(),
               "finished_at": None, "result": None}
     record["execution_policy"] = {"estimated_prompt_tokens": estimate, "tier": tier, "effort": effort, "budget": budget}
+    if unattended:
+        record["execution_policy"]["unattended"] = True
     if account:
         record.update(account={"id": data["account_id"], **{k: account[k] for k in ("profile", "name", "identity")}},
                       model=model, effort=effort,
@@ -1364,7 +1375,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                 check_edit_checkpoint(storage, pid, prior)
         if mode == "edit" and prior is None:
             cwd.parent.mkdir(exist_ok=True)
-            checkout = snapshot_git.output if prepared_inputs is not None else _git_out
+            checkout = snapshot_git.output if prepared_inputs is not None or unattended else _git_out
             checkout(workspace, "worktree", "add", "-b", branch, str(cwd), base or "HEAD")
         if paths:
             base = prior["execution_policy"]["base_commit"] if prior else _git_out(cwd, "rev-parse", "HEAD")
@@ -1521,7 +1532,8 @@ def _check_technical_checkout(run, cwd, digest):
     if not moved and (prepared.get("state") == "accepted" or not _matching_worktree(cwd, base, run["branch"])):
         raise StorageError("a branch ou o commit do worktree mudou desde a revisão")
     manifest = b"?? " + ENGINE_REQUEST_FILE.encode("ascii") if run["execution_policy"].get("engine_actions") else None
-    _check_worktree_clean_against_index(cwd, manifest, guarded=bool(run["execution_policy"].get("unreal_contained")))
+    policy = run["execution_policy"]
+    _check_worktree_clean_against_index(cwd, manifest, guarded=bool(policy.get("unreal_contained") or policy.get("unattended")))
     current = _git(cwd, "diff", "--cached", "--no-renames", base, "--binary", "--no-ext-diff", "--no-textconv")
     if current.returncode or hashlib.sha256(current.stdout).hexdigest() != digest:
         raise StorageError("o conteúdo do worktree mudou desde a revisão do diff")
