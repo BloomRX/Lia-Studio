@@ -87,6 +87,7 @@ CHECKS = {
     "headless": ("Vínculo e contexto headless local", [sys.executable, "tests/test_headless.py"]),
     "headless_recovery": ("Recuperação e reconciliação de entregas headless", [sys.executable, "tests/test_headless_recovery.py"]),
     "development_policy_cli": ("Política de desenvolvimento no terminal do proprietário", [sys.executable, "tests/test_development_policy_cli.py"]),
+    "headless_request_cli": ("Solicitar e consultar entregas por pasta e conta", [sys.executable, "tests/test_headless_request_cli.py"]),
     "worker_engine": ("Autocorreção e validação Unreal no turno do worker", [sys.executable, "tests/test_worker_engine.py"]),
     "resource_admission": ("Admissão de processos por pressão do host", [sys.executable, "tests/test_resource_admission.py"]),
     "windows_graphics_pressure": ("Amostragem nativa de GPU e memória gráfica", [sys.executable, "tests/test_windows_graphics_pressure.py"]),
@@ -132,7 +133,7 @@ PARTS = (
     ("HTTP: jornada, documentos, evidências e provedores", ("core-5",)),
     ("HTTP: Sessions, recuperação e descoberta local", ("core-6",)),
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "unreal_plugins", "godot", "engine_process", "windows_appcontainer", "windows_msvc_containment")),
-    ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_toolchain_containment", "unreal_build_containment", "unreal_build_execution", "unreal_worker_inputs", "headless", "headless_recovery", "development_policy_cli", "worker_engine", "resource_admission", "windows_graphics_pressure", "resource_archives", "studio_knowledge", "knowledge_regression", "unreal_development_resources", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "codex_transport", "agent_brief")),
+("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_toolchain_containment", "unreal_build_containment", "unreal_build_execution", "unreal_worker_inputs", "headless", "headless_recovery", "development_policy_cli", "headless_request_cli", "worker_engine", "resource_admission", "windows_graphics_pressure", "resource_archives", "studio_knowledge", "knowledge_regression", "unreal_development_resources", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "codex_transport", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
     ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "desktop", "dependency_layers", "parts", "compile", "ui", "agent_accounts_ui", "agent_account_selection", "unreal_ui", "js")),
 )

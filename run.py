@@ -73,7 +73,7 @@ def _service_port(root, fallback, *, require_claim=False):
     busy, info = active(root)
     if not busy:
         if require_claim:
-            raise ValueError("a política exige que o serviço ativo detenha o armazenamento local")
+            raise ValueError("a operação exige que o serviço ativo detenha o armazenamento local")
         return fallback
     if info is None:
         raise TimeoutError("aguarde a descoberta da instância do Studio")
@@ -255,6 +255,33 @@ def development_policy(args):
     return 0
 
 
+def _request_port(root, fallback):
+    port = _service_port(root, fallback, require_claim=True)
+    status = _headless_status(port, storage_id(root))
+    if not status or status.get("mode") not in ("coordinator", "owner"):
+        raise ValueError("a solicitação exige uma instância local ativa do Lia Studio neste armazenamento")
+    return port
+
+
+def _run_request(args):
+    from app.lia import headless_request_cli
+
+    root = default_projects_dir().resolve()
+    port = _request_port(root, args.port)
+
+    def confirm_service():
+        if _request_port(root, args.port) != port:
+            raise ValueError("a instância ativa mudou; repita os mesmos argumentos")
+
+    body = headless_request_cli.request_body(args.objective, args.verify or "", args.write_path or [])
+    result, code = headless_request_cli.perform(
+        root, port, args.delegate or args.result, args.account[0].strip(), body,
+        label=args.request_label or "", specs=args.spec or [], submit=args.delegate is not None, confirm_service=confirm_service,
+    )
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return code
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Servidor local do Lia Studio")
     modes = parser.add_mutually_exclusive_group()
@@ -264,13 +291,34 @@ def main() -> int:
     modes.add_argument("--init-owner", action="store_true", help="gera a credencial local do proprietário antes de iniciar o serviço")
     modes.add_argument("--reset-owner", action="store_true", help="redefine a credencial local com confirmação e Windows Hello")
     modes.add_argument("--development-policy", metavar="PASTA", help="configura a política de desenvolvimento no serviço local ativo")
+    modes.add_argument("--delegate", metavar="PASTA", help="delega um objetivo à conta selecionada conforme a política vigente")
+    modes.add_argument("--result", metavar="PASTA", help="consulta o resultado usando os mesmos argumentos da delegação")
     parser.add_argument("--account", action="append", metavar="NOME", help="nome exato de uma conta já cadastrada; pode ser repetido")
     parser.add_argument("--write-root", action="append", metavar="CAMINHO", help="escopo de edição relativo à raiz Git; pode ser repetido")
     parser.add_argument("--engine-action", action="append", choices=("build", "test"), help="operação Unreal autorizada; pode ser repetida")
+    parser.add_argument("--objective", metavar="TEXTO", help="objetivo da solicitação")
+    parser.add_argument("--verify", metavar="CRITÉRIO", help="critério de verificação opcional")
+    parser.add_argument("--write-path", action="append", metavar="ARQUIVO", help="arquivo relativo à raiz Git; indica uma edição e pode ser repetido")
+    parser.add_argument("--spec", action="append", metavar="ARQUIVO", help="especificação versionada da edição; pode ser repetido")
+    parser.add_argument("--request-label", metavar="RÓTULO", help="distingue solicitações independentes para o mesmo objetivo")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8080"))
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("porta deve estar entre 1 e 65535")
+    if args.delegate is not None or args.result is not None:
+        if not (args.delegate or args.result) or not args.objective or len(args.account or []) != 1 or not args.account[0].strip():
+            parser.error("informe a pasta, exatamente um --account e o --objective")
+        if args.write_root or args.engine_action:
+            parser.error("use --write-path para indicar arquivos; --write-root e --engine-action pertencem à política")
+        if args.spec and not args.write_path:
+            parser.error("use --spec com --write-path para informar o escopo de edição")
+        try:
+            return _run_request(args)
+        except (OSError, StorageError, ValueError) as error:
+            print(json.dumps({"erro": str(error)}, ensure_ascii=False), file=sys.stderr)
+            return 1
+    if any(option is not None for option in (args.objective, args.verify, args.write_path, args.spec, args.request_label)):
+        parser.error("use --objective, --verify, --write-path, --spec e --request-label com --delegate ou --result")
     if args.development_policy is not None:
         if not args.development_policy or not args.account or not args.write_root:
             parser.error("informe a pasta, ao menos um --account e um --write-root")

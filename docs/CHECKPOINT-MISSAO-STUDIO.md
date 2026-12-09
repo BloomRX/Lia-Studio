@@ -26,6 +26,10 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 
 ## Resultados e métricas disponíveis
 
+- **Solicitações por pasta e conta.** O CLI permite delegar e consultar o mesmo objetivo, informar arquivos editáveis e fixar especificações na revisão Git. As fixtures verificaram identidade após renomear ou desabilitar a conta, tarefas independentes entre contas e consulta da edição anterior depois de o arquivo de especificação mudar. [Primeiro pedido pelo terminal](USO-HEADLESS.md)
+- **Recuperação dos insumos da Unreal.** O incremento `19eeeee` aguarda a geração em uso, reconhece uma queda do processo pelo lock do Windows e preserva os arquivos da geração em quarentena. Passaram 14 testes de insumos, incluindo queda abrupta, cancelamento e reabertura.
+- **Espera por RAM na execução real.** Na execução `3df2bda44a95`, o Studio aguardou 23,174 segundos por memória, manteve o mesmo turno e iniciou o UBT. O UBT exportou o grafo. O MSVC encerrou com `0xC0000409` durante a compilação de `LiaCompileProbe.cpp`, antes do diagnóstico C4458. A fixture registrou o build falho `a7d0e55a6d55` e o diff recuperável. A autocorreção e o PIE nesse turno continuam pendentes.
+
 - O checkout da candidata estava limpo e alinhado ao remoto em `e869f50` no início da missão. O checkout do Relatos tinha trabalho local em andamento e fica fora das alterações e testes.
 - A verificação somente informativa da Alethe confirmou a versão 19 e a presença dos CLIs Codex e Claude. Ela não comprovou capacidade ou franquia das quatro contas de worker. A execução delegada desta rodada usa subagentes nativos e suas validações usam fixtures.
 - **Unreal real em projeto descartável** UBT `3af06051d6f8` e PIE `0fe654fa7442` passaram na UE 5.9 instalada. A evidência do PIE tem SHA-256 `423cd0368d41f16184e78fd901c657a50261c18ffafcc4569656f9beb6ff3660`. A revisão de teste `b613b6553d75` foi recuperada após reabrir o armazenamento. O teste completo levou 201,550 segundos. A inferência do agente nessa verificação foi controlada pela fixture.

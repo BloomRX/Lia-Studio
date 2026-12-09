@@ -1,0 +1,218 @@
+"""Exercise the delegation CLI against a disposable loopback coordinator."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import ThreadingHTTPServer
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import run
+from app import server
+from app.lia import agent_accounts, agent_runtime, engine_process, headless, headless_request_cli, local_server, planning
+from app.lia import resource_admission
+from app.lia.storage import Storage
+from test_agent_runtime import FakeProcess
+
+
+class HeadlessRequestBodyTests(unittest.TestCase):
+    def test_idempotency_canonicalizes_scope_and_distinguishes_accounts_and_labels(self):
+        make = headless_request_cli.request_body
+        first = make("Verifique o jogo", " ", ["Source/B.cpp", "Source/A.cpp"])
+        self.assertEqual(first, make(" Verifique o jogo ", "", ["Source/A.cpp", "Source/B.cpp"]))
+        key = headless_request_cli._request_id
+        self.assertNotEqual(key(first, "", "account-1"), key(first, "outro", "account-1"))
+        self.assertNotEqual(key(first, "", "account-1"), key(first, "", "account-2"))
+        self.assertEqual(first["mode"], "edit")
+        self.assertEqual(make(first["instruction"], "", [])["mode"], "read_only")
+
+    def test_rejects_store_claimed_by_an_unrecognized_service(self):
+        with (patch.object(run, "_service_port", return_value=8123),
+              patch.object(run, "_headless_status", return_value={"mode": "other"})):
+            with self.assertRaisesRegex(ValueError, "instância local ativa"):
+                run._request_port(Path.cwd(), 8080)
+
+    def test_edits_select_tools_for_unreal_and_pin_specifications_to_the_linked_commit(self):
+        capabilities = {"engine": "unreal", "agents": [{"id": "codex", "billing": "subscription"}]}
+        with patch.object(headless_request_cli, "_json_request", return_value={"git": {"head": "a" * 40}}) as http:
+            options = headless_request_cli._submit_options(5050, "/project", {"agent": "codex"}, capabilities,
+                                                          {"mode": "edit"}, ["docs/game.md"])
+            self.assertEqual(options, {"transport": "app_server", "specs": [{"path": "docs/game.md", "revision": "a" * 40}]})
+            http.assert_called_once_with(5050, "GET", "/project/context")
+            for agent, engine, mode in [("claude", "unreal", "edit"), ("codex", "godot", "edit"),
+                                        ("codex", "unreal", "read_only")]:
+                self.assertEqual(headless_request_cli._submit_options(5050, "/project", {"agent": agent},
+                                 dict(capabilities, engine=engine), {"mode": mode}, []), {})
+            http.return_value = {"git": None}
+            with self.assertRaisesRegex(ValueError, "commit Git"):
+                headless_request_cli._submit_options(5050, "/project", {"agent": "codex"}, capabilities,
+                                                     {"mode": "edit"}, ["docs/game.md"])
+
+
+@unittest.skipUnless(os.name == "nt", "o Agent Runtime exige Windows")
+class HeadlessRequestCLITests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-cli-request-"))).resolve()
+        self.store = Storage(root / "studio")
+        self.game = root / "Jogo de fixture"
+        self.game.mkdir()
+        (self.game / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Fixture"\n', encoding="utf-8")
+        for args in (("init", "-q"), ("add", "--", "."),
+                     ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture")):
+            step = engine_process.run_command(["git", *args], cwd=self.game, env=engine_process.build_env(), timeout=20)
+            self.assertEqual(step.returncode, 0, step.stderr)
+
+        exe = root / "codex.exe"
+        exe.touch()
+        self.aid = self.add_account("Codex de trabalho")
+        self.other = self.add_account("Outra conta")
+        self.enterContext(patch.object(agent_runtime, "discover_clis", return_value={"codex": str(exe)}))
+        self.enterContext(patch.object(agent_accounts, "probe", return_value={
+            "state": "connected", "_identity": "a" * 64, "limits": [{"used_percent": 15}],
+        }))
+        self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(
+            16 * 1024**3, 8 * 1024**3, 8,
+        )))
+        local_server.enroll_owner(self.store.projects_dir)
+        request = {"path": str(self.game), "accounts": ["Codex de trabalho", "Outra conta"],
+                   "write_roots": ["Source"], "engine_actions": []}
+        preview = headless.development_policy(self.store, request)
+        self.pid = headless.development_policy(self.store, {**request, "confirm": True, "revision": preview["revision"]})["project_id"]
+        self.http = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), server.Handler))
+        self.http.coordinator_only = True
+        self.http.coordinator_mutation = threading.Lock()
+        self.http.coordinator_stopping = False
+        self.enterContext(patch.object(server, "storage", self.store))
+        self.enterContext(patch.object(run, "default_projects_dir", return_value=self.store.projects_dir))
+        self.ensure = self.enterContext(patch.object(run, "ensure"))
+        self.addCleanup(self.ensure.assert_not_called)
+        self.credentials = self.enterContext(patch.object(run.getpass, "getpass"))
+        self.addCleanup(self.credentials.assert_not_called)
+        self.enterContext(local_server.claim(self.store.projects_dir, self.http.server_address))
+        thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(self.http.shutdown)
+        stream = "\n".join(map(json.dumps, (
+            {"type": "thread.started", "thread_id": "private-provider-session"},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "Resultado da fixture."}},
+            {"type": "turn.completed"},
+        )))
+        self.start = self.enterContext(patch.object(engine_process, "start", return_value=FakeProcess(stdout=stream)))
+        self.objective = "Confira a documentação do jogo."
+
+    def add_account(self, name):
+        aid = agent_accounts.create(self.store, {"name": name, "agent": "codex"})["id"]
+        agent_accounts._remember_identity(self.store, aid, {"state": "connected", "_identity": "a" * 64})
+        self.update_account(aid, name)
+        return aid
+
+    def update_account(self, aid, name, *, enabled=True):
+        agent_accounts.update(self.store, aid, {"name": name, "enabled": enabled, "default": False, "subscription_only": True})
+
+    def cli(self, mode, *, account="Codex de trabalho", label=None, paths=(), specs=()):
+        cmd = ["run.py", mode, str(self.game), "--account", account, "--objective", self.objective]
+        if label is not None:
+            cmd.extend(("--request-label", label))
+        for path in paths:
+            cmd.extend(("--write-path", path))
+        for path in specs:
+            cmd.extend(("--spec", path))
+        with (patch.object(sys, "argv", cmd), redirect_stdout(io.StringIO()) as out,
+              redirect_stderr(io.StringIO()) as err):
+            code = run.main()
+        return code, json.loads(out.getvalue() or err.getvalue())
+
+    def finish(self):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            found = agent_runtime.list_runs(self.store, self.pid)
+            if found and all(item["finished_at"] for item in found):
+                return found
+            time.sleep(.025)
+        self.fail("the fixture run did not finish")
+
+    def test_delegates_reads_result_and_preserves_identity_after_a_rename_or_disable(self):
+        self.assertEqual(self.cli("--result")[0], 1)
+        self.assertEqual(planning.get_modules(self.store, self.pid), [])
+        code, submitted = self.cli("--delegate")
+        self.assertEqual(code, 0, submitted)
+        self.assertFalse(submitted["reutilizada"])
+        original, = self.finish()
+        self.assertEqual(original["account"]["id"], self.aid)
+        self.update_account(self.aid, "Renomeada", enabled=False)
+        before = {path: path.read_bytes() for path in self.store.project_path(self.pid).glob("*.json")}
+        for mode, name in (("--result", "Renomeada"), ("--delegate", "Renomeada"), ("--result", "Codex de trabalho")):
+            code, result = self.cli(mode, account=name)
+            self.assertEqual(code, 0, result)
+            self.assertEqual((result["status"], result["conta"], result["resposta"], result["reutilizada"]),
+                             ("completed", "Codex de trabalho", "Resultado da fixture.", True))
+            rendered = json.dumps(result)
+            self.assertNotIn(self.aid, rendered)
+            self.assertNotIn("private-provider-session", rendered)
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.start.assert_called_once()
+
+    def test_separate_accounts_can_receive_the_same_goal_and_are_reused_independently(self):
+        self.assertEqual(self.cli("--delegate")[0], 0)
+        self.finish()
+        code, submitted = self.cli("--delegate", account="Outra conta")
+        self.assertEqual(code, 0, submitted)
+        self.assertFalse(submitted["reutilizada"])
+        records = self.finish()
+        self.assertEqual([item["account"]["id"] for item in records], [self.aid, self.other])
+        code, previous = self.cli("--delegate", account="Outra conta")
+        self.assertEqual(code, 0, previous)
+        self.assertTrue(previous["reutilizada"])
+        self.assertEqual(self.start.call_count, 2)
+
+    def test_scope_and_account_ambiguity_follow_the_existing_authority(self):
+        code, error = self.cli("--delegate", paths=("Config/Outside.ini",))
+        self.assertEqual(code, 1)
+        self.assertIn("autoridade", error["erro"])
+        agent_accounts.create(self.store, {"name": "Codex de trabalho", "agent": "claude"})
+        code, error = self.cli("--delegate")
+        self.assertEqual(code, 1)
+        self.assertIn("mais de uma conta", error["erro"])
+        self.start.assert_not_called()
+
+    def test_edit_uses_versioned_spec_and_consults_previous_delivery_after_checkout_advances(self):
+        spec = self.game / "design.md"
+        spec.write_text("Critério de combate.\n" * 50, encoding="utf-8")
+        def commit_spec():
+            for args in (("add", "--", spec.name), ("-c", "user.name=Fixture", "-c",
+                         "user.email=fixture@example.invalid", "commit", "-qm", "Critérios")):
+                engine_process.run_command(["git", *args], cwd=self.game, env=engine_process.build_env(),
+                                           timeout=20).check_returncode()
+        commit_spec()
+        request = {"paths": ["Source/Combat.cpp"], "specs": [spec.name]}
+        code, submitted = self.cli("--delegate", **request)
+        self.assertEqual(code, 0, submitted)
+        first, = self.finish()
+        refs = first["execution_policy"]["specs"]
+        self.assertEqual([ref["path"] for ref in refs], [spec.name])
+        spec.write_text("Novo critério.", encoding="utf-8")
+        commit_spec()
+        code, previous = self.cli("--result", **request)
+        self.assertEqual(code, 0, previous)
+        self.assertTrue(previous["reutilizada"])
+        self.assertEqual(self.finish()[0]["execution_policy"]["specs"], refs)
+        self.start.assert_called_once()
+
+    def test_no_fallback_after_account_quota_error(self):
+        with patch.object(agent_accounts, "probe", return_value={"state": "limited", "_identity": "a" * 64,
+                                                                "limits": [{"used_percent": 100}]}):
+            code, error = self.cli("--delegate")
+        self.assertEqual(code, 1)
+        self.assertIn("franquia", error["erro"])
+        self.start.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

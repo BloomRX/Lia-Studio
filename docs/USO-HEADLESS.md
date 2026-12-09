@@ -1,6 +1,20 @@
 # Lia Studio pelo terminal
 
-Use PowerShell no checkout da candidata. O Studio sobe sob demanda e serve a API em loopback.
+Use PowerShell no checkout da candidata. Com as contas conectadas e a [política do projeto configurada](#configurar-a-política-inicial-de-um-projeto), solicite um resultado à conta escolhida no serviço local ativo.
+
+```powershell
+$pedido = @('--account', 'Codex de edição', '--objective', 'Verifique como o jogo carrega o mapa inicial')
+python run.py --delegate 'J:\Jogos\MeuJogo' @pedido
+python run.py --result 'J:\Jogos\MeuJogo' @pedido
+```
+
+Esse pedido é de leitura. Para editar, acrescente ao pedido um `--write-path` por arquivo autorizado. Use `--spec docs/combate.md` para incluir uma especificação versionada e `--verify` para informar o critério de aceite. A revisão do arquivo vem do Git. Em edições Unreal com uma assinatura Codex, o Studio seleciona o App Server, que pode oferecer ao worker as operações de engine concedidas pela política.
+
+Repita o mesmo comando para recuperar o pedido. Use `--request-label` quando quiser iniciar outro pedido com os mesmos parâmetros e a mesma conta. A consulta informa a conta usada, o estado e a resposta disponível. Após reiniciar, a Task, o estado da entrega e as validações gravadas permanecem consultáveis. O texto de resposta retido apenas na memória do processo pode ficar indisponível.
+
+### Acesso direto à API local
+
+O Studio também pode iniciar sob demanda e servir a API em loopback.
 
 ```powershell
 $studio = python run.py --ensure | ConvertFrom-Json
