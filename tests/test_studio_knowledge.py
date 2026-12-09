@@ -57,6 +57,14 @@ class StudioKnowledgeTests(unittest.TestCase):
         self.assertIn("dentro da área gravável", knowledge.brief_context(hits))
         self.assertEqual(knowledge.recommend("LNK1104"), [])
 
+    def test_ubt_trace_path_diagnosis_requires_the_matching_symptom_and_version(self):
+        query = "UBT sem Build.log no AppContainer"
+        hits = knowledge.recommend(query, engine="unreal", engine_version="5.9.0")
+        self.assertEqual([row["id"] for row in hits], ["ue59-ubt-appcontainer-trace-path"])
+        self.assertIn("Trace.uba", knowledge.brief_context(hits))
+        self.assertEqual(knowledge.recommend(query, engine="unreal", engine_version="5.8.0"), [])
+        self.assertEqual(knowledge.recommend("UBT lento", engine="unreal", engine_version="5.9.0"), [])
+
     def test_meshutilities_diagnostic_is_version_scoped(self):
         query = "Crash em UnrealEditor-MeshUtilities.dll com 0xc06d007e"
         hits = knowledge.recommend(query, engine="unreal", engine_version="5.9")

@@ -180,4 +180,18 @@ LESSONS = (
         sources=(Source("BloomRX/Lia-Studio", "947a41e36a111db45f8cf3e27306f1302f4480dd",
                         "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "Crash de MeshUtilities e reteste com Embree"),),
     ),
+    Lesson(
+        id="ue59-ubt-appcontainer-trace-path", revision=1, scope="engine", evidence="reported_runtime",
+        signals=("ubt sem build.log no appcontainer", "caminho temporário do ubt excede o limite win32",
+                 "caminho longo de trace.uba"),
+        problem="O UBT consumia CPU antes de criar Build.log em um snapshot de worker.",
+        cause="Na fixture Win64, o caminho do perfil redirecionado de 203 caracteres reproduziu o travamento. "
+              "Com 125 caracteres o UBT abriu o log nas duas variantes de caminho da DLL.",
+        remedy="Confira o caminho completo de Trace.uba no perfil AppContainer. Use o snapshot e o home compactos do adapter.",
+        regression="Rode o teste nativo de home compacto e confira o trace e o manifesto de módulos do UBT.",
+        environment="UE 5.9.0 Win64, BuildId 60738873, AppContainer ordinário e UBT da instalação local.",
+        engine="unreal", engine_version="5.9",
+        sources=(Source("BloomRX/Lia-Studio", "514a87426bfd52fe45fe826465450a81219498b0",
+                        "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "Caminhos do perfil e regressão WriteMetadata"),),
+    ),
 )
