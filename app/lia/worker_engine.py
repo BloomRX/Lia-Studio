@@ -36,8 +36,8 @@ def definitions(actions):
 def _temporary_git(cwd, index, *args):
     env = {**engine_process.build_env(), "GIT_INDEX_FILE": str(index)}
     try:
-        result = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
-                                env=env, capture_output=True, timeout=90, check=False)
+        result = engine_process.run_command(["git", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
+                                            env={**env, "GIT_TERMINAL_PROMPT": "0"}, timeout=90)
     except (OSError, subprocess.SubprocessError) as exc:
         raise StorageError("não foi possível preparar o snapshot da edição") from exc
     if result.returncode:
@@ -114,10 +114,12 @@ def _verified_run(run, record, storage_path, descriptor, commit):
     source = result.get("source_provenance") or {}
     checkpoints = [(source.get(point) or {}).get("git") or {} for point in ("start", "finish")]
     return (run.get("finished_at") is not None and run.get("status") == "completed" and result.get("exit_code") == 0
+            and result.get("worker_editor_evidence") is True
             and _same_attempt(run, record, descriptor, commit) and source.get("comparison") == "matching_clean_checkpoints"
             and all(git.get("commit") == commit and git.get("branch") is None and git.get("dirty") is False
                     for git in checkpoints)
-            and (run["action"] != "test" or result.get("validation_status") == "passed")
+            and (result.get("validation_status") == "passed" if run["action"] == "test"
+                 else bool((result.get("editor_artifacts") or {}).get("sha256")))
             and unreal_adapter.run_evidence(run, storage_path)["integrity"] == "intact")
 
 
@@ -160,11 +162,13 @@ def final_evidence(storage, pid, record, cwd):
     valid_tests = []
     for test in tests:
         result = test["result"]
-        build_id = (result.get("build_prerequisite") or {}).get("id")
+        prerequisite = result.get("build_prerequisite") or {}
+        build_id = prerequisite.get("id")
         build = builds.get(build_id)
         if (build and test["engine_version"] == build["engine_version"]
-                and result["source_provenance"].get("engine_changelist")
-                == build["result"]["source_provenance"].get("engine_changelist")):
+                and prerequisite.get("editor_artifacts_sha256") == build["result"]["editor_artifacts"]["sha256"]
+                and all(result["source_provenance"].get(key) == build["result"]["source_provenance"].get(key)
+                        for key in ("engine_root", "engine_changelist"))):
             valid_tests.append((build_id, test["id"]))
     if found and valid_tests and len(valid_tests) == len(tests) and "test" not in blocked:
         build_id, test_id = valid_tests[-1]
@@ -236,6 +240,7 @@ class WorkerEngine:
             result = run.get("result") or {}
             source = result.get("source_provenance") or {}
             if (run["action"] in self.actions and run["engine_version"] == installation["version"]
+                    and Path(source.get("engine_root") or ".") == Path(installation["root"])
                     and source.get("engine_changelist") == installation.get("changelist")
                     and _same_attempt(run, self.record, descriptor, commit)):
                 eligible.append(run)
@@ -280,7 +285,8 @@ class WorkerEngine:
                 for item in reversed(runs):
                     prerequisite = (item.get("result") or {}).get("build_prerequisite") or {}
                     if (item["action"] == "test" and item.get("test_filter") == arguments["test_filter"]
-                            and prerequisite.get("id") == build["id"]):
+                            and prerequisite.get("id") == build["id"]
+                            and prerequisite.get("editor_artifacts_sha256") == build["result"]["editor_artifacts"]["sha256"]):
                         cached = unreal_adapter.get_run(self.storage, self.pid, item["id"])
                         if not _verified_run(cached, self.record, self.dir, descriptor, commit):
                             continue
@@ -292,7 +298,7 @@ class WorkerEngine:
             run = unreal_adapter.run(self.storage, self.pid, {**arguments, **extra, "action": action, "confirm": True,
                     "uproject": str(descriptor), "module_id": self.record["module_id"], "task_id": self.record["task_id"]},
                     installs=[install], agent_run_id=self.record["id"], approved_worktree=snapshot,
-                    technical_approval=self.authority["id"])
+                    technical_approval=self.authority["id"], worker_editor_evidence=True)
             return None, (run["id"], snapshot, descriptor, commit)
 
     def __call__(self, name, arguments, is_cancelled):

@@ -17,6 +17,7 @@ import json
 import os
 import re
 import stat
+import struct
 import subprocess
 import threading
 import uuid
@@ -38,6 +39,13 @@ BUILD_TIMEOUT_S = 60 * 60
 AUTOMATION_TIMEOUT_S = 20 * 60
 PACKAGE_TIMEOUT_S = 25 * 60
 PLAYTEST_LOG_LIMIT = 8 * 1024 ** 2
+EDITOR_METADATA_LIMIT = 2 * 1024 ** 2
+EDITOR_ARTIFACT_LIMIT = 4 * 1024 ** 3
+EDITOR_ARTIFACT_COUNT = 512
+EDITOR_ARTIFACT_SCHEMA = 3
+EDITOR_BASELINE_ENTRIES = 8192
+_PLUGIN_NON_DISCOVERY = {"binaries", "build", "config", "content", "deriveddatacache",
+                         "intermediate", "resources", "saved", "source", ".git"}
 CONFIGS = ("Development", "DebugGame", "Shipping", "Test", "Debug")
 SAFE = re.compile(r"[A-Za-z0-9_.\-+]{1,128}")
 FILTER = re.compile(r"[A-Za-z0-9_.\-+ ]{1,128}")
@@ -50,6 +58,7 @@ UAT_REL = Path("Engine/Binaries/DotNET/AutomationTool/AutomationTool.exe")
 UBT_REL = Path("Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.exe")
 CMD_REL = Path("Engine/Binaries/Win64/UnrealEditor-Cmd.exe")
 EDITOR_REL = Path("Engine/Binaries/Win64/UnrealEditor.exe")
+EDITOR_MODULES_REL = EDITOR_REL.with_suffix(".modules")
 VERSION_REL = Path("Engine/Build/Build.version")
 
 
@@ -130,12 +139,11 @@ def _install_for(association: str, installs: list[dict]) -> dict | None:
 # ------------------------------------------------------------------ inspeção
 def _git(cwd: Path, *args: str) -> str | None:
     try:
-        out = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15, check=False,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = engine_process.run_command(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
+                                         env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=15)
     except (OSError, subprocess.SubprocessError):
         return None
-    return out.stdout.strip() if out.returncode == 0 else None
+    return out.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").strip() if out.returncode == 0 else None
 
 
 def _source_checkpoint(uproject):
@@ -450,23 +458,286 @@ def _packaged_artifact(record):
             "container_hashes": cooked, "platform": "Win64"}
 
 
-def _binary_digest(path, *, limit=1024 ** 3):
+def _binary_identity(info):
+    # Windows adds execute bits from the filename in lstat, but not from a handle in fstat.
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_size, info.st_mtime_ns
+
+
+def _require_editor_dll(stream, size):
+    dos = stream.read(64)
+    if len(dos) != 64 or dos[:2] != b"MZ":
+        raise StorageError("binário Editor sem cabeçalho DOS válido")
+    offset, = struct.unpack_from("<I", dos, 60)
+    if not 64 <= offset <= 1024 ** 2:
+        raise StorageError("posição do cabeçalho PE inválida")
+    stream.seek(offset)
+    pe = stream.read(26)
+    if (len(pe) != 26 or pe[:4] != b"PE\0\0" or pe[4:6] != b"\x64\x86"
+            or pe[24:26] != b"\x0b\x02"):
+        raise StorageError("binário Editor sem cabeçalho PE32+ AMD64")
+    optional_size, characteristics = struct.unpack_from("<HH", pe, 20)
+    sections, = struct.unpack_from("<H", pe, 6)
+    if (not 1 <= sections <= 96 or optional_size < 112
+            or offset + 24 + optional_size + sections * 40 > size):
+        raise StorageError("cabeçalhos do binário Editor incompletos")
+    if (characteristics & 0x2002) != 0x2002:
+        raise StorageError("binário Editor sem atributo de DLL executável")
+    stream.seek(0)
+
+
+def _binary_digest(path, *, limit=1024 ** 3, editor_dll=False):
     path = godot._local_path(path)
-    before = path.stat()
-    if before.st_size > limit:
-        raise StorageError("artefato empacotado acima do limite de evidência")
+    before = path.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+        raise StorageError("artefato inválido ou acima do limite de evidência")
     digest = hashlib.sha256()
     size = 0
     with path.open("rb") as stream:
+        if _binary_identity(before) != _binary_identity(os.fstat(stream.fileno())):
+            raise StorageError("artefato mudou durante a abertura")
+        if editor_dll:
+            _require_editor_dll(stream, before.st_size)
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             size += len(block)
             if size > limit:
-                raise StorageError("artefato empacotado acima do limite de evidência")
+                raise StorageError("artefato acima do limite de evidência")
             digest.update(block)
-    after = path.stat()
+        if _binary_identity(before) != _binary_identity(os.fstat(stream.fileno())):
+            raise StorageError("artefato mudou durante a leitura")
+    after = godot._local_path(path).lstat()
     if size != before.st_size or godot._signature(before) != godot._signature(after):
-        raise StorageError("artefato empacotado mudou durante a leitura")
+        raise StorageError("artefato mudou durante a leitura")
     return digest.hexdigest(), size
+
+
+def _editor_receipt(uproject, target):
+    return uproject.parent / "Binaries" / "Win64" / f"{target}.target"
+
+
+def _editor_metadata(path):
+    raw = _evidence_bytes(path, EDITOR_METADATA_LIMIT)
+    if not raw:
+        raise StorageError("metadados do Editor indisponíveis")
+    data = json.loads(raw.decode("utf-8-sig"))
+    if type(data) is not dict:
+        raise StorageError("metadados do Editor inválidos")
+    return data, hashlib.sha256(raw).hexdigest()
+
+
+def _editor_product_paths(receipt, root):
+    products = receipt.get("BuildProducts")
+    if type(products) is not list or not 1 <= len(products) <= 8192:
+        raise StorageError("BuildProducts inválido no recibo UBT")
+    artifacts = set()
+    for product in products:
+        value = product.get("Path") if type(product) is dict else None
+        if type(value) is not str or not 1 <= len(value) <= 4096:
+            raise StorageError("caminho de BuildProducts inválido")
+        value = value.replace("\\", "/")
+        if not value.lower().endswith((".dll", ".modules")):
+            continue
+        if value.lower().endswith(".dll") and product.get("Type") != "DynamicLibrary":
+            raise StorageError("DLL sem tipo DynamicLibrary no recibo UBT")
+        if value.startswith("$(EngineDir)/") and ".." not in Path(value).parts:
+            continue  # The linked engine installation is outside the worker snapshot.
+        path = root / value.removeprefix("$(ProjectDir)/")
+        if not path.is_relative_to(root) or ".." in path.parts or "$(" in path.as_posix():
+            raise StorageError("artefato do Editor fora do snapshot")
+        artifacts.add(path)
+        if len(artifacts) > EDITOR_ARTIFACT_COUNT:
+            raise StorageError("build Editor acima do limite de artefatos")
+    return artifacts
+
+
+def _editor_engine_evidence(root):
+    """Identify the installed Win64 Editor map eligibility checked by the module loader."""
+    try:
+        root = godot._local_path(Path(root))
+        version, _ = _editor_metadata(root / VERSION_REL)
+        numbers = tuple(version.get(key) for key in ("MajorVersion", "MinorVersion", "PatchVersion", "Changelist"))
+        if any(type(value) is not int or value < 0 for value in numbers):
+            return None
+        path = root / EDITOR_MODULES_REL
+        manifest, digest = _editor_metadata(path)
+        build_id, modules = manifest.get("BuildId"), manifest.get("Modules")
+        if (type(build_id) is not str or not 1 <= len(build_id) <= 256 or build_id != build_id.strip()
+                or type(modules) is not dict or not modules or len(modules) > 8192
+                or _binary_digest(path, limit=EDITOR_METADATA_LIMIT)[0] != digest):
+            return None
+        return {"root": str(root), "version": ".".join(map(str, numbers[:3])), "changelist": numbers[3],
+                "build_id": build_id, "modules_sha256": digest}
+    except (OSError, StorageError, TypeError, ValueError, RecursionError):
+        return None
+
+
+def _editor_artifacts(uproject, target, configuration, engine):
+    """Fingerprint the snapshot's UBT receipt, local build products and eligible loader maps."""
+    if not isinstance(target, str) or not SAFE.fullmatch(target) or not target.endswith("Editor"):
+        return None
+    try:
+        uproject = godot._local_path(Path(uproject))
+        root = uproject.parent
+        receipt_path = _editor_receipt(uproject, target)
+        receipt, receipt_hash = _editor_metadata(receipt_path)
+        if (receipt.get("TargetName"), receipt.get("Platform"), receipt.get("Configuration"),
+                receipt.get("TargetType")) != (target, "Win64", configuration, "Editor"):
+            return None
+        project = receipt.get("Project")
+        version = receipt.get("Version")
+        build_id = version.get("BuildId") if type(version) is dict else None
+        if (type(project) is not str or not 1 <= len(project) <= 4096
+                or Path(project) != Path(os.path.relpath(uproject, receipt_path.parent))
+                or build_id != engine["build_id"]):
+            return None
+        artifacts = _editor_product_paths(receipt, root)
+        dlls = {path for path in artifacts if path.suffix.lower() == ".dll"}
+        modules = ({path for path in artifacts if path.suffix.lower() == ".modules"}
+                   | {path.with_name("UnrealEditor.modules") for path in dlls
+                      if path.name.lower().startswith("unrealeditor-")})
+        metadata_hashes = {receipt_path: receipt_hash}
+        mapped = set()
+        if not modules or not dlls or len(modules) + len(dlls) + 1 > EDITOR_ARTIFACT_COUNT:
+            return None
+        for path in modules:
+            manifest, metadata_hashes[path] = _editor_metadata(path)
+            entries = manifest.get("Modules")
+            if (manifest.get("BuildId") != build_id or type(entries) is not dict
+                    or not entries or len(entries) > EDITOR_ARTIFACT_COUNT):
+                return None
+            for name in entries.values():
+                if (type(name) is not str or not 1 <= len(name) <= 255 or name != Path(name).name
+                        or path.with_name(name) not in dlls):
+                    return None
+                mapped.add(path.with_name(name).relative_to(root).as_posix())
+        files, total = [], 0
+        for path in sorted(dlls | modules | {receipt_path}):
+            limit = EDITOR_METADATA_LIMIT if path in metadata_hashes else 1024 ** 3
+            digest, size = _binary_digest(path, limit=min(limit, EDITOR_ARTIFACT_LIMIT - total), editor_dll=path in dlls)
+            if not size or (path in metadata_hashes and digest != metadata_hashes[path]):
+                return None
+            files.append({"path": path.relative_to(root).as_posix(), "sha256": digest, "bytes": size})
+            total += size
+        combined = json.dumps({"engine": engine, "files": files}, ensure_ascii=True, sort_keys=True,
+                              separators=(",", ":")).encode("ascii")
+        return {"schema_version": EDITOR_ARTIFACT_SCHEMA, "receipt": receipt_path.relative_to(root).as_posix(),
+                "engine": engine, "modules": sorted(mapped), "files": files, "bytes": total,
+                "sha256": hashlib.sha256(combined).hexdigest()}
+    except (OSError, StorageError, ValueError, RecursionError):
+        return None
+
+
+def _editor_baseline(uproject):
+    """Read generated DLLs in bounded project and plugin output directories before UBT."""
+    project, _ = _editor_metadata(uproject)
+    root = uproject.parent
+    output_dirs = {root / "Binaries/Win64"}
+    pending = [root / "Plugins", root / "Mods",
+               *(root / value for value in project.get("AdditionalPluginDirectories", []))]
+    visited = set()
+    remaining = EDITOR_BASELINE_ENTRIES
+    while pending:
+        directory = pending.pop()
+        if directory in visited:
+            continue
+        visited.add(directory)
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            continue
+        directory = godot._local_path(directory)
+        if not directory.is_relative_to(root) or directory == root:
+            raise StorageError("pasta de plugins fora do escopo do snapshot")
+        children, plugin = [], False
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                remaining -= 1
+                if remaining < 0:
+                    raise StorageError("busca de saídas Editor acima do limite")
+                if entry.name.lower().endswith(".uplugin"):
+                    plugin = True
+                elif entry.name.lower() not in _PLUGIN_NON_DISCOVERY and entry.is_dir(follow_symlinks=False):
+                    children.append(Path(entry.path))
+        if plugin:
+            output_dirs.add(directory / "Binaries/Win64")
+        else:
+            pending.extend(children)
+
+    files, bytes_left = {}, EDITOR_ARTIFACT_LIMIT
+    for folder in output_dirs:
+        try:
+            folder.lstat()
+        except FileNotFoundError:
+            continue
+        folder = godot._local_path(folder)
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                remaining -= 1
+                if remaining < 0 or len(files) >= EDITOR_ARTIFACT_COUNT:
+                    raise StorageError("busca de saídas Editor acima do limite")
+                if entry.name.lower().endswith(".dll"):
+                    path = Path(entry.path)
+                    digest, count = _binary_digest(path, limit=min(bytes_left, 1024 ** 3))
+                    files[path] = digest
+                    bytes_left -= count
+    return output_dirs, files
+
+
+def _editor_module_changed(uproject, manifest, baseline):
+    output_dirs, previous = baseline
+    for file in manifest["files"]:
+        if file["path"] in manifest["modules"]:
+            path = uproject.parent / file["path"]
+            if path.parent in output_dirs and previous.get(path) != file["sha256"]:
+                return True
+    return False
+
+
+def _same_verified_editor_build(records, current, initial, manifest):
+    source = initial["source_provenance"]
+    scope = ("agent_run_id", "technical_approval", "descriptor")
+    identity = ("module_id", "task_id", "target", "configuration", "engine_version")
+    engine = ("engine_root", "engine_changelist")
+    checkpoint = source["start"]
+    for record in reversed(records):
+        result = record["result"] or {}
+        prior_source = result.get("source_provenance") or {}
+        if (record["action"] == "build" and record["finished_at"] and record["state"] == "completed"
+                and result.get("exit_code") == 0 and result.get("worker_editor_evidence") is True
+                and Path(record["uproject"]) == Path(current["uproject"])
+                and all(record[key] == current[key] for key in identity)
+                and all(result.get(key) == initial.get(key) for key in scope)
+                and all(prior_source.get(key) == source[key] for key in engine)
+                and prior_source.get("comparison") == "matching_clean_checkpoints"
+                and prior_source.get("start") == prior_source.get("finish") == checkpoint
+                and result.get("editor_artifacts") == manifest):
+            return record["id"]
+    return None
+
+
+def _editor_artifact_integrity(uproject, target, configuration, expected):
+    if not expected or expected.get("schema_version") != EDITOR_ARTIFACT_SCHEMA:
+        return "unavailable"
+    engine = expected.get("engine") or {}
+    observed = _editor_engine_evidence(engine.get("root"))
+    if observed is None:
+        return "unavailable"
+    if observed != engine:
+        return "changed"
+    current = _editor_artifacts(uproject, target, configuration, observed)
+    return "unavailable" if current is None else "intact" if current == expected else "changed"
+
+
+def editor_artifact_integrity(build):
+    """Revalidate a worker build's persisted evidence without changing its result."""
+    expected = (build.get("result") or {}).get("editor_artifacts")
+    return _editor_artifact_integrity(build["uproject"], build["target"], build["configuration"], expected)
+
+
+def _test_editor_integrity(uproject, prerequisite):
+    expected = prerequisite.get("editor_artifacts")
+    if not expected or prerequisite.get("editor_artifacts_sha256") != expected.get("sha256"):
+        return "unavailable"
+    return _editor_artifact_integrity(uproject, prerequisite["target"], prerequisite["configuration"], expected)
 
 
 def _package_manifest(record):
@@ -563,6 +834,16 @@ def run_evidence(record, project_root):
         expected = result.get("automation") or {}
         path = report_dir(Path(record["uproject"]), record["id"]) / "index.json"
         origin, limit = "unreal-automation-report", 8 * 1024 * 1024
+    elif record["action"] == "build" and result.get("worker_editor_evidence"):
+        expected = result.get("editor_artifacts") or {}
+        receipt = next((item for item in expected.get("files", []) if item["path"] == expected.get("receipt")), {})
+        path = _editor_receipt(Path(record["uproject"]), record["target"])
+        return {"id": f"source-{record['id']}", "path": str(path), "kind": "file",
+                "origin": "unreal-build-editor-artifacts", "integrity": editor_artifact_integrity(record),
+                "sha256": receipt.get("sha256"), "bytes": receipt.get("bytes"),
+                "manifest_sha256": expected.get("sha256"),
+                "engine_modules_sha256": (expected.get("engine") or {}).get("modules_sha256"),
+                "recorded_at": record["finished_at"] or record["started_at"]}
     elif record["action"] == "package":
         expected = result.get("package") or {}
         artifact = _packaged_artifact(record) if expected else None
@@ -597,13 +878,16 @@ def run_evidence(record, project_root):
         raw = _evidence_bytes(path, limit)
         if raw is not None:
             integrity = "intact" if (hashlib.sha256(raw).hexdigest(), len(raw)) == (digest, size) else "changed"
+    if integrity == "intact" and record["action"] == "test" and result.get("worker_editor_evidence"):
+        integrity = _test_editor_integrity(record["uproject"], result.get("build_prerequisite") or {})
     return {"id": f"source-{record['id']}", "path": str(path),
             "kind": "log" if record["action"] == "playtest" else "file",
             "origin": origin, "integrity": integrity, "sha256": digest, "bytes": size,
             "recorded_at": record["finished_at"] or record["started_at"]}
 
 
-def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor, current_source):
+def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor, current_source, *,
+                        worker_editor_evidence=False, agent_run_id=None, technical_approval=None, editor_engine=None):
     build = next((item for item in records if item["id"] == run_id), None)
     if (not build or build["action"] != "build" or build["state"] != "completed"
         or not build["finished_at"] or (build["result"] or {}).get("exit_code") != 0):
@@ -614,15 +898,33 @@ def _build_prerequisite(records, run_id, info, module_id, task_id, descriptor, c
         or (build["result"] or {}).get("descriptor") != descriptor
         or not build["target"].endswith("Editor")):
         raise StorageError("build incompatível com o projeto, o descritor, a engine ou a Task")
-    build_source = (build["result"] or {}).get("source_provenance") or {}
+    result = build["result"]
+    build_source = result.get("source_provenance") or {}
     if build_source.get("comparison") == "changed":
         raise StorageError("a origem mudou durante o build; compile novamente antes da Automation")
     checked_git = (build_source.get("finish") or {}).get("git")
     current_git = current_source["git"]
     if checked_git and current_git and checked_git["commit"] != current_git["commit"]:
         raise StorageError("o commit Git mudou desde o build; compile novamente antes da Automation")
-    return {"id": build["id"], "target": build["target"], "configuration": build["configuration"],
-            "finished_at": build["finished_at"], "descriptor_sha256": descriptor["sha256"]}
+    prerequisite = {"id": build["id"], "target": build["target"], "configuration": build["configuration"],
+                    "finished_at": build["finished_at"], "descriptor_sha256": descriptor["sha256"]}
+    if worker_editor_evidence or result.get("worker_editor_evidence"):
+        if (not worker_editor_evidence or not result.get("worker_editor_evidence")
+                or result.get("agent_run_id") != agent_run_id
+                or result.get("technical_approval") != technical_approval
+                or build_source.get("comparison") != "matching_clean_checkpoints"
+                or (build_source.get("finish") or {}).get("git") != current_source["git"]):
+            raise StorageError("a Automation exige um build Editor do mesmo worker e autorização técnica")
+        if (build_source.get("engine_root") != editor_engine["root"]
+                or build_source.get("engine_changelist") != editor_engine["changelist"]):
+            raise StorageError("a Automation exige a mesma instalação Unreal e changelist do build Editor")
+        manifest = result.get("editor_artifacts") or {}
+        if manifest.get("engine") != editor_engine:
+            raise StorageError("o mapa de módulos da engine mudou desde o build Editor; compile novamente")
+        if editor_artifact_integrity(build) != "intact":
+            raise StorageError("os binários Editor estão ausentes ou foram alterados; compile novamente")
+        prerequisite.update(editor_artifacts=manifest, editor_artifacts_sha256=manifest["sha256"])
+    return prerequisite
 
 
 def _playtest_source(records, source_id, info):
@@ -649,12 +951,15 @@ def _playtest_source(records, source_id, info):
     return source, executable, provenance
 
 
-def _finish(storage, pid, rid, output, failure=None, *, source_finish=None):
+def _finish(storage, pid, rid, output, failure=None, *, source_finish=None, editor_baseline=None):
     with storage.stage_lock:
         records = _load(storage, pid)
         current = next((r for r in records if r["id"] == rid), None)
         if not current or current["finished_at"] is not None:
             raise StorageError("resultado terminal Unreal não pode ser alterado")
+        initial = current["result"] or {}
+        source = initial.get("source_provenance")
+        comparison = _source_comparison(source["start"], source_finish) if source and source_finish else "unavailable"
         if failure:
             state, result = "failed", godot_runs._result(failure)
         else:
@@ -677,6 +982,33 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None):
                                           "no_tests_ran" if not report["total"] else "tests_incomplete")
                     else:
                         result["validation_status"] = "passed"
+                if initial.get("worker_editor_evidence") and _test_editor_integrity(
+                        current["uproject"], initial["build_prerequisite"]) != "intact":
+                    state = "failed"
+                    result.update(code="editor_artifacts_changed", validation_status="failed")
+            if current["action"] == "build" and state == "completed" and initial.get("worker_editor_evidence"):
+                engine = _editor_engine_evidence(source["engine_root"])
+                if comparison != "matching_clean_checkpoints":
+                    state = "failed"
+                    result["code"] = "editor_source_unconfirmed"
+                elif engine is None or engine != source.get("editor_engine"):
+                    state = "failed"
+                    result["code"] = "editor_engine_evidence_changed"
+                elif (artifact := _editor_artifacts(
+                        current["uproject"], current["target"], current["configuration"], engine)) is None:
+                    state = "failed"
+                    result["code"] = "editor_artifacts_missing"
+                else:
+                    changed = editor_baseline is not None and _editor_module_changed(
+                        Path(current["uproject"]), artifact, editor_baseline)
+                    prior = None if changed else _same_verified_editor_build(records, current, initial, artifact)
+                    if changed or prior:
+                        result["editor_artifacts"] = artifact
+                        if prior:
+                            result["editor_artifacts_reused_from"] = prior
+                    else:
+                        state = "failed"
+                        result["code"] = "editor_artifacts_preexisting"
             if current["action"] == "package" and state == "completed":
                 artifact = _packaged_artifact(current)
                 if artifact is None:
@@ -690,12 +1022,10 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None):
             log = _evidence_bytes(playtest_dir(Path(current["uproject"]), rid) / "game.log", PLAYTEST_LOG_LIMIT)
             if log:
                 result["log"] = {"sha256": hashlib.sha256(log).hexdigest(), "bytes": len(log)}
-        initial = current["result"] or {}
-        for key in ("descriptor", "build_prerequisite", "agent_run_id", "technical_approval"):
+        for key in ("descriptor", "build_prerequisite", "agent_run_id", "technical_approval", "worker_editor_evidence"):
             if key in initial:
                 result[key] = initial[key]
-        if (source := initial.get("source_provenance")) is not None:
-            comparison = _source_comparison(source["start"], source_finish) if source_finish else "unavailable"
+        if source is not None:
             result["source_provenance"] = {**source, "finish": source_finish, "comparison": comparison}
         current.update(state=state, result=result,
                        finished_at=max(godot_runs._now(), current["started_at"]))
@@ -704,7 +1034,7 @@ def _finish(storage, pid, rid, output, failure=None, *, source_finish=None):
         return current
 
 
-def _wait(storage, pid, rid, process, source_path, timeout, reservation=None):
+def _wait(storage, pid, rid, process, source_path, timeout, reservation=None, editor_baseline=None):
     output, failure = None, None
     try:
         output = process.wait(timeout=timeout)
@@ -715,7 +1045,7 @@ def _wait(storage, pid, rid, process, source_path, timeout, reservation=None):
         failure = "supervision_error"
     try:
         finish = _source_checkpoint(source_path) if source_path is not None else None
-        _finish(storage, pid, rid, output, failure, source_finish=finish)
+        _finish(storage, pid, rid, output, failure, source_finish=finish, editor_baseline=editor_baseline)
     except (OSError, StorageError):
         pass
     finally:
@@ -739,7 +1069,8 @@ def _is_game_target(info, target):
 
 
 def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_run_id: str | None = None,
-        approved_worktree: Path | None = None, technical_approval: str | None = None) -> dict:
+        approved_worktree: Path | None = None, technical_approval: str | None = None,
+        worker_editor_evidence: bool = False) -> dict:
     """Start a supervised Unreal operation or a playtest from a recorded package."""
     from . import agent_runtime, resource_admission
     if os.name != "nt":
@@ -756,6 +1087,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     if approved_worktree is not None and (not agent_run_id or not technical_approval
                                          or not validation_sessions.ID.fullmatch(technical_approval)):
         raise StorageError("a validação do worktree exige uma aprovação técnica vinculada")
+    if worker_editor_evidence and (approved_worktree is None or action not in ("build", "test")):
+        raise StorageError("a evidência de binários Editor exige um snapshot autorizado de worker")
     playtest = action == "playtest"
     if playtest:
         if (set(data) != {"action", "revision", "package_run_id", "confirm"}
@@ -778,8 +1111,13 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     uproject = Path(info["uproject"])
     rid = uuid.uuid4().hex[:12]
     target, configuration = data.get("target", ""), data.get("configuration") or "Development"
+    if worker_editor_evidence and ((action == "build" and (not target.endswith("Editor") or configuration != "Development"))
+                                   or (action == "test" and not build_run_id)):
+        raise StorageError("escolha um target Editor em Development ou vincule seu build para a Automation")
     cwd, env = uproject.parent, engine_process.build_env()
     initial_result = None
+    editor_baseline = None
+    editor_engine = None
     if not playtest:
         argv = build_argv(info["engine"], uproject, action, target=target, configuration=configuration,
                           test_filter=data.get("test_filter", ""), rid=rid)
@@ -828,13 +1166,30 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                 "schema_version": 1, "start": checkpoint, "finish": None, "comparison": "pending",
                 "engine_changelist": info["engine"].get("changelist"),
             }}
+            if worker_editor_evidence:
+                editor_engine = _editor_engine_evidence(info["engine"]["root"])
+                if (editor_engine is None or editor_engine["version"] != info["engine"]["version"]
+                        or editor_engine["changelist"] != info["engine"].get("changelist")):
+                    raise StorageError("verifique a instalação Unreal e seu mapa de módulos do Editor Win64")
             if build_run_id:
                 initial_result["build_prerequisite"] = _build_prerequisite(records, build_run_id, info, mid, tid,
-                                                                            descriptor, checkpoint)
+                                                                            descriptor, checkpoint,
+                                                                            worker_editor_evidence=worker_editor_evidence,
+                                                                            agent_run_id=agent_run_id,
+                                                                            technical_approval=technical_approval,
+                                                                            editor_engine=editor_engine)
             if agent_run_id:
                 initial_result["agent_run_id"] = agent_run_id
             if technical_approval:
                 initial_result["technical_approval"] = technical_approval
+            if worker_editor_evidence:
+                initial_result["worker_editor_evidence"] = True
+                initial_result["source_provenance"].update(engine_root=editor_engine["root"], editor_engine=editor_engine)
+                if action == "build":
+                    try:
+                        editor_baseline = _editor_baseline(uproject)
+                    except (OSError, StorageError, ValueError, RecursionError) as exc:
+                        raise StorageError("não foi possível verificar as saídas Editor anteriores no snapshot") from exc
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": str(uproject), "target": target,
                   "configuration": configuration,
@@ -853,7 +1208,9 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
             _active[_key(storage, pid, rid)] = process
         timeout = {"build": BUILD_TIMEOUT_S, "test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
         try:
-            worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, None if playtest else uproject, timeout, reservation),
+            worker = threading.Thread(target=_wait,
+                                      args=(storage, pid, rid, process, None if playtest else uproject, timeout,
+                                            reservation, editor_baseline),
                                       daemon=True)
             worker.start()
         except RuntimeError:

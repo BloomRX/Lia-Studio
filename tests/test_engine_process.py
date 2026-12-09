@@ -51,11 +51,15 @@ class TestEngineProcess(unittest.TestCase):
             return create(*args, **options)
 
         with patch.object(launcher, "create_suspended", side_effect=launch):
-            process = self.start("import sys; print('test diagnostic'); sys.exit(7)")
+            process = self.start(
+                "import ctypes,sys; window = ctypes.windll.kernel32.GetConsoleWindow; "
+                "window.restype = ctypes.c_void_p; print(window() is None); "
+                "print('test diagnostic'); sys.exit(7)"
+            )
             self.addCleanup(process.close)
             result = process.wait(10)
         self.assertEqual(result["exit_code"], 7)
-        self.assertEqual(result["stdout"].strip(), "test diagnostic")
+        self.assertEqual(result["stdout"].splitlines(), ["True", "test diagnostic"])
 
         argv = [sys.executable, "-I", "-S", "-B", "-c", "pass"]
         with patch.object(launcher, "create_suspended", side_effect=OSError("fixture interception")) as requested:

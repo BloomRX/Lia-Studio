@@ -14,6 +14,7 @@ from app.lia import (agent_accounts, agent_runtime, codex_transport, engine_proc
                      project_source, resource_admission, unreal_adapter, worker_engine)
 from app.lia.storage import Storage, StorageError
 from test_agent_runtime import FakeProcess
+from test_unreal_adapter import editor_dll_bytes, write_editor_artifacts, write_engine_editor_map
 
 
 PROVIDER = r'''
@@ -164,12 +165,15 @@ class WorkerEngineTest(unittest.TestCase):
         return worker_engine.WorkerEngine(store, pid, record, grant, lambda _: None)
 
     def exercise_worker(self, *, changed, damage_report=False, later_failure=False):
+        self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(
+            16 * 1024**3, 8 * 1024**3, 5,
+        )))
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         game = root / "game"
         (game / "Source").mkdir(parents=True)
         (game / "Source" / "FixtureEditor.Target.cs").write_text("// Editor fixture\n", encoding="utf-8")
         (game / "Fixture.uproject").write_text('{"FileVersion":3,"EngineAssociation":"5.9"}', encoding="utf-8")
-        (game / ".gitignore").write_text("/Saved/\n", encoding="utf-8")
+        (game / ".gitignore").write_text("/Saved/\n/Binaries/\n", encoding="utf-8")
         git = ["git", "-C", str(game)]
         subprocess.run([*git, "init", "-q"], check=True)
         subprocess.run([*git, "add", "--all"], check=True)
@@ -190,7 +194,13 @@ class WorkerEngineTest(unittest.TestCase):
         agent_accounts.update(store, aid, {"name": "Fixture", "enabled": True, "default": False, "subscription_only": True})
         authority, _ = headless.grant_development(store, pid, {"action": "development_scope", "revision": config["revision"],
             "scope": {"agents": ["codex"], "account_ids": [aid], "write_roots": ["Source"], "engine_actions": ["build", "test"]}})
-        engine = {"root": str(root / "UE"), "label": "5.9", "version": "5.9.0", "verified": True, "changelist": 1}
+        engine_root = root / "UE"
+        build_version = engine_root / unreal_adapter.VERSION_REL
+        build_version.parent.mkdir(parents=True)
+        build_version.write_text(json.dumps({"MajorVersion": 5, "MinorVersion": 9, "PatchVersion": 0, "Changelist": 1}),
+                                 encoding="utf-8")
+        write_engine_editor_map(engine_root)
+        engine = {"root": str(engine_root), "label": "5.9", "version": "5.9.0", "verified": True, "changelist": 1}
         launched, provider_processes = [], []
         system_start = engine_process.start
         verify_evidence = unreal_adapter.run_evidence
@@ -216,6 +226,8 @@ class WorkerEngineTest(unittest.TestCase):
                 path = Path(report)
                 path.mkdir(parents=True)
                 (path / "index.json").write_text(json.dumps({"succeeded": 1, "tests": [{"state": "Success"}]}), encoding="utf-8")
+            else:
+                write_editor_artifacts(cwd / "Fixture.uproject", target="FixtureEditor")
             return FakeProcess(stdout="fixture engine complete")
 
         def evidence_check(run, project_path):
@@ -228,8 +240,7 @@ class WorkerEngineTest(unittest.TestCase):
                     initial_report.append(None)
             return verify_evidence(run, project_path)
 
-        with (patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(16 * 1024**3, 8 * 1024**3, 5)),
-              patch.object(worker_engine, "supervisor_supports_worker_code", return_value=True),
+        with (patch.object(worker_engine, "supervisor_supports_worker_code", return_value=True),
               patch.object(agent_accounts, "probe", return_value=status),
               patch.object(codex_transport, "start", side_effect=provider),
               patch.object(unreal_adapter, "run_evidence", side_effect=evidence_check),
@@ -268,7 +279,8 @@ class WorkerEngineTest(unittest.TestCase):
                     retry = unreal_adapter.run(store, pid, {"action": "test", "test_filter": "Fixture.Traversal",
                         "confirm": True, "uproject": str(descriptor), "module_id": run["module_id"],
                         "task_id": run["task_id"], "build_run_id": engine_runs[1]["id"]}, installs=[engine],
-                        agent_run_id=run["id"], approved_worktree=descriptor.parent, technical_approval=authority["id"])
+                        agent_run_id=run["id"], approved_worktree=descriptor.parent, technical_approval=authority["id"],
+                        worker_editor_evidence=True)
                     self.assertEqual(unreal_adapter.wait_for(store, pid, retry["id"], 10)["status"], "failed")
                 self.assertEqual(unreal_adapter.run_evidence(engine_runs[-1], store.project_path(pid))["integrity"], "intact")
                 with self.assertRaisesRegex(headless.Blocked, "diff final"):
@@ -278,6 +290,10 @@ class WorkerEngineTest(unittest.TestCase):
             after = worker_engine.final_evidence(store, pid, run, Path(run["cwd"]))
             self.assertEqual((after["status"], after["missing"]), ("pending", ["test"]))
             self.assertEqual(after["evidence"], {"build": engine_runs[1]["id"]})
+            binary = Path(engine_runs[1]["uproject"]).parent / "Binaries/Win64/UnrealEditor-Fixture.dll"
+            binary.write_bytes(editor_dll_bytes(b"changed Editor"))
+            after = worker_engine.final_evidence(store, pid, run, Path(run["cwd"]))
+            self.assertEqual((after["status"], after["missing"], after["evidence"]), ("pending", ["build", "test"], {}))
         self.assertEqual(len(launched), 4 if damage_report else 3)
         self.assertEqual(len(set(launched)), 2)
         self.assertEqual(launched[1], launched[2])
