@@ -1,7 +1,6 @@
 """Opt-in UBT, UHT and Editor probes against disposable Unreal and AutoSDK copies."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -11,19 +10,22 @@ import struct
 import tempfile
 import time
 import unittest
+from dataclasses import dataclass
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
+from uuid import UUID
 
 from test_unreal_toolchain_containment import _DOTNET, _SOURCE, _TEMP, _UBT, _command_output, _copy_inputs, _permissions
 from test_unreal_pie import PROJECT, create_fixture
 
-from app.lia import engine_process, godot, resource_admission
+from app.lia import engine_process, godot, resource_admission, unreal_adapter
 from app.lia.storage import StorageError
 
 
 _OPT_IN = "LIA_TEST_UNREAL_BUILD_CONTAINMENT"
 _EDITOR_OPT_IN = "LIA_TEST_UNREAL_EDITOR_CONTAINMENT"
 _EXPORT_ACTIONS = "LIA_TEST_UNREAL_EXPORT_ACTIONS"
+_REPLAY_ACTIONS = "LIA_TEST_UNREAL_REPLAY_ACTIONS"
 _MSVC = "LIA_TEST_UNREAL_MSVC_ROOT"
 _WINDOWS_KITS = "LIA_TEST_UNREAL_WINDOWS_KITS"
 _MSVC_PACKAGE = "14.44.35207"
@@ -32,6 +34,7 @@ _SDK_VERSION = "10.0.22621.0"
 _MAX_COPY_BYTES = 7 * 1024**3
 _MEMORY_LIMIT = 2304 * 1024**2
 _MIN_MEMORY = 1792 * 1024**2
+_EXPORT_MIN_MEMORY = 1280 * 1024**2
 _OUTPUT_RESERVE = 1024**3
 _UHT_CONFIG = "Engine/Programs/UnrealHeaderTool/Config"
 _MISSING_RUNTIME_SOURCE = re.compile(r"FilePatternSourceFileMissingException: Source file '([^\r\n]{1,2048})' does not exist")
@@ -79,7 +82,7 @@ _EDITOR_INPUTS = (
     "Engine/Content/EngineResources", "Engine/Content/Editor", "Engine/Content/EditorMaterials",
     "Engine/Content/EditorMeshes", "Engine/Content/EditorResources",
     "Engine/Content/EngineDamageTypes", "Engine/Content/EngineDebugMaterials",
-    "Engine/Content/EditorLandscapeResources", "Engine/Content/VREditor",
+    "Engine/Content/EditorLandscapeResources", "Engine/Content/VREditor", "Engine/Content/Animation",
 )
 
 
@@ -184,6 +187,15 @@ def _missing_runtime_files(log, source, engine, *, editor=False):
     return [(installed, requested) for requested, installed in inputs.items()]
 
 
+@dataclass(frozen=True)
+class _BuildAction:
+    kind: str
+    tool: Path
+    directory: Path
+    arguments: str
+    outputs: tuple[Path, ...]
+
+
 def _exported_actions(path, engine, work, expected_tools):
     """Inspect the fixture's native plan without importing its environment or launching actions."""
     with godot._local_path(path).open("rb") as stream:
@@ -229,7 +241,7 @@ def _exported_actions(path, engine, work, expected_tools):
             if (work not in output.parents
                     or any(part == ".." or ":" in part or part.rstrip(" .") != part for part in output.parts[1:])):
                 raise ValueError(f"saída fora da área gravável da fixture na ação {action_id}")
-        steps[action_id] = (kind, tool, tuple(Path(output) for output in outputs))
+        steps[action_id] = _BuildAction(kind, tool, directory, action["CommandArguments"], tuple(map(Path, outputs)))
         dependencies[action_id] = prerequisites
     if any(item not in steps for prerequisites in dependencies.values() for item in prerequisites):
         raise ValueError("grafo da fixture referencia uma ação ausente")
@@ -239,7 +251,147 @@ def _exported_actions(path, engine, work, expected_tools):
         raise ValueError("grafo da fixture tem pré-requisitos cíclicos") from error
 
 
+def _windows_arguments(text):
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    if "\x00" in text or len(text) > 32_000:
+        raise ValueError("argumentos Windows fora do limite da fixture")
+    split = ct.WinDLL("shell32", use_last_error=True, winmode=0x800).CommandLineToArgvW
+    split.argtypes = wt.LPCWSTR, ct.POINTER(ct.c_int)
+    split.restype = ct.POINTER(wt.LPWSTR)
+    release = ct.WinDLL("kernel32", winmode=0x800).LocalFree
+    release.argtypes = (wt.HLOCAL,)
+    release.restype = wt.HLOCAL
+    count = ct.c_int()
+    argv = split("fixture.exe " + text, ct.byref(count))
+    if not argv:
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return argv[1:count.value]
+    finally:
+        release(argv)
+
+
+def _private_instructions(value, project, suffix):
+    file = Path(value)
+    if not file.is_relative_to(project / "Intermediate") or file.suffix.casefold() != suffix:
+        raise ValueError("arquivo de instruções fora do Intermediate da fixture")
+    file = godot._local_path(file)
+    with file.open("rb") as stream:
+        data = stream.read(1024**2 + 1)
+    if len(data) > 1024**2:
+        raise ValueError("arquivo de instruções acima de 1 MiB")
+    return file, data
+
+
+def _replay_argv(action, engine, project, sdk):
+    """Use only action forms emitted for this disposable, trusted C++ target."""
+    argv = _windows_arguments(action.arguments)
+    tool = action.tool.name.casefold()
+    if tool in ("cl.exe", "link.exe"):
+        response = argv[1:] if tool == "link.exe" and argv[:1] == ["/LIB"] else argv
+        if len(response) != 1 or not response[0].startswith("@"):
+            raise ValueError("forma de compilação/link não reconhecida")
+        pending = [response[0][1:]]
+        checked = set()
+        while pending:
+            file, data = _private_instructions(pending.pop(), project, ".rsp")
+            if file in checked or len(checked) >= 16:
+                raise ValueError("referência repetida ou limite de arquivos de resposta excedido")
+            checked.add(file)
+            text = data.decode("utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+            pending.extend(arg[1:] for line in text.splitlines() if "@" in line
+                           for arg in _windows_arguments(line) if arg.startswith("@"))
+    elif tool == "rc.exe":
+        resource = engine / "Engine/Build/Windows/Resources/Default.rc2"
+        if (len(argv) < 4 or argv[-3] != "/fo" or Path(argv[-2]) not in action.outputs
+                or (action.directory / argv[-1]).resolve() != resource):
+            raise ValueError("ação de recursos fora do alvo descartável")
+        for i, arg in enumerate(argv[:-1]):
+            if arg == "/I":
+                include = (action.directory / argv[i + 1]).resolve()
+                if not any(include.is_relative_to(root) for root in (engine, sdk, project)):
+                    raise ValueError("include do compilador de recursos fora da fixture")
+    elif action.kind == "WriteMetadata":
+        if (len(argv) != 5 or Path(argv[0]) != engine / _UBT / "UnrealBuildTool.dll"
+                or not argv[1].startswith("-Session=") or argv[2] != "-Mode=WriteMetadata"
+                or not argv[3].startswith("-Input=") or argv[4] != "-Version=4"):
+            raise ValueError("ação de metadados fora do contrato da UE 5.9")
+        UUID(argv[1].removeprefix("-Session="))
+        _, payload = _private_instructions(argv[3].removeprefix("-Input="), project, ".json")
+        data = json.loads(payload)
+        if version := data.get("VersionFile"):
+            version = Path(version)
+            if not version.is_relative_to(engine) and not version.is_relative_to(project):
+                raise ValueError("versão usada para metadata fora da fixture")
+            godot._local_path(version)
+        destinations = [value for key in ("ReceiptFile", "VersionFile") if (value := data.get(key))
+                        and (key == "ReceiptFile" or data.get("Version") is not None)]
+        for key in ("FileToManifest", "FileToLoadOrderManifest", "FileToClassManifestInputs",
+                    "FileToExecutableClassManifestInputs"):
+            destinations.extend((data.get(key) or {}).keys())
+        if set(map(Path, destinations)) != set(action.outputs):
+            raise ValueError("destinos de metadata divergem do grafo autorizado")
+    else:
+        raise ValueError("ferramenta sem contrato de replay para esta fixture")
+    return [str(action.tool), *argv]
+
+
 class BuildPreparationTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "interpretação nativa da linha de comando do Windows")
+    def test_replay_checks_response_files_and_preserves_resource_argument_quoting(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        engine, project, sdk = (root / name for name in ("ue", "game", "Private SDK"))
+        directory = engine / "Engine/Source"
+        directory.mkdir(parents=True)
+        include = sdk / "Headers Space"
+        include.mkdir(parents=True)
+        intermediate = project / "Intermediate"
+        intermediate.mkdir(parents=True)
+        response = intermediate / "base flags.rsp"
+        nested = intermediate / "nested flags.rsp"
+        response.write_text(f'@"{nested}"\n', encoding="utf-8")
+        nested.write_text("/nologo\n", encoding="utf-16")
+        compile_action = _BuildAction("Compile", sdk / "cl.exe", directory, f'@"{response}"', ())
+        self.assertEqual(_replay_argv(compile_action, engine, project, sdk), [str(compile_action.tool), f"@{response}"])
+        nested.write_text(f'@"{root / "external.rsp"}"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "fora do Intermediate"):
+            _replay_argv(compile_action, engine, project, sdk)
+
+        result = intermediate / "Default.rc2.res"
+        resource_action = _BuildAction(
+            "Compile", sdk / "rc.exe", directory,
+            f'/nologo /I "{include}" /DNAME="Lia Fixture" /fo "{result}" "../Build/Windows/Resources/Default.rc2"',
+            (result,),
+        )
+        self.assertEqual(_replay_argv(resource_action, engine, project, sdk), [
+            str(resource_action.tool), "/nologo", "/I", str(include), "/DNAME=Lia Fixture",
+            "/fo", str(result), "../Build/Windows/Resources/Default.rc2",
+        ])
+
+    @unittest.skipUnless(os.name == "nt", "interpretação nativa da linha de comando do Windows")
+    def test_replay_requires_declared_metadata_destinations(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        engine, project, sdk = (root / name for name in ("ue", "game", "sdk"))
+        directory = engine / "Engine/Source"
+        directory.mkdir(parents=True)
+        target = project / "Intermediate/TargetMetadata.json"
+        target.parent.mkdir(parents=True)
+        receipt = project / "Binaries/Win64/LiaPieSmokeEditor.target"
+        module = receipt.with_name("UnrealEditor.modules")
+        data = {"ReceiptFile": str(receipt), "FileToManifest": {str(module): {}}, "Version": None}
+        command = (f'"{engine / _UBT / "UnrealBuildTool.dll"}" '
+                   '-Session="{a70cf48f-c2a4-4dfa-bb04-2cc0dce2db89}" '
+                   f'-Mode=WriteMetadata -Input="{target}" -Version=4')
+        action = _BuildAction("WriteMetadata", sdk / "dotnet.exe", directory, command, (receipt, module))
+        target.write_text(json.dumps(data), encoding="utf-8")
+        self.assertIn("-Version=4", _replay_argv(action, engine, project, sdk))
+        data["ReceiptFile"] = str(root / "unexpected.target")
+        target.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "divergem"):
+            _replay_argv(action, engine, project, sdk)
+
     def test_inspects_ubt_export_in_dependency_order(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         tool = root / "cl.exe"
@@ -262,7 +414,7 @@ class BuildPreparationTest(unittest.TestCase):
             return _exported_actions(plan, engine, work, {("Compile", tool)})
 
         steps = inspect([action(0, [1]), action(1, [])])
-        self.assertEqual([outputs[0].name for _, _, outputs in steps], ["1.obj", "0.obj"])
+        self.assertEqual([step.outputs[0].name for step in steps], ["1.obj", "0.obj"])
         for actions, error in (
             ([action(0, [1])], "ausente"),
             ([action(0, [1]), action(1, [0])], "cíclicos"),
@@ -373,7 +525,12 @@ class UnrealBuildContainmentTest(unittest.TestCase):
             self.assertNotIn(input_root, fixtures.parents)
             self.assertNotIn(fixtures, input_root.parents)
         self.assertEqual(msvc.name, _MSVC_PACKAGE, "informe a raiz versionada do pacote MSVC 2022")
-        self.job_memory()
+        export_actions = os.environ.get(_EXPORT_ACTIONS) == "1"
+        replay_actions = os.environ.get(_REPLAY_ACTIONS) == "1"
+        self.assertFalse(replay_actions and not export_actions, f"{_REPLAY_ACTIONS} requer {_EXPORT_ACTIONS}")
+        # Export stops before cl.exe, link.exe and the other scheduled actions.
+        minimum = _EXPORT_MIN_MEMORY if export_actions else _MIN_MEMORY
+        self.job_memory(minimum=minimum)
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ubt-", dir=fixtures)))
         print(f"UBT: preparando fixture em {root}", flush=True)
         engine, work, autosdk = (root / name for name in ("ue", "work", "sdk"))
@@ -417,14 +574,17 @@ class UnrealBuildContainmentTest(unittest.TestCase):
             f"-XmlConfigCache={config_cache}", f"-Log={logfile}",
         ]
         actions_file = work / "Actions.json"
-        export_actions = os.environ.get(_EXPORT_ACTIONS) == "1"
         if export_actions:
             command.extend(("-NoVFS", f"-WriteOutdatedActions={actions_file}"))
+        if replay_actions:
+            # The installed MSVC reports D8050 for /Z7 and /Zi under AppContainer.
+            # Generate this fixture's graph without compiler debug records.
+            command.append("-NoDebugInfo")
         with Profile(least_privileged=False) as profile:
             _fixture_permissions(profile, root, work, engine, autosdk)
             deadline = time.monotonic() + 360
             while True:
-                free, budget = self.job_memory()
+                free, budget = self.job_memory(minimum=minimum)
                 process = engine_process.start(
                     [str(value) for value in command], work, _private_environment(home, dotnet, autosdk),
                     appcontainer=profile, memory_limit_bytes=budget,
@@ -450,8 +610,9 @@ class UnrealBuildContainmentTest(unittest.TestCase):
             "Compiler:": toolchain / "bin/Hostx64/x64/cl.exe",
             "Linker:": toolchain / "bin/Hostx64/x64/link.exe",
             "Resource Compiler:": sdk / "bin" / _SDK_VERSION / "x64/rc.exe",
-            "UBA RootDir": uba,
         }
+        if not export_actions:
+            expected_paths["UBA RootDir"] = uba
         missing = []
         log_lines = log.casefold().splitlines()
         for label, path in expected_paths.items():
@@ -467,28 +628,51 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         if export_actions:
             compiler = expected_paths["Compiler:"]
             expected_tools = {
-                ("Compile", compiler), ("Compile", compiler.with_name("cvtres.exe")),
-                ("Compile", expected_paths["Resource Compiler:"]),
+                ("Compile", compiler), ("Compile", expected_paths["Resource Compiler:"]),
                 ("Link", expected_paths["Linker:"]), ("WriteMetadata", dotnet),
             }
             steps = _exported_actions(actions_file, engine, work, expected_tools)
-            self.assertTrue(any(kind == "Link" and artifact in outputs for kind, _, outputs in steps))
+            self.assertTrue(any(step.kind == "Link" and artifact in step.outputs for step in steps))
             self.assertFalse(artifact.exists(), "exportar o grafo não deve compilar a DLL")
             print(f"UBT: exportou {len(steps)} ações sem executar compilação: "
-                  + ", ".join(f"{kind}/{tool.name}" for kind, tool, _ in steps), flush=True)
-            return
-        with artifact.open("rb") as binary:
-            self.assertEqual(binary.read(2), b"MZ")
-            binary.seek(0x3C)
-            pe_offset, = struct.unpack("<I", binary.read(4))
-            binary.seek(pe_offset)
-            self.assertEqual(binary.read(4), b"PE\x00\x00")
-        receipt = json.loads((binaries / f"{PROJECT}Editor.target").read_bytes())
-        products = {item["Path"]: item["Type"] for item in receipt["BuildProducts"]}
-        self.assertEqual(products.get(f"$(ProjectDir)/Binaries/Win64/{artifact.name}"), "DynamicLibrary")
-        with artifact.open("rb") as binary:
-            sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
-        print(f"UBT: comprovou compilação e link de {artifact.name} ({artifact.stat().st_size:,} bytes), "
+                  + ", ".join(f"{step.kind}/{step.tool.name}" for step in steps), flush=True)
+            if not replay_actions:
+                return
+
+            # Authorize every action before starting the first tool. The export's
+            # Environment is intentionally not consumed.
+            self.assertEqual(sorted(step.tool.name.casefold() for step in steps),
+                             ["cl.exe", "cl.exe", "dotnet.exe", "link.exe", "link.exe", "rc.exe"])
+            prepared = [(step, _replay_argv(step, engine, descriptor.parent, autosdk)) for step in steps]
+            env = _private_environment(home, dotnet, autosdk)
+            env["PATH"] = os.pathsep.join((str(compiler.parent), str(expected_paths["Resource Compiler:"].parent),
+                                          env["PATH"]))
+            with Profile(least_privileged=False) as profile:
+                _fixture_permissions(profile, root, work, engine, autosdk)
+                deadline = time.monotonic() + 180
+                for step, argv in prepared:
+                    remaining = deadline - time.monotonic()
+                    self.assertGreater(remaining, 0, "prazo operacional de replay excedido")
+                    _, budget = self.job_memory(minimum=_EXPORT_MIN_MEMORY)
+                    print(f"UBT replay: {step.kind}/{step.tool.name} com limite de {budget:,} bytes", flush=True)
+                    process = engine_process.start(argv, step.directory, env,
+                                                   appcontainer=profile, memory_limit_bytes=budget)
+                    try:
+                        step_result = process.wait(remaining)
+                    finally:
+                        process.close()
+                        print(f"UBT replay: métricas do Job {process.resource_usage()}", flush=True)
+                    self.assertEqual(step_result["exit_code"], 0,
+                                     step_result["stdout"][-4000:] + step_result["stderr"][-4000:])
+                    if step.kind == "WriteMetadata":
+                        self.assertTrue(all(godot._local_path(output).is_file() for output in step.outputs),
+                                        "WriteMetadata não produziu todos os metadados declarados")
+        engine_evidence = unreal_adapter._editor_engine_evidence(engine)
+        self.assertIsNotNone(engine_evidence)
+        evidence = unreal_adapter._editor_artifacts(descriptor, PROJECT + "Editor", "Development", engine_evidence)
+        self.assertIsNotNone(evidence, "recibo e mapa de módulos não qualificam a DLL da fixture")
+        sha256, size = unreal_adapter._binary_digest(artifact, editor_dll=True)
+        print(f"UBT: comprovou compilação e link de {artifact.name} ({size:,} bytes), "
               f"SHA-256 {sha256}, MSVC {_MSVC_VERSION}, Windows SDK {_SDK_VERSION}", flush=True)
 
     @unittest.skipUnless(os.environ.get(_EDITOR_OPT_IN) == "1", f"Editor NullRHI opt-in via {_EDITOR_OPT_IN}=1")

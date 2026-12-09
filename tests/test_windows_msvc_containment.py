@@ -87,6 +87,15 @@ class WindowsMsvcContainmentTest(unittest.TestCase):
             binary = artifact.read_bytes()
             self.assertGreater(len(binary), 20)
             self.assertEqual(binary[:2], b"\x64\x86")  # COFF, machine AMD64
+            if mode == "appcontainer" and version_root.name == "14.44.35207":
+                for option in ("/Z7", "/Zi"):
+                    with self.subTest(debug=option):
+                        debug_artifact = output / "debug.obj"
+                        debug_argv = [*argv[:-1], f"/Fo{debug_artifact}", option, f"/Fd{output / 'debug.pdb'}"]
+                        debug = _command_output(debug_argv, output, env, appcontainer=profile)
+                        self.assertNotEqual(debug["exit_code"], 0, debug)
+                        self.assertIn("D8050", debug["stdout"] + debug["stderr"], debug)
+                        self.assertFalse(debug_artifact.exists())
             library = output / "Character.dll"
             link = [compiler / "link.exe", "/NOLOGO", "/DLL", "/NOENTRY", "/NODEFAULTLIB",
                     "/MACHINE:X64", "/BREPRO", f"/OUT:{library}", artifact]
