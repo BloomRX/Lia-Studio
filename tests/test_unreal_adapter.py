@@ -173,6 +173,7 @@ class UnrealAdapterTest(unittest.TestCase):
     def trace_prepared_automation(self, events, process, *, start_error=False):
         process.snapshot.return_value = {"stdout": "", "stderr": "", "truncated": False}
         profile = MagicMock()
+        profile.name = "LiaStudio." + "a" * 32
 
         def open_profile(*_):
             events.append("profile_opened")
@@ -402,7 +403,7 @@ class UnrealAdapterTest(unittest.TestCase):
         snapshot_git.output(self.game, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                             "commit", "-qm", "project")
         tree = snapshot_git.output(self.game, "rev-parse", "HEAD^{tree}")
-        copy = root / "work" / grant["agent_run_id"] / tree / "project"
+        copy = ua.worker_snapshot(root, grant["agent_run_id"], tree)
         copy.parent.mkdir(parents=True)
         snapshot_git.output(self.game, "worktree", "add", "--detach", str(copy), "HEAD")
         payload = self.payload(action="test", build_run_id="abcabcabcabc", test_filter="Project")
@@ -422,6 +423,28 @@ class UnrealAdapterTest(unittest.TestCase):
             launch.assert_not_called()
         self.assertFalse((root / ".lia-appcontainer-active").exists())
         self.assertFalse((self.game / ua.DISPOSABLE_MARKER).exists())
+
+    def test_worker_snapshot_paths_are_compact_unique_and_fit_the_native_trace(self):
+        root = Path("J:/fixtures") / ("x" * 99)
+        rid, tree = "a" * 12, "b" * 40
+        project = ua.worker_snapshot(root, rid, tree)
+        self.assertEqual(project.parent.parent, root / "work")
+        self.assertNotEqual(ua.worker_snapshot(root, "c" * 12, tree), project)
+        self.assertNotEqual(ua.worker_snapshot(root, rid, "d" * 40), project)
+        self.assertEqual(ua.worker_snapshot(root, rid, tree), project)
+        with self.assertRaises(StorageError):
+            ua.worker_snapshot(root, "../outside", tree)
+        profile = "LiaStudio." + "a" * 32
+        tail = Path("Packages") / profile / "AC/UnrealBuildTool/Trace.uba"
+        home = ua._prepared_home(project.parent, "build", rid, profile)
+        self.assertLess(len(str(home / tail).encode("utf-16-le")), 520)
+        # A mixed BMP/supplementary path fits only with the short home name.
+        work = Path("J:/") / ("x" * 95 + "🟦" * 32)
+        home = ua._prepared_home(work, "build", rid, profile)
+        self.assertEqual(home, work / rid)
+        self.assertLess(len(str(home / tail).encode("utf-16-le")), 520)
+        with self.assertRaisesRegex(StorageError, "caminho temporário"):
+            ua._prepared_home(work / ("y" * 35), "build", rid, profile)
 
     def test_prepared_build_qualifies_git_snapshot_and_links_contained_automation(self):
         root, installs, project, inputs, build, test = self.prepared_build()

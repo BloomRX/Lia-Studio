@@ -298,6 +298,15 @@ def build_argv(engine: dict, uproject: Path, action: str, *, target: str = "",
     raise StorageError("ação Unreal desconhecida")
 
 
+def worker_snapshot(root, agent_run_id, tree):
+    if not validation_sessions.ID.fullmatch(agent_run_id) or not GIT_COMMIT.fullmatch(tree):
+        raise StorageError("identidade do snapshot de worker inválida")
+    # Keep UBT's redirected Win32 paths short. The record and detached Git tree
+    # still carry the complete identities, which the adapter verifies at launch.
+    key = hashlib.sha256(f"{agent_run_id}/{tree}".encode("ascii")).hexdigest()[:20]
+    return root / "work" / key / "project"
+
+
 def _require_disposable(info: dict, approved_worktree=None) -> None:
     root = Path(info["root"])
     if approved_worktree is not None:
@@ -1131,6 +1140,18 @@ def _is_game_target(info, target):
         rb"(?m)^\s*Type\s*=\s*TargetType\.Game\s*;", source) is not None
 
 
+def _prepared_home(work, role, rid, profile_name):
+    # Installed UBT starts its native diagnostics before opening its own log.
+    # Count UTF-16 units and reserve the terminating NUL for the Win32 path.
+    for name in (f".{role}-home-{rid}", rid):
+        home = work / name
+        trace = home / "Packages" / profile_name / "AC" / "UnrealBuildTool" / "Trace.uba"
+        if len(str(trace).encode("utf-16-le")) < 2 * 260:
+            return home
+    raise StorageError("o caminho temporário do UBT excede o limite Win32 mesmo com o nome compacto; "
+                       "use um armazenamento local do Studio com caminho mais curto")
+
+
 @contextmanager
 def _prepared_editor_scope(root, installation, uproject, rid, build=None):
     from . import windows_appcontainer
@@ -1170,9 +1191,9 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None):
             raise StorageError("a área Unreal preparada está ativa ou aguarda limpeza após uma interrupção") from exc
         claim.callback(marker.unlink)
         role = "editor" if build is None else "build"
-        home = work / f".{role}-home-{rid}"
-        home.mkdir()
         profile = scope.enter_context(windows_appcontainer.Profile(least_privileged=False))
+        home = _prepared_home(work, role, rid, profile.name)
+        home.mkdir()
 
         def release_acl():
             try:
@@ -1271,7 +1292,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
         tree = _git(approved_worktree, "rev-parse", "HEAD^{tree}", guarded=True)
         if (not worker_editor_evidence or root.parent != storage.project_path(pid) / "unreal_worker"
                 or not tree or not GIT_COMMIT.fullmatch(tree)
-                or approved_worktree != root / "work" / agent_run_id / tree / "project"):
+                or approved_worktree != worker_snapshot(root, agent_run_id, tree)):
             raise StorageError("a execução do worker exige o snapshot privado da revisão e da execução autorizadas")
     elif prepared_root is not None and approved_worktree is not None:
         _require_disposable(info)

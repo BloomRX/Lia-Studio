@@ -132,6 +132,12 @@ O worker pode preparar os insumos a partir de uma instalação local da UE 5.9, 
 
 No build do worker, `QueryTargets` roda no mesmo perfil, após o replay. O cache do Editor é publicado somente se o UBT confirmar o target local e o Job encerrar. A Automation usa as evidências do build do mesmo snapshot e o adapter conserva o resultado de ambos. Para homologar com o provedor controlado e a Unreal instalada, use os caminhos de uma instalação local e de uma área descartável, com pelo menos 7 GiB para insumos e artefatos.
 
+O build `d7d0fd18a81b` ficou na inicialização do UBT antes de produzir `Build.log`. A fixture tinha um caminho de 203 caracteres para o perfil temporário. Em testes pareados, o UBT com esse comprimento atingiu a proteção de 17 segundos tanto com a DLL nativa em um caminho de 120 caracteres quanto de 197. Com o perfil em 125 caracteres, as mesmas duas variantes abriram o log e devolveram em 1,94 e 1,82 segundos o diagnóstico esperado para uma entrada de metadados deliberadamente ausente. A operação de compilação travada foi encerrada após confirmar executável, pai, horário e ID da fixture.
+
+O Studio deriva um nome curto do ID da execução e da árvore Git completa e verifica as identidades originais ao iniciar e ao conferir a entrega. Antes de abrir o UBT, calcula o comprimento do caminho redirecionado de `Trace.uba` em unidades UTF-16, escolhe um nome de pasta menor quando necessário e explica a limitação se ambas as formas excederem a capacidade Win32. O histórico de snapshots anteriores continua consultável.
+
+A regressão nativa `test_compact_home_allows_native_ubt_to_write_trace_and_metadata` exerceu o caminho compacto com o UBT instalado. O processo escreveu o trace e um manifesto que contém o módulo `NullDrv` e o `BuildId 60738873`. O manifesto teve SHA-256 `eaf71a3df16113300750bfe6fc40f778b19e8c70b9f2d93ec8df74aa6f3afe25`. O Job durou 4,649 segundos. O teste completo passou em 20,280 segundos.
+
 ```powershell
 $env:LIA_TEST_UNREAL_WORKER_ROOT = 'F:\UE_5.9'
 $env:LIA_TEST_UNREAL_TEMP = 'J:\Lia\Lia-Studio-fixtures'

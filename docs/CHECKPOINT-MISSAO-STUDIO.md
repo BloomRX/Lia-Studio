@@ -50,6 +50,8 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 
 ## Impedimentos e limites de validação
 
+- A execução `d7d0fd18a81b` encontrou um limite de caminho na inicialização do UBT sob AppContainer. Duas combinações reproduziram o travamento, e duas com o perfil mais curto produziram o diagnóstico esperado. A regressão positiva confirmou o trace e o manifesto reais com o caminho compacto. [Ensaio Windows](ENSAIO-APPCONTAINER-WINDOWS.md)
+
 - A franquia e a configuração de cobrança das quatro assinaturas de worker continuam sem comprovação. A delegação de implementação usa subagentes nativos. A homologação do turno de inferência usa fixtures.
 - O C4458 foi reproduzido com o compilador real em código descartável. A consulta a sete fontes versionadas do R1 encontrou relatos de correções de compilação, sem o diagnóstico ou o membro de `ACharacter` que confirmaria esse incidente. A lição específica do Relatos continua com evidência pendente. [Relatório R1](https://github.com/BloomRX/Relatos/blob/31924815a6c94b599baf538f892a4e0db8521ae5/docs/R1-CHARACTER-LAB-REPORT.md#L32)
 - Uma rodada de delegação nativa retornou falta de créditos no workspace. Na rodada da política inicial, os subagentes nativos entregaram o comando e a revisão independente. As fixtures prosseguiram com orçamento adicional zero.

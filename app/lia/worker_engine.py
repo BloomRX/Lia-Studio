@@ -181,7 +181,10 @@ def final_evidence(storage, pid, record, cwd):
             engine = Path(provenance.get("engine_root") or ".")
             if engine.name != "ue" or engine.parent.parent != storage_path / "unreal_worker":
                 continue
-            snapshot = engine.parent / "work" / record["id"] / tree / "project"
+            snapshot = unreal_adapter.worker_snapshot(engine.parent, record["id"], tree)
+            legacy = engine.parent / "work" / record["id"] / tree / "project"
+            if Path(run["uproject"]).parent == legacy:
+                snapshot = legacy
         else:
             snapshot = storage_path / "agent_validation_worktrees" / record["id"] / tree
         if (result.get("agent_run_id") != record["id"] or action not in required
@@ -300,8 +303,11 @@ class WorkerEngine:
         tree = _tree(self.dir, self.cwd, base, policy["write_paths"])
         if not unreal_adapter.GIT_COMMIT.fullmatch(tree):
             raise StorageError("a árvore Git do snapshot Unreal é inválida")
-        revision_dir = self.snapshot_root / tree
-        path = revision_dir / "project" if self._prepared_root is not None else revision_dir
+        if self._prepared_root is None:
+            path = revision_dir = self.snapshot_root / tree
+        else:
+            path = unreal_adapter.worker_snapshot(self._prepared_root, self.record["id"], tree)
+            revision_dir = path.parent
         if tree in self._snapshots:
             commit = self._snapshots[tree]
             _clean_snapshot(path, commit)
@@ -386,7 +392,7 @@ class WorkerEngine:
             if self.prepared_inputs is not None and self._prepared_root is None:
                 root = self._prepare_inputs(is_cancelled)
                 self._prepared_root = root
-                self.snapshot_root = root / "work" / self.record["id"]
+                self.snapshot_root = root / "work"
                 self._check_active(is_cancelled)
             snapshot, commit = self._snapshot_commit()
         descriptor = _descriptor(snapshot)

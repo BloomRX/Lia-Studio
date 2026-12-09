@@ -14,7 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.lia import engine_process, godot, resource_admission
+from app.lia import engine_process, godot, resource_admission, unreal_adapter
 from test_unreal_pie import PROJECT, create_fixture
 
 
@@ -163,6 +163,12 @@ class UnrealToolchainContainmentTest(unittest.TestCase):
         self._targets(descriptor, self._profile(least_privileged=least_privileged))
 
     def test_private_ubt_writes_module_metadata_in_appcontainer(self):
+        self._write_metadata()
+
+    def test_compact_home_allows_native_ubt_to_write_trace_and_metadata(self):
+        self._write_metadata(compact_home=True)
+
+    def _write_metadata(self, *, compact_home=False):
         binaries = Path("Engine/Binaries/Win64")
         installed = godot._local_path(Path(os.environ[_SOURCE]) / binaries)
         version_data = godot._local_path(installed / "UnrealEditor.version").read_bytes()
@@ -187,6 +193,20 @@ class UnrealToolchainContainmentTest(unittest.TestCase):
             "FileToExecutableClassManifestInputs": {},
         }), encoding="utf-8")
         profile = self._profile(least_privileged=False)
+        if compact_home:
+            rid = "b" * 12
+            trace = Path("Packages") / profile.name.casefold() / "AC/UnrealBuildTool/Trace.uba"
+            normal = self.work / "x" / (".build-home-" + rid) / trace
+            padding = 1 + 265 - len(str(normal).encode("utf-16-le")) // 2
+            self.assertGreater(padding, 0, "escolha uma raiz curta para reproduzir o caso limítrofe")
+            work = self.work / ("w" * padding)
+            home = unreal_adapter._prepared_home(work, "build", rid, profile.name)
+            self.assertEqual(home, work / rid)
+            home.mkdir(parents=True)
+            _prepare_private_package_temp(home, profile)
+            self.env.update(dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "DOTNET_CLI_HOME"),
+                                          str(home)))
+            self.env.update(HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
         pressure = resource_admission.status()
         free, reserve = pressure["memory_available_bytes"], pressure["memory_headroom_bytes"]
         if free is None or reserve is None or free - reserve < 128 * 1024**2:
@@ -206,6 +226,8 @@ class UnrealToolchainContainmentTest(unittest.TestCase):
         evidence = json.loads(output)
         self.assertEqual(evidence["BuildId"], build_id)
         self.assertEqual(evidence["Modules"], {"NullDrv": dll})
+        if compact_home:
+            self.assertGreater((home / trace).stat().st_size, 0)
         self.assertEqual(version.read_bytes(), version_data)
         print(f"UBT WriteMetadata: BuildId {build_id}, SHA-256 {hashlib.sha256(output).hexdigest()}, "
               f"limite {budget} bytes; {process.resource_usage()}", flush=True)
