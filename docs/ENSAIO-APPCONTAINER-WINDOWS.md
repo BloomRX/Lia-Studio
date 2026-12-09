@@ -56,3 +56,20 @@ Use `LIA_TEST_UNREAL_TOOLCHAIN_LPAC=1` ou `LIA_TEST_MSVC_CONTAINMENT_MODE=lpac` 
 A medição de arquivos regulares da instalação local contou 3,31 GiB em `Engine/Source`, 2,16 GiB em `Engine/Intermediate/Build/Win64`, 3,77 GiB em `Engine/Binaries/Win64`, 22,00 GiB em `Engine/Plugins` e 1,57 GiB em `Engine/Content`. São tamanhos de árvores completas, sem links ou junctions. A próxima fixture deve derivar o conjunto do alvo e de seus plugins, verificar a seleção efetiva do toolchain e manter escrita em diretórios privados.
 
 O conjunto x64 medido para MSVC e SDK de Windows ficou em cerca de 970 MiB, antes das dependências Unreal. A instalação fornece o MSVC da família 14.44 com produto 14.44.35228 e o Windows SDK 10.0.22621.0. A fonte instalada do UBT consulta `UE_SDKS_ROOT/HostWin64/Win64/VS2022` e `UE_SDKS_ROOT/HostWin64/Win64/Windows Kits`. O ensaio completo precisa confirmar os caminhos escolhidos antes de compilar e conferir o hash dos binários carregados pela Automation. [AutoSDK da Unreal](https://dev.epicgames.com/documentation/unreal-engine/using-the-autosdk-system-in-unreal-engine)
+
+## Primeiro build de projeto com toolchain privado
+
+Em 7 de dezembro, `tests/test_unreal_build_containment.py` preparou 4.756.953.967 bytes dentro de uma fixture descartável e abriu um Job com limite de 2.415.919.104 bytes. O ensaio levou 773,182 segundos, incluindo a cópia. O log do UBT confirmou o MSVC 14.44.35228, `cl.exe`, `link.exe` e `cvtres.exe` no AutoSDK privado e `rc.exe` do Windows SDK 10.0.22621.0, também privado. O UBT compilou as regras C# e gravou um recibo parcial.
+
+O processo retornou código 6 (`OtherCompilationError`) antes de comprovar a compilação e o link do módulo. `UBAExecutor.Init` recebeu `UnauthorizedAccessException` ao acessar `C:\ProgramData`. A fonte da UE 5.9 mostra que a fábrica inicializa o executor UBA mesmo com `-NoUBA`. A configuração seguinte direciona `-UBARootDir` a uma pasta da fixture e desabilita execução remota e cache. A DLL final, a Automation e a liberação das operações durante o turno do worker continuam pendentes. Nenhuma ACL da instalação original foi alterada.
+
+A repetição prepara os insumos em grupos e registra o caminho da fixture, o PID do UBT, o limite do Job e o SHA-256 da DLL se todas as verificações passarem. A fixture reserva a folga publicada pelo amostrador do Studio, limita o UBT a uma ação simultânea e prepara no máximo 7 GiB de cópias. Requer Windows com criação de AppContainer e os caminhos da instalação local. O isolamento externo do Codex altera o token de processo nesta máquina e não permite homologar o token da fixture.
+
+```powershell
+$env:LIA_TEST_UNREAL_BUILD_CONTAINMENT = '1'
+$env:LIA_TEST_UNREAL_CONTAINMENT_ROOT = 'F:\UE_5.9'
+$env:LIA_TEST_UNREAL_TEMP = 'J:\Lia\Lia-Studio-fixtures'
+$env:LIA_TEST_UNREAL_MSVC_ROOT = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207'
+$env:LIA_TEST_UNREAL_WINDOWS_KITS = 'C:\Program Files (x86)\Windows Kits\10'
+python -B -u tests/test_unreal_build_containment.py -v
+```

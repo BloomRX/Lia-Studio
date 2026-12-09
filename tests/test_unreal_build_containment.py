@@ -1,0 +1,221 @@
+"""Opt-in UBT compile and link against a disposable Unreal and AutoSDK copy."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_unreal_toolchain_containment import _DOTNET, _SOURCE, _TEMP, _UBT, _copy_inputs, _permissions
+from test_unreal_pie import PROJECT, create_fixture
+
+from app.lia import engine_process, godot, resource_admission
+
+
+_OPT_IN = "LIA_TEST_UNREAL_BUILD_CONTAINMENT"
+_MSVC = "LIA_TEST_UNREAL_MSVC_ROOT"
+_WINDOWS_KITS = "LIA_TEST_UNREAL_WINDOWS_KITS"
+_MSVC_PACKAGE = "14.44.35207"
+_MSVC_VERSION = "14.44.35228"
+_SDK_VERSION = "10.0.22621.0"
+_MAX_COPY_BYTES = 7 * 1024**3
+_MEMORY_LIMIT = 2304 * 1024**2
+_MIN_MEMORY = 1792 * 1024**2
+_OUTPUT_RESERVE = 1024**3
+
+_ENGINE_INPUTS = (
+    "Engine/Binaries/Win64/UnrealEditor.exe",
+    "Engine/Binaries/Win64/UnrealEditor.target",
+    "Engine/Binaries/Win64/UnrealEditor.modules",
+    "Engine/Binaries/Win64/UnrealBuildAccelerator/x64/UbaHost.toml",
+    "Engine/Build/Windows",
+    "Engine/Intermediate/Build/Win64/UnrealEditor",
+    "Engine/Intermediate/Build/Win64/x64/UnrealEditor/Development",
+    "Engine/Platforms/Windows",
+    "Engine/Shaders/Shaders.Build.cs",
+    "Engine/Shaders/Public",
+    "Engine/Shaders/Shared",
+    "Engine/Source/UnrealEditor.Target.cs",
+    "Engine/Source/UnrealGame.Target.cs",
+    "Engine/Source/Developer",
+    "Engine/Source/Editor",
+    "Engine/Source/Runtime",
+    "Engine/Source/ThirdParty",
+)
+
+
+def _copy_build_inputs(inputs, fixture, previous_bytes):
+    """Inventory first, then make regular-file copies under the fixture."""
+    groups = []
+    total = previous_bytes
+    for source, destination in inputs:
+        files = []
+        group_start = total
+        pending = [(godot._local_path(source), destination)]
+        while pending:
+            original, copy = pending.pop()
+            info = original.lstat()
+            if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError(f"insumo da fixture é link ou junction: {original}")
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend((child, copy / child.name) for child in original.iterdir())
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                raise OSError(f"insumo da fixture não é arquivo regular: {original}")
+            total += info.st_size
+            if total > _MAX_COPY_BYTES:
+                raise OSError(f"insumos do build excedem {_MAX_COPY_BYTES} bytes")
+            files.append((original, copy))
+        groups.append((destination, files, total - group_start))
+    if shutil.disk_usage(fixture).free < total - previous_bytes + _OUTPUT_RESERVE:
+        raise OSError("espaço livre insuficiente para insumos e artefatos do build")
+    for destination, files, size in groups:
+        for original, copy in files:
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(original, copy)
+        print(f"UBT: {destination.relative_to(fixture)} copiado ({len(files):,} arquivos; {size:,} bytes)",
+              flush=True)
+    return total
+
+
+def _private_environment(home, dotnet, autosdk):
+    environment = engine_process.build_env()
+    environment.update({name: str(home) for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")})
+    environment.update({
+        "HOMEDRIVE": home.drive,
+        "HOMEPATH": str(home)[len(home.drive):],
+        "PATH": os.pathsep.join((str(dotnet.parent), str(Path(os.environ["SystemRoot"]) / "System32"))),
+        "DOTNET_ROOT": str(dotnet.parent),
+        "DOTNET_CLI_HOME": str(home),
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
+        "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+        "UE_SDKS_ROOT": str(autosdk),
+    })
+    return environment
+
+
+@unittest.skipUnless(
+    os.name == "nt" and os.environ.get(_OPT_IN) == "1",
+    f"Build UBT local opt-in via {_OPT_IN}=1",
+)
+class UnrealBuildContainmentTest(unittest.TestCase):
+    def test_ubt_builds_project_dll_using_private_toolchain_in_appcontainer(self):
+        from app.lia.windows_appcontainer import Profile
+
+        def available_for_build():
+            pressure = resource_admission.status()
+            free = pressure["memory_available_bytes"]
+            self.assertIsNotNone(free, "não foi possível medir a memória livre antes de iniciar o build")
+            budget = min(free - pressure["memory_headroom_bytes"], _MEMORY_LIMIT)
+            self.assertGreaterEqual(budget, _MIN_MEMORY, "memória livre insuficiente para o build isolado")
+            return free, budget
+
+        files = {name: godot._local_path(Path(os.environ[name])) for name in (_SOURCE, _TEMP, _MSVC, _WINDOWS_KITS)}
+        source, fixtures, msvc, kits = (files[name] for name in (_SOURCE, _TEMP, _MSVC, _WINDOWS_KITS))
+        for input_root in (source, msvc, kits):
+            self.assertTrue(input_root.is_dir(), input_root)
+            self.assertNotEqual(input_root, fixtures)
+            self.assertNotIn(input_root, fixtures.parents)
+            self.assertNotIn(fixtures, input_root.parents)
+        self.assertEqual(msvc.name, _MSVC_PACKAGE, "informe a raiz versionada do pacote MSVC 2022")
+        available_for_build()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ubt-", dir=fixtures)))
+        print(f"UBT: preparando fixture em {root}", flush=True)
+        engine, work, autosdk = (root / name for name in ("ue", "work", "sdk"))
+        for folder in (engine, work, autosdk):
+            folder.mkdir()
+        toolchain = autosdk / "HostWin64/Win64/VS2022" / _MSVC_PACKAGE
+        sdk = autosdk / "HostWin64/Win64/Windows Kits/10"
+        msvc_paths = ("bin/Hostx64/x64", "include", "lib/x64")
+        sdk_paths = tuple(path.format(version=_SDK_VERSION) for path in (
+            "Include/{version}", "Lib/{version}/um/x64", "Lib/{version}/ucrt/x64", "bin/{version}/x64",
+        ))
+        copied = _copy_build_inputs(
+            [(source / path, engine / path) for path in _ENGINE_INPUTS]
+            + [(msvc / path, toolchain / path) for path in msvc_paths]
+            + [(kits / path, sdk / path) for path in sdk_paths],
+            root, _copy_inputs(source, engine),
+        )
+        print(f"UBT: staged {copied:,} bytes", flush=True)
+        descriptor = create_fixture(work / "game", "5.9")
+        project = json.loads(descriptor.read_bytes())
+        project["DisableEnginePluginsByDefault"] = True
+        project["Plugins"] = []
+        descriptor.write_text(json.dumps(project), encoding="utf-8")
+        home = work / "home"
+        home.mkdir()
+        uba = work / "uba"
+        uba.mkdir()
+        dotnet = engine / _DOTNET / "dotnet.exe"
+        config_cache = work / "XmlConfigCache.bin"
+        config_cache.write_bytes(struct.pack("<iii", 2, 0, 0))
+        logfile = work / "Build.log"
+        command = [
+            dotnet, engine / _UBT / "UnrealBuildTool.dll",
+            PROJECT + "Editor", "Win64", "Development", f"-Project={descriptor}",
+            "-UsePrecompiled", "-SkipPreBuildTargets", "-NoSharedPCH", "-MaxParallelActions=1",
+            # UE 5.9 still uses the UBA executor with -NoUBA; that flag disables detouring.
+            "-NoUBA", f"-UBARootDir={uba}", "-UBADisableRemote", "-nocache", "-UBAStoreCapacityGb=1",
+            "-NoXGE", "-NoFASTBuild", "-NoSNDBS",
+            "-Compiler=VisualStudio2022", f"-CompilerVersion={_MSVC_VERSION}", f"-WindowsSDKVersion={_SDK_VERSION}",
+            f"-XmlConfigCache={config_cache}", f"-Log={logfile}", "-Session=LiaPrivateBuildFixture",
+        ]
+        with Profile(least_privileged=False) as profile:
+            sid = "*" + profile.sid
+            _permissions(root, "/grant:r", f"{sid}:(RX)")
+            for readonly in (engine, autosdk):
+                _permissions(readonly, "/grant:r", f"{sid}:(OI)(CI)(RX)")
+            _permissions(work, "/grant:r", f"{sid}:(OI)(CI)(M)")
+            _permissions(work, "/setintegritylevel", "(OI)(CI)L")
+            free, budget = available_for_build()
+            process = engine_process.start(
+                [str(value) for value in command], work, _private_environment(home, dotnet, autosdk),
+                appcontainer=profile, memory_limit_bytes=budget,
+            )
+            try:
+                print(f"UBT: PID {process.pid}; free physical memory {free:,} bytes; Job limit {budget:,} bytes", flush=True)
+                result = process.wait(360)
+            finally:
+                process.close()
+        log = logfile.read_text(encoding="utf-8", errors="replace") if logfile.is_file() else ""
+        diagnostic = result["stdout"][-4000:] + result["stderr"][-4000:] + log[-6000:]
+        expected_paths = {
+            "Compiler:": toolchain / "bin/Hostx64/x64/cl.exe",
+            "Linker:": toolchain / "bin/Hostx64/x64/link.exe",
+            "Resource Compiler:": sdk / "bin" / _SDK_VERSION / "x64/rc.exe",
+            "UBA RootDir": uba,
+        }
+        missing = []
+        log_lines = log.casefold().splitlines()
+        for label, path in expected_paths.items():
+            expected = f"{label} {path}".casefold()
+            if any(expected in line for line in log_lines):
+                print(f"UBT: comprovou {label} {path}", flush=True)
+            else:
+                missing.append(label)
+        self.assertEqual(result["exit_code"], 0, diagnostic)
+        self.assertFalse(missing, f"caminhos privados sem evidência no log: {', '.join(missing)}\n{diagnostic}")
+        binaries = descriptor.parent / "Binaries/Win64"
+        artifact = binaries / f"UnrealEditor-{PROJECT}.dll"
+        with artifact.open("rb") as binary:
+            self.assertEqual(binary.read(2), b"MZ")
+            binary.seek(0x3C)
+            pe_offset, = struct.unpack("<I", binary.read(4))
+            binary.seek(pe_offset)
+            self.assertEqual(binary.read(4), b"PE\x00\x00")
+        receipt = json.loads((binaries / f"{PROJECT}Editor.target").read_bytes())
+        products = {item["Path"]: item["Type"] for item in receipt["BuildProducts"]}
+        self.assertEqual(products.get(f"$(ProjectDir)/Binaries/Win64/{artifact.name}"), "DynamicLibrary")
+        with artifact.open("rb") as binary:
+            sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
+        print(f"UBT: comprovou compilação e link de {artifact.name} ({artifact.stat().st_size:,} bytes), "
+              f"SHA-256 {sha256}, MSVC {_MSVC_VERSION}, Windows SDK {_SDK_VERSION}", flush=True)
+
+
+if __name__ == "__main__":
+    unittest.main()
