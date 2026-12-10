@@ -43,6 +43,8 @@ Se o processo de preparação cair durante a cópia, a próxima preparação rec
 .\tools\Prepare-Unattended.ps1 -PlanFile "$env:TEMP\lia-preparacao.json" -Action Remove
 ```
 
+Para homologar o provedor real do Windows sem usar um projeto, o proprietário pode executar `.\tests\fixtures\firewall_policy_native.ps1` em um terminal administrativo com a revisão do Studio já conferida. O teste usa uma cópia inerte de um executável do Windows sob uma pasta exclusiva em Program Files. Inspeciona a ausência da regra, aplica o bloqueio, confere a política efetiva, repete a aplicação e remove a regra e a pasta. A saída JSON registra essas verificações. Se houver conflito ao remover a regra, o teste conserva a cópia e informa o caminho. Essa homologação é opcional e independente da preparação dos workers.
+
 ### Durante a execução
 
 | Dependência | Tratamento do backend |

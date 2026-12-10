@@ -85,6 +85,11 @@ class TestEngineProcess(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, action)
             self.assertIn(b"administrativo", result.stderr)
         self.assertEqual(windows_unattended.firewall_state(program), "missing")
+        native_fixture = Path(__file__).parent / "fixtures/firewall_policy_native.ps1"
+        refused = engine_process.run_command([str(shell), "-NoProfile", "-NonInteractive", "-File",
+                                              str(native_fixture)], timeout=10)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn(b"terminal administrativo", refused.stderr)
 
     def test_cancelling_firewall_inspection_reaps_its_job_and_removes_the_manifest(self):
         script = self.folder / "slow-inspect.ps1"
