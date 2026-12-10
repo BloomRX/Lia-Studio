@@ -33,6 +33,8 @@ No ensaio de 9 de dezembro, o worker recebeu o C4458 do MSVC, corrigiu o arquivo
 
 Na rodada com preparação antecipada, um turno controlado enviou quatro chamadas Unreal. O C4458 levou à correção, o segundo build produziu um recibo, a terceira chamada de build reutilizou esse recibo e o PIE confirmou um teste com PlayerController local. A cópia de 6.046.837.949 bytes ficou antes do turno. As medições de cada fase refletem a folga do host na rodada. O roteiro da fixture registrou um erro de limpeza depois das asserções funcionais. [Evidências nativas](CHECKPOINT-MISSAO-STUDIO.md)
 
+Na rodada integrada seguinte, o worker fez uma quinta operação, a declaração da Gameplay Tag pelo MCP oficial. O PIE reconheceu a tag do snapshot que havia passado pelo compilador. A compilação, a correção e a validação transcorreram no mesmo turno da fixture, sem outra delegação ou confirmação humana. A preparação fora do turno levou 629,010 s e o turno levou 918,201 s. A fixture não consumiu inferência de assinatura. [Identificadores e hashes](CHECKPOINT-MISSAO-STUDIO.md)
+
 - **Proteções essenciais** Vínculo do projeto, identidade da conta, autorização revogável de escrita, orçamento adicional zero e revisão de ações sensíveis. O fluxo mantém verificação de arquivos, sessão, proveniência e evidências.
 - **Decisões automatizáveis** Seleção de uma concessão inequívoca, criação de Tasks, verificação de dependências, admissão, consulta de referências e comparação Git de uma integração observada. O coordenador trata exceções dentro da política vigente.
 - **Preferências avançadas** Serialização explícita, conta ou esforço selecionado e teto operacional de espera. Projetos com preferência gravada continuam respeitando a configuração.

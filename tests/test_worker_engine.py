@@ -16,12 +16,16 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import (agent_accounts, agent_runtime, codex_transport, engine_process, godot, headless, local_server,
-                     project_source, resource_admission, snapshot_git, unreal_adapter, unreal_worker_inputs, worker_engine)
+                     project_source, resource_admission, run_history, snapshot_git, unreal_adapter,
+                     unreal_tag_authoring, unreal_worker_inputs, worker_engine)
 from app.lia.storage import Storage, StorageError
 from app.lia import windows_unattended
 from test_agent_runtime import FakeProcess
 from test_unreal_adapter import editor_dll_bytes, write_editor_artifacts, write_engine_editor_map
 from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
+
+
+PIE_TAG = "Lia.Studio.Fixture.WorkerPIE"
 
 
 def fixture_git(cwd, *args):
@@ -57,7 +61,10 @@ for line in sys.stdin:
     method, ident = message.get('method'), message.get('id')
     if method is None:
         reply = json.loads(message['result']['contentItems'][0]['text'])
-        if ident == 101:
+        if ident == 100:
+            assert reply['ok'] and reply['status'] == 'applied', reply
+            call(101, 'lia_unreal_build', {'target': target})
+        elif ident == 101:
             assert reply['ok'] is False and 'C4458' in ' '.join(reply['diagnostics']), reply
             if sys.argv[2] == 'repeat-error':
                 first_error = reply['run_id']
@@ -103,7 +110,10 @@ for line in sys.stdin:
                   'model_provider': 'openai', 'forced_login_method': 'chatgpt', 'service_tier': 'default',
                   'web_search': 'disabled', 'mcp_servers': {}}}
     elif method == 'thread/start':
-        assert {item['name'] for item in args['dynamicTools']} == {'lia_unreal_status', 'lia_unreal_build', 'lia_unreal_test'}
+        expected = {'lia_unreal_status', 'lia_unreal_build', 'lia_unreal_test'}
+        if native:
+            expected.add('lia_unreal_add_tag')
+        assert {item['name'] for item in args['dynamicTools']} == expected
         result = {'thread': {'id': thread}, 'modelProvider': 'openai', 'approvalPolicy': 'never',
                   'sandbox': {'type': 'workspaceWrite', 'networkAccess': False}, 'cwd': str(root), 'serviceTier': 'default'}
     elif method == 'turn/start':
@@ -111,7 +121,10 @@ for line in sys.stdin:
         edit('Controller')
         send({'id': ident, 'result': {'turn': {'id': turn}}})
         send({'method': 'turn/started', 'params': {'threadId': thread, 'turn': {'id': turn}}})
-        call(101, 'lia_unreal_build', {'target': target})
+        if native:
+            call(100, 'lia_unreal_add_tag', {'tag': sys.argv[3]})
+        else:
+            call(101, 'lia_unreal_build', {'target': target})
         continue
     else:
         raise AssertionError(method)
@@ -501,13 +514,18 @@ class WorkerEngineTest(unittest.TestCase):
             store = Storage(root / "store")
         game = root / "game"
         write_path = "Source/Combat.cpp"
+        actions, write_roots = ["build", "test"], ["Source"]
+        tag_path = unreal_tag_authoring.TAG_FILE
         if native:
-            descriptor = create_fixture(game, "5.9")
+            descriptor = create_fixture(game, "5.9", gameplay_tag=PIE_TAG)
             (game / ".lia-disposable").unlink()
             project = json.loads(descriptor.read_bytes())
             project.update(DisableEnginePluginsByDefault=True, Plugins=[])
             descriptor.write_text(json.dumps(project), encoding="utf-8")
             write_path = f"Source/{PROJECT}/LiaCompileProbe.cpp"
+            actions.append("mcp_add_tag")
+            write_roots.append("Config")
+            (game / ".gitattributes").write_text("*.ini text eol=lf\n", encoding="utf-8")
         else:
             (game / "Source").mkdir(parents=True)
             (game / "Source" / "FixtureEditor.Target.cs").write_text("// Editor fixture\n", encoding="utf-8")
@@ -532,7 +550,7 @@ class WorkerEngineTest(unittest.TestCase):
         agent_accounts._remember_identity(store, aid, dict(status))
         agent_accounts.update(store, aid, {"name": "Fixture", "enabled": True, "default": False, "subscription_only": True})
         authority, _ = headless.grant_development(store, pid, {"action": "development_scope", "revision": config["revision"],
-            "scope": {"agents": ["codex"], "account_ids": [aid], "write_roots": ["Source"], "engine_actions": ["build", "test"]}})
+            "scope": {"agents": ["codex"], "account_ids": [aid], "write_roots": write_roots, "engine_actions": actions}})
         if native:
             engine = native_install
             print(f"Unreal do worker: preparando antes do turno em {store.project_path(pid)}", flush=True)
@@ -578,7 +596,10 @@ class WorkerEngineTest(unittest.TestCase):
                 report_tool.input_observation = handler.input_observation
                 report_tool.admission_observation = handler.admission_observation
                 options["tool_handler"] = report_tool
-            process = system_start([sys.executable, "-I", "-S", "-B", "-c", PROVIDER, str(cwd), flags], cwd, stdin_pipe=True)
+            argv = [sys.executable, "-I", "-S", "-B", "-c", PROVIDER, str(cwd), flags]
+            if native:
+                argv.append(PIE_TAG)
+            process = system_start(argv, cwd, stdin_pipe=True)
             provider_processes.append(process)
             return codex_transport.Session(process, cwd, mode, prompt, **options)
 
@@ -623,7 +644,8 @@ class WorkerEngineTest(unittest.TestCase):
             started = headless.delegate(store, pid, {"request_id": "live-engine-fixture", "title": "Corrigir C4458",
                 "instruction": "Implemente e valide", "agent": "codex", "mode": "edit", "transport": "app_server",
                 "unattended": native,
-                "authority_id": authority["id"], "account_id": aid, "write_paths": [write_path]})
+                "authority_id": authority["id"], "account_id": aid,
+                "write_paths": [write_path, tag_path.as_posix()] if native else [write_path]})
             try:
                 deadline = time.monotonic() + (timeout_s + 20 if native else 30)
                 while time.monotonic() < deadline:
@@ -648,6 +670,9 @@ class WorkerEngineTest(unittest.TestCase):
                             proc.cancel()
         engine_runs = unreal_adapter.list_runs(store, pid)
         self.assertEqual(run["status"], "completed", [run.get("result"), engine_runs])
+        if native:
+            tag_run, *engine_runs = engine_runs
+            self.assertEqual((tag_run["action"], tag_run["status"]), (unreal_adapter.MCP_ADD_TAG_ACTION, "completed"))
         if repeat_error:
             self.assertEqual([row["status"] for row in engine_runs], ["failed", "failed", "completed", "completed"])
             self.assertEqual(run["result"]["worker_engine_validation"]["evidence"],
@@ -670,12 +695,23 @@ class WorkerEngineTest(unittest.TestCase):
             raw = report.read_text(encoding="utf-8")
             self.assertIn(PIE_TEST, raw)
             self.assertIn("with a local PlayerController", raw)
-            self.assertEqual(agent_runtime.get_run(Storage(store.projects_dir), pid, run["id"])["result"][
-                "worker_engine_validation"], validation)
+            self.assertIn(f"PIE loaded Gameplay Tag {PIE_TAG}", raw)
+            snapshot = Path(build["uproject"]).parent
+            self.assertEqual(snapshot, Path(pie["uproject"]).parent)
+            reopened = Storage(store.projects_dir)
+            tag_detail = run_history.run_detail(reopened, pid, tag_run["id"])
+            tag_result = tag_detail["run"]["result"]["tag_write"]
+            tag_hash = hashlib.sha256((snapshot / tag_path).read_bytes()).hexdigest()
+            self.assertEqual(tag_detail["evidence"][0]["integrity"], "intact")
+            self.assertEqual(tag_result["sha256_after"], tag_hash)
+            self.assertEqual(tag_result["agent_run_id"], run["id"])
+            self.assertEqual(agent_runtime.get_run(reopened, pid, run["id"])["result"]["worker_engine_validation"], validation)
+            self.assertFalse((game / tag_path).exists())
             self.assertFalse((game / write_path).exists())
             self.assertFalse((game / ".lia-disposable").exists())
             self.assertEqual(len(preparation_ms), 1)
             print(json.dumps({"worker": run["id"], "failed": failed["id"], "build": build["id"], "PIE": pie["id"],
+                              "tag_run": tag_run["id"], "tag_sha256": tag_hash,
                               "input_preparation_ms": preparation_ms[0], "observation": run["result"]["observation"],
                               "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
                               "manifest": build["result"]["editor_artifacts"]["sha256"],

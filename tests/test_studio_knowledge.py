@@ -80,6 +80,12 @@ class StudioKnowledgeTests(unittest.TestCase):
         self.assertIn("autorização", knowledge.brief_context(refs))
         self.assertEqual(knowledge.recommend(query, engine="godot", engine_version="4.4"), [])
 
+    def test_firewall_preparation_reference_can_be_reused_without_an_engine_binding(self):
+        refs = knowledge.recommend("windows_firewall_preparation_required")
+        self.assertEqual([(row["id"], row["scope"]) for row in refs], [("lia-windows-firewall-private-copies", "ecosystem")])
+        self.assertIn("ActiveStore", knowledge.brief_context(refs))
+        self.assertEqual(knowledge.recommend("falha durante a preparação"), [])
+
     def test_latest_revision_replaces_or_invalidates_reference_without_falling_back(self):
         item = next(row for row in knowledge.LESSONS if row.id == INPUT)
         revised = replace(item, revision=2)

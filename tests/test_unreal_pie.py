@@ -27,6 +27,9 @@ IMPLEMENT_PRIMARY_GAME_MODULE(FDefaultGameModuleImpl, LiaPieSmoke, "LiaPieSmoke"
 #include "HAL/PlatformTime.h"
 #include "Misc/AutomationTest.h"
 #include "Tests/AutomationEditorCommon.h"
+#ifdef LIA_FIXTURE_GAMEPLAY_TAG
+#include "GameplayTagContainer.h"
+#endif
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(
     FLiaStudioPieSmoke, "LiaStudio.Fixture.PlayInEditor",
@@ -44,6 +47,13 @@ bool FLiaAssertPlaying::Update()
     if (PlayerController && PlayerController->IsLocalController())
     {
         Test->AddInfo(TEXT("A PIE world began play with a local PlayerController"));
+#ifdef LIA_FIXTURE_GAMEPLAY_TAG
+        const FGameplayTag Tag = FGameplayTag::RequestGameplayTag(FName(LIA_FIXTURE_GAMEPLAY_TAG), false);
+        if (Test->TestTrue(TEXT("PIE recognizes the Gameplay Tag declared in the snapshot"), Tag.IsValid()))
+        {
+            Test->AddInfo(TEXT("PIE loaded Gameplay Tag ") LIA_FIXTURE_GAMEPLAY_TAG);
+        }
+#endif
         return true;
     }
     if (FPlatformTime::Seconds() >= Deadline)
@@ -111,7 +121,7 @@ public class LiaPieSmokeEditorTarget : TargetRules
 """
 
 
-def create_fixture(root, association, *, game_mode=None):
+def create_fixture(root, association, *, game_mode=None, gameplay_tag=None):
     source = root / "Source"
     module = source / PROJECT
     module.mkdir(parents=True)
@@ -134,8 +144,13 @@ def create_fixture(root, association, *, game_mode=None):
                     ("AllToolsets", "AIAssistant", "ModelContextProtocol")],
     }), encoding="utf-8")
     (source / (PROJECT + "Editor.Target.cs")).write_text(EDITOR_TARGET, encoding="utf-8")
-    (module / (PROJECT + ".Build.cs")).write_text(BUILD_RULES, encoding="utf-8")
-    (module / (PROJECT + ".cpp")).write_text(MODULE, encoding="utf-8")
+    rules, code = BUILD_RULES, MODULE
+    if gameplay_tag is not None:
+        dependency = 'PrivateDependencyModuleNames.Add("UnrealEd");'
+        rules = rules.replace(dependency, dependency + '\n            PrivateDependencyModuleNames.Add("GameplayTags");')
+        code = f"#define LIA_FIXTURE_GAMEPLAY_TAG TEXT({json.dumps(gameplay_tag)})\n" + code
+    (module / (PROJECT + ".Build.cs")).write_text(rules, encoding="utf-8")
+    (module / (PROJECT + ".cpp")).write_text(code, encoding="utf-8")
     return descriptor
 
 

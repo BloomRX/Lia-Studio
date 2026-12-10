@@ -59,7 +59,7 @@ O prazo operacional continua encerrando o turno e seu processo. A ferramenta con
 
 A sondagem de janelas cobre diálogos Win32 no desktop acessível ao supervisor. Uma interface personalizada, um consentimento do Windows no desktop seguro ou uma espera sem sinal inequívoco pode chegar ao prazo operacional. O código conserva a classificação observada. Mensagens 2011 podem ocorrer mesmo durante uma operação concluída com êxito. [Enumeração de janelas](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-enumwindows) · [Modo de erro herdado](https://learn.microsoft.com/en-us/windows/win32/api/errhandlingapi/nf-errhandlingapi-seterrormode) · [Protocolo do Codex](https://learn.chatgpt.com/docs/app-server#toolrequestuserinput)
 
-Os demais produtos Lia podem adotar o mesmo contrato de processo, resultado retomável e preparação administrativa específica ao executável. A identificação de dependências e os argumentos de cada ferramenta pertencem ao respectivo adapter.
+Os demais produtos Lia podem adotar o mesmo contrato de processo, resultado retomável e preparação administrativa específica ao executável. A lição `lia-windows-firewall-private-copies` está no catálogo de conhecimento do Studio com escopo de ecossistema e pode ser recuperada por `windows_firewall_preparation_required` sem vínculo de engine. Ela aponta para as evidências do incidente. Cada adapter precisa conferir os listeners e as dependências da ferramenta a que se aplica.
 
 ## Incidente de 7 de dezembro de 2026
 

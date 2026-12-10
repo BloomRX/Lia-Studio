@@ -158,6 +158,18 @@ LESSONS = (
                         "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "Probe comparativo do rc.exe e do UbaCli"),),
     ),
     Lesson(
+        id="lia-windows-firewall-private-copies", revision=1, scope="ecosystem", evidence="reported_runtime",
+        signals=("evento 2011 do firewall", "windows_firewall_preparation_required", "firewall para ubacli"),
+        problem="O Windows tentou notificar o proprietário sobre listeners de executáveis usados nas fixtures.",
+        cause="Cada cópia em um caminho novo tem outra identidade para as regras de aplicativo. Os eventos do Editor indicaram TCP 1985.",
+        remedy="Atribua o evento ao executável e à porta, prefira loopback e confira o ActiveStore. Para ferramentas locais "
+               "que realmente exigem regra, prepare o caminho específico em lote no terminal do proprietário.",
+        regression="Confirme a recusa na sessão comum, o comportamento diante de política conflitante e a limpeza dos recursos de inspeção.",
+        environment="Windows 11, cópias privadas do Editor Unreal 5.9 e UBA. Para outra ferramenta, confira seus listeners.",
+        sources=(Source("BloomRX/Lia-Studio", "8cfe90254f9c158a170517e3430d5b0c727e63f8",
+                        "docs/SUPERVISAO-PROCESSOS-WINDOWS.md", "Execução não assistida em 9 de dezembro"),),
+    ),
+    Lesson(
         id="lia-appcontainer-private-temp", revision=1, scope="ecosystem", evidence="reported_runtime",
         signals=("d8050 no appcontainer", "ac temp lnk", "temp redirecionado pelo appcontainer"),
         problem="O MSVC retornou D8050 e o linker encontrou LNK1104 ao abrir um temporário do AppContainer.",
