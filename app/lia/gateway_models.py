@@ -101,6 +101,8 @@ def _fetch(storage:Storage,confirmed:bool)->dict:
         if type(payload) is not dict or type(payload.get("data")) is not list or len(payload["data"])>500: raise ValueError()
         return payload
     except (HTTPError,URLError,HTTPException,TimeoutError,OSError,ValueError,UnicodeError,TypeError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         raise StorageError("metadados indisponíveis; nenhum modelo aprovado") from exc
 
 def list_models(storage:Storage,confirmed:bool)->dict:

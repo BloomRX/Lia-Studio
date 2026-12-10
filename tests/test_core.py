@@ -32,6 +32,10 @@ class Base(unittest.TestCase):
         import shutil
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def assert_http_status(self, error, status):
+        self.addCleanup(error.close)
+        self.assertEqual(error.code, status)
+
     def symlink_or_skip(self, link, target, *, target_is_directory=False):
         """Windows pode exigir Modo de Desenvolvedor para testes de symlink."""
         try:
@@ -1534,7 +1538,7 @@ class TestHttpApi(Base):
                           headers={"Origin": "https://outro-site.example"}, data=b"{}")
         with self.assertRaises(HTTPError) as error:
             urlopen(request)
-        self.assertEqual(error.exception.code, 403)
+        self.assert_http_status(error.exception, 403)
         self.assertEqual(self.store.list_projects(), [])
 
     def test_rejects_foreign_host_on_loopback(self):
@@ -1543,7 +1547,7 @@ class TestHttpApi(Base):
 
         with self.assertRaises(HTTPError) as error:
             urlopen(Request(self.base + "/api/projects", headers={"Host": "external.example"}))
-        self.assertEqual(error.exception.code, 403)
+        self.assert_http_status(error.exception, 403)
 
     def test_unknown_module_returns_client_error_not_server_error(self):
         from urllib.error import HTTPError
@@ -1555,7 +1559,7 @@ class TestHttpApi(Base):
                           headers={"Content-Type": "application/json"}, data=b'{"name":"Tarefa"}')
         with self.assertRaises(HTTPError) as error:
             urlopen(request)
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         self.assertIn("módulo não encontrado", json.loads(error.exception.read())["error"])
 
     def test_malformed_json_and_unsupported_project_method_are_client_errors(self):
@@ -1565,21 +1569,21 @@ class TestHttpApi(Base):
             with self.assertRaises(HTTPError) as error:
                 urlopen(Request(self.base + "/api/projects", data=raw,
                                 headers={"Content-Type": "application/json"}))
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
         self.assertEqual(self.store.list_projects(), [])
         pid = self.store.create_project("Existe")["id"]
         with self.assertRaises(HTTPError) as error:
             urlopen(Request(self.base + f"/api/projects/{pid}", data=b'{}',
                             headers={"Content-Type": "application/json"}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         with self.assertRaises(HTTPError) as error:
             urlopen(Request(self.base + "/api/projects", data=b'{"name":23}',
                             headers={"Content-Type": "application/json"}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         with self.assertRaises(HTTPError) as error:
             urlopen(Request(self.base + "/api/projects", data=b'{"name":"Outro","location":12}',
                             headers={"Content-Type": "application/json"}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         self.assertEqual(len(self.store.list_projects()), 1)
 
     def test_invalid_persisted_decision_is_a_client_error_not_500(self):
@@ -1589,7 +1593,7 @@ class TestHttpApi(Base):
         self.store.write_structured(pid, "decisions.json", [{"topic": ["inválido"]}])
         with self.assertRaises(HTTPError) as error:
             urlopen(self.base + f"/api/projects/{pid}")
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         self.assertNotIn("erro interno", error.exception.read().decode())
 
     def test_decisions_api_validates_and_guards_stale_edits(self):
@@ -1604,7 +1608,7 @@ class TestHttpApi(Base):
                     {"topic": "Assunto", "note": {"x": 1}}):
             with self.assertRaises(HTTPError) as error:
                 urlopen(send("/decisions", "POST", bad))
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
         self.assertFalse((self.store.project_path(pid) / "decisions.json").exists())
         with urlopen(send("/decisions", "POST", {"topic": "Plataforma", "label": "confirmado",
                                                     "value": "PC"})) as response:
@@ -1619,7 +1623,7 @@ class TestHttpApi(Base):
         with self.assertRaises(HTTPError) as error:
             urlopen(send("/decisions/1", "PUT", {"topic": "Plataforma", "value": "PC",
                                                       "revision": first["revision"]}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         with urlopen(send("/decisions/1", "PUT", {"topic": "Plataforma", "value": "PC",
                                                   "label": "suposição", "revision": second["revision"]})) as response:
             fixed = json.load(response)
@@ -1656,13 +1660,13 @@ class TestHttpApi(Base):
         with self.assertRaises(HTTPError) as error:
             urlopen(Request(url, data=b'{"target_ref":"task:outro","path":"captura.txt"}',
                             headers={"Content-Type": "application/json"}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         self.assertEqual(len(self.store.read_structured(pid, "evidence.json")), 1)
         record = self.store.read_structured(pid, "evidence.json")[0]
         self.store.write_structured(pid, "evidence.json", [{**record, "verified_result": True}])
         with self.assertRaises(HTTPError) as error:
             urlopen(url)
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         self.assertNotIn("conteúdo privado do Dev", error.exception.read().decode("utf-8"))
         with urlopen(self.base + "/api/storage/health") as response:
             self.assertTrue(any(i["name"] == "evidence.json" for i in json.load(response)["issues"]))
@@ -1685,7 +1689,7 @@ class TestHttpApi(Base):
         self.assertIn("Cultivar ilhas", api("GET", base + "/docs/PROJECT_BRIEF.md")["content"])
         with self.assertRaises(HTTPError) as error:
             api("POST", base + "/bootstrap", {"answers": {"idea": "sobrescrever"}})
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         gate = api("POST", base + "/stage", {"target": "mvp", "approved": True,
                                                 "note": "documentos revisados neste teste automatizado"})["gate"]
         self.assertEqual(gate["stage"], "mvp")
@@ -1698,7 +1702,7 @@ class TestHttpApi(Base):
         self.assertFalse((self.store.project_path(pid) / "sessions.json").exists())
         with self.assertRaises(HTTPError) as error:
             api("POST", exec_path, {"approved": True})
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         result = api("POST", exec_path, {"approved": True,
                                           "preview_digest": preview["preview_digest"]})
         self.assertEqual(result["session"]["runtime_id"], "simulator")
@@ -1751,7 +1755,7 @@ class TestHttpApi(Base):
         self.store.write_doc(pid, "GDD.md", "# Minha edição")
         with self.assertRaises(HTTPError) as error:
             urlopen(post("Segunda ideia"))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         self.assertEqual(self.store.read_doc(pid, "GDD.md"), "# Minha edição")
         self.assertIn("Primeira ideia", self.store.read_doc(pid, "PROJECT_BRIEF.md"))
 
@@ -1768,7 +1772,7 @@ class TestHttpApi(Base):
                                    ("/docs/GDD.md", "PUT", {"content": {"não": "texto"}})):
             with self.assertRaises(HTTPError) as error:
                 urlopen(request(path, method, body))
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
         self.assertEqual(self.store.list_docs(pid), [])
         self.assertEqual(planning.get_modules(self.store, pid), [])
         with tempfile.TemporaryDirectory() as outside:
@@ -1777,11 +1781,11 @@ class TestHttpApi(Base):
             self.symlink_or_skip(self.store.project_path(pid) / "GDD.md", target)
             with self.assertRaises(HTTPError) as error:
                 urlopen(base + "/docs/GDD.md")
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
             self.assertNotIn("segredo fora", error.exception.read().decode())
             with self.assertRaises(HTTPError) as error:
                 urlopen(request("/docs/GDD.md", "PUT", {"content": "não escrever"}))
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
             with urlopen(self.base + "/api/storage/health") as response:
                 issue = next(i for i in json.load(response)["issues"] if i["name"] == "GDD.md")
             self.assertFalse(issue["backup_available"])
@@ -1807,7 +1811,7 @@ class TestHttpApi(Base):
             with self.assertRaises(HTTPError) as error:
                 urlopen(post("/handoff", {"module_id": m["id"], "task_id": t["id"],
                                         "digest": preview["digest"], "confirm": invalid}))
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
         with urlopen(post("/handoff", {"module_id": m["id"], "task_id": t["id"],
                                        "digest": preview["digest"], "confirm": True})) as response:
             self.assertFalse(json.load(response)["stale"])
@@ -1823,7 +1827,7 @@ class TestHttpApi(Base):
         with self.assertRaises(HTTPError) as error:
             urlopen(post("/handoff", {"module_id": m["id"], "task_id": t["id"],
                                     "digest": preview["digest"], "confirm": True, "replace": True}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
 
     def test_provider_settings_api_rejects_invalid_preferences_without_network(self):
         from urllib.error import HTTPError
@@ -1834,7 +1838,7 @@ class TestHttpApi(Base):
             with self.assertRaises(HTTPError) as error:
                 urlopen(Request(endpoint, method="PUT", data=json.dumps(body).encode(),
                                 headers={"Content-Type": "application/json"}))
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
         with urlopen(Request(endpoint, method="PUT", data=b'{"mode":"cloud"}',
                              headers={"Content-Type": "application/json"})) as response:
             self.assertEqual(json.load(response)["mode"], "cloud")
@@ -1861,7 +1865,7 @@ class TestHttpApi(Base):
         with self.assertRaises(HTTPError) as error:
             urlopen(Request(url, data=b'{"engine_id":[]}',
                             headers={"Content-Type": "application/json"}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         self.assertEqual(engines.get_profile(self.store, pid)["id"], "unreal")
 
     def test_simulated_session_api_is_read_only_and_not_a_validated_result(self):
@@ -1886,11 +1890,11 @@ class TestHttpApi(Base):
             self.assertEqual(json.load(response)["sessions"], [])
         with self.assertRaises(HTTPError) as error:
             urlopen(call(True))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         planning.update_task(self.store, pid, mod["id"], task["id"], {"permissions": ["arquivo"]})
         with self.assertRaises(HTTPError) as error:
             urlopen(call(True, preview["preview_digest"]))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         with urlopen(base + "/sessions") as response:
             self.assertEqual(json.load(response)["sessions"], [])
         with urlopen(call(False)) as response:
@@ -1908,7 +1912,7 @@ class TestHttpApi(Base):
         self.assertEqual(project["modules"][0]["tasks"][0]["validation_status"], "not_run")
         with self.assertRaises(HTTPError) as error:
             urlopen(Request(base + "/sessions", data=b"{}", headers={"Content-Type": "application/json"}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
 
     def test_dependency_blocker_exposed_and_approval_rejected_over_http(self):
         from urllib.error import HTTPError
@@ -1930,7 +1934,7 @@ class TestHttpApi(Base):
         for body in (b'{"approved":true}', b'{"approved":"false"}'):
             with self.assertRaises(HTTPError) as error:
                 urlopen(Request(execute, data=body, headers={"Content-Type": "application/json"}))
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
 
     def test_stage_api_rejects_bypass_and_records_explicit_advance(self):
         from urllib.error import HTTPError
@@ -1946,7 +1950,7 @@ class TestHttpApi(Base):
                          headers={"Content-Type": "application/json"})
         with self.assertRaises(HTTPError) as error:
             urlopen(bypass)
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         bootstrap.run_bootstrap(self.store, pid, {"idea": "Explorar ilhas"})
         with urlopen(url + "/stage") as response:
             self.assertEqual(json.load(response)["gate"]["status"], "ready")
@@ -1958,7 +1962,7 @@ class TestHttpApi(Base):
         self.assertEqual(self.store.get_entry(pid)["stage_history"][0]["note"], "Escopo revisado")
         with self.assertRaises(HTTPError) as error:
             urlopen(request)
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
 
     def test_corrupt_index_is_visible_and_recoverable_via_api(self):
         from urllib.error import HTTPError
@@ -1968,7 +1972,7 @@ class TestHttpApi(Base):
         (self.store.projects_dir / storage.INDEX_FILE).write_text("{bad", encoding="utf-8")
         with self.assertRaises(HTTPError) as error:
             urlopen(self.base + "/api/projects")
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         with urlopen(self.base + "/api/storage/health") as response:
             issues = json.load(response)["issues"]
         self.assertTrue(any(i["name"] == storage.INDEX_FILE and i["backup_available"] for i in issues))
@@ -1991,7 +1995,7 @@ class TestHttpApi(Base):
                            headers={"Content-Type": "application/json", "Origin": self.base})
         with self.assertRaises(HTTPError) as error:
             urlopen(export({"dest_dir": "relative/path"}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         with urlopen(export({"dest_dir": str(Path(self.tmp) / "backup")})) as response:
             destination = Path(json.load(response)["path"])
         self.assertEqual(destination.parent, Path(self.tmp) / "backup")
@@ -2016,10 +2020,10 @@ class TestHttpApi(Base):
                            headers={"Content-Type": "application/json", "Origin": self.base})
         with self.assertRaises(HTTPError) as error:
             urlopen(request({"name": "qa.json", "project_id": e["id"]}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         with self.assertRaises(HTTPError) as error:
             urlopen(request({"name": "../other.json", "confirm": True}))
-        self.assertEqual(error.exception.code, 400)
+        self.assert_http_status(error.exception, 400)
         with urlopen(request({"name": "qa.json", "project_id": e["id"], "confirm": True})) as response:
             self.assertEqual(json.load(response)["restored"], "qa.json")
         self.assertEqual(self.store.read_structured(e["id"], "qa.json"), [{"result": "planejado"}])
@@ -2037,10 +2041,10 @@ class TestHttpApi(Base):
                 self.assertEqual(json.load(response)["skills"], [])  # Hub não provisionado
             with self.assertRaises(HTTPError) as error:
                 urlopen(self.base + "/api/skills/lia-project-resume")
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
             with self.assertRaises(HTTPError) as error:
                 urlopen(self.base + "/api/skills/..%2Fstorage")
-            self.assertEqual(error.exception.code, 400)
+            self.assert_http_status(error.exception, 400)
 
 
 class TestUserSkills(Base):
@@ -2128,7 +2132,7 @@ class TestUserSkills(Base):
                 with self.assertRaises(HTTPError) as error:
                     urlopen(Request(url, data=b'{"content":"# Bloqueada"}',
                                     headers={"Origin": "https://evil.example"}))
-                self.assertEqual(error.exception.code, 403)
+                self.assert_http_status(error.exception, 403)
                 with urlopen(Request(url, data=json.dumps({"content": "# Minha Skill\n\nFluxo."}).encode())) as response:
                     self.assertEqual(response.status, 201)
                     created = json.load(response)
@@ -2140,7 +2144,7 @@ class TestUserSkills(Base):
                     self.assertEqual(json.load(response)["content"], update["content"])
                 with self.assertRaises(HTTPError) as error:
                     urlopen(Request(url + "/" + created["id"], data=json.dumps(update).encode(), method="PUT"))
-                self.assertEqual(error.exception.code, 400)
+                self.assert_http_status(error.exception, 400)
                 self.assertEqual(skills.get_skill(created["id"], self.store)["content"], update["content"])
             finally:
                 http.shutdown()
@@ -2219,6 +2223,19 @@ class TestLocalModelDiscovery(Base):
                     self.assertNotIn("external.example", str(result))
         self.assertEqual(self.hits, ["/api/tags"] * 6)
 
+    def test_refused_redirect_closes_response(self):
+        from io import BytesIO
+        from urllib.error import HTTPError
+        from app.lia import local_model_discovery as probe
+
+        body = BytesIO(b"fixture")
+        error = HTTPError(self.url, 302, "Found", {}, body)
+        with patch.object(probe, "build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            self.assertEqual(probe.probe_local_model(True)["status"], "unavailable")
+            opener.return_value.open.assert_called_once()
+        self.assertTrue(body.closed)
+
     def test_http_endpoint_requires_explicit_confirmation_and_same_origin(self):
         from urllib.error import HTTPError
         from urllib.request import Request, urlopen
@@ -2238,16 +2255,16 @@ class TestLocalModelDiscovery(Base):
                 with patch.object(probe, "LOCAL_MODEL_TAGS_URL", self.url):
                     with self.assertRaises(HTTPError) as error:
                         urlopen(url)
-                    self.assertEqual(error.exception.code, 404)
+                    self.assert_http_status(error.exception, 404)
                     for body in (b'{}', b'{"confirm":1}', b'{"confirm":true,"url":"http://example.com"}'):
                         with self.assertRaises(HTTPError) as error:
                             urlopen(Request(url, data=body, headers={"Content-Type": "application/json"}))
-                        self.assertEqual(error.exception.code, 400)
+                        self.assert_http_status(error.exception, 400)
                     self.assertEqual(self.hits, [])
                     with self.assertRaises(HTTPError) as error:
                         urlopen(Request(url, data=b'{"confirm":true}',
                                         headers={"Origin": "https://evil.example"}))
-                    self.assertEqual(error.exception.code, 403)
+                    self.assert_http_status(error.exception, 403)
                     self.assertEqual(self.hits, [])
                     with urlopen(Request(url, data=b'{"confirm":true}',
                                          headers={"Content-Type": "application/json"})) as response:

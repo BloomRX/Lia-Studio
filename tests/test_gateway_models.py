@@ -113,4 +113,17 @@ class TestGatewayModels(unittest.TestCase):
             self.assertIsNone(gateway_models.inspect(self.storage,"chain",True))
         with self.assertRaises(StorageError): gateway_models.inspect(self.storage,"invalid tier",True)
 
+    def test_refused_request_closes_response(self):
+        from urllib.error import HTTPError
+
+        self.setup_connection()
+        body = io.BytesIO(b"fixture")
+        error = HTTPError("http://127.0.0.1:5123/v1/models", 403, "Forbidden", {}, body)
+        with patch.object(gateway_models, "build_opener") as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaisesRegex(StorageError, "indisponíveis"):
+                gateway_models.list_models(self.storage, True)
+            opener.return_value.open.assert_called_once()
+        self.assertTrue(body.closed)
+
 if __name__=="__main__": unittest.main()

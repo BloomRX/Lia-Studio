@@ -58,7 +58,9 @@ def probe_local_model(confirmed: bool) -> dict:
                 raise ValueError("nome inválido")
             if name not in names:
                 names.append(name)
-    except (HTTPError, URLError, HTTPException, TimeoutError, OSError, ValueError, UnicodeError):
+    except (HTTPError, URLError, HTTPException, TimeoutError, OSError, ValueError, UnicodeError) as exc:
+        if isinstance(exc, HTTPError):
+            exc.close()
         # Não devolver o erro do serviço remoto, URL de redirect nem corpo bruto.
         return _response("unavailable", [],
                          "Não foi possível ler a lista local do serviço local. Confira se o serviço está ativo neste computador.")
