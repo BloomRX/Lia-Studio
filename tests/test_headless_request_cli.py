@@ -17,7 +17,7 @@ import run
 from app import server
 from app.lia import agent_accounts, agent_runtime, engine_process, headless, headless_request_cli, local_server, planning
 from app.lia import project_source, resource_admission, unreal_adapter, unreal_worker_inputs, windows_unattended
-from app.lia.storage import Storage
+from app.lia.storage import Storage, StorageError
 from test_agent_runtime import FakeProcess
 
 
@@ -102,10 +102,11 @@ class HeadlessRequestCLITests(unittest.TestCase):
         pid = project_source.link(self.store, {"path": str(descriptor)})["project_id"]
         install = {"verified": True, "version": "5.9.0", "label": "5.9", "root": str(game)}
         matching = {"action": headless.DEVELOPMENT, "state": "approved", "contract_matches": True,
-                    "scope": {"engine_actions": ["build"]}}
+                    "scope": {"engine_actions": ["build"]}, "workspace": str(game)}
         with (patch.object(agent_runtime, "get_contract", return_value={"enabled": True, "agents": {}}),
               patch.object(unreal_adapter, "discover_installs", return_value=[install]),
               patch.object(unreal_worker_inputs, "discover") as inputs,
+              patch.object(engine_process.windows_process_launch, "elevated", return_value=False) as elevated,
               patch.object(headless, "approval_status", return_value={"requests": [{**matching, "state": "revoked"}]}) as policy,
               patch.object(engine_process, "start") as process):
             prepare = inputs.return_value.prepare
@@ -113,9 +114,47 @@ class HeadlessRequestCLITests(unittest.TestCase):
             self.assertEqual(denied["worker_toolchain"], "development_scope_required")
             prepare.assert_not_called()
             policy.return_value = {"requests": [matching]}
+            elevated.return_value = True
+            denied, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
+            self.assertEqual(denied["worker_toolchain"], "unelevated_session_required")
+            prepare.assert_not_called()
+            elevated.return_value = False
             granted, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
             self.assertEqual(granted["worker_toolchain"], "prepared")
             self.assertEqual(prepare.call_args.args[0], self.store.project_path(pid))
+            policy.return_value = {"requests": [{**matching, "workspace": str(self.game)}]}
+            wrong_scope, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
+            self.assertEqual(wrong_scope["worker_toolchain"], "development_scope_required")
+            policy.return_value = {"requests": [matching]}
+
+            def revoke_before_ready(_folder, _stopped, *, confirm_ready, progress):
+                policy.return_value = {"requests": [{**matching, "state": "revoked"}]}
+                confirm_ready()
+                self.fail("a preparação prosseguiu após a revogação")
+
+            prepare.side_effect = revoke_before_ready
+            report = windows_unattended.preparation(self.store, [str(descriptor), str(self.game)], warm_toolchain=True)
+            self.assertEqual(report["projects"][0]["worker_toolchain"], "development_scope_required")
+            self.assertEqual(report["projects"][1]["status"], "checked")
+            self.assertFalse(report["cancelled"])
+            policy.return_value = {"requests": [matching]}
+
+            def revoke_during_copy(_folder, stopped, **_options):
+                self.assertFalse(stopped())
+                policy.return_value = {"requests": [{**matching, "state": "revoked"}]}
+                with patch.object(windows_unattended, "monotonic", return_value=float("inf")):
+                    self.assertTrue(stopped())
+                policy.return_value = {"requests": [matching]}
+                self.assertTrue(stopped())
+                raise StorageError("cópia interrompida")
+
+            prepare.side_effect = revoke_during_copy
+            revoked, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
+            self.assertEqual(revoked["worker_toolchain"], "development_scope_required")
+            prepare.side_effect = StorageError("espaço local insuficiente para preparar a Unreal e guardar os artefatos")
+            failed, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
+            self.assertEqual(failed["worker_toolchain"], "preparation_blocked")
+            self.assertIn("espaço local insuficiente", failed["reason"])
             process.assert_not_called()
 
     def setUp(self):

@@ -194,4 +194,17 @@ LESSONS = (
         sources=(Source("BloomRX/Lia-Studio", "514a87426bfd52fe45fe826465450a81219498b0",
                         "docs/ENSAIO-APPCONTAINER-WINDOWS.md", "Caminhos do perfil e regressão WriteMetadata"),),
     ),
+    Lesson(
+        id="ue59-mcp-editor-startup", revision=1, scope="engine", evidence="reported_runtime",
+        signals=("unreal editor is running a slow task", "unreal_editor_dialog_required"),
+        problem="O listener MCP abriu durante a inicialização e a primeira declaração de Gameplay Tag foi recusada.",
+        cause="A UE 5.9 ainda executava uma tarefa lenta e informou que a chamada não chegou a alterar dados.",
+        remedy="Use o diagnóstico do adapter. A confirmação de tarefa lenta permite aguardar e conferir a autorização de novo. "
+               "Um diálogo modal exige resolver a intervenção antes de retomar o checkpoint.",
+        regression="Confira uma chamada recusada sem alteração seguida de sucesso, uma recusa por diálogo e o cancelamento durante a espera.",
+        environment="Unreal 5.9.0 CL 60738873, Windows 11 e plugin oficial ModelContextProtocol.",
+        engine="unreal", engine_version="5.9",
+        sources=(Source("BloomRX/Lia-Studio", "05dc87f60e336846806ce81cb90db1d2e8ad73cb",
+                        "docs/CHECKPOINT-MISSAO-STUDIO.md", "Execução não assistida e Unreal em 9 de dezembro"),),
+    ),
 )

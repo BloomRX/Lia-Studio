@@ -74,7 +74,12 @@ function Get-PreparationState($item, $store, $index) {
         $entry[0].Platform -or $entry[0].LocalOnlyMapping -eq $true -or $entry[0].LooseSourceMapping -eq $true) {
         return 'conflict'
     }
-    if ($store -eq 'ActiveStore' -and 'Enforced' -notin @($entry[0].EnforcementStatus)) { return 'inactive' }
+    if ($store -eq 'ActiveStore') {
+        $statuses = @($entry[0].EnforcementStatus)
+        if ('Enforced' -notin $statuses -or @($statuses | Where-Object { $_ -notin 'Enforced','ProfileInactive' }).Count) {
+            return 'inactive'
+        }
+    }
     return 'prepared'
 }
 

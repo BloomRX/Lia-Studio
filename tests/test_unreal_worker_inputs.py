@@ -152,6 +152,19 @@ class WorkerInputsTest(unittest.TestCase):
         self.assertEqual({entry.name for entry in parent.iterdir()}, {".inputs-lock"})
         self.assertTrue((self.prepare() / inputs._MANIFEST).is_file())
 
+    def test_revocation_at_publication_discards_staging_and_preserves_an_existing_cache(self):
+        def revoked():
+            raise StorageError("autoridade revogada")
+
+        with self.assertRaisesRegex(StorageError, "revogada"):
+            self.source.prepare(self.project_dir, lambda: False, confirm_ready=revoked)
+        parent = self.project_dir / "unreal_worker"
+        self.assertEqual({entry.name for entry in parent.iterdir()}, {".inputs-lock"})
+        ready = self.prepare()
+        with self.assertRaisesRegex(StorageError, "revogada"):
+            self.source.prepare(self.project_dir, lambda: False, confirm_ready=revoked)
+        self.assertEqual(self.prepare(), ready)
+
     def test_cross_thread_preparations_share_one_publication(self):
         with ThreadPoolExecutor(max_workers=2) as workers:
             pending = [workers.submit(self.prepare) for _ in range(2)]

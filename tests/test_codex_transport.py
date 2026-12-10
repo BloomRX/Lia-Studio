@@ -22,7 +22,8 @@ import json, sys, time
 from pathlib import Path
 
 root, mode = sys.argv[1:]
-dialog_code = {"dynamic-dialog":"windows_dialog_required", "dynamic-editor-modal":"unreal_editor_dialog_required"}.get(mode)
+dialog_code = {"dynamic-dialog":"windows_dialog_required", "dynamic-editor-modal":"unreal_editor_dialog_required",
+               "dynamic-dialog-completed":"windows_dialog_required"}.get(mode)
 thread_id, turn_id = "thread-fixture", "turn-fixture"
 dynamic = mode.startswith("dynamic") and mode != "dynamic-unscoped"
 tool_item = {"type":"dynamicToolCall", "id":"call-fixture"}
@@ -56,8 +57,10 @@ for line in sys.stdin:
         notify("item/completed", {"turnId":turn_id,"item":tool_item})
         if mode == "dynamic-replayed":
             tool_call()
-        elif mode != "dynamic-budget" and not dialog_code:
+        elif mode == "dynamic-dialog-completed" or (mode != "dynamic-budget" and not dialog_code):
             notify("turn/completed", {"turn":{"id":turn_id,"status":"completed","durationMs":50}})
+            if mode == "dynamic-dialog-completed":
+                break
         continue
     if ident is None:
         continue
@@ -503,6 +506,7 @@ class CodexTransportTest(unittest.TestCase):
 
     def test_tool_dialog_interrupts_only_this_turn_without_repeating_tool(self):
         for mode, code in (("dynamic-dialog", "windows_dialog_required"),
+                           ("dynamic-dialog-completed", "windows_dialog_required"),
                            ("dynamic-editor-modal", "unreal_editor_dialog_required")):
             with self.subTest(code=code):
                 calls = []
@@ -514,7 +518,7 @@ class CodexTransportTest(unittest.TestCase):
                 self.assertEqual(run.wait(10)["exit_code"], engine_process.CANCEL_EXIT_CODE)
                 observation = run.observation()
                 self.assertEqual(observation["pause_reason"], code)
-                self.assertTrue(observation["interrupt_confirmed"])
+                self.assertEqual(observation["interrupt_confirmed"], mode != "dynamic-dialog-completed")
                 self.assertEqual(calls, ["lia_engine_check"])
 
     def test_resume_cannot_change_tools_or_inherit_them_without_a_handler(self):

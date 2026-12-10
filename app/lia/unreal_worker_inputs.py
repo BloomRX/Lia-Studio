@@ -289,7 +289,7 @@ class WorkerInputs:
                 + [(self.msvc / path, Path("sdk") / _MSVC_DEST / path) for path in msvc_paths]
                 + [(self.kits / path, Path("sdk") / _SDK_DEST / path) for path in sdk_paths])
 
-    def prepare(self, project_dir: Path, is_cancelled, *, progress=None) -> Path:
+    def prepare(self, project_dir: Path, is_cancelled, *, progress=None, confirm_ready=None) -> Path:
         """Publish a ready tree atomically. Never reuse partial or damaged inputs."""
         try:
             project_dir = godot._local_path(project_dir)
@@ -309,6 +309,8 @@ class WorkerInputs:
                 files, directories, size = _inventory(self._plan(), is_cancelled)
                 cached = _reusable_cache(parent, key, identity, files, directories, is_cancelled, progress)
                 if cached is not None:
+                    if confirm_ready:
+                        confirm_ready()
                     return cached
                 if shutil.disk_usage(parent).free < size + _DISK_MARGIN:
                     raise StorageError("espaço local insuficiente para preparar a Unreal e guardar os artefatos")
@@ -331,6 +333,8 @@ class WorkerInputs:
                         raise StorageError("a instalação Unreal ou o compilador mudou durante a preparação")
                     (staging / _MANIFEST).write_text(json.dumps({"identity": identity, "files": entries}), encoding="utf-8")
                     _check_cancelled(is_cancelled)
+                    if confirm_ready:
+                        confirm_ready()
                     staging.rename(destination)
                 return godot._local_path(destination)
         except OSError as exc:

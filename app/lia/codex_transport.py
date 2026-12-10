@@ -21,6 +21,10 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _TOOL_KINDS = {"commandExecution": "command_execution", "mcpToolCall": "mcp_tool_call",
                "webSearch": "web_search", "dynamicToolCall": "dynamic_tool_call"}
 _INPUT_REQUESTS = {"item/tool/requestUserInput", "mcpServer/elicitation/request"}
+TOOL_INTERVENTIONS = frozenset({"windows_dialog_required", "windows_elevation_required",
+                                "windows_firewall_preparation_required", "unreal_live_coding_active",
+                                "unreal_editor_dialog_required"})
+HUMAN_INTERVENTIONS = TOOL_INTERVENTIONS | {"app_server_human_input_required"}
 _USAGE = {"input_tokens": "inputTokens", "cached_input_tokens": "cachedInputTokens",
           "output_tokens": "outputTokens", "reasoning_output_tokens": "reasoningOutputTokens",
           "cache_creation_input_tokens": "cacheWriteInputTokens"}
@@ -337,9 +341,7 @@ class Session:
             if len(text.encode("utf-8")) > MAX_DYNAMIC_PAYLOAD:
                 raise ValueError("oversized tool result")
             success = result.get("ok") is not False
-            if not success and result.get("code") in ("windows_dialog_required", "windows_elevation_required",
-                                                      "windows_firewall_preparation_required", "unreal_live_coding_active",
-                                                      "unreal_editor_dialog_required"):
+            if not success and result.get("code") in TOOL_INTERVENTIONS:
                 blocker = result["code"]
         except Exception:
             text, success = '{"ok":false,"error":"tool_result_unavailable"}', False
@@ -593,7 +595,7 @@ class Session:
         code = output["exit_code"]
         if self._problem:
             code = code if code not in (0, engine_process.CANCEL_EXIT_CODE) else 1
-        elif self._terminal == "interrupted" or self._pause_reason == "app_server_human_input_required":
+        elif self._terminal == "interrupted" or self._pause_reason in HUMAN_INTERVENTIONS:
             code = engine_process.CANCEL_EXIT_CODE
         elif self._terminal != "completed":
             code = code or 1

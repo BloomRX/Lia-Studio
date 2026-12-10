@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from . import agent_accounts, planning, project_source, validation_sessions
+from . import agent_accounts, codex_transport, planning, project_source, validation_sessions
 from .storage import Storage, StorageError
 
 
@@ -156,9 +156,7 @@ def _result(port, base, run, *, reused, handoff=None):
         summary["mensagem"] = "Consulte com --result, usando os mesmos argumentos do pedido."
     else:
         summary["resultado"] = result.get("error_kind") or result.get("code")
-        if summary["resultado"] in ("windows_dialog_required", "windows_elevation_required",
-                                     "windows_firewall_preparation_required", "app_server_human_input_required",
-                                     "unreal_live_coding_active", "unreal_editor_dialog_required"):
+        if summary["resultado"] in codex_transport.HUMAN_INTERVENTIONS:
             summary["mensagem"] = ("Resolva o impedimento registrado e retome a execução a partir do checkpoint. "
                                    "A execução anterior permanece no histórico.")
         reply = _json_request(port, "GET", f"{base}/agent-runs/{rid}/reply").get("reply")

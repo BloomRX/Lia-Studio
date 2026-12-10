@@ -6,6 +6,8 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from threading import Lock
+from time import monotonic
 
 from . import engine_process, godot
 from .storage import StorageError
@@ -88,8 +90,56 @@ def diagnostic_uba(engine, *, prepare=False):
     return folder / "UbaCli.exe"
 
 
+def _warm_inputs(storage, pid, descriptor, inputs, is_cancelled, progress):
+    from . import headless, project_source
+
+    def has_scope():
+        entry, linked, _, workspace = project_source.source_of(storage, pid)
+        if entry.get("archived") or linked != descriptor:
+            return False
+        grants = headless.approval_status(storage, pid)["requests"]
+        return any(grant["action"] == headless.DEVELOPMENT and grant["state"] == "approved"
+                   and grant["contract_matches"] and Path(grant["workspace"]) == workspace
+                   and {"build", "test"}.intersection(grant["scope"]["engine_actions"])
+                   for grant in grants)
+
+    if not has_scope():
+        return {"worker_toolchain": "development_scope_required"}
+    policy_lock = Lock()
+    next_check = monotonic() + 1
+    lost_scope = False
+
+    def stopped():
+        nonlocal next_check, lost_scope
+        if is_cancelled() or lost_scope:
+            return True
+        if monotonic() >= next_check:
+            # Parallel copy streams share one policy read per interval.
+            with policy_lock:
+                if monotonic() >= next_check:
+                    lost_scope = lost_scope or not has_scope()
+                    next_check = monotonic() + 1
+        return lost_scope
+
+    def confirm_ready():
+        nonlocal lost_scope
+        lost_scope = lost_scope or not has_scope()
+        if lost_scope or is_cancelled():
+            raise StorageError("a preparação foi interrompida antes de disponibilizar a cópia")
+
+    try:
+        inputs.prepare(storage.project_path(pid), stopped, progress=progress, confirm_ready=confirm_ready)
+    except StorageError as exc:
+        if lost_scope:
+            return {"worker_toolchain": "development_scope_required"}
+        if is_cancelled():
+            return {"worker_toolchain": "cancelled"}
+        return {"worker_toolchain": "preparation_blocked", "reason": str(exc)}
+    return {"worker_toolchain": "prepared"}
+
+
 def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=lambda: False, progress=None):
-    from . import (agent_runtime, editor_runs, godot_runs, headless, headless_request_cli, project_source, unreal_adapter,
+    from . import (agent_runtime, editor_runs, godot_runs, headless_request_cli, project_source, unreal_adapter,
                    unreal_plugins, unreal_worker_inputs)
 
     windows = os.name == "nt"
@@ -145,17 +195,13 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
             details.update(status="blocked", reason="não foi possível verificar a instalação ou o toolchain Unreal")
             prepared = None
         if warm_toolchain and prepared is not None and contract["enabled"]:
-            try:
-                grants = headless.approval_status(storage, pid)["requests"]
-                if any(grant["action"] == headless.DEVELOPMENT and grant["state"] == "approved"
-                       and grant["contract_matches"] and {"build", "test"}.intersection(grant["scope"]["engine_actions"])
-                       for grant in grants):
-                    prepared.prepare(storage.project_path(pid), is_cancelled, progress=progress)
-                    details["worker_toolchain"] = "prepared"
-                else:
-                    details["worker_toolchain"] = "development_scope_required"
-            except (StorageError, OSError):
-                details["worker_toolchain"] = "cancelled" if is_cancelled() else "preparation_blocked"
+            if launch != "available":
+                details["worker_toolchain"] = launch
+            else:
+                try:
+                    details.update(_warm_inputs(storage, pid, descriptor, prepared, is_cancelled, progress))
+                except (StorageError, OSError):
+                    details["worker_toolchain"] = "cancelled" if is_cancelled() else "preparation_blocked"
         try:
             parent = storage.project_path(pid) / "unreal_worker"
             if parent.is_dir():
@@ -170,8 +216,12 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
     if engine_root := os.environ.get("LIA_TEST_UNREAL_CONTAINMENT_ROOT"):
         if os.environ.get("LIA_TEST_UNREAL_WINDOWS_KITS") and not is_cancelled():
             try:
+                if launch != "available":
+                    raise StorageError("prepare a cópia do diagnóstico na sessão comum")
                 diagnostic = diagnostic_uba(Path(engine_root), prepare=True)
-            except (OSError, StorageError, ValueError):
+            except StorageError as exc:
+                diagnostics.append({"diagnostic": "uba", "status": "blocked", "reason": str(exc)})
+            except (OSError, ValueError):
                 diagnostics.append({"diagnostic": "uba", "status": "blocked", "reason": "insumos indisponíveis"})
             else:
                 purposes[diagnostic] = "required_for_uncontained_uba_diagnostic"

@@ -69,6 +69,22 @@ class TestEngineProcess(unittest.TestCase):
             self.assertNotIn("Apply", argv)
             self.assertFalse(Path(argv[-1]).exists())
 
+    def test_owner_firewall_actions_refuse_real_unelevated_session_without_leaving_a_rule(self):
+        if engine_process.windows_process_launch.elevated():
+            self.skipTest("a recusa por UAC exige uma sessão comum")
+        program = self.folder / "LiaStudio" / "diagnostics" / "uba" / ("c" * 64) / "UbaCli.exe"
+        program.parent.mkdir(parents=True)
+        program.touch()
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        self.assertEqual(windows_unattended.firewall_state(program), "missing")
+        for action in ("Apply", "Remove"):
+            result = engine_process.run_command([str(shell), "-NoProfile", "-NonInteractive", "-File",
+                                                 str(windows_unattended.SCRIPT), "-Program", str(program),
+                                                 "-Action", action], timeout=40)
+            self.assertNotEqual(result.returncode, 0, action)
+            self.assertIn(b"administrativo", result.stderr)
+        self.assertEqual(windows_unattended.firewall_state(program), "missing")
+
     def test_headless_error_mode_is_inherited_by_supervised_child(self):
         import ctypes
 

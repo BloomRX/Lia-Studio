@@ -73,6 +73,13 @@ class StudioKnowledgeTests(unittest.TestCase):
         self.assertEqual(knowledge.recommend("0xc06d007e", engine="unreal", engine_version="5.9"), [])
         self.assertEqual(knowledge.recommend(query, engine="unreal", engine_version="5.8"), [])
 
+    def test_editor_startup_reference_requires_epic_signal_and_matching_engine(self):
+        query = "Not run: the Unreal Editor is running a slow task, which blocks editor tools."
+        refs = knowledge.recommend(query, engine="unreal", engine_version="5.9.0")
+        self.assertEqual([row["id"] for row in refs], ["ue59-mcp-editor-startup"])
+        self.assertIn("autorização", knowledge.brief_context(refs))
+        self.assertEqual(knowledge.recommend(query, engine="godot", engine_version="4.4"), [])
+
     def test_latest_revision_replaces_or_invalidates_reference_without_falling_back(self):
         item = next(row for row in knowledge.LESSONS if row.id == INPUT)
         revised = replace(item, revision=2)

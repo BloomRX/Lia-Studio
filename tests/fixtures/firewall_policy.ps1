@@ -65,6 +65,10 @@ $rules[$two.Name].Service = 'OtherService'
 try { Invoke-Preparation $plan Remove $true; throw 'unexpected success' } catch { Require ($_.Exception.Message -like '*pol*tica*') }
 Require ($audit.Count -eq 2)
 $rules[$two.Name].Service = 'Any'
+$rules[$one.Name].EnforcementStatus = @('ProfileInactive','Enforced')
+Require (@(Invoke-Preparation $plan Inspect $false | Where-Object State -eq prepared).Count -eq 2)
+$rules[$one.Name].EnforcementStatus = @('Enforced','LocalFirewallRulesDisallowed')
+Require (@(Invoke-Preparation $plan Inspect $false | Where-Object State -eq inactive).Count -eq 1)
 $rules[$one.Name].EnforcementStatus = @('ProfileInactive')
 Require (@(Invoke-Preparation $plan Inspect $false | Where-Object State -eq inactive).Count -eq 1)
 try { Invoke-Preparation $plan Apply $true; throw 'unexpected success' } catch { Require ($_.Exception.Message -like '*regra existente*') }
