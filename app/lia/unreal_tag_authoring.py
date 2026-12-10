@@ -182,6 +182,19 @@ def _declare_tag(descriptor, process, port, tag, authorize):
         return protocol
 
 
+def _declare_when_ready(descriptor, process, port, tag, authorize, waiting, deadline, is_cancelled):
+    delay = .5
+    while time.monotonic() < deadline:
+        _check_startup(waiting, is_cancelled)
+        try:
+            return _declare_tag(descriptor, process, port, tag, authorize)
+        except unreal_mcp.EditorStarting:
+            # Epic explicitly reports that the previous call made no changes.
+            time.sleep(min(delay, max(0, deadline - time.monotonic())))
+            delay = min(2, delay * 2)
+    raise StorageError("o Editor continuou ocupado até o prazo de inicialização")
+
+
 def _native_add(root, engine, tag, authorize, is_cancelled):
     with (resource_admission.reserve("editor") as reservation,
           tempfile.TemporaryDirectory(prefix="mcp-tag-", dir=root) as folder):
@@ -221,7 +234,7 @@ def _native_add(root, engine, tag, authorize, is_cancelled):
                 deadline = time.monotonic() + 120
                 waiting = supervisor.submit(process.wait, 144)
                 _await_listener(process, waiting, port, deadline, is_cancelled)
-                protocol = _declare_tag(descriptor, process, port, tag, authorize)
+                protocol = _declare_when_ready(descriptor, process, port, tag, authorize, waiting, deadline, is_cancelled)
             finally:
                 process.close()
             waiting.result()

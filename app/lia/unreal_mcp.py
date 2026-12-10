@@ -247,12 +247,26 @@ class _DiscoverySession:
                 pass
 
 
+class EditorStarting(StorageError):
+    """Epic confirmed it refused dispatch while a slow task was active."""
+
+
+class EditorModal(StorageError):
+    """Epic confirmed a modal dialog blocked dispatch."""
+
+
 def _require_tool_result(result):
     if result.get("isError") is True:
         content = result.get("content")
-        if (isinstance(content, list) and any(isinstance(item, dict) and isinstance(item.get("text"), str)
-            and item["text"].startswith("Not run: the Unreal Editor is running a slow task") for item in content)):
-            raise StorageError("o editor Unreal ainda está ocupado; aguarde e consulte novamente")
+        if (isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict)
+                and content[0].get("type") == "text" and isinstance(content[0].get("text"), str)):
+            message = content[0]["text"]
+            if message.startswith("Not run: the Unreal Editor is running a slow task, which blocks editor tools. "
+                                  "This call made no changes."):
+                raise EditorStarting("o editor Unreal ainda está ocupado; aguarde e consulte novamente")
+            if message.startswith("Not run: the Unreal Editor is showing a modal dialog, which blocks editor tools. "
+                                  "This call made no changes."):
+                raise EditorModal("uma decisão no editor Unreal impede esta operação")
         raise StorageError("Unreal MCP recusou a consulta")
 
 

@@ -9,7 +9,7 @@ from threading import Lock
 from time import monotonic, sleep
 
 from . import (agent_runtime as runtime, engine_process, godot, resource_admission, snapshot_git,
-               unreal_adapter, unreal_plugins, unreal_preflight)
+               unreal_adapter, unreal_mcp, unreal_plugins, unreal_preflight)
 from .storage import StorageError
 
 _ERROR = re.compile(r"\b(?:fatal|error|erro|failed|falhou)\b", re.IGNORECASE)
@@ -532,6 +532,8 @@ class WorkerEngine:
             return {"ok": False, "code": "unreal_live_coding_active", "message": str(exc)}
         except engine_process.InteractionRequired as exc:
             return {"ok": False, "code": exc.code}
+        except unreal_mcp.EditorModal as exc:
+            return {"ok": False, "code": "unreal_editor_dialog_required", "message": str(exc)}
         except (KeyError, OSError, ValueError, StorageError) as exc:
             return {"ok": False, "code": "engine_operation_blocked",
                     "message": str(exc) if isinstance(exc, StorageError) else "não foi possível preparar a operação Unreal"}

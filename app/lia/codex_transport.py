@@ -338,7 +338,8 @@ class Session:
                 raise ValueError("oversized tool result")
             success = result.get("ok") is not False
             if not success and result.get("code") in ("windows_dialog_required", "windows_elevation_required",
-                                                      "windows_firewall_preparation_required", "unreal_live_coding_active"):
+                                                      "windows_firewall_preparation_required", "unreal_live_coding_active",
+                                                      "unreal_editor_dialog_required"):
                 blocker = result["code"]
         except Exception:
             text, success = '{"ok":false,"error":"tool_result_unavailable"}', False

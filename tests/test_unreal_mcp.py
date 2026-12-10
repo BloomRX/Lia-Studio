@@ -8,6 +8,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -20,6 +21,49 @@ from app.lia.storage import Storage, StorageError
 class UnrealMCPTest(unittest.TestCase):
     def setUp(self):
         self.process = SimpleNamespace(pid=os.getpid(), is_running=lambda: True)
+
+    def test_write_retries_only_when_epic_explicitly_refused_dispatch(self):
+        busy = "Not run: the Unreal Editor is running a slow task, which blocks editor tools. This call made no changes."
+        modal = "Not run: the Unreal Editor is showing a modal dialog, which blocks editor tools. This call made no changes."
+        for messages, error in (([busy, None], None), ([modal], unreal_mcp.EditorModal),
+                                (["Not run: the Unreal Editor is running a slow task"], StorageError),
+                                ([TimeoutError()], TimeoutError)):
+            with self.subTest(messages=messages):
+                session = Mock()
+                def response(message):
+                    if isinstance(message, Exception):
+                        return message
+                    return {"isError": bool(message), "content": [{"type": "text", "text": message or "ok"}]}
+                session.request.side_effect = [response(msg) for msg in messages]
+                waiting, authorize = Mock(), Mock()
+                waiting.done.return_value = False
+                @contextmanager
+                def verified(*args):
+                    yield "protocol", session
+                with (patch.object(unreal_mcp, "verified_process_session", verified),
+                      patch.object(unreal_tag_authoring, "_verify_add_contract") as verify,
+                      patch.object(unreal_tag_authoring.time, "sleep")):
+                    args = (Path("Fixture.uproject"), self.process, 4096, "Lia.A", authorize, waiting,
+                            time.monotonic() + 5, lambda: False)
+                    if error:
+                        with self.assertRaises(error):
+                            unreal_tag_authoring._declare_when_ready(*args)
+                    else:
+                        self.assertEqual(unreal_tag_authoring._declare_when_ready(*args), "protocol")
+                    self.assertEqual(session.request.call_count, len(messages))
+                    self.assertEqual(verify.call_count, len(messages))
+                    self.assertEqual(authorize.call_count, len(messages))
+
+    def test_cancellation_during_editor_startup_prevents_next_dispatch(self):
+        waiting = Mock()
+        waiting.done.return_value = False
+        cancelled = threading.Event()
+        with (patch.object(unreal_tag_authoring, "_declare_tag", side_effect=unreal_mcp.EditorStarting()) as dispatch,
+              patch.object(unreal_tag_authoring.time, "sleep", side_effect=lambda _: cancelled.set())):
+            with self.assertRaisesRegex(StorageError, "turno do worker encerrou"):
+                unreal_tag_authoring._declare_when_ready(Path("Fixture.uproject"), self.process, 4096, "Lia.A", Mock(),
+                                                         waiting, time.monotonic() + 5, cancelled.is_set)
+            dispatch.assert_called_once()
 
     def test_tag_declaration_records_the_worktree_change_and_refuses_stale_bytes(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
