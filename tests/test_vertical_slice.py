@@ -131,7 +131,8 @@ class TestVerticalSlice(unittest.TestCase):
                 with self.assertRaises(HTTPError) as error:
                     urlopen(Request(endpoint, data=b"{}", method="POST",
                                     headers={"Content-Type": "application/json"}))
-                self.assertEqual(error.exception.code, 400)
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
                 self.assertFalse((self.store.project_path(self.pid) / "qa.json").exists())
             finally:
                 http.shutdown()

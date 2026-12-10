@@ -290,12 +290,14 @@ class TestLocalSyntaxValidation(unittest.TestCase):
                 with self.assertRaises(HTTPError) as ended:
                     urlopen(Request(endpoint + f"/{saved['id']}/cancel", data=b'{"confirm":true}',
                                     method="POST", headers={"Content-Type": "application/json"}))
-                self.assertEqual(ended.exception.code, 400)
+                with ended.exception as response:
+                    self.assertEqual(response.code, 400)
                 payload["confirm"] = False
                 with self.assertRaises(HTTPError) as exc:
                     urlopen(Request(endpoint, data=json.dumps(payload).encode(), method="POST",
                                     headers={"Content-Type": "application/json"}))
-                self.assertEqual(exc.exception.code, 400)
+                with exc.exception as response:
+                    self.assertEqual(response.code, 400)
             finally:
                 http.shutdown()
                 http.server_close()

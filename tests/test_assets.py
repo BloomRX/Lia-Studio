@@ -114,7 +114,8 @@ class TestAssets(unittest.TestCase):
                 self.assertNotIn("png fictício",str(req("GET",base)))
                 with self.assertRaises(HTTPError) as error:
                     req("PUT",base+"/"+rec["id"],{"confirm":True})
-                self.assertEqual(error.exception.code,400)
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
                 meta={k:v for k,v in self.input.items() if k!="path"}
                 result=req("PUT",base+"/"+rec["id"],{
                     **meta,"expected_revision":rec["metadata_revision"],"confirm":True})

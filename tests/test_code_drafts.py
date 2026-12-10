@@ -224,7 +224,8 @@ class TestCodeDrafts(unittest.TestCase):
             try:
                 with self.assertRaises(HTTPError) as error:
                     post({"path": "game/loop.py", "confirm": False})
-                self.assertEqual(error.exception.code, 400)
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
                 self.assertFalse(self.path.exists())
                 with post({"path": "game/loop.py", "confirm": True}) as response:
                     saved = json.load(response)
@@ -252,7 +253,8 @@ class TestCodeDrafts(unittest.TestCase):
                 path = f"/tasks/{self.mod['id']}/{self.task['id']}/draft"
                 with self.assertRaises(HTTPError) as error:
                     post(path, {"path": "game/loop.py", "model": "mock-model"})
-                self.assertEqual(error.exception.code, 400)
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
                 with post(path, {"path": "game/loop.py", "model": "mock-model", "confirm_send": True,
                                  "skill_id": selected["id"]}) as response:
                     draft = json.load(response)

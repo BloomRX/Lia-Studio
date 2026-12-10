@@ -93,7 +93,8 @@ class TestForgeBrief(unittest.TestCase):
                                            ("POST", "", self.body)):
                     with self.assertRaises(HTTPError) as error:
                         req(method, path, data)
-                    self.assertEqual(error.exception.code, 400)
+                    with error.exception as response:
+                        self.assertEqual(response.code, 400)
                 self.assertEqual(self.store.read_structured(self.pid, "sessions.json"), [])
             finally:
                 http.shutdown(); thread.join(timeout=5); http.server_close()

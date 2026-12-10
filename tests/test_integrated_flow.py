@@ -42,7 +42,8 @@ class TestIntegratedFlow(unittest.TestCase):
                     task_route = f"/tasks/{mid}/{tid}"
                     with self.assertRaises(HTTPError) as denied:
                         post(task_route + "/create-python", {"path":"game/loop.py", "confirm":True})
-                    self.assertEqual(denied.exception.code, 400)
+                    with denied.exception as response:
+                        self.assertEqual(response.code, 400)
                     self.assertFalse((store.project_path(pid) / "game/loop.py").exists())
                     post("/bootstrap", {"answers":{"idea":"jogo teste"}})
                     post("/stage", {"target":"mvp", "approved":True, "note":"documentação revisada"})

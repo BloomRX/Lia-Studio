@@ -95,13 +95,15 @@ class TestExternalEngineInspection(unittest.TestCase):
                     if host == '127.0.0.1':
                         for bad in ({'engine':'unity', 'path': body['path']}, {**body, 'verified_result': True}):
                             with self.assertRaises(HTTPError) as error: post(bad)
-                            self.assertEqual(error.exception.code, 400)
+                            with error.exception as response:
+                                self.assertEqual(response.code, 400)
                         result = post(body)
                         self.assertFalse(result['engine_verified'])
                         self.assertEqual(result['declared_editor_version'], '5.6.7f1')
                     else:
                         with self.assertRaises(HTTPError) as error: post(body)
-                        self.assertEqual(error.exception.code, 403)
+                        with error.exception as response:
+                            self.assertEqual(response.code, 403)
                 finally:
                     http.shutdown(); thread.join(timeout=5); http.server_close()
         request('127.0.0.1')

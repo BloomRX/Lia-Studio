@@ -87,7 +87,8 @@ class TestGodotProbe(unittest.TestCase):
             try:
                 with self.assertRaises(HTTPError) as error:
                     post("/candidates", {"confirm":False})
-                self.assertEqual(error.exception.code, 400)
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
                 with post("/candidates", {"confirm":True}) as response:
                     self.assertEqual(json.load(response)["status"], "found")
                 with post("/version", {"command":"godot", "path":str(self.binary), "confirm":True}) as response:

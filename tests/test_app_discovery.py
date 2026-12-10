@@ -102,10 +102,12 @@ class AppDiscoveryTest(unittest.TestCase):
             self.assertEqual(result['status'], 'found')
             with self.assertRaises(HTTPError) as denied:
                 call('127.0.0.1', {'confirm':False,'roots':[]})
-            self.assertEqual(denied.exception.code, 400)
+            with denied.exception as response:
+                self.assertEqual(response.code, 400)
             with self.assertRaises(HTTPError) as denied:
                 call('0.0.0.0', {'confirm':True,'roots':[]})
-            self.assertEqual(denied.exception.code, 403)
+            with denied.exception as response:
+                self.assertEqual(response.code, 403)
 
 
 if __name__ == '__main__':

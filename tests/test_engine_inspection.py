@@ -77,7 +77,8 @@ class TestEngineInspection(unittest.TestCase):
                             {"path":"game/project.godot","confirm":False},
                             {"path":"game/project.godot","confirm":True,"verified_result":True}):
                     with self.assertRaises(HTTPError) as error:post(bad)
-                    self.assertEqual(error.exception.code,400)
+                    with error.exception as response:
+                        self.assertEqual(response.code, 400)
                 result=post({"path":"game/project.godot","confirm":True})
                 self.assertEqual(result["engine"],"godot")
                 self.assertFalse(result["engine_verified"])

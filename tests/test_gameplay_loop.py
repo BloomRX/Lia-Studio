@@ -133,7 +133,8 @@ class TestGameplayLoop(unittest.TestCase):
                 self.assertIsNone(request("GET")["hypothesis"])
                 with self.assertRaises(HTTPError) as error:
                     request("POST","/observations",{"observation":self.report,"confirm":True})
-                self.assertEqual(error.exception.code,400)
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
                 saved=request("PUT",body={"hypothesis":self.hypothesis,"expected_revision":None,"confirm":True})
                 report=request("POST","/observations",{"observation":self.report,
                     "expected_revision":saved["revision"],"confirm":True})
