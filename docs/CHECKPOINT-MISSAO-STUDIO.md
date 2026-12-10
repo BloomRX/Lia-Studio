@@ -12,6 +12,7 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 
 ### Execução não assistida e Unreal em 9 de dezembro
 
+- A preparação antecipa pendências locais das contas de assinatura incluídas na autoridade do projeto e informa quais dependem da verificação oficial no lançamento. A fixture exerceu duas contas autorizadas, uma terceira fora da política e a revogação do escopo. O relatório usou o cadastro do Studio, sem abrir perfil ou chamar o provedor.
 - A preparação da Unreal reconhece a raiz Git autorizada quando o descritor está em uma subpasta do repositório. Godot e Unity passaram a conferir no CLI e na consulta do coordenador se o vínculo pertence ao checkout selecionado. Fixtures Windows cobriram seleção de outro projeto, seleção correta, divergência de worktree e remoção do executável. A descoberta foi estática e preservou as configurações dos clientes.
 - O turno controlado `152636bf044c` fez cinco chamadas com a UE 5.9.0 instalada. O MCP declarou `Lia.Studio.Fixture.WorkerPIE` no registro `f972c9ecaf17`. O MSVC produziu C4458 em `54b37ad89a3e`. Após a correção, o build `b9c12079e445` passou e foi reutilizado. O PIE `786a1d8304ba` executou `LiaStudio.Fixture.PlayInEditor`, confirmou um PlayerController local e carregou a tag. O build e o PIE usaram o mesmo snapshot em AppContainer. Ao reabrir o armazenamento, a fixture conferiu o vínculo com o worker, a evidência e o SHA-256 do arquivo de tags. O projeto de origem conservou seus bytes.
 

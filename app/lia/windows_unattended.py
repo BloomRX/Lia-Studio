@@ -96,23 +96,25 @@ def diagnostic_uba(engine, *, prepare=False):
     return folder / "UbaCli.exe"
 
 
-def _warm_inputs(storage, pid, descriptor, inputs, is_cancelled, progress):
-    from . import headless, project_source
+def _development_scopes(storage, pid, workspace):
+    from . import headless
 
-    # A game may live below the Git root that owns the development contract.
-    workspace = project_source.repository(descriptor.parent)
     if not workspace:
-        return {"worker_toolchain": "development_scope_required"}
+        return []
+    return [grant["scope"] for grant in headless.approval_status(storage, pid)["requests"]
+            if grant["action"] == headless.DEVELOPMENT and grant["state"] == "approved"
+            and grant["contract_matches"] and Path(grant["workspace"]) == Path(workspace)]
+
+
+def _warm_inputs(storage, pid, descriptor, workspace, inputs, is_cancelled, progress):
+    from . import project_source
 
     def has_scope():
         entry, linked, _, _ = project_source.source_of(storage, pid)
         if entry.get("archived") or linked != descriptor:
             return False
-        grants = headless.approval_status(storage, pid)["requests"]
-        return any(grant["action"] == headless.DEVELOPMENT and grant["state"] == "approved"
-                   and grant["contract_matches"] and Path(grant["workspace"]) == Path(workspace)
-                   and {"build", "test"}.intersection(grant["scope"]["engine_actions"])
-                   for grant in grants)
+        return any({"build", "test"}.intersection(scope["engine_actions"])
+                   for scope in _development_scopes(storage, pid, workspace))
 
     if not has_scope():
         return {"worker_toolchain": "development_scope_required"}
@@ -150,7 +152,7 @@ def _warm_inputs(storage, pid, descriptor, inputs, is_cancelled, progress):
 
 
 def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=lambda: False, progress=None):
-    from . import (agent_runtime, editor_runs, headless_request_cli, project_source, unreal_adapter,
+    from . import (agent_accounts, agent_runtime, editor_runs, headless_request_cli, project_source, unreal_adapter,
                    unreal_plugins, unreal_worker_inputs)
 
     windows = os.name == "nt"
@@ -163,12 +165,19 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
             break
         try:
             pid = headless_request_cli._linked_project(storage, path)
-            entry, descriptor, kind, _ = project_source.source_of(storage, pid)
+            entry, descriptor, kind, project_root = project_source.source_of(storage, pid)
             contract = agent_runtime.get_contract(storage, pid)
         except (StorageError, OSError, ValueError) as exc:
             message = str(exc) if isinstance(exc, (StorageError, ValueError)) else "descritor ou vínculo local inacessível"
             projects.append({"project": path, "status": "blocked", "reason": message})
             continue
+        workspace = None
+        try:
+            if contract["enabled"] and not entry.get("archived"):
+                workspace = project_source.repository(project_root)
+            scopes = _development_scopes(storage, pid, workspace)
+        except (OSError, StorageError):
+            scopes = None
         clients = []
         for agent, settings in contract["agents"].items():
             exe = settings["executable"]
@@ -176,7 +185,16 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
             console = agent == "claude" and settings["billing"] == "subscription"
             readiness = ("executable_unavailable" if not installed else "official_console_required" if console
                          else "authentication_check_at_launch")
-            clients.append({"agent": agent, "installed": installed, "interactive": console, "readiness": readiness})
+            client = {"agent": agent, "installed": installed, "interactive": console, "readiness": readiness}
+            if settings["billing"] == "subscription" and scopes is None:
+                client["account_registry"] = "authority_unavailable"
+            elif settings["billing"] == "subscription":
+                ids = {aid for scope in scopes if agent in scope["agents"] for aid in scope["account_ids"]}
+                try:
+                    client["authorized_accounts"] = agent_accounts.preparation_accounts(storage, agent, ids) if ids else []
+                except (OSError, StorageError):
+                    client["account_registry"] = "unavailable"
+            clients.append(client)
         details = {"project": str(descriptor), "engine": kind, "runtime_enabled": contract["enabled"],
                    "clients": clients, "authentication": "rechecked_before_run"}
         projects.append(details)
@@ -207,7 +225,7 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
                 details["worker_toolchain"] = launch
             else:
                 try:
-                    details.update(_warm_inputs(storage, pid, descriptor, prepared, is_cancelled, progress))
+                    details.update(_warm_inputs(storage, pid, descriptor, workspace, prepared, is_cancelled, progress))
                 except (StorageError, OSError):
                     details["worker_toolchain"] = "cancelled" if is_cancelled() else "preparation_blocked"
         try:

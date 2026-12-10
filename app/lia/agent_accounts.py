@@ -686,6 +686,27 @@ def default_account(storage, agent):
                      if row["agent"] == agent and row["enabled"] and row["default"]), None)
 
 
+def preparation_accounts(storage, agent, ids):
+    """Report prerequisites saved in the Studio registry, without opening auth profiles."""
+    with _LOCK:
+        rows = _load(storage)["accounts"]
+        result = []
+        for aid in sorted(set(ids)):
+            row = rows.get(aid)
+            if row is None or row["agent"] != agent:
+                continue
+            if not row["enabled"]:
+                readiness = "account_disabled"
+            elif not row["identity"]:
+                readiness = "identity_unverified"
+            elif not row["subscription_only"]:
+                readiness = "subscription_confirmation_required"
+            else:
+                readiness = "authentication_check_at_launch"
+            result.append({"name": row["name"], "readiness": readiness})
+        return sorted(result, key=lambda item: item["name"].casefold())
+
+
 def policy_accounts(storage, names):
     """Resolve the owner's exact account labels without reading profiles or contacting providers."""
     with _LOCK:

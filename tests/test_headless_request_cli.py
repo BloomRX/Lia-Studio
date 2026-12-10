@@ -95,6 +95,28 @@ class HeadlessRequestCLITests(unittest.TestCase):
                          {"codex": "executable_unavailable", "claude": "official_console_required"})
         launch.assert_not_called()
 
+    def test_preparation_reports_only_authorized_subscription_accounts_without_opening_profiles(self):
+        self.add_account("fora da política")
+        self.update_account(self.other, "Desabilitada", enabled=False)
+        agent_accounts.update(self.store, self.aid, {"name": "Principal", "enabled": True, "default": False,
+                                                     "subscription_only": False})
+        with (patch.object(agent_accounts, "probe") as probe,
+              patch.object(agent_accounts, "profile_path") as profiles):
+            def accounts():
+                project, = windows_unattended.preparation(self.store, [str(self.game)])["projects"]
+                client, = project["clients"]
+                return client["authorized_accounts"]
+
+            self.assertEqual(accounts(), [{"name": "Desabilitada", "readiness": "account_disabled"},
+                                          {"name": "Principal", "readiness": "subscription_confirmation_required"}])
+            self.update_account(self.aid, "Principal")
+            self.assertIn({"name": "Principal", "readiness": "authentication_check_at_launch"}, accounts())
+            grant, = headless.approval_status(self.store, self.pid)["requests"]
+            headless.decide_approval(self.store, self.pid, grant["id"], {"decision": "revoke"})
+            self.assertEqual(accounts(), [])
+            probe.assert_not_called()
+            profiles.assert_not_called()
+
     def test_interrupting_inspection_returns_a_report_and_restores_the_signal_handler(self):
         original = signal.getsignal(signal.SIGINT)
 
