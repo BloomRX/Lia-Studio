@@ -195,9 +195,45 @@ def _publish_lock(parent, is_cancelled, progress=None):
                 waiting = True
             sleep(.15)
         try:
-            yield
+            yield stream
         finally:
             local_server._release(stream)
+
+
+def _record_staging(lease, stage=None):
+    lease.seek(0)
+    lease.truncate()
+    if stage is not None:
+        info = stage.stat()
+        receipt = {"stage": stage.name, "device": info.st_dev, "inode": info.st_ino,
+                   "created": getattr(info, "st_birthtime_ns", None)}
+        lease.write(json.dumps(receipt).encode("ascii"))
+    os.fsync(lease.fileno())
+
+
+def _recover_staging(parent, lease):
+    """The OS released the previous writer's lease. Only reap its recorded directory."""
+    lease.seek(0)
+    raw = lease.read(1025)
+    if not raw:
+        return
+    abandoned = None
+    try:
+        receipt = json.loads(raw) if len(raw) <= 1024 else None
+        if isinstance(receipt, dict) and re.fullmatch(r"\.unreal-[a-z0-9_]{8}", receipt.get("stage", "")):
+            stage = godot._local_path(parent / receipt["stage"])
+            info = _entry(stage)
+            created = getattr(info, "st_birthtime_ns", None)
+            recorded_identity = receipt.get("device"), receipt.get("inode"), receipt.get("created")
+            if (stage.parent == parent and stat.S_ISDIR(info.st_mode) and info.st_ino and created is not None
+                    and (info.st_dev, info.st_ino, created) == recorded_identity):
+                abandoned = stage
+    except (OSError, TypeError, ValueError, StorageError):
+        pass
+    if abandoned is not None:
+        shutil.rmtree(abandoned)
+    # Once the path or identity changes, give up the old claim permanently.
+    _record_staging(lease)
 
 
 def _cache_matches(root, identity, files, directories, is_cancelled, progress):
@@ -301,7 +337,8 @@ class WorkerInputs:
             if not os.path.lexists(parent):
                 parent.mkdir(exist_ok=True)
             parent = godot._local_path(parent)
-            with _publish_lock(parent, is_cancelled, progress):
+            with _publish_lock(parent, is_cancelled, progress) as lease:
+                _recover_staging(parent, lease)
                 if progress:
                     progress("inspecting_installation", None, None, None, None)
                 identity = self._identity(is_cancelled)
@@ -317,6 +354,7 @@ class WorkerInputs:
                 destination = parent / (key + "-" + uuid4().hex[:8])
                 with TemporaryDirectory(prefix=".unreal-", dir=parent) as temporary:
                     staging = godot._local_path(Path(temporary))
+                    _record_staging(lease, staging)
                     (staging / "work").mkdir()
                     for folder in sorted(directories):
                         (staging / folder).mkdir(exist_ok=True)
@@ -336,6 +374,7 @@ class WorkerInputs:
                     if confirm_ready:
                         confirm_ready()
                     staging.rename(destination)
+                _record_staging(lease)
                 return godot._local_path(destination)
         except OSError as exc:
             raise StorageError("não foi possível preparar os insumos da Unreal no armazenamento local") from exc

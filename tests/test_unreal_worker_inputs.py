@@ -262,6 +262,45 @@ with unreal_adapter._prepared_operation_file(root, create=True) as operation:
             self.prepare()
         self.assertEqual(list(root.parent.glob("*/inputs.json")), [root / inputs._MANIFEST])
 
+    @unittest.skipUnless(os.name == "nt", "identidade e retomada da preparação no Windows")
+    def test_restart_reaps_only_the_abandoned_copy_with_its_recorded_identity(self):
+        script = """
+from pathlib import Path
+import os, sys
+from app.lia import unreal_worker_inputs as inputs, unreal_adapter
+
+engine, msvc, kits, project = map(Path, sys.argv[1:])
+tiny = inputs.WorkerInputs(engine, msvc, kits, "fixture", "5.9.0", 73)
+inputs.WorkerInputs._plan = lambda self: [(engine / unreal_adapter.CMD_REL, Path("ue/editor.exe"))]
+def crash(stage, count, *_):
+    if stage == "copying_inputs" and count:
+        os._exit(23)
+tiny.prepare(project, lambda: False, progress=crash)
+"""
+        parent = self.project_dir / "unreal_worker"
+        other = parent / ".unreal-aaaaaaaa" / "owner.txt"
+        self.write(other, b"controle")
+        for replace in (False, True):
+            with self.subTest(replace=replace):
+                result = engine_process.run_command(
+                    [sys.executable, "-B", "-c", script, str(self.source.engine), str(self.source.msvc),
+                     str(self.source.kits), str(self.project_dir)], cwd=Path(__file__).resolve().parents[1],
+                    env=engine_process.build_env(), timeout=10)
+                self.assertEqual(result.returncode, 23, result.stderr)
+                receipt = json.loads((parent / ".inputs-lock").read_bytes())
+                abandoned = parent / receipt["stage"]
+                self.assertEqual((abandoned / "ue/editor.exe").read_bytes(), b"cmd")
+                if replace:
+                    abandoned.rename(parent / "preserved")
+                    self.write(abandoned / "replacement.txt", b"owner replacement")
+                self.assertTrue((self.prepare() / inputs._MANIFEST).is_file())
+                self.assertEqual(abandoned.exists(), replace)
+                self.assertEqual((parent / ".inputs-lock").read_bytes(), b"")
+                self.assertEqual(other.read_bytes(), b"controle")
+                if replace:
+                    self.assertEqual((abandoned / "replacement.txt").read_bytes(), b"owner replacement")
+                    self.assertEqual((parent / "preserved/ue/editor.exe").read_bytes(), b"cmd")
+
     def test_checks_disk_space_and_source_scope_before_writing_bundle(self):
         with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(free=1)):
             with self.assertRaisesRegex(StorageError, "espaço local insuficiente"):

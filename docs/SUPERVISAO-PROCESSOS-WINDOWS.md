@@ -28,6 +28,8 @@ Quando a rodada exigir essa preparação administrativa, o proprietário revisa 
 
 A verificação considera os estados de aplicação informados pelo Windows. Uma regra pode estar aplicada no perfil ativo e ter outros perfis inativos. Se o Windows também registrar uma restrição que impeça aplicar a regra, o relatório indica `inactive` e o lote de criação para antes de gravar. [Estado de aplicação no ActiveStore](https://learn.microsoft.com/en-us/windows/win32/fwp/wmi/wfascimprov/msft-netfirewallrule)
 
+Se o processo de preparação cair durante a cópia, a próxima preparação recupera o lock do Windows e confere o nome reservado, o volume, o identificador da pasta e a data de criação gravados no início. Somente uma pasta temporária correspondente pode ser removida. Uma substituição feita pelo proprietário invalida o registro. Cópias antigas sem identificação e gerações já publicadas ficam preservadas.
+
 ```powershell
 .\tools\Prepare-Unattended.ps1 -PlanFile "$env:TEMP\lia-preparacao.json" -Action Inspect
 .\tools\Prepare-Unattended.ps1 -PlanFile "$env:TEMP\lia-preparacao.json" -Action Apply
