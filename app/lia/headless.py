@@ -360,13 +360,9 @@ def engine_readiness(storage, pid, *, worktree=None, workspace=None):
     if engine["id"] == "unreal":
         return {"engine": "unreal", **unreal_mcp.project_readiness(descriptor, engine.get("installation"),
                                                                  source_descriptor=source)}
-    if engine["id"] == "godot":
-        binding = godot_runs.get_config(storage, pid)["config"]
-    else:
-        binding = editor_runs.get_config(storage, pid).get(engine["id"])
-    bound = storage.project_path(pid) / binding["project_path"] if binding else None
+    binding = editor_runs.binding_status(storage, pid, engine["id"], descriptor)
     return {"engine": engine["id"], "candidates": engine.get("candidates", []),
-            "binding_matches": bound == descriptor,
+            "binding_matches": binding["binding_matches"], "engine_installation": binding,
             "editor_operations": [], "server": "no_mcp_adapter"}
 
 

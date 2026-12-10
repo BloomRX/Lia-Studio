@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run
 from app import server
 from app.lia import agent_accounts, agent_runtime, engine_process, headless, headless_request_cli, local_server, planning
-from app.lia import project_source, resource_admission, unreal_adapter, unreal_worker_inputs, windows_unattended
+from app.lia import editor_runs, godot_runs, project_source, resource_admission, unreal_adapter, unreal_worker_inputs, windows_unattended
 from app.lia.storage import Storage, StorageError
 from test_agent_runtime import FakeProcess
 
@@ -110,6 +110,47 @@ class HeadlessRequestCLITests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), {"cancelled": True})
         self.assertEqual(signal.getsignal(signal.SIGINT), original)
 
+    def test_engine_preparation_checks_the_selected_descriptor_and_executable_without_opening_an_editor(self):
+        for kind, relative, content, exe in (
+                ("godot", "project.godot", "config_version=5\n", "Godot.exe"),
+                ("unity", "ProjectSettings/ProjectVersion.txt", "m_EditorVersion: 6000.0.1f1\n", "Unity.exe")):
+            with self.subTest(engine=kind), patch.object(engine_process, "start") as launch:
+                source = self.game / kind / "linked" / relative
+                other = self.game / kind / "worktree" / relative
+                for path in (source, other):
+                    path.parent.mkdir(parents=True)
+                    path.write_text(content, encoding="utf-8")
+                editor = self.game / kind / exe
+                editor.touch()
+                pid = project_source.link(self.store, {"path": str(source)})["project_id"]
+                def bind(path):
+                    config = {"project_path": str(path), "executable": str(editor)}
+                    if kind == "godot":
+                        godot_runs.save_config(self.store, pid, config)
+                    else:
+                        editor_runs.save_config(self.store, pid, kind, {**config, "confirm": True})
+
+                def inspect():
+                    project, = windows_unattended.preparation(self.store, [str(source)])["projects"]
+                    return project["engine_installation"]
+
+                bind(other)
+                self.assertEqual(inspect(), {"state": "project_mismatch", "binding_matches": False})
+                bind(source)
+                self.assertEqual(inspect(), {"state": "configured", "binding_matches": True})
+                with patch.object(project_source, "context", return_value={"engine": {"id": kind, "descriptor": str(source)}}):
+                    self.assertEqual(headless.engine_readiness(self.store, pid)["engine_installation"], inspect())
+                    nested = headless.engine_readiness(self.store, pid, workspace=self.game / kind / "linked",
+                                                       worktree=self.game / kind / "worktree")
+                    self.assertFalse(nested["binding_matches"])
+                    self.assertEqual(nested["engine_installation"]["state"], "project_mismatch")
+                editor.unlink()
+                report = inspect()
+                self.assertEqual(report["state"], "unavailable")
+                self.assertTrue(report["binding_matches"])
+                self.assertTrue(report["reason"])
+                launch.assert_not_called()
+
     def test_toolchain_preparation_uses_existing_owner_scope_without_starting_agent(self):
         game = self.game / "unreal"
         game.mkdir()
@@ -118,7 +159,7 @@ class HeadlessRequestCLITests(unittest.TestCase):
         pid = project_source.link(self.store, {"path": str(descriptor)})["project_id"]
         install = {"verified": True, "version": "5.9.0", "label": "5.9", "root": str(game)}
         matching = {"action": headless.DEVELOPMENT, "state": "approved", "contract_matches": True,
-                    "scope": {"engine_actions": ["build"]}, "workspace": str(game)}
+                    "scope": {"engine_actions": ["build"]}, "workspace": str(self.game)}
         with (patch.object(agent_runtime, "get_contract", return_value={"enabled": True, "agents": {}}),
               patch.object(unreal_adapter, "discover_installs", return_value=[install]),
               patch.object(unreal_worker_inputs, "discover") as inputs,
@@ -138,7 +179,7 @@ class HeadlessRequestCLITests(unittest.TestCase):
             granted, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
             self.assertEqual(granted["worker_toolchain"], "prepared")
             self.assertEqual(prepare.call_args.args[0], self.store.project_path(pid))
-            policy.return_value = {"requests": [{**matching, "workspace": str(self.game)}]}
+            policy.return_value = {"requests": [{**matching, "workspace": str(game)}]}
             wrong_scope, = windows_unattended.preparation(self.store, [str(descriptor)], warm_toolchain=True)["projects"]
             self.assertEqual(wrong_scope["worker_toolchain"], "development_scope_required")
             policy.return_value = {"requests": [matching]}

@@ -88,6 +88,34 @@ def _inspect(storage, pid, engine, config):
     return exe, descriptor, metadata, godot._signature(exe.lstat())
 
 
+def binding_status(storage, pid, engine, descriptor):
+    """Inspect the selected Godot or Unity binding for this exact checkout without launching it."""
+    if engine == "godot":
+        saved = godot_runs.get_config(storage, pid)
+        config = saved["config"]
+    elif engine == "unity":
+        config = get_config(storage, pid).get(engine)
+    else:
+        raise StorageError("selecione Godot ou Unity para conferir o vínculo")
+    if not config or not config["executable"]:
+        return {"state": "binding_required", "binding_matches": False}
+    bound = storage.project_path(pid) / config["project_path"]
+    if bound != descriptor:
+        return {"state": "project_mismatch", "binding_matches": False}
+    if engine == "godot":
+        inspection = saved["inspection"]
+        if inspection["status"] != "configured":
+            return {"state": "unavailable", "binding_matches": True, "reason": inspection["message"]}
+    else:
+        try:
+            _inspect(storage, pid, engine, {key: config[key] for key in ("executable", "project_path")})
+        except StorageError as exc:
+            return {"state": "unavailable", "binding_matches": True, "reason": str(exc)}
+        except OSError:
+            return {"state": "unavailable", "binding_matches": True, "reason": "vínculo Unity inacessível"}
+    return {"state": "configured", "binding_matches": True}
+
+
 def _active_project(storage, pid):
     if not (entry := storage.get_entry(pid)) or entry.get("archived"):
         raise StorageError("reabra o projeto antes de configurar ou abrir o editor")

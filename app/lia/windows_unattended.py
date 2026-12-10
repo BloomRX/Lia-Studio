@@ -99,13 +99,18 @@ def diagnostic_uba(engine, *, prepare=False):
 def _warm_inputs(storage, pid, descriptor, inputs, is_cancelled, progress):
     from . import headless, project_source
 
+    # A game may live below the Git root that owns the development contract.
+    workspace = project_source.repository(descriptor.parent)
+    if not workspace:
+        return {"worker_toolchain": "development_scope_required"}
+
     def has_scope():
-        entry, linked, _, workspace = project_source.source_of(storage, pid)
+        entry, linked, _, _ = project_source.source_of(storage, pid)
         if entry.get("archived") or linked != descriptor:
             return False
         grants = headless.approval_status(storage, pid)["requests"]
         return any(grant["action"] == headless.DEVELOPMENT and grant["state"] == "approved"
-                   and grant["contract_matches"] and Path(grant["workspace"]) == workspace
+                   and grant["contract_matches"] and Path(grant["workspace"]) == Path(workspace)
                    and {"build", "test"}.intersection(grant["scope"]["engine_actions"])
                    for grant in grants)
 
@@ -129,7 +134,7 @@ def _warm_inputs(storage, pid, descriptor, inputs, is_cancelled, progress):
 
     def confirm_ready():
         nonlocal lost_scope
-        lost_scope = lost_scope or not has_scope()
+        lost_scope = lost_scope or not has_scope() or project_source.repository(descriptor.parent) != workspace
         if lost_scope or is_cancelled():
             raise StorageError("a preparação foi interrompida antes de disponibilizar a cópia")
 
@@ -145,7 +150,7 @@ def _warm_inputs(storage, pid, descriptor, inputs, is_cancelled, progress):
 
 
 def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=lambda: False, progress=None):
-    from . import (agent_runtime, editor_runs, godot_runs, headless_request_cli, project_source, unreal_adapter,
+    from . import (agent_runtime, editor_runs, headless_request_cli, project_source, unreal_adapter,
                    unreal_plugins, unreal_worker_inputs)
 
     windows = os.name == "nt"
@@ -180,10 +185,7 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
             continue
         if kind != "unreal":
             try:
-                binding = (godot_runs.get_config(storage, pid)["config"] if kind == "godot"
-                           else editor_runs.get_config(storage, pid).get(kind))
-                usable = bool(binding and Path(binding["executable"]).is_file())
-                details["engine_installation"] = {"state": "configured" if usable else "binding_required"}
+                details["engine_installation"] = editor_runs.binding_status(storage, pid, kind, descriptor)
                 details["status"] = "checked"
             except (StorageError, OSError, ValueError):
                 details.update(status="blocked", reason="não foi possível conferir o vínculo da engine")
