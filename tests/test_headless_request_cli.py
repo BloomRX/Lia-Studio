@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import threading
@@ -93,6 +94,21 @@ class HeadlessRequestCLITests(unittest.TestCase):
         self.assertEqual({row["agent"]: row["readiness"] for row in project["clients"]},
                          {"codex": "executable_unavailable", "claude": "official_console_required"})
         launch.assert_not_called()
+
+    def test_interrupting_inspection_returns_a_report_and_restores_the_signal_handler(self):
+        original = signal.getsignal(signal.SIGINT)
+
+        def interrupted(_storage, _paths, *, warm_toolchain, is_cancelled, progress):
+            self.assertFalse(warm_toolchain)
+            signal.raise_signal(signal.SIGINT)
+            return {"cancelled": is_cancelled()}
+
+        with (patch.object(sys, "argv", ["run.py", "--prepare-unattended", str(self.game)]),
+              patch.object(windows_unattended, "preparation", side_effect=interrupted),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(run.main(), 130)
+        self.assertEqual(json.loads(output.getvalue()), {"cancelled": True})
+        self.assertEqual(signal.getsignal(signal.SIGINT), original)
 
     def test_toolchain_preparation_uses_existing_owner_scope_without_starting_agent(self):
         game = self.game / "unreal"

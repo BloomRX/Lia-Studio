@@ -17,12 +17,17 @@ SCRIPT = Path(__file__).resolve().parents[2] / "tools" / "Prepare-Unattended.ps1
 UBA_FILES = ("UbaCli.exe", "UbaHost.dll", "UbaDetours.dll", "UbaHost.toml")
 
 
-def firewall_states(programs):
+def firewall_states(programs, *, is_cancelled=None):
     """Fetch effective rule status in one unelevated invocation, even for many paths."""
     states = dict.fromkeys(programs, "unavailable")
-    if not states or os.name != "nt":
+    if not states or os.name != "nt" or (is_cancelled and is_cancelled()):
         return states
     shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+
+    def check_cancelled():
+        if is_cancelled():
+            raise InterruptedError("consulta do Firewall cancelada")
+
     try:
         report = {"schema": 1, "coordinator_bind": "127.0.0.1",
                   "firewall": [{"program": str(program)} for program in states]}
@@ -30,7 +35,8 @@ def firewall_states(programs):
             manifest = Path(folder) / "inspect.json"
             manifest.write_text(json.dumps(report, ensure_ascii=True), encoding="utf-8")
             result = engine_process.run_command([str(shell), "-NoLogo", "-NoProfile", "-NonInteractive",
-                                                 "-File", str(SCRIPT), "-PlanFile", str(manifest)], timeout=40)
+                                                 "-File", str(SCRIPT), "-PlanFile", str(manifest)], timeout=40,
+                                                on_windows_tick=check_cancelled if is_cancelled else None)
         rows = json.loads(result.stdout.decode("utf-8-sig")) if not result.returncode else []
         if isinstance(rows, list) and len(rows) == len(states):
             verified = {Path(row["Program"]): row["State"] for row in rows}
@@ -225,7 +231,7 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
                 diagnostics.append({"diagnostic": "uba", "status": "blocked", "reason": "insumos indisponíveis"})
             else:
                 purposes[diagnostic] = "required_for_uncontained_uba_diagnostic"
-    rules = {} if is_cancelled() else firewall_states(purposes)
+    rules = {} if is_cancelled() else firewall_states(purposes, is_cancelled=is_cancelled)
     rows = [{"program": str(path), "state": state, "purpose": purposes[path]} for path, state in rules.items()]
     return {"schema": 1, "projects": projects, "coordinator_bind": "127.0.0.1", "codex_app_server": "stdio",
             "cancelled": is_cancelled(),

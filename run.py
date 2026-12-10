@@ -354,7 +354,7 @@ def main() -> int:
                 print(f"Preparação local da Unreal: {stage}", file=sys.stderr, flush=True)
                 last_stage = stage
 
-        handler = signal.signal(signal.SIGINT, lambda *_: cancelled.set()) if args.prepare_toolchain else None
+        handler = signal.signal(signal.SIGINT, lambda *_: cancelled.set())
         try:
             root = default_projects_dir()
             if not root.is_dir():

@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -84,6 +85,27 @@ class TestEngineProcess(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, action)
             self.assertIn(b"administrativo", result.stderr)
         self.assertEqual(windows_unattended.firewall_state(program), "missing")
+
+    def test_cancelling_firewall_inspection_reaps_its_job_and_removes_the_manifest(self):
+        script = self.folder / "slow-inspect.ps1"
+        script.write_text("param([string]$PlanFile)\n"
+                          "[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'manifest-path'), $PlanFile)\n"
+                          "[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'child-pid.txt'), [string]$PID)\n"
+                          "Start-Sleep -Seconds 90\n", encoding="ascii")
+        cancelled = Event()
+        program = self.folder / "fake.exe"
+        with patch.object(windows_unattended, "SCRIPT", script), ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(windows_unattended.firewall_states, [program], is_cancelled=cancelled.is_set)
+            try:
+                with self.child_handle(self.read_child_pid()) as child:
+                    manifest = Path((self.folder / "manifest-path").read_text(encoding="utf-8"))
+                    self.assertTrue(manifest.is_file())
+                    cancelled.set()
+                    self.assertEqual(pending.result(timeout=8), {program: "unavailable"})
+                    self.assertTrue(child.finished(1000))
+                    self.assertFalse(manifest.parent.exists())
+            finally:
+                cancelled.set()
 
     def test_headless_error_mode_is_inherited_by_supervised_child(self):
         import ctypes

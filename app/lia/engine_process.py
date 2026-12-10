@@ -548,7 +548,7 @@ def path_executable(command, env):
 
 
 def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
-                timeout: float) -> subprocess.CompletedProcess:
+                timeout: float, on_windows_tick=None) -> subprocess.CompletedProcess:
     """Run an existing one-shot tool contract, returning its exact output bytes."""
     if os.name != "nt":
         return subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
@@ -569,7 +569,8 @@ def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str]
     stdout, stderr = bytearray(), bytearray()
     process = _start([str(executable), *argv[1:]], directory, environment)
     try:
-        result = process.wait(timeout, on_stdout=stdout.extend, on_stderr=stderr.extend, require_eof=True)
+        result = process.wait(timeout, on_stdout=stdout.extend, on_stderr=stderr.extend,
+                              on_tick=on_windows_tick, require_eof=True)
     except TimeoutError as exc:
         raise subprocess.TimeoutExpired(argv, timeout, bytes(stdout), bytes(stderr)) from exc
     finally:
