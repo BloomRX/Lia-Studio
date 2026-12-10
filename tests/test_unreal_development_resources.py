@@ -81,8 +81,8 @@ Categories=Ignored
         self.addCleanup(service.shutdown)
         return service
 
-    def request(self, service, method, *, suffix="", data=None):
-        url = f"/api/projects/{self.pid}/unreal/development-resources" + suffix
+    def request(self, service, method, *, suffix="", data=None, route="unreal/development-resources", pid=None):
+        url = f"/api/projects/{pid or self.pid}/{route}" + suffix
         with closing(http.client.HTTPConnection(*service.server_address, timeout=10)) as client:
             client.request(method, url, body=json.dumps(data) if data is not None else None,
                            headers={"Content-Type": "application/json"})
@@ -126,6 +126,86 @@ Categories=Ignored
     def test_unrelated_query_does_not_scan_installations(self):
         with patch.object(unreal_adapter, "discover_installs", side_effect=AssertionError("must not scan")):
             self.assertEqual(project_source.resources_for_task(self.store, self.pid, "Revisar checkpoints Git"), [])
+
+    def test_task_catalog_candidates_in_preview_and_worker_brief_for_three_engines(self):
+        db_path = self.root / "catalog.sqlite"
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.executescript("""
+                PRAGMA user_version=3;
+                CREATE TABLE resources(id TEXT PRIMARY KEY, name TEXT, kind TEXT, category TEXT,
+                    compatibility TEXT, availability TEXT, acquisition TEXT, license TEXT,
+                    rights_class TEXT, active INTEGER, path TEXT);
+                CREATE VIRTUAL TABLE resource_search USING fts5(name, description);
+            """)
+            entries = [(f"tex:{i}", f"Basalto {i}", 1) for i in range(6)]
+            entries += [("metadata-only", "Metal", 1), ("retired", "Basalto antigo", 0)]
+            db.executemany("INSERT INTO resources VALUES (?, ?, 'file', 'texture', '', 'in_archive', "
+                           "'owner_attested', '', '', ?, 'PRIVATE-PATH')", entries)
+            db.execute("INSERT INTO resource_search(rowid,name,description) "
+                       "SELECT rowid,name,'Basalto PRIVATE-NOTE' FROM resources")
+        original = db_path.read_bytes()
+        sources = {"unreal": self.descriptor, "godot": self.root / "gd/project.godot",
+                   "unity": self.root / "unity/ProjectSettings/ProjectVersion.txt"}
+        query = "Reutilizar a textura Basalto"
+        service = self.http()
+        service.coordinator_only = True
+        with patch.dict(os.environ, {resource_catalog.ENV_PATH: str(db_path)}):
+            for engine, descriptor in sources.items():
+                with self.subTest(engine=engine):
+                    if engine != "unreal":
+                        descriptor.parent.mkdir(parents=True)
+                        descriptor.write_text("config_version=5" if engine == "godot"
+                                              else "m_EditorVersion: 6000.0.1f1")
+                    pid = self.store.create_project(engine, source={"engine": engine, "descriptor": str(descriptor)})["id"]
+                    with patch.object(unreal_adapter, "discover_installs", side_effect=AssertionError("asset-only task")):
+                        code, result = self.request(service, "GET", pid=pid, route="development-resources",
+                                                    suffix="?query=" + quote(query))
+                    self.assertEqual(code, 200, result)
+                    expected = [f"Resource Catalog tex:{i} (confirme compatibilidade, disponibilidade e licença) "
+                                f"@{resource_catalog.lookup(f'tex:{i}')['revision'][:12]}" for i in range(4)]
+                    self.assertEqual(result, {"references": expected, "context_authority": "reference"})
+                    long_query = ("Conferir primeiro os componentes anteriores envolvidos nesta entrega delimitada "
+                                  "pelo coordenador. " + query)
+                    self.assertEqual(project_source.resources_for_task(self.store, pid, long_query), expected)
+                    with (patch.object(headless.runtime, "task_of", return_value={"name": "Arte", "objective": query}),
+                          patch.object(headless.runtime, "run", return_value={}) as run):
+                        headless._start(self.store, pid, {"revision": "fixture"}, descriptor.parent, "codex",
+                                        "read_only", "module", "task", "Pesquisar", {})
+                        prompt = run.call_args.args[2]["prompt"]
+                        for reference in expected:
+                            self.assertIn(reference, prompt)
+                        self.assertNotIn("PRIVATE-", prompt)
+                        chain_step = headless.runtime.compose_prompt(self.store, pid, "module", "task",
+                                                                    "Pesquisar", handoff="passo anterior da fixture")
+                        self.assertIn("passo anterior da fixture", chain_step)
+                        for reference in expected:
+                            self.assertIn(reference, chain_step)
+                        self.assertNotIn("PRIVATE-", chain_step)
+                    with patch.object(resource_catalog, "_connection", side_effect=AssertionError("unrelated task")):
+                        self.assertEqual(project_source.resources_for_task(self.store, pid, "Revisar commits Git"), [])
+        self.assertEqual(db_path.read_bytes(), original)
+
+    def test_unavailable_catalog_preserves_local_asset_candidate(self):
+        self.store.bind_project_source(self.pid, {"engine": "unreal", "descriptor": str(self.descriptor)})
+        path = self.store.project_path(self.pid) / "Basalto.png"
+        path.write_bytes(b"fixture")
+        asset = assets.register(self.store, self.pid, {"path": path.name, "category": "image", "source_kind": "own",
+                               "source_ref": "", "license_note": "", "target_ref": "", "note": ""})
+        missing = self.root / "missing.sqlite"
+        with patch.dict(os.environ, {resource_catalog.ENV_PATH: str(missing)}):
+            refs = project_source.resources_for_task(self.store, self.pid, "Reutilizar a textura Basalto")
+        self.assertEqual(len(refs), 1)
+        self.assertIn(f"asset registrado no projeto {asset['id']}", refs[0])
+        self.assertFalse(missing.exists())
+
+    def test_query_route_rejects_mutations_and_invalid_terms(self):
+        service = self.http()
+        service.coordinator_only = True
+        with patch.object(project_source, "resources_for_task", side_effect=AssertionError("unexpected search")):
+            for suffix in ("", "?query=", "?query=%20", "?query=a&query=b", "?query=a&path=b", "?query=" + "x"*1201):
+                with self.subTest(suffix=suffix[:32]):
+                    self.assertEqual(self.request(service, "GET", route="development-resources", suffix=suffix)[0], 400)
+            self.assertEqual(self.request(service, "POST", route="development-resources", data={"query": "asset"})[0], 403)
 
     def test_invalid_association_does_not_block_the_optional_references(self):
         self.descriptor.write_text('{"FileVersion":3,"EngineAssociation":[]}', encoding="utf-8")

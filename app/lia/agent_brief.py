@@ -62,6 +62,16 @@ def suggest(task: dict, skills: list, limit: int = 3) -> dict:
             "tier": "T1", "note": "Sugestão determinística; confirme antes de delegar."}
 
 
+def reference_lines(lessons, resources):
+    lines = []
+    if resources:
+        lines.append("Recursos locais candidatos (metadados): " + ", ".join(resources)
+                     + ". Confira adequação e direitos antes de criar uma alternativa ou reutilizar conteúdo.")
+    if references := knowledge.brief_context(lessons):
+        lines.append(references)
+    return lines
+
+
 def compose_brief(task: dict, instruction: str, *, mode: str, tier: str, read_paths=(), write_paths=(),
                   test_command: str = "", lessons=(), resources=()) -> str:
     """Oito campos. Contexto mínimo: só fatos da Task (dados do projeto, não ordens)."""
@@ -82,9 +92,5 @@ def compose_brief(task: dict, instruction: str, *, mode: str, tier: str, read_pa
         f"7. {RETURN_FORMAT}",
         f"8. Faixa de capacidade: {tier}.",
     ]
-    if references := knowledge.brief_context(lessons):
-        lines.insert(3, references)
-    if resources:
-        lines.insert(3, "Recursos locais candidatos (metadados): " + ", ".join(resources)
-                     + ". Confira adequação e direitos antes de criar uma alternativa ou reutilizar conteúdo.")
+    lines[3:3] = reference_lines(lessons, resources)
     return "\n".join(lines)

@@ -90,15 +90,33 @@ def search(data):
         raise StorageError("informe de um a oito termos de busca")
     offset = data.get("offset", 0)
     match = " AND ".join(f'"{token}"' for token in tokens)
+    items = _matching_items(match, PAGE_SIZE + 1, offset)
+    more = offset + PAGE_SIZE
+    return {"items": items[:PAGE_SIZE],
+            "next_offset": more if len(items) > PAGE_SIZE and more <= 500 else None}
+
+
+def _matching_items(match, limit, offset=0):
     with _connection() as db:
         rows = db.execute(
             f"SELECT {_COLUMNS} FROM resource_search JOIN resources r ON r.rowid=resource_search.rowid "
             f"WHERE resource_search MATCH ? AND {_FILTER} ORDER BY bm25(resource_search), r.id LIMIT ? OFFSET ?",
-            (match, *KINDS, PAGE_SIZE + 1, offset),
+            (match, *KINDS, limit, offset),
         ).fetchall()
-    more = offset + PAGE_SIZE
-    return {"items": [_item(row) for row in rows[:PAGE_SIZE]],
-            "next_offset": more if len(rows) > PAGE_SIZE and more <= 500 else None}
+    return [_item(row) for row in rows]
+
+
+def task_candidates(terms):
+    """One optional ranked lookup for a task. Only literal words enter FTS."""
+    if not configured():
+        return []
+    tokens = [word for word in dict.fromkeys(terms) if re.fullmatch(r"[a-z0-9]{2,64}", word)][:8]
+    if not tokens:
+        return []
+    try:
+        return _matching_items(" OR ".join(f'"{token}"' for token in tokens), PAGE_SIZE)
+    except StorageError:
+        return []
 
 
 def lookup(resource_id):

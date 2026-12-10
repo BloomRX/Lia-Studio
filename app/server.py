@@ -454,6 +454,18 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                     return headless.review_edit(storage, pid, sub[1], body)
                 return agent_runtime.review(storage, pid, sub[1], body)
         raise StorageError("rota do Agent Runtime desconhecida")
+    if method == "GET" and (sub == ["development-resources"]
+                            or sub == ["unreal", "development-resources"] and "query" in query):
+        if not _local_engine_access(handler):
+            return {"error": "a consulta de recursos exige o Studio local em loopback"}, 403
+        terms = query.get("query", [])
+        if (body or query.keys() != {"query"} or len(terms) != 1
+                or not terms[0].strip() or len(terms[0]) > 1200):
+            raise FieldError("query", "consulta de recursos inválida", "um texto de até 1200 caracteres",
+                             "envie GET com um único parâmetro query e sem corpo")
+        return {"references": project_source.resources_for_task(storage, pid, terms[0]),
+                "context_authority": "reference"}
+
     if sub and sub[0] == "unreal":
         if not _local_engine_access(handler):
             return {"error": "o adapter Unreal requer o Studio local em loopback"}, 403
@@ -472,9 +484,6 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if sub == ["unreal", "development-resources"]:
             if method != "GET":
                 return {"error": "o inventário de recursos Unreal aceita apenas GET"}, 405
-            if query.keys() == {"query"} and not body and len(query["query"]) == 1 and 1 <= len(query["query"][0]) <= 1200:
-                return {"references": project_source.resources_for_task(storage, pid, query["query"][0]),
-                        "context_authority": "reference"}
             if body or urlparse(handler.path).query:
                 raise StorageError("use GET sem corpo, com query de até 1200 caracteres ou sem parâmetros para o inventário")
             if getattr(handler.server, "coordinator_only", False):

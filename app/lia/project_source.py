@@ -8,7 +8,7 @@ from itertools import islice
 from pathlib import Path
 import stat
 
-from . import agent_runtime, editor_runs, engine_inspection, godot, knowledge, unreal_adapter, unreal_development_resources
+from . import agent_runtime, development_resources, editor_runs, engine_inspection, godot, knowledge, unreal_adapter
 from .storage import StorageError
 
 DOCUMENTS = (
@@ -187,13 +187,12 @@ def knowledge_for_task(storage, pid, query, *, workspace=None, include_candidate
 
 
 def resources_for_task(storage, pid, query):
-    sections = unreal_development_resources.requested_sections(query)
+    sections = development_resources.requested_sections(query)
     if not sections:
         return []
     try:
         _, descriptor, kind, _ = source_of(storage, pid)
-        if kind == "unreal":
-            return unreal_development_resources.task_references(storage, pid, descriptor, query, sections)
+        return development_resources.task_references(storage, pid, descriptor, kind, query, sections)
     except (StorageError, OSError):
         pass  # An unavailable optional inventory cannot prevent a delegation.
     return []

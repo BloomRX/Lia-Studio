@@ -2,13 +2,23 @@
 
 **Candidata** `candidate/integrada-20261206`  
 **Referência inicial** `e869f50`  
-**Estado** Incremento integrado em 9 de dezembro de 2026. Missão em andamento.
+**Estado** Incremento integrado em 10 de dezembro de 2026. Missão em andamento.
 
 ## Missão
 
 Consolidar o backend usado no Relatos para reduzir a administração manual e permitir que os workers implementem, compilem, corrijam, testem e produzam evidências. A entrega inclui concorrência adaptativa, recuperação de trabalho parcial, descoberta de recursos, conhecimento técnico seletivo e uma comparação do fluxo antes e depois. O trabalho usa orçamento financeiro adicional zero. A homologação usa fixtures e preserva o checkout, os processos e os perfis autenticados do Relatos.
 
 ## Frentes delegadas e integração
+
+### Descoberta de recursos por Task em 10 de dezembro
+
+O brief de delegação e os passos de uma cadeia consultam o catálogo configurado para o assunto da Task em projetos Unreal, Godot e Unity. O inventário específico da instalação permanece no adapter Unreal. A prévia do coordenador e o worker utilizam a mesma seleção de até quatro identificadores com revisão. A indisponibilidade do catálogo preserva a consulta aos assets registrados no projeto. [Uso headless](USO-HEADLESS.md#consultar-conhecimento-e-recursos)
+
+Uma comparação local abriu o catálogo do proprietário em modo somente leitura e usou descritores descartáveis das três engines. Na revisão `3f02a43`, os pedidos de textura e modelo retornaram zero referências do catálogo. Na candidata, cada um dos seis pedidos encontrou quatro candidatos em uma consulta local. As três tarefas de revisão de Git fizeram zero consultas. A comparação mediu descoberta. A adequação dos candidatos para uso em cada jogo e seus direitos precisam de verificação ao selecionar um item. [Comparativo operacional](COMPARATIVO-OPERACIONAL-STUDIO.md)
+
+Dois subagentes receberam os escopos de consulta e regressão. O workspace recusou ambas as execuções por falta de créditos antes de entregarem código. O coordenador integrou a alteração. Passaram 24 testes focados, incluindo a inspeção de metadados da Unreal instalada. A parte 8 da suíte Windows passou nos 31 grupos, com 349 testes aprovados, 18 pulados e zero avisos de recursos.
+
+Ao reabrir a fixture histórica da execução interrompida `795980dee081`, o Studio recuperou a autoridade de teste vigente, a árvore `5025e993ae184da93c4012819ae20adf9428094d` e o build íntegro `4067817f6941`. Uma inspeção dos argumentos da rota de validação, com o lançamento interceptado, mostrou que ela selecionava o worktree de edição, enquanto o build estava no snapshot privado do AppContainer. A homologação do PIE dessa execução específica continua pendente.
 
 ### Execução não assistida e Unreal em 9 de dezembro
 
@@ -100,7 +110,8 @@ Consolidar o backend usado no Relatos para reduzir a administração manual e pe
 
 ## Próximas ações
 
-1. Homologar a criação e a remoção do lote de regras específicas em uma sessão administrativa do proprietário. O fluxo de worker e o ensaio de PIE usam sessão comum.
-2. Ampliar o comparativo com medidas de retrabalho, intervenções e telemetria reportada quando houver amostra comprovável.
+1. Validar o snapshot contido do worker após o término do turno usando o build preservado e a autoridade vigente.
+2. Homologar a criação e a remoção do lote de regras específicas em uma sessão administrativa do proprietário. O fluxo de worker e o ensaio de PIE usam sessão comum.
+3. Ampliar o comparativo com medidas de retrabalho, intervenções e telemetria reportada quando houver amostra comprovável.
 
 O coordenador atualiza este arquivo a cada checkpoint publicado. O [guia headless](USO-HEADLESS.md) descreve as operações disponíveis na candidata.

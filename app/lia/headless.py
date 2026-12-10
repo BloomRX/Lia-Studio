@@ -70,7 +70,7 @@ def coordinator_route(method, parts):
                     and bool(validation_sessions.ID.fullmatch(sub[3]))))
     if method == "GET":
         if sub in (["context"], ["capabilities"], ["engine-readiness"], ["knowledge"], ["agent-runs"], ["runs"],
-                   ["unreal", "runs"], ["unreal", "plugins"], ["unreal", "development-resources"]):
+                   ["development-resources"], ["unreal", "runs"], ["unreal", "plugins"], ["unreal", "development-resources"]):
             return True
         if len(sub) == 2 and sub[0] in ("runs", "agent-runs"):
             return bool(validation_sessions.ID.fullmatch(sub[1]))
@@ -432,12 +432,8 @@ def _editor_scope(storage, pid, rid, action="mcp_read"):
 
 def _start(storage, pid, config, workspace, agent, mode, mid, tid, instruction, options, *, approval=None, authorize=None,
            extend_scope=False, new_session=False):
-    task = runtime.task_of(storage, pid, mid, tid)
-    query = " ".join((task["name"], instruction, task.get("verify", "")))
-    lessons = project_source.knowledge_for_task(storage, pid, query, workspace=workspace)
-    resources = project_source.resources_for_task(storage, pid, query)
-    prompt = agent_brief.compose_brief(task, instruction, mode=mode, tier=options.get("tier", "T1"),
-                                      lessons=lessons, resources=resources)
+    prompt = runtime.compose_brief(storage, pid, mid, tid, instruction, mode=mode,
+                                   tier=options.get("tier", "T1"), workspace=workspace)
     try:
         return runtime.run(storage, pid, {**options, "agent": agent, "mode": mode,
             "revision": config["revision"], "workspace": str(workspace), "module_id": mid, "task_id": tid,
