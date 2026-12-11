@@ -38,7 +38,7 @@ const prior = {id: "prior", account: {id: "one", name: "Codex principal"}, agent
 const nodes = root => [root, ...root.children.filter(item => item instanceof Element).flatMap(nodes)];
 const text = root => (root.textContent || "") + root.children.map(child => child instanceof Element ? text(child) : child).join("");
 
-async function fixture(accounts = rows, runs = [prior], archived = false) {
+async function fixture(accounts = rows, runs = [prior], archived = false, startError = null) {
   const requests = [];
   let available = true;
   let liveAccounts = accounts;
@@ -60,9 +60,16 @@ async function fixture(accounts = rows, runs = [prior], archived = false) {
       else if (url.endsWith("/reply")) data = {reply: "Resposta literal <b>sem HTML</b>"};
       else if (url.endsWith("/agent-runs")) {
         if (method === "GET") data = {runs};
-        else data = body.agent === "claude" && body.account_id ?
-          {id: "run", transport: "native", account: {id: "three", name: "Claude Design"}, handoff: "Contexto <seguro>"} :
-          {id: "run", transport: "managed_cli"};
+        else {
+          if (startError) {
+            const error = startError;
+            startError = null;
+            return {ok: false, status: 409, json: async () => error};
+          }
+          data = body.agent === "claude" && body.account_id ?
+            {id: "run", transport: "native", account: {id: "three", name: "Claude Design"}, handoff: "Contexto <seguro>"} :
+            {id: "run", transport: "managed_cli"};
+        }
       } else if (url.endsWith("/coordinate")) data = {id: "chain"};
       else if (url.endsWith("/unreal")) data = {unreal_run_id: "started-unreal"};
       else if (url.endsWith("/agent-chains")) data = {chains: []};
@@ -177,6 +184,34 @@ async function fixture(accounts = rows, runs = [prior], archived = false) {
   const before = legacy.requests.length;
   await legacy.button("Delegar (execução real)").onclick();
   assert.equal(legacy.requests.length, before);
+
+  const memoryError = "Há 1,2 GB de memória disponíveis e são necessários 2,7 GB livres para iniciar esta operação. " +
+    "Feche aplicativos pesados ou aguarde o fim de outra execução do Studio.";
+  const pressure = await fixture(rows, [], false, {error: memoryError,
+    blocker: {code: "resource_pressure", category: "dependency", action: "aguarde os recursos e repita o mesmo pedido"}});
+  pressure.control("Instrução").value = "Verificar a Task";
+  await pressure.button("Delegar (execução real)").onclick();
+  const firstAttempt = pressure.latest("/agent-runs");
+  const retry = pressure.button("Tentar novamente");
+  assert.equal(retry.disabled, false);
+  const delegation = nodes(pressure.root).find(node => node.children.includes(retry));
+  const warning = delegation.children[delegation.children.indexOf(retry) + 1];
+  assert.equal(warning.className, "banner warn");
+  assert.equal(warning.role, "status");
+  assert.equal(warning.textContent, "Não iniciou: " + memoryError);
+  await retry.onclick();
+  assert.notEqual(pressure.latest("/agent-runs"), firstAttempt);
+  assert.deepEqual(pressure.latest("/agent-runs").body, firstAttempt.body);
+  assert.equal(pressure.confirmDialog.length, 2);
+  assert.equal(pressure.button("Delegar (execução real)"), retry);
+  assert.equal(warning.className, "muted");
+  assert.match(warning.textContent, /Terminal aberto/);
+
+  const blocked = await fixture(rows, [], false, {error: "Aguarde a execução ativa.",
+    blocker: {code: "project_busy", category: "dependency"}});
+  await blocked.button("Delegar (execução real)").onclick();
+  assert.equal(blocked.button("Tentar novamente"), undefined);
+  assert.match(text(blocked.root), /Não iniciou: Aguarde a execução ativa\./);
 
   const archived = await fixture(rows, [prior], true);
   assert.equal(archived.button("Delegar (execução real)").disabled, true);
