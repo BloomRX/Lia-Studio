@@ -245,6 +245,7 @@ def _public(storage, account_id, row):
     return {"id": account_id, "agent": row["agent"], **{k: row[k] for k in _OPTIONS},
             "state": "unchecked", "plan": None, "models": None, "limits": None,
             "login_expires_at": None, "last_verification": row.get("last_verification"), **status,
+            "activity": "session_in_use" if key in _IN_USE else "account_operation" if activity else "idle",
             **({"state": "connecting"} if activity == "login" else {}),
             **({"client_open": True} if activity == "inspect" else {})}
 
