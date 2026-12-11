@@ -32,8 +32,8 @@ _UBT = unreal_adapter.UBT_REL.with_suffix(".dll")
 _RESOURCE = Path("Engine/Build/Windows/Resources/Default.rc2")
 _PLUGIN_ROOT = Path("Engine/Plugins")
 _MANIFEST = "inputs.json"
-_RECIPE_VERSION = 1
-# The UE 5.9 base and the Relatos plugin closure total 11.15 GiB and about 172k entries.
+_RECIPE_VERSION = 2
+# Win64 Subversion adds about 18 MiB to the 11.15 GiB Relatos baseline.
 _MAX_BYTES = 12 * 1024**3
 _DISK_MARGIN = 1024**3
 _MAX_ENTRIES = 200_000
@@ -56,6 +56,8 @@ _ENGINE_INPUTS = (
         "Engine/Binaries/DotNET/AgentInterface.dll", "Engine/Binaries/ThirdParty/libsndfile/Win64",
         "Engine/Binaries/ThirdParty/Ogg/Win64/VS2015", "Engine/Binaries/ThirdParty/Vorbis/Win64/VS2015",
         "Engine/Binaries/ThirdParty/ShaderConductor/Win64", "Engine/Binaries/ThirdParty/DbgHelp/dbghelp.dll",
+        # SubversionSourceControl.Build.cs enumerates this tree recursively when UBT loads its rules.
+        "Engine/Binaries/ThirdParty/svn/Win64",
         "Engine/Binaries/ThirdParty/Windows/WinPixEventRuntime/x64/WinPixEventRuntime.dll",
         "Engine/Build/Windows", "Engine/Config", "Engine/Intermediate/Build/BuildRules",
         "Engine/Intermediate/Build/Win64/UnrealEditor", "Engine/Intermediate/Build/Win64/x64/UnrealEditor/Development",

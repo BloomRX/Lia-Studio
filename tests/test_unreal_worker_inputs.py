@@ -18,6 +18,9 @@ from app.lia import engine_process, unreal_adapter, unreal_worker_inputs as inpu
 from app.lia.storage import StorageError
 
 
+_SVN_WIN64 = Path("Engine/Binaries/ThirdParty/svn/Win64")
+
+
 class WorkerInputsTest(unittest.TestCase):
     def setUp(self):
         home = Path(self.enterContext(TemporaryDirectory(prefix="lia-inputs-"))).resolve()
@@ -41,6 +44,8 @@ class WorkerInputsTest(unittest.TestCase):
         }
         for relative, content in ue.items():
             self.write(engine / relative, content)
+        self.write(engine / _SVN_WIN64 / "svn.exe", b"svn")
+        self.write(engine / _SVN_WIN64 / "iconv/utf-8.so", b"iconv")
         self.write(msvc / inputs._MSVC_BIN / "cl.exe", b"compiler")
         self.write(msvc / inputs._MSVC_BIN / "link.exe", b"linker")
         self.write(msvc / "include/header.h", b"header")
@@ -49,7 +54,8 @@ class WorkerInputsTest(unittest.TestCase):
         self.write(kits / "Include" / inputs._SDK_VERSION / "header.h", b"sdk header")
         self.write(kits / "Lib" / inputs._SDK_VERSION / "um/x64/sdk.lib", b"sdk library")
         self.write(kits / "Lib" / inputs._SDK_VERSION / "ucrt/x64/sdk.lib", b"ucrt library")
-        self.enterContext(patch.object(inputs, "_ENGINE_INPUTS", tuple(ue)))
+        svn_inputs = tuple(path for path in inputs._ENGINE_INPUTS if path == _SVN_WIN64)
+        self.enterContext(patch.object(inputs, "_ENGINE_INPUTS", tuple(ue) + svn_inputs))
 
     @staticmethod
     def write(path, content):
@@ -204,6 +210,34 @@ class WorkerInputsTest(unittest.TestCase):
         self.assertNotEqual(new, old)
         self.assertEqual(stale.read_bytes(), b"bad")
         self.assertEqual((new / "ue" / unreal_adapter.CMD_REL).read_bytes(), b"cmd")
+        self.assertEqual(self.prepare(), new)
+
+    def test_inventories_win64_subversion_runtime_dependencies(self):
+        self.write(self.source.engine / _SVN_WIN64.parent / "Mac/svn", b"mac svn")
+        root = self.prepare()
+        manifest = json.loads((root / inputs._MANIFEST).read_bytes())
+        for relative, content in (("svn.exe", b"svn"), ("iconv/utf-8.so", b"iconv")):
+            with self.subTest(relative=relative):
+                path = Path("ue") / _SVN_WIN64 / relative
+                self.assertIn(path.as_posix(), manifest["files"])
+                self.assertEqual((root / path).read_bytes(), content)
+        self.assertFalse((root / "ue" / _SVN_WIN64.parent / "Mac").exists())
+
+    def test_recipe_v1_snapshot_is_rejected_and_rebuilt_with_recipe_v2(self):
+        old_inputs = tuple(path for path in inputs._ENGINE_INPUTS if path != _SVN_WIN64)
+        with (patch.object(inputs, "_RECIPE_VERSION", 1),
+              patch.object(inputs, "_ENGINE_INPUTS", old_inputs)):
+            old = self.prepare()
+
+        old_manifest = old / inputs._MANIFEST
+        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 1)
+        with self.assertRaisesRegex(StorageError, "geração"):
+            self.source.verified_existing_installation(self.project_dir, old, lambda: False)
+
+        new = self.prepare()
+        self.assertNotEqual(old.name.split("-")[0], new.name.split("-")[0])
+        self.assertEqual(json.loads((new / inputs._MANIFEST).read_bytes())["identity"]["recipe"], 2)
+        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 1)
         self.assertEqual(self.prepare(), new)
 
     def test_retained_build_verifies_only_its_original_generation(self):
