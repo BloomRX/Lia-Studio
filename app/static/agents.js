@@ -84,8 +84,17 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   const agent = h("select", {}, new Option("Claude Code", "claude"), new Option("Codex", "codex"));
   const mode = h("select", {}, new Option("Somente leitura (análise)", "read_only"),
     new Option("Edição em worktree próprio (diff para revisão)", "edit"));
-  const task = h("select", {}, ...tasks.map(([key, label]) => new Option(label, key)));
+  const newTask = "new-task";
+  const task = h("select", {}, ...tasks.map(([key, label]) => new Option(label, key)),
+    new Option("Nova Task a partir da instrução", newTask));
   const workspace = h("input", { size: 58, placeholder: "Raiz absoluta do repositório Git (workspace)" });
+  const preferencesKey = `lia-agent-delegation:${encodeURIComponent(pid)}`;
+  let preferences = {};
+  try { preferences = JSON.parse(localStorage.getItem(preferencesKey)) || {}; }
+  catch { /* O formulário também funciona sem armazenamento local. */ }
+  if (["claude", "codex"].includes(preferences.agent)) agent.value = preferences.agent;
+  if (["read_only", "edit"].includes(preferences.mode)) mode.value = preferences.mode;
+  if (typeof preferences.workspace === "string") workspace.value = preferences.workspace;
   const skills = h("input", { size: 40, placeholder: "Skills do Hub verificadas (ex.: lia-xyz, até 3)" });
   const tier = h("select", {}, ...["T0", "T1", "T2", "T3", "T4", "T5"].map(v => new Option(v, v, false, v === "T1")));
   const tierReason = h("input", { size: 58, placeholder: "Motivo por evidência (obrigatório de T3 em diante)" });
@@ -204,9 +213,23 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       keepModel && chosen && chosen === picked ? oldEffort : resumeRun?.effort || "");
     updateAccountHint();
   };
-  agent.onchange = () => setAccount({preferDefault: true});
-  account.onchange = () => { setModel(); updateAccountHint(); };
-  model.onchange = () => fillEffort();
+  const rememberPreferences = () => {
+    if (resumeRun || inventory === null || catalogUnavailable) return;
+    const selected = accountById(account.value);
+    const claude = agent.value === "claude";
+    try {
+      localStorage.setItem(preferencesKey, JSON.stringify({
+        workspace: workspace.value.trim(), agent: agent.value, mode: mode.value,
+        accountId: useAccount(selected) ? selected.id : "",
+        model: claude ? alias.value.trim() : model.value,
+        effort: claude ? claudeEffort.value.trim() : effort.value,
+      }));
+    } catch { /* O armazenamento local pode estar indisponível. */ }
+  };
+  agent.onchange = () => { setAccount({preferDefault: true}); rememberPreferences(); };
+  account.onchange = () => { setModel(); updateAccountHint(); rememberPreferences(); };
+  model.onchange = () => { fillEffort(); rememberPreferences(); };
+  mode.onchange = workspace.onchange = alias.onchange = effort.onchange = claudeEffort.onchange = rememberPreferences;
   const lockResume = locked => {
     agent.disabled = mode.disabled = task.disabled = workspace.readOnly = locked;
     clearResume.hidden = !locked;
@@ -227,10 +250,26 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     startStatus.textContent = message;
   };
   const target = () => { const [module_id, task_id] = task.value ? task.value.split("/") : ["", ""]; return { module_id, task_id }; };
-  start.onclick = async () => {
-    if (start.disabled) return;
+  const createDelegationTask = async (name, objective) => {
+    const { modules } = await call("GET", "/modules");
+    const moduleName = "Delegações";
+    const module = modules.find(item => item.name === moduleName) ||
+      await call("POST", "/modules", { name: moduleName, description: "", acceptance: [], depends_on: [] });
+    const created = await call("POST", `/modules/${encodeURIComponent(module.id)}/tasks`, { name, objective });
+    const key = `${module.id}/${created.id}`;
+    task.append(new Option(created.name, key));
+    task.value = key;
+    return { module_id: module.id, task_id: created.id };
+  };
+  start.onclick = async event => {
+    if (start.disabled || event?.detail > 1) return;
+    const previous = resumeRun;
+    const createTask = !previous && task.value === newTask;
+    const objective = instruction.value;
+    const name = createTask ? [...objective.split(/\r\n|\n|\r/, 1)[0].trim()].slice(0, 80).join("") : "";
     const { module_id, task_id } = target();
-    if (!task_id) return showStartStatus("Escolha uma Task.");
+    if (createTask && !name) return showStartStatus("Escreva a primeira linha da instrução para dar nome à Task.");
+    if (!previous && !createTask && !task_id) return showStartStatus("Escolha uma Task.");
     if (inventory === null || catalogUnavailable) return showStartStatus("Atualize as contas antes de delegar.");
     const selected = accountById(account.value);
     if ((byAgent(agent.value).length || resumeRun?.account) && !useAccount(selected)) {
@@ -244,19 +283,32 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     }
     if (!confirm(`Executar ${agent.value} em modo ${mode.value}?\nWorkspace: ${workspace.value}\n` +
       (selected ? `Conta: ${selected.name}. Uso pela franquia incluída. ` : `Login legado do CLI, conforme contrato. `) +
+      (createTask ? "Uma Task será criada no módulo Delegações. " : "") +
       `As permissões do processo seguem o ambiente do usuário. ` +
       `${mode.value === "edit" ? "Edições ficam num worktree/branch próprio, sem merge." : "Somente leitura."}`)) return;
     start.disabled = true;
+    if (createTask) task.disabled = true;
     try {
+      rememberPreferences();
       const body = { agent: agent.value, mode: mode.value, module_id, task_id, workspace: workspace.value.trim(),
-        instruction: instruction.value, revision: cfg.revision, confirm: true };
+        instruction: objective, revision: cfg.revision, confirm: true };
       const ids = skills.value.split(",").map(s => s.trim()).filter(Boolean);
       if (ids.length) body.skills = ids;
       body.tier = tier.value; body.tier_reason = tierReason.value.trim();
-      if (resumeRun) body.resume_of = resumeRun.id;
+      if (previous) Object.assign(body, { resume_of: previous.id, module_id: previous.module_id, task_id: previous.task_id });
       if (selected) Object.assign(body, { account_id: selected.id, model: agent.value === "claude" ? alias.value.trim() : model.value,
         effort: agent.value === "claude" ? claudeEffort.value.trim() : effort.value });
-      const run = await call("POST", "/agent-runs", body);
+      if (createTask) Object.assign(body, await createDelegationTask(name, objective));
+      let run;
+      if (previous) {
+        const { requests } = await call("GET", "/approvals");
+        // O backend exige a política enquanto houver registro da configuração, mesmo que a concessão tenha expirado.
+        if (requests.some(item => Object.hasOwn(item, "policy_configured_at"))) {
+          const continued = await call("POST", `/agent-runs/${encodeURIComponent(previous.id)}/continue`, { instruction: objective });
+          run = { ...continued, id: continued.run_id, transport: previous.transport, account: previous.account };
+        }
+      }
+      if (!run) run = await call("POST", "/agent-runs", body);
       handoff.value = run.handoff || "";
       handoffField.hidden = !handoff.value;
       showStartStatus(run.result?.code === "start_error" ? "O CLI não iniciou. Confira o executável e o histórico." :
@@ -266,8 +318,14 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       lockResume(false);
       setAccount({keepModel: true});
       refresh();
-    } catch (e) { showStartStatus("Não iniciou: " + e.message, e.cause?.code === "resource_pressure"); }
-    finally { start.disabled = archived; }
+    } catch (e) {
+      showStartStatus((previous ? "Não foi possível retomar a sessão. " : "Não iniciou: ") + e.message,
+        e.cause?.code === "resource_pressure");
+    }
+    finally {
+      if (createTask) task.disabled = false;
+      start.disabled = archived;
+    }
   };
 
   const stepA = h("input", { size: 40, placeholder: "Passo 1 (Claude, leitura): instrução" });
@@ -300,6 +358,18 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       inventory = response.accounts;
       catalogUnavailable = false;
       setAccount({preferDefault: firstLoad, keepModel: !firstLoad});
+      const remembered = accountById(preferences.accountId);
+      if (firstLoad && !resumeRun && remembered?.agent === agent.value && useAccount(remembered)) {
+        account.value = remembered.id;
+        const modelId = typeof preferences.model === "string" ? preferences.model : "";
+        const effortId = typeof preferences.effort === "string" ? preferences.effort : "";
+        if (agent.value === "claude") setModel(modelId, effortId);
+        else {
+          const availableModel = remembered.models?.find(item => item.id === modelId);
+          setModel(availableModel?.id || "", availableModel?.efforts?.includes(effortId) ? effortId : "");
+        }
+        updateAccountHint();
+      }
       setChainAccounts();
     } catch (e) {
       catalogUnavailable = true;
