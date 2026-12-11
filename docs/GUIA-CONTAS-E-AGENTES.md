@@ -38,7 +38,7 @@ Em **Configurações → Contas e agentes**, confira a versão e o caminho do Cl
 
 ## Higiene operacional
 
-Em **Configurações → Contas e agentes → Supervisão**, o Studio exibe o estado, a data, as contagens e as ações informadas pelo Agent Hub. A consulta é local e somente leitura. Use **Atualizar** para consultar novamente. O cache dura 60 segundos. Quando a variável `LIA_HIGIENE_RELATORIO` aponta para um arquivo JSON local, o Studio usa esse arquivo.
+Em **Configurações → Contas e agentes → Supervisão**, o Studio lê o resumo `higiene-resumo-v1` e exibe o estado (OK, Atenção, Alerta ou Indisponível), a idade do relatório, o estado da coleta do host, os recursos, as contagens, as anomalias, as ações, os recursos recuperados e o inventário somente relatado. A consulta local usa `python -m lia_agenthub higiene --once --json` em modo de observação. O código 1 sinaliza Alerta. O código 2 sinaliza Atenção com coleta incompleta quando o resumo é válido e Indisponível quando não há resumo válido. **Atualizar** consulta o painel novamente, com cache de 60 segundos e prazo de 20 segundos para a coleta. `LIA_HIGIENE_RELATORIO` pode apontar para um arquivo JSON local. Para localizar um checkout do Agent Hub fora da estrutura de pastas habitual, defina `LIA_AGENTHUB_ROOT` com o caminho absoluto do checkout.
 
 ## Validação e escopo
 

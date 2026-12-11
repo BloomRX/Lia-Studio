@@ -233,10 +233,21 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.equal(racing.list.html, undefined);
 
   const hygieneResponses = [
-    {status: "ok", generated_at: sampleAt, counts: {orphan_consoles: 0}},
-    {status: "attention", counts: {descendente_orfao: 2, disposable_temps: 3},
-      findings: [{kind: "descendente_orfao", count: 2, detail: "Detalhe <local>"}],
-      actions: [{action: "candidato", result: "observado"}, {action: "encerrar", result: "encerrado"}]},
+    {status: "ok", generated_at: sampleAt, host_ok: true, contagens: {processos: 30, candidatos_limpeza: 0},
+      recursos: {ram_livre_gb: 6.25, ram_uso_pct: 70, cpu_pct: 12.5, vram_gb: 2, menor_disco_livre_gb: 19.5},
+      anomalias: [], anomalias_total: 0, acoes: [], recuperado: {processos: 0, ram_mb: 0}},
+    {status: "attention", reason: "Coleta incompleta do Agent Hub.", host_ok: false,
+      recursos: {vram_gb: null, vram_motivo: "contador_indisponivel"},
+      contagens: {descendente_orfao: 2, temporarios_antigos: 3}, anomalias_total: 6,
+      anomalias: [
+        {codigo: "descendente_orfao", severidade: "aviso", qtd: 2, resumo: "Detalhe <local>"},
+        ...Array.from({length: 5}, (_, i) => ({codigo: "ram_livre_baixa", resumo: "Amostra " + (i + 2)})),
+      ],
+      acoes: [{acao: "candidato", resultado: "observado"}],
+      relatado_apenas: {temporarios: [{bytes: 123, entradas: 2, antigos: 1, parcial: true, idade_dias: 3}],
+        caches: [], worktrees: [{idade_dias: 42, alteracoes: 1}]}},
+    {status: "alert", acoes: [{acao: "encerrar", resultado: "encerrado", recuperado_mb: 512}],
+      recuperado: {processos: 1, ram_mb: 512}},
     {status: "unavailable", reason: "O relatório expirou."},
   ];
   const supervision = fixture(response, [], providers, () => {
@@ -249,15 +260,37 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   const { "hygiene-refresh": refresh, "hygiene-status": hygieneStatus,
     "hygiene-details": hygieneDetails } = supervision.controls;
   assert.equal(hygieneStatus.textContent, "OK");
-  assert.match(hygieneDetails.innerHTML, /Consoles órfãos<\/dt><dd>0/);
+  assert.match(hygieneDetails.innerHTML, /Candidatos à limpeza<\/dt><dd>0/);
   assert.ok(hygieneDetails.innerHTML.includes(new Date(sampleAt).toLocaleString("pt-BR")));
+  assert.match(hygieneDetails.innerHTML, /Idade do relatório<\/dt><dd>há /);
+  assert.match(hygieneDetails.innerHTML, /Coleta do host<\/dt><dd>OK/);
+  assert.match(hygieneDetails.innerHTML, /RAM livre<\/dt><dd>6,25 GiB/);
+  assert.match(hygieneDetails.innerHTML, /Uso de RAM<\/dt><dd>70%/);
+  assert.match(hygieneDetails.innerHTML, /CPU<\/dt><dd>12,5%/);
+  assert.match(hygieneDetails.innerHTML, /VRAM<\/dt><dd>2 GiB/);
+  assert.match(hygieneDetails.innerHTML, /Menor espaço livre em disco<\/dt><dd>19,5 GiB/);
+  assert.match(hygieneDetails.innerHTML, /Nenhuma ação informada/);
   await refresh.onclick();
   assert.equal(hygieneStatus.textContent, "Atenção");
+  assert.match(hygieneDetails.innerHTML, /Coleta incompleta do Agent Hub/);
+  assert.match(hygieneDetails.innerHTML, /Coleta do host<\/dt><dd>Incompleta/);
+  assert.match(hygieneDetails.innerHTML, /VRAM<\/dt><dd>Contador indisponível/);
   assert.match(hygieneDetails.innerHTML, /Processos órfãos de execuções supervisionadas<\/dt><dd>2/);
-  assert.match(hygieneDetails.innerHTML, /Temporários descartáveis<\/dt><dd>3/);
+  assert.match(hygieneDetails.innerHTML, /Diretórios com temporários antigos<\/dt><dd>3/);
+  assert.match(hygieneDetails.innerHTML, /Anomalias \(6\)/);
   assert.match(hygieneDetails.innerHTML, /Detalhe &lt;local&gt;/);
+  assert.match(hygieneDetails.innerHTML, /Amostra 5/);
+  assert.doesNotMatch(hygieneDetails.innerHTML, /Amostra 6/);
   assert.match(hygieneDetails.innerHTML, /Candidato à limpeza · Observado/);
+  assert.match(hygieneDetails.innerHTML, /Somente relatado/);
+  assert.match(hygieneDetails.innerHTML, /Temporários<\/dt><dd>1/);
+  assert.match(hygieneDetails.innerHTML, /123 bytes.*Coleta parcial/);
+  assert.match(hygieneDetails.innerHTML, /Caches<\/dt><dd>0/);
+  assert.match(hygieneDetails.innerHTML, /Worktrees<\/dt><dd>1/);
+  await refresh.onclick();
+  assert.equal(hygieneStatus.textContent, "Alerta");
   assert.match(hygieneDetails.innerHTML, /Encerrar processo · Encerrado/);
+  assert.match(hygieneDetails.innerHTML, /RAM recuperada<\/dt><dd>512 MiB/);
   await refresh.onclick();
   assert.equal(hygieneStatus.textContent, "Indisponível");
   assert.match(hygieneDetails.innerHTML, /O relatório expirou/);
@@ -265,7 +298,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.equal(hygieneStatus.textContent, "Indisponível");
   assert.match(hygieneDetails.textContent, /Não foi possível consultar o relatório/);
   assert.equal(refresh.disabled, false);
-  assert.deepEqual(supervision.hygieneCalls, Array.from({length: 4}, () => ["GET", "/api/supervision/hygiene", undefined]));
+  assert.deepEqual(supervision.hygieneCalls, Array.from({length: 5}, () => ["GET", "/api/supervision/hygiene", undefined]));
 
   console.log("Contas e agentes — regressão da interface: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

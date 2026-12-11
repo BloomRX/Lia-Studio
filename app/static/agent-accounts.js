@@ -158,21 +158,41 @@ function agentAccountsGroups(data, drafts) {
 }
 
 const hygieneLabels = new Map(Object.entries({
-  orphan_consoles: "Consoles órfãos",
-  consoles_orfaos: "Consoles órfãos",
   console_openconsole_sem_cliente: "Consoles OpenConsole sem cliente",
   console_conhost_pai_morto: "Consoles conhost sem processo pai",
-  orphan_processes: "Processos órfãos de execuções supervisionadas",
-  processos_orfaos: "Processos órfãos de execuções supervisionadas",
   descendente_orfao: "Processos órfãos de execuções supervisionadas",
   worker_concluido_vivo: "Processos ativos após a conclusão da execução",
-  disposable_temps: "Temporários descartáveis",
-  disposable_temp_files: "Temporários descartáveis",
-  temporarios_descartaveis: "Temporários descartáveis",
   temporarios_antigos: "Diretórios com temporários antigos",
+  caches_grandes: "Caches acima do limite",
+  worktrees_abandonadas: "Worktrees acima do limite de idade",
   processos: "Processos observados",
   processos_sem_consulta: "Processos sem consulta",
   candidatos_limpeza: "Candidatos à limpeza",
+  sessao_sem_progresso: "Execuções sem progresso",
+  servidor_sem_consumidor: "Servidores sem consumidor observado",
+  cpu_total_alta: "CPU total acima do limite",
+  ram_livre_baixa: "RAM livre abaixo do limite",
+  ram_uso_alto: "Uso de RAM acima do limite",
+  vram_alta: "Uso de VRAM acima do limite",
+  disco_livre_baixo: "Espaço em disco abaixo do limite",
+  proc_ram_alta: "Processos acima do limite de RAM",
+  proc_cpu_alta: "Processos acima do limite de CPU",
+  cmdline_indisponivel: "Linhas de comando indisponíveis",
+  janelas_indisponiveis: "Coleta de janelas indisponível",
+  tcp_indisponivel: "Coleta de conexões TCP indisponível",
+  ram_indisponivel: "Coleta de RAM indisponível",
+  cpu_indisponivel: "Coleta de CPU indisponível",
+  disco_indisponivel: "Coleta de discos indisponível",
+  saida_indisponivel: "Coleta de saída indisponível",
+  worktrees_coleta_incompleta: "Coleta de worktrees incompleta",
+  contador_sem_amostra: "Contador sem amostra",
+  contador_timeout: "Contador excedeu o tempo limite",
+  contador_indisponivel: "Contador indisponível",
+  plataforma_indisponivel: "Coleta indisponível nesta plataforma",
+  sem_amostra: "Sem amostra",
+  limite_de_limpeza_excedido: "Limite de candidatos à limpeza excedido",
+  limpeza_concluida: "Limpeza concluída",
+  falha_limpeza: "Falha na limpeza",
   candidato: "Candidato à limpeza",
   simular: "Simular encerramento",
   encerrar: "Encerrar processo",
@@ -183,8 +203,9 @@ const hygieneLabels = new Map(Object.entries({
   acesso_negado: "Acesso negado",
   condicao_mudou: "Condição mudou",
   erro: "Erro",
-  suggested: "Sugerida",
-  completed: "Realizada",
+  info: "Informação",
+  aviso: "Aviso",
+  critico: "Crítico",
 }));
 
 function hygieneLabel(value) {
@@ -193,27 +214,69 @@ function hygieneLabel(value) {
 }
 
 function hygieneReportDetails(report) {
-  const generated = `<dl class="history-fields"><dt>Gerado em</dt><dd>${esc(agentAccountDate(report.generated_at))}</dd></dl>`;
-  if (report.status === "unavailable") return `${generated}<p>${esc(report.reason || "Relatório indisponível.")}</p>`;
-  const counts = Object.entries(report.counts || {});
-  const findings = report.findings || [];
-  const actions = report.actions || [];
-  return `${generated}
-    ${counts.length ? `<h3>Contagens por categoria</h3><dl class="history-fields">${counts.map(([kind, count]) =>
-      `<dt>${esc(hygieneLabel(kind))}</dt><dd>${esc(count.toLocaleString("pt-BR"))}</dd>`).join("")}</dl>` : ""}
-    ${findings.length ? `<h3>Achados</h3><ul class="clean">${findings.map(({kind, count, detail}) =>
-      `<li>${esc([hygieneLabel(kind), count?.toLocaleString("pt-BR"), detail].filter(Boolean).join(" · "))}</li>`).join("")}</ul>` : ""}
-    <h3>Ações sugeridas ou realizadas pelo Agent Hub</h3>
-    ${actions.length ? `<ul class="clean">${actions.map(({action, result}) =>
-      `<li>${esc([action, result].filter(Boolean).map(hygieneLabel).join(" · "))}</li>`).join("")}</ul>` :
-      '<p class="muted">Nenhuma ação informada.</p>'}`;
+  const notice = report.reason ? `<p>${esc(report.reason)}</p>` : "";
+  if (report.status === "unavailable") return notice || "<p>Relatório indisponível.</p>";
+
+  const number = (value, unit = "") => value == null ? "Indisponível" : value.toLocaleString("pt-BR") + unit;
+  const fields = rows => rows.length ? `<dl class="history-fields">${rows.map(([label, value]) =>
+    `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join("")}</dl>` : "";
+  const list = rows => rows.length ? `<ul class="clean">${rows.map(row =>
+    `<li>${esc(row.filter(Boolean).join(" · "))}</li>`).join("")}</ul>` : "";
+  const metrics = (data, labels) => Object.entries(labels)
+    .filter(([key]) => key in data)
+    .map(([key, [label, unit]]) => [label, number(data[key], unit)]);
+
+  const host = [];
+  if (report.generated_at) {
+    const age = Math.max(0, Math.floor((Date.now() - Date.parse(report.generated_at)) / 1000));
+    host.push(["Gerado em", agentAccountDate(report.generated_at)], ["Idade do relatório", agentAccountAge(age)]);
+  }
+  if (typeof report.host_ok === "boolean") host.push(["Coleta do host", report.host_ok ? "OK" : "Incompleta"]);
+  const resources = report.recursos || {};
+  host.push(...metrics(resources, {
+    ram_livre_gb: ["RAM livre", " GiB"], ram_uso_pct: ["Uso de RAM", "%"], cpu_pct: ["CPU", "%"],
+    menor_disco_livre_gb: ["Menor espaço livre em disco", " GiB"],
+  }));
+  if ("vram_gb" in resources || resources.vram_motivo) {
+    host.push(["VRAM", resources.vram_gb == null && resources.vram_motivo
+      ? hygieneLabel(resources.vram_motivo) : number(resources.vram_gb, " GiB")]);
+  }
+
+  const counts = Object.entries(report.contagens || {}).map(([key, value]) => [hygieneLabel(key), number(value)]);
+  const anomalies = (report.anomalias || []).slice(0, 5).map(({codigo, severidade, qtd, resumo}) =>
+    [hygieneLabel(codigo), severidade && hygieneLabel(severidade), qtd && number(qtd), resumo]);
+  const actions = (report.acoes || []).map(({categoria, acao, resultado, recuperado_mb}) =>
+    [...[categoria, acao, resultado].filter(Boolean).map(hygieneLabel),
+      recuperado_mb > 0 && number(recuperado_mb, " MiB recuperados")]);
+  const recovered = metrics(report.recuperado || {}, {
+    processos: ["Processos encerrados"], ram_mb: ["RAM recuperada", " MiB"],
+  });
+  const inventory = report.relatado_apenas || {};
+  const inventoryGroups = Object.entries({temporarios: "Temporários", caches: "Caches", worktrees: "Worktrees"})
+    .filter(([key]) => key in inventory)
+    .map(([key, label]) => `<dt>${label}</dt><dd>${number(inventory[key].length)}
+      ${list(inventory[key].map(row => [
+        "bytes" in row && number(row.bytes, " bytes"),
+        "entradas" in row && number(row.entradas, " entradas"),
+        "antigos" in row && number(row.antigos, " antigas"),
+        "alteracoes" in row && number(row.alteracoes, " alterações"),
+        row.idade_dias != null && number(row.idade_dias, " dias"),
+        row.parcial && "Coleta parcial",
+      ]))}</dd>`).join("");
+
+  return `${notice}${fields(host)}
+    ${counts.length ? `<h3>Contagens por categoria</h3>${fields(counts)}` : ""}
+    ${"anomalias_total" in report ? `<h3>Anomalias (${number(report.anomalias_total)})</h3>${list(anomalies)}` : ""}
+    ${"acoes" in report ? `<h3>Ações do Agent Hub</h3>${list(actions) || "<p>Nenhuma ação informada.</p>"}` : ""}
+    ${recovered.length ? `<h3>Recuperado</h3>${fields(recovered)}` : ""}
+    ${inventoryGroups ? `<h3>Somente relatado</h3><dl class="history-fields">${inventoryGroups}</dl>` : ""}`;
 }
 
 function loadHygieneSection(current) {
   const button = document.getElementById("hygiene-refresh");
   const status = document.getElementById("hygiene-status");
   const details = document.getElementById("hygiene-details");
-  const states = new Map([["ok", "OK"], ["attention", "Atenção"], ["unavailable", "Indisponível"]]);
+  const states = new Map([["ok", "OK"], ["attention", "Atenção"], ["alert", "Alerta"], ["unavailable", "Indisponível"]]);
   button.onclick = async () => {
     if (button.disabled || !current()) return;
     button.disabled = true;

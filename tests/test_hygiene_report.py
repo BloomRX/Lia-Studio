@@ -11,22 +11,35 @@ from app import server
 from app.lia import engine_process, hygiene_report
 
 
+def sample(state="ok"):
+    return {
+        "v": 1, "ts": "2026-12-11T16:00:00Z", "host_ok": True, "estado": state,
+        "modo": {"limpar": False, "dry_run": False},
+        "recursos": {"ram_livre_gb": 6.25, "ram_uso_pct": 70, "cpu_pct": 12.5,
+                     "vram_gb": None, "vram_motivo": "Contador indisponível",
+                     "disco": [{"unidade": "C:", "livre_gb": 40}, {"unidade": "D:", "livre_gb": 19.5}]},
+        "contagens": {"processos": 30, "processos_sem_consulta": 1, "candidatos_limpeza": 0},
+        "acoes": [], "recuperado": {"processos": 0, "ram_mb": 0},
+        "anomalias": [],
+        "relatado_apenas": {"temporarios": [], "caches": [], "worktrees": []},
+    }
+
+
 class HygieneReportTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ))
         os.environ.pop(hygiene_report._REPORT_ENV, None)
         self.enterContext(patch.object(hygiene_report, "_cached", None))
+        self.enterContext(patch.object(hygiene_report, "_pending", None))
         if os.name == "nt":
-            launcher = engine_process.windows_process_launch
-            create_suspended = launcher.create_suspended
+            popen = subprocess.Popen
 
             def headless(*args, **kwargs):
-                self.assertEqual(kwargs["window"], subprocess.CREATE_NO_WINDOW)
-                self.assertTrue(kwargs["job"])
-                return create_suspended(*args, **kwargs)
+                self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NO_WINDOW)
+                return popen(*args, **kwargs)
 
-            self.enterContext(patch.object(launcher, "create_suspended", side_effect=headless))
+            self.enterContext(patch.object(subprocess, "Popen", side_effect=headless))
 
     def stub(self, output="", *, sleep=0, exit_code=0):
         script = self.root / "hub_stub.py"
@@ -36,50 +49,105 @@ class HygieneReportTest(unittest.TestCase):
         return self.enterContext(patch.object(hygiene_report, "_hub_command",
                                             return_value=[sys.executable, "-I", "-B", str(script)]))
 
-    def test_reads_json_after_stdout_logs_and_projects_known_fields(self):
-        payload = {
-            "status": "warning", "generated_at": "2026-12-11T16:00:00Z",
-            "counts": {"orphan_consoles": 2, "negative": -1, "boolean": True, "string": "3"},
-            "findings": [{"kind": "orphan_consoles", "count": 2, "detail": "Detectados localmente",
-                          "raw": "ignored"}],
-            "actions": ["Revisar consoles", {"action": "Revisar temporários", "result": "Sugerida"}],
-            "secret": "ignored",
-        }
-        self.stub("Log da consulta\n" + json.dumps(payload, indent=2) + "\nFim da consulta")
-        self.assertEqual(hygiene_report.get_report(), {
-            "status": "attention", "generated_at": "2026-12-11T16:00:00+00:00",
-            "counts": {"orphan_consoles": 2},
-            "findings": [{"kind": "orphan_consoles", "count": 2, "detail": "Detectados localmente"}],
-            "actions": [{"action": "Revisar consoles", "result": ""},
-                        {"action": "Revisar temporários", "result": "Sugerida"}],
+    def test_reads_ok_after_stdout_logs_and_projects_resources(self):
+        self.stub("Log da consulta\n{}\n" + json.dumps(sample(), ensure_ascii=False) + "\nFim da consulta")
+        report = hygiene_report.get_report()
+        self.assertEqual(report["status"], "ok")
+        self.assertIs(report["host_ok"], True)
+        self.assertEqual(report["generated_at"], "2026-12-11T16:00:00+00:00")
+        self.assertEqual(report["recursos"], {
+            "ram_livre_gb": 6.25, "ram_uso_pct": 70, "cpu_pct": 12.5, "vram_gb": None,
+            "vram_motivo": "Contador indisponível", "menor_disco_livre_gb": 19.5,
         })
+        self.assertEqual(report["contagens"], sample()["contagens"])
+        self.assertEqual(report["recuperado"], sample()["recuperado"])
+        self.assertEqual(report["acoes"], [])
+        self.assertEqual(report["anomalias_total"], 0)
 
-    def test_provisional_hub_contract_treats_exit_one_as_attention(self):
-        self.stub(json.dumps({
-            "estado": "alerta", "ts": "2026-12-11T16:00:00+00:00", "host_ok": True,
-            "contagens": {"descendente_orfao": 1},
-            "anomalias": [{"codigo": "descendente_orfao", "qtd": 1, "resumo": "Sem lançador"}],
-            "acoes": [{"acao": "candidato", "resultado": "observado", "pid": 3456}],
-        }), exit_code=1)
+    def test_exit_zero_accepts_attention(self):
+        payload = sample("atencao")
+        payload["anomalias"] = [{"codigo": "ram_livre_baixa", "severidade": "aviso",
+                                 "qtd": 1, "resumo": "RAM física livre abaixo do limite"}]
+        self.stub(json.dumps(payload))
         report = hygiene_report.get_report()
         self.assertEqual(report["status"], "attention")
-        self.assertEqual(report["generated_at"], "2026-12-11T16:00:00+00:00")
-        self.assertEqual(report["counts"], {"descendente_orfao": 1})
-        self.assertEqual(report["findings"], [{"kind": "descendente_orfao", "count": 1, "detail": "Sem lançador"}])
-        self.assertEqual(report["actions"], [{"action": "candidato", "result": "observado"}])
+        self.assertEqual(report["anomalias"], payload["anomalias"])
+
+    def test_exit_one_preserves_alert(self):
+        payload = sample("alerta")
+        payload["acoes"] = [{"categoria": "descendente_orfao", "pid": 3456, "nome": "worker.exe",
+                             "acao": "candidato", "justificativa": "Sem lançador",
+                             "resultado": "observado", "recuperado_mb": 0}]
+        self.stub(json.dumps(payload), exit_code=1)
+        report = hygiene_report.get_report()
+        self.assertEqual(report["status"], "alert")
+        self.assertEqual(report["acoes"], [{
+            "categoria": "descendente_orfao", "acao": "candidato", "resultado": "observado", "recuperado_mb": 0,
+        }])
+
+    def test_exit_two_with_valid_report_preserves_data_as_incomplete(self):
+        payload = sample("alerta")
+        payload["host_ok"] = False
+        self.stub(json.dumps(payload), exit_code=2)
+        report = hygiene_report.get_report()
+        self.assertEqual(report["status"], "attention")
+        self.assertIn("Coleta incompleta", report["reason"])
+        self.assertIs(report["host_ok"], False)
+        self.assertEqual(report["contagens"], payload["contagens"])
 
     def test_invalid_json(self):
-        self.stub('Log\n{"status":')
+        self.stub('Log\n{"estado":')
         self.assert_unavailable("inválido")
 
-    def test_nonzero_exit_with_valid_json_is_a_failure(self):
-        self.stub('{"status":"ok"}', exit_code=2)
+    def test_exit_two_without_json_is_unavailable(self):
+        self.stub(exit_code=2)
         self.assert_unavailable("falhou")
 
+    def test_exit_two_with_invalid_report_is_unavailable(self):
+        payload = sample("atencao")
+        payload["modo"]["limpar"] = 0
+        self.stub(json.dumps(payload), exit_code=2)
+        self.assert_unavailable("inválido")
+
+    def test_unknown_version_is_unavailable(self):
+        for version in (2, True, "1"):
+            with self.subTest(version=version):
+                report = hygiene_report._parse(json.dumps(sample() | {"v": version}).encode(), exit_code=0)
+                self.assertEqual(report["status"], "unavailable")
+                self.assertIn("Versão desconhecida", report["reason"])
+
+    def test_invalid_types_are_omitted_without_discarding_valid_fields(self):
+        payload = sample()
+        payload.update(host_ok=1, ts="2026-12-11", acoes=["encerrar"], extra="ignorar")
+        payload["recursos"].update(cpu_pct=101, ram_livre_gb=True, vram_gb=-1,
+                                   disco=[{"unidade": "Z:", "livre_gb": -1}])
+        payload["contagens"].update(processos=True, negativo=-1, texto="3", inteiro=3)
+        payload["anomalias"] = [{"codigo": "ram_livre_baixa", "severidade": "urgente",
+                                 "qtd": 0, "resumo": 17}]
+        self.stub(json.dumps(payload))
+        report = hygiene_report.get_report()
+        self.assertEqual(report["status"], "ok")
+        self.assertTrue({"generated_at", "host_ok", "extra"}.isdisjoint(report))
+        self.assertEqual(report["recursos"], {
+            "ram_uso_pct": 70, "vram_motivo": "Contador indisponível", "menor_disco_livre_gb": None,
+        })
+        self.assertEqual(report["contagens"], {"processos_sem_consulta": 1, "candidatos_limpeza": 0, "inteiro": 3})
+        self.assertEqual(report["anomalias"], [{"codigo": "ram_livre_baixa"}])
+        self.assertEqual(report["acoes"], [])
+
     def test_timeout(self):
-        self.stub('{"status":"ok"}', sleep=10)
-        with patch.object(hygiene_report, "_TIMEOUT", .5):
+        command = self.stub(json.dumps(sample()), sleep=1)
+        with patch.object(hygiene_report, "_TIMEOUT", .1):
             self.assert_unavailable("excedeu")
+            active = hygiene_report._pending
+            try:
+                self.assertTrue(active.is_alive())
+                hygiene_report._cached = None
+                self.assert_unavailable("excedeu")
+                self.assertEqual(command.call_count, 1)
+            finally:
+                active.join(5)
+            self.assertFalse(active.is_alive())
 
     def test_missing_executable(self):
         name = "hub-ausente.exe" if os.name == "nt" else "hub-ausente"
@@ -95,31 +163,50 @@ class HygieneReportTest(unittest.TestCase):
             self.assertEqual(hygiene_report._hub_command({}),
                              [str(executable), "higiene", "--once", "--json"])
 
-    def test_reads_configured_file_and_sanitizes_text(self):
+    def test_module_fallback_sets_only_discovered_source_in_pythonpath(self):
+        hub = self.root / "Hub checkout"
+        self.enterContext(patch.dict(os.environ, {"LIA_AGENTHUB_ROOT": str(hub)}))
+        package = hub / "src" / "lia_agenthub"
+        package.mkdir(parents=True)
+        (package / "__main__.py").write_text("print(" + repr(json.dumps(sample())) + ")", encoding="utf-8")
+        self.enterContext(patch.object(engine_process, "build_env", return_value=engine_process.build_env() | {"PATH": ""}))
+        resolver = (patch.object(engine_process, "path_executable", return_value=None) if os.name == "nt" else
+                    patch.object(hygiene_report.shutil, "which", return_value=None))
+        with resolver, patch.object(hygiene_report.PathFinder, "find_spec", return_value=None):
+            self.assertEqual(hygiene_report.get_report()["status"], "ok")
+
+    def test_reads_configured_file_and_sanitizes_every_display_field(self):
         source = self.root / "relatorio.json"
         private = r"C:\Users\Nome Privado\AppData\arquivo.txt"
-        source.write_text(json.dumps({
-            "estado": " OK ", "gerado_em": "2026-12-11T12:00:00-03:00",
-            "contagens": {private: 4, "temporarios_descartaveis": 0},
-            "achados": [{"tipo": "temporarios_descartaveis", "contagem": 0, "detalhe": f"No local {private}"}],
-            "acoes": [f"Revisar {private}", "Avisar dev@example.com", "git status", "util.exe listar",
-                      {"action": "Revisar localmente\ud800", "result": " ".join(["Verificado"] * 100)}],
-        }), encoding="utf-8-sig")
+        payload = sample()
+        payload["contagens"][private] = 4
+        payload["recursos"]["vram_motivo"] = f"Contador em {private}"
+        payload["anomalias"] = [
+            {"codigo": f"codigo_{index}", "qtd": 1, "severidade": "info", "resumo": detail}
+            for index, detail in enumerate([private, "Avisar dev@example.com", "git status", "util.exe listar",
+                                            "Verificado\ud800 " * 100, "Sexta anomalia"])
+        ]
+        payload["acoes"] = [{"categoria": "descendente_orfao", "pid": 3456, "nome": private,
+                             "acao": "encerrar", "justificativa": "git status", "resultado": "encerrado",
+                             "recuperado_mb": 512}]
+        payload["relatado_apenas"]["worktrees"] = [{"caminho": private, "idade_dias": 42, "alteracoes": 1}]
+        source.write_text(json.dumps(payload), encoding="utf-8-sig")
         os.environ[hygiene_report._REPORT_ENV] = str(source)
-        with patch.object(engine_process, "run_command") as launch:
+        with patch.object(hygiene_report, "_collect") as launch:
             report = hygiene_report.get_report()
         launch.assert_not_called()
         self.assertEqual(report["status"], "ok")
-        self.assertEqual(report["generated_at"], "2026-12-11T12:00:00-03:00")
-        self.assertEqual(report["counts"], {"temporarios_descartaveis": 0})
-        self.assertEqual(report["findings"], [{"kind": "temporarios_descartaveis", "count": 0, "detail": ""}])
-        self.assertEqual(len(report["actions"]), 1)
-        self.assertEqual(report["actions"][0]["action"], "Revisar localmente")
-        self.assertEqual(len(report["actions"][0]["result"]), 160)
-        self.assertNotIn("Nome Privado", str(report))
+        self.assertEqual(report["recursos"]["vram_motivo"], "")
+        self.assertEqual(report["anomalias_total"], 6)
+        self.assertEqual(len(report["anomalias"]), 5)
+        self.assertEqual([row["resumo"] for row in report["anomalias"][:4]], [""] * 4)
+        self.assertEqual(len(report["anomalias"][4]["resumo"]), 160)
+        self.assertEqual(report["relatado_apenas"]["worktrees"], [{"idade_dias": 42, "alteracoes": 1}])
+        for value in ("Nome Privado", "dev@example.com", "git status", "util.exe listar", "3456"):
+            self.assertNotIn(value, str(report))
 
     def test_cache_expires_after_sixty_seconds_and_does_not_share_mutable_data(self):
-        command = self.stub('{"status":"ok"}')
+        command = self.stub(json.dumps(sample()))
         with patch.object(hygiene_report, "time") as clock:
             clock.monotonic.return_value = 100
             hygiene_report.get_report()["status"] = "changed"
@@ -132,14 +219,15 @@ class HygieneReportTest(unittest.TestCase):
 
     def test_route_get_is_read_only_and_requires_both_ends_on_loopback(self):
         source = self.root / "relatorio.json"
-        source.write_text('{"estado":"indisponivel"}', encoding="utf-8")
+        source.write_text(json.dumps(sample()), encoding="utf-8")
         os.environ[hygiene_report._REPORT_ENV] = str(source)
         handler = Mock(path="/api/supervision/hygiene", command="GET", _body={},
                        client_address=("127.0.0.1", 1234))
         handler.server.server_address = ("127.0.0.1", 4321)
         report, status = server.Handler._dispatch_api(handler)
         self.assertEqual(status, 200)
-        self.assertEqual(report["status"], "unavailable")
+        self.assertEqual(report["status"], "ok")
+        self.assertEqual(report["recursos"]["menor_disco_livre_gb"], 19.5)
 
         with patch.object(hygiene_report, "get_report") as read:
             handler.command = "POST"
