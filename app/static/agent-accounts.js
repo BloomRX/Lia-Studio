@@ -24,6 +24,7 @@ function agentAccountDate(value) {
 
 function agentAccountDetails(account) {
   const models = Array.isArray(account.models) ? account.models : [];
+  const count = account.last_verification?.model_count;
   const limits = Array.isArray(account.limits) ? account.limits : [];
   const sessions = Array.isArray(account.sessions) ? account.sessions.length : account.sessions;
   return `<dl class="history-fields">
@@ -31,7 +32,8 @@ function agentAccountDetails(account) {
     <dt>Expiração do login</dt><dd>${esc(agentAccountDate(account.login_expires_at))}</dd>
     <dt>Modelos</dt><dd>${models.length ? `<details><summary>${models.length} ${models.length === 1 ? "modelo informado" : "modelos informados"}</summary>
       <ul class="clean">${models.map(model => `<li>${esc(typeof model === "string" ? model : model.label || model.id)}</li>`).join("")}</ul></details>` :
-        account.agent === "claude" ? "Consulte /model no Claude Code" : "Indisponível"}</dd>
+        Number.isInteger(count) ? `${esc(count)} ${count === 1 ? "modelo informado" : "modelos informados"}` :
+          account.agent === "claude" ? "Consulte /model no Claude Code" : "Indisponível"}</dd>
     <dt>Franquia informada</dt><dd>${limits.length ? `<ul class="clean">${limits.map(limit => `<li>${esc(limit.label || "Limite do plano")}
       ${Number.isFinite(limit.used_percent) ? ` · ${esc(limit.used_percent)}% usado` : ""}
       ${limit.window_minutes ? ` · janela de ${esc(limit.window_minutes)} min` : ""}
@@ -42,6 +44,8 @@ function agentAccountDetails(account) {
 }
 
 function agentAccountCard(account, agent, draft = {}) {
+  const verification = account.last_verification;
+  if (account.state === "unchecked" && verification) account = {...account, ...verification};
   const id = esc(account.id);
   const values = { ...account, ...draft };
   const state = agentAccountStates.get(account.state) || "Estado de autenticação indisponível";
@@ -50,7 +54,7 @@ function agentAccountCard(account, agent, draft = {}) {
   const cli = agent.available ? "" : " disabled";
   return `<form class="card history-form history-list" data-account-id="${id}" aria-labelledby="account-heading-${id}">
     <h3 id="account-heading-${id}">${esc(account.name)}</h3>
-    <p>${esc(agent.label)} · ${esc(state)}${account.default ? " · Padrão" : ""}${account.enabled ? "" : " · Desabilitada no Studio"}</p>
+    <p>${esc(agent.label)} · ${esc(state)}${verification ? ` · Verificada em ${esc(agentAccountDate(verification.verified_at))}` : ""}${account.default ? " · Padrão" : ""}${account.enabled ? "" : " · Desabilitada no Studio"}</p>
     ${agent.available ? "" : '<p class="muted">CLI oficial indisponível neste computador.</p>'}
     ${agent.native ? '<p class="muted">As sessões são abertas no CLI oficial.</p>' : ""}
     ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}

@@ -1,4 +1,5 @@
 """Multi-account persistence and independent official CLI context with controlled fixtures."""
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -8,7 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import agent_accounts as accounts, agent_runtime
@@ -107,6 +108,81 @@ class TestAgentAccounts(unittest.TestCase):
         self.assertEqual(self.action(codex[-1], "remove"), {"removed": True})
         self.assertEqual(len(accounts.list_accounts(restarted, {})["accounts"]), 15)
 
+    def test_verification_summary_survives_restart_without_cli_output_or_secrets(self):
+        codex = self.add("codex", "Codex")
+        claude = self.add("claude", "Claude")
+        for aid in (codex, claude):
+            accounts.profile_path(self.store, self.row(aid)["profile"], create=True)
+        email = "private@example.invalid"
+        token = "private-token-fixture"
+        expiry = "2040-02-03T04:05:06+00:00"
+        replies = {
+            "initialize": {"userAgent": "fixture"},
+            "account/read": {"requiresOpenaiAuth": True, "account": {
+                "type": "chatgpt", "email": email, "planType": "pro", "token": token}},
+            "model/list": {"data": [{"model": "fixture-model", "displayName": "Fixture Model"}]},
+            "account/rateLimits/read": {"rateLimits": {"primary": {"usedPercent": 25, "windowDurationMins": 300,
+                "resetsAt": 1800000000, "raw": token}, "limitName": email, "credits": {"balance": token}}},
+        }
+        claude_output = {"configDirectory": str(accounts.profile_path(self.store, self.row(claude)["profile"])),
+                         "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                         "subscriptionType": "max", "loginExpiresAt": expiry, "email": email, "token": token}
+        rpc = Mock()
+        rpc.request.side_effect = lambda method, params=None: replies[method]
+        started = datetime.now(timezone.utc)
+        with (patch.object(accounts, "find_executable", side_effect=lambda agent, _: f"{agent}.exe"),
+              patch.object(accounts, "_codex_status", side_effect=lambda *_: accounts._read_codex_status(rpc)),
+              patch.object(accounts, "_capture", return_value=subprocess.CompletedProcess(
+                  [], 0, json.dumps(claude_output).encode(), b"raw stderr fixture")),
+              patch.object(accounts, "_AUTH", {})):
+            fresh = self.action(codex, "status")
+            self.assertEqual(fresh["models"][0]["id"], "fixture-model")
+            self.assertEqual(self.action(claude, "status")["login_expires_at"], expiry)
+        registry = self.store.projects_dir / accounts.NAME
+        for path in (registry, registry.with_suffix(".json.bak")):
+            payload = path.read_text(encoding="utf-8")
+            for private in (email, token, "fixture-model", "raw stderr fixture", "configDirectory", "_cli_stamp"):
+                self.assertNotIn(private, payload)
+        with (patch.object(accounts, "_AUTH", {}), patch.object(accounts, "probe") as probe):
+            restarted = Storage(self.store.projects_dir)
+            entries = accounts.list_accounts(restarted, {}, inspect_cli_versions=False)["accounts"]
+            public = {entry["id"]: entry for entry in entries}
+            probe.assert_not_called()
+        self.assertEqual(public[codex]["state"], "unchecked")
+        self.assertIsNone(public[codex]["models"])
+        summary = public[codex]["last_verification"]
+        self.assertEqual(summary, {
+            "state": "connected", "plan": "pro", "login_expires_at": None, "model_count": 1,
+            "limits": [{"label": "codex", "used_percent": 25, "window_minutes": 300, "resets_at": 1800000000}],
+            "verified_at": fresh["last_verification"]["verified_at"],
+        })
+        self.assertLessEqual(started, datetime.fromisoformat(summary["verified_at"]))
+        self.assertEqual(public[claude]["last_verification"]["login_expires_at"], expiry)
+        self.assertIsNone(public[claude]["last_verification"]["model_count"])
+        self.assertEqual(summary, self.row(codex)["last_verification"])
+        with (patch.object(accounts, "_AUTH", {}),
+              patch.object(accounts, "probe", return_value={"state": "expired"}) as probe):
+            record = self.row(codex)
+            with self.assertRaises(accounts.ExecutionBlocked) as error:
+                accounts.check_execution(restarted, codex, record, "codex.exe")
+            self.assertEqual(error.exception.code, "account_authentication")
+            probe.assert_called_once_with(restarted, record, "codex.exe")
+        self.assertEqual(self.row(codex)["last_verification"]["state"], "expired")
+
+    def test_legacy_registry_without_verification_loads_and_can_be_verified(self):
+        aid = "a" * 32
+        legacy = {"accounts": {aid: {"agent": "codex", "name": "Legada", "profile": "b" * 32,
+                                    "identity": None, "enabled": True, "default": True, "subscription_only": False}}}
+        self.store.write_structured_global(accounts.NAME, legacy)
+        entry, = accounts.list_accounts(self.store, {}, inspect_cli_versions=False)["accounts"]
+        self.assertEqual(entry["state"], "unchecked")
+        self.assertIsNone(entry["last_verification"])
+        self.assertEqual(self.store.read_structured_global(accounts.NAME), legacy)
+        with patch.object(accounts, "find_executable", return_value="codex.exe"):
+            self.assertEqual(self.action(aid, "status")["last_verification"]["state"], "disconnected")
+            self.assertEqual(self.action(aid, "remove"), {"removed": True})
+        self.assertEqual(self.store.read_structured_global(accounts.NAME), {"accounts": {}})
+
     def test_native_auth_actions_bind_only_the_selected_profile(self):
         first = self.add("claude", "Privada")
         second = self.add("claude", "Estúdio")
@@ -160,12 +236,21 @@ class TestAgentAccounts(unittest.TestCase):
                     break
                 threading.Event().wait(0.01)
             self.assertEqual(self.action(first, "status")["state"], "connected")
+            self.assertIn("last_verification", self.row(first))
             previous = self.row(first)["profile"]
             self.assertEqual(self.action(first, "logout")["state"], "disconnected")
             self.assertNotEqual(self.row(first)["profile"], previous)
+            with patch.object(accounts, "_AUTH", {}):
+                restarted = Storage(self.store.projects_dir)
+                entry = next(item for item in accounts.list_accounts(restarted, {})["accounts"] if item["id"] == first)
+                self.assertIsNone(entry["last_verification"])
+                self.assertEqual(entry["state"], "unchecked")
             self.assertEqual(self.action(second, "status")["state"], "connected")
             self.assertTrue(uses[other_path])
             self.assertFalse(uses[path])
+            self.assertIn("last_verification", self.row(second))
+            self.action(second, "login")
+            self.assertNotIn("last_verification", self.row(second))
             self.assertEqual(self.action(first, "remove"), {"removed": True})
             serialized = json.dumps(accounts.list_accounts(self.store, {}))
             self.assertNotIn("sensitive@example", serialized)
@@ -423,7 +508,13 @@ class TestAgentAccounts(unittest.TestCase):
             accounts._remember_identity(self.store, account_id, {"state": "connected", "_identity": "a" * 64,
                 "models": [{"id": "model-new"}], "_cli_stamp": accounts._executable_stamp(new)})
             self.assertEqual(accounts.list_accounts(self.store, discovered)["accounts"][0]["models"], [{"id": "model-new"}])
-            self.assertEqual(self.store.read_structured_global(accounts.NAME), registry)
+            old_record = registry["accounts"][account_id]
+            new_record = self.row(account_id)
+            old_summary = old_record.pop("last_verification")
+            new_summary = new_record.pop("last_verification")
+            self.assertEqual(new_record, old_record)
+            self.assertEqual(new_summary["model_count"], old_summary["model_count"])
+            self.assertNotIn("model-new", json.dumps(new_summary))
             Path(new).write_bytes(b"upgraded CLI")
             self.assertTrue(accounts.list_accounts(self.store, discovered)["accounts"][0]["catalog_stale"])
 
