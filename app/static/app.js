@@ -12,9 +12,13 @@ function esc(s) {
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
+// Códigos internos de saúde e de gate em palavras; os demais rótulos já vêm prontos.
+const STATE_LABELS = { needs_review: "pede revisão", attention: "pede atenção", blocked: "bloqueado",
+  healthy: "sem pendências", complete: "completo", ready: "pronto para aprovar" };
+function stateLabel(value) { return STATE_LABELS[value] || value; }
 function pill(label) {
   const cls = String(label).toLowerCase().replace(/[^a-z]/g, ".");
-  return `<span class="pill ${esc(cls)}">${esc(label)}</span>`;
+  return `<span class="pill ${esc(cls)}">${esc(stateLabel(label))}</span>`;
 }
 function toast(msg) {
   toastEl.textContent = msg;
@@ -102,9 +106,10 @@ async function renderHome() {
         <label for="np-name">Nome do jogo</label><input id="np-name" type="text" maxlength="120" placeholder="Ex.: Minha aventura" />
         <label for="np-loc">Pasta local (opcional)</label><input id="np-loc" type="text" placeholder="Em branco: pasta padrão do Studio" />
         <fieldset class="start-route" aria-describedby="route-help"><legend>Como você quer começar?</legend>
-          <label><input type="radio" name="np-route" value="guided" /><span><b>Preparar o projeto comigo</b><small>Etapa 0 acompanhada: Brief, GDD, Escopo e Decisões.</small></span></label>
-          <label><input type="radio" name="np-route" value="brief" /><span><b>Preparar um brief para executor</b><small>Um texto revisável para orientar outra IA, mais os mesmos documentos da Etapa 0.</small></span></label>
+          <label><input type="radio" name="np-route" value="guided" onchange="document.getElementById('np-route-error').hidden = true" /><span><b>Preparar o projeto comigo</b><small>Etapa 0 acompanhada: Brief, GDD, Escopo e Decisões.</small></span></label>
+          <label><input type="radio" name="np-route" value="brief" onchange="document.getElementById('np-route-error').hidden = true" /><span><b>Preparar um brief para executor</b><small>Um texto revisável para orientar outra IA, mais os mesmos documentos da Etapa 0.</small></span></label>
         </fieldset>
+        <p id="np-route-error" class="field-error" role="alert" hidden>Escolha acima como você quer começar.</p>
         <p id="route-help" class="muted">As duas rotas seguem depois pelo mesmo Plano, Tasks e gates. Nenhum agente executa o jogo aqui.</p>
         <label for="np-intent">Em dúvida? Descreva o que quer fazer (opcional)</label>
         <textarea id="np-intent" maxlength="1000" class="short-text" placeholder="Ex.: quero um brief para passar a um agente"></textarea>
@@ -147,9 +152,17 @@ async function createProject() {
   const name = document.getElementById("np-name").value.trim();
   const loc = document.getElementById("np-loc").value.trim();
   const selected = document.querySelector('input[name="np-route"]:checked');
-  if (!selected) return toast("Escolha uma rota inicial.");
+  // O que falta aparece junto do campo e recebe o foco, não só num aviso que some.
+  if (!name) {
+    document.getElementById("np-name").focus();
+    return toast("Informe um nome.");
+  }
+  if (!selected) {
+    document.getElementById("np-route-error").hidden = false;
+    document.querySelector('input[name="np-route"]').focus();
+    return;
+  }
   const start_route = selected.value;
-  if (!name) return toast("Informe um nome.");
   try {
     const p = await api("POST", "/api/projects", { name, location: loc || undefined, start_route });
     toast("Projeto criado.");
@@ -421,7 +434,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
     </div></aside>`;
   view.innerHTML = `<div class="project-shell" data-left-collapsed="${PANEL_PREFS.left}" data-right-collapsed="${PANEL_PREFS.right}">
     <div class="project-heading"><div><a href="#/home" class="back-link">← Launcher</a><span class="eyebrow">PROJECT WORKSPACE</span><h1>${esc(entry.name)}</h1><p>${esc(entry.next_step || "Trabalhe na sua fase atual.")}</p></div>
-      <div class="project-status"><span class="live-dot"></span> ${esc(STAGE_LABELS[gate.stage])} · ${esc(data.health)}</div></div>
+      <div class="project-status"><span class="live-dot"></span> ${esc(STAGE_LABELS[gate.stage])} · ${esc(stateLabel(data.health))}</div></div>
     ${renderStagePipeline(gate, pid, selectedStage)}
     <p class="mobile-stage-hint">Deslize para ver todas as fases →</p>
     <div class="workbench">${left}<section class="workspace-canvas" aria-label="Área de trabalho da fase">${section !== "stage" ? `<div class="canvas-breadcrumb"><a href="#/project/${esc(pid)}/stage/${selectedStage}">${esc(STAGE_LABELS[selectedStage])}</a><span> / ${esc(SECTIONS.find(([s]) => s === section)?.[1] || "Área")}</span></div>` : ""}${content}</section>${right}</div>
@@ -557,7 +570,7 @@ function projectOverview(pid, data) {
   return `
     <h1>${esc(data.entry.name)}</h1>
     <div class="card"><h2>Gate: ${esc(STAGE_LABELS[gate.stage])} → ${esc(STAGE_LABELS[gate.next_stage] || "fim")}</h2>
-      <p>Estado: ${pill(gate.status)} · saúde: ${esc(data.health)}. O avanço precisa de aprovação explícita do Dev.</p>
+      <p>Estado: ${pill(gate.status)} · saúde: ${esc(stateLabel(data.health))}. O avanço precisa de aprovação explícita do Dev.</p>
       ${blockers}${approval}${history}</div>
     ${conflictBanner}${dependencyBanner}
     <div class="card"><h3>Backup manual</h3><p>Copie este projeto e o estado atual do índice para uma nova pasta no computador que executa o Studio.</p>
