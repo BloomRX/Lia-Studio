@@ -1,11 +1,10 @@
-"""Fail-closed reader for Hub materializations. A local receipt is not a signature;
-trust comes from the reviewed lock, Hub bootstrap and the operator's machine.
-"""
+"""Read materialized Skills only when their complete tree matches the Hub lock."""
 from __future__ import annotations
 
 import hashlib
 import json
 import re
+import stat
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,11 +25,42 @@ def _lock():
                 not HASH.fullmatch(lock["manifestSha256"]) or
                 len(ids) != 16 or len(set(ids)) != 16 or
                 any(not ID.fullmatch(name) or item["file"] != name + ".lock.json" or
-                    not HASH.fullmatch(item["sha256"]) for name, item in zip(ids, lock["locks"]))):
+                    not HASH.fullmatch(item["sha256"]) or not HASH.fullmatch(item["treeSha256"])
+                    for name, item in zip(ids, lock["locks"]))):
             return None
-        return lock, set(ids)
+        return lock, {name: item["treeSha256"] for name, item in zip(ids, lock["locks"])}
     except (OSError, UnicodeError, ValueError, KeyError, TypeError):
         return None
+
+
+def _tree_sha256(files: dict[str, str]) -> str:
+    """Lia Agent Hub tree hash: UTF-8 path, NUL, hex SHA-256, newline."""
+    digest = hashlib.sha256()
+    for name, sha256 in sorted(files.items()):
+        digest.update(name.encode("utf-8") + b"\0" + sha256.encode("ascii") + b"\n")
+    return digest.hexdigest()
+
+
+def _local_stat(path: Path):
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise OSError("redirecionamento na instalação de Skill")
+    return info
+
+
+def _payload_paths(folder: Path) -> dict[str, Path]:
+    pending = [folder]
+    files = {}
+    while pending:
+        for path in pending.pop().iterdir():
+            info = _local_stat(path)
+            if stat.S_ISDIR(info.st_mode):
+                pending.append(path)
+            elif stat.S_ISREG(info.st_mode) and info.st_size <= MAX_FILE:
+                files[path.relative_to(folder).as_posix()] = path
+            else:
+                raise OSError("arquivo inválido na instalação de Skill")
+    return files
 
 
 def verified_paths(skill_id: str) -> dict[str, Path]:
@@ -38,38 +68,37 @@ def verified_paths(skill_id: str) -> dict[str, Path]:
     locked = _lock()
     if not locked or not isinstance(skill_id, str) or skill_id not in locked[1]:
         return {}
-    lock, _ = locked
+    lock, pins = locked
     try:
-        receipt = json.loads(RECEIPT.read_text(encoding="utf-8"))
+        folder = SKILLS_DIR / skill_id
+        if any(not stat.S_ISDIR(_local_stat(path).st_mode) for path in (SKILLS_DIR.parent, SKILLS_DIR, folder)):
+            return {}
+        info = _local_stat(RECEIPT)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
+            return {}
+        with RECEIPT.open("rb") as stream:
+            raw = stream.read(MAX_FILE + 1)
+        if len(raw) > MAX_FILE:
+            return {}
+        receipt = json.loads(raw.decode("utf-8"))
         if (receipt["schemaVersion"] != 1 or
                 receipt["sourceCommit"] != lock["sourceCommit"] or
                 receipt["manifestSha256"] != lock["manifestSha256"] or
-                set(receipt["skills"]) != locked[1]):
+                set(receipt["skills"]) != pins.keys()):
             return {}
         files = receipt["skills"][skill_id]
-        if not isinstance(files, dict) or "SKILL.md" not in files or not files:
+        if (not isinstance(files, dict) or "SKILL.md" not in files or
+                any(not HASH.fullmatch(expected) for expected in files.values()) or
+                _tree_sha256(files) != pins[skill_id]):
             return {}
-        folder = SKILLS_DIR / skill_id
-        if SKILLS_DIR.is_symlink() or folder.is_symlink() or not folder.is_dir():
+        found = _payload_paths(folder)
+        if found.keys() != files.keys():
             return {}
-        found = {}
-        for rel, expected in files.items():
-            if (not isinstance(rel, str) or not rel or "\\" in rel or
-                    any(p in ("", ".", "..") for p in rel.split("/")) or
-                    not HASH.fullmatch(expected)):
+        for rel, path in found.items():
+            with path.open("rb") as stream:
+                data = stream.read(MAX_FILE + 1)
+            if len(data) > MAX_FILE or hashlib.sha256(data).hexdigest() != files[rel]:
                 return {}
-            path = folder.joinpath(*rel.split("/"))
-            if any(p.is_symlink() for p in (path, *path.parents) if p != p.parent and folder in (p, *p.parents)):
-                return {}
-            if not path.is_file() or path.stat().st_size > MAX_FILE or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
-                return {}
-            found[rel] = path
-        entries = list(folder.rglob("*"))
-        if any(p.is_symlink() or not (p.is_file() or p.is_dir()) for p in entries):
-            return {}
-        actual = {p.relative_to(folder).as_posix() for p in entries if p.is_file()}
-        if actual != set(found):
-            return {}
         return found
-    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return {}

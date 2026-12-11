@@ -1,5 +1,6 @@
 """Assets locais: contrato declarativo, integridade, origem e revisão sem engine."""
 import json
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import assets
+from app.lia import assets, planning, resource_catalog
 from app.lia.storage import Storage, StorageError
 
 class TestAssets(unittest.TestCase):
@@ -113,7 +114,8 @@ class TestAssets(unittest.TestCase):
                 self.assertNotIn("png fictício",str(req("GET",base)))
                 with self.assertRaises(HTTPError) as error:
                     req("PUT",base+"/"+rec["id"],{"confirm":True})
-                self.assertEqual(error.exception.code,400)
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
                 meta={k:v for k,v in self.input.items() if k!="path"}
                 result=req("PUT",base+"/"+rec["id"],{
                     **meta,"expected_revision":rec["metadata_revision"],"confirm":True})
@@ -121,5 +123,76 @@ class TestAssets(unittest.TestCase):
                 self.assertFalse(result["engine_integrated"])
             finally:
                 http.shutdown();thread.join(5);http.server_close()
+
+    def test_resource_catalog_search_and_links_are_local_and_recoverable(self):
+        from types import SimpleNamespace
+        import app.server as server
+
+        catalog = Path(self.tmp.name).resolve() / "catalog.sqlite"
+        db = sqlite3.connect(catalog)
+        try:
+            db.executescript("""
+                PRAGMA user_version=3;
+                CREATE TABLE resources (id TEXT, name TEXT, kind TEXT, category TEXT, compatibility TEXT,
+                    availability TEXT, acquisition TEXT, license TEXT, rights_class TEXT, active INTEGER, path TEXT);
+                CREATE VIRTUAL TABLE resource_search USING fts5(name, tokenize='unicode61 remove_diacritics 2');
+                INSERT INTO resources VALUES ('fab:1', 'Cenário para Unreal', 'product', 'environment', 'Unreal 5',
+                    'local', 'confirmed', 'Licença a conferir', 'RESEARCH_ONLY', 1, 'C:/privado/original.zip');
+                INSERT INTO resources VALUES ('fab:2', 'Cenário retirado', 'product', 'environment', '',
+                    'removed', 'unknown', '', 'RESEARCH_ONLY', 0, 'C:/privado/outro.zip');
+                INSERT INTO resource_search(rowid, name) SELECT rowid, name FROM resources;
+            """)
+            db.executemany("INSERT INTO resources VALUES (?, ?, 'file', 'art', '', 'local', 'unknown', '', 'RESEARCH_ONLY', 1, NULL)",
+                           [(f"file:{index:02d}", f"Paisagem {index}") for index in range(22)])
+            db.execute("INSERT INTO resource_search(rowid, name) SELECT rowid, name FROM resources WHERE kind='file'")
+            db.commit()
+        finally:
+            db.close()
+        before = catalog.read_bytes()
+        module = planning.create_module(self.store, self.pid, {"name": "Arte"})
+        task = planning.create_task(self.store, self.pid, module["id"], {"name": "Selecionar cenário"})
+        asset = assets.register(self.store, self.pid, self.input)
+        local = SimpleNamespace(server=SimpleNamespace(server_address=("127.0.0.1", 8080)), client_address=("127.0.0.1", 5000))
+        remote = SimpleNamespace(server=local.server, client_address=("192.0.2.5", 5000))
+        base = ["assets", "resource-catalog"]
+        with patch.object(server, "storage", self.store), patch.dict("os.environ", {resource_catalog.ENV_PATH: str(catalog)}):
+            self.assertEqual(server.api_projects(remote, self.pid, base, "GET", None, {})[1], 403)
+            page = server.api_projects(local, self.pid, base + ["search"], "POST", {"text": "cenario"}, {})
+            self.assertEqual([item["resource_id"] for item in page["items"]], ["fab:1"])
+            self.assertNotIn("privado", json.dumps(page))
+            self.assertIsNone(page["next_offset"])
+            first = resource_catalog.search({"text": "paisagem"})
+            second = resource_catalog.search({"text": "paisagem", "offset": first["next_offset"]})
+            self.assertEqual((len(first["items"]), len(second["items"]), second["next_offset"]), (20, 2, None))
+            self.assertEqual(len({item["resource_id"] for item in first["items"] + second["items"]}), 22)
+            body = {"resource_id": "fab:1", "revision": page["items"][0]["revision"],
+                    "target_ref": "task:" + task["id"], "confirm": True}
+            for invalid in ({"revision": "0" * 64}, {"target_ref": "task:ausente"}, {"confirm": False}, {"path": str(catalog)}):
+                with self.assertRaises(StorageError):
+                    assets.link_resource(self.store, self.pid, {**body, **invalid})
+            linked, status = server.api_projects(local, self.pid, base + ["links"], "POST", body, {})
+            self.assertEqual(status, 201)
+            with self.assertRaisesRegex(StorageError, "já vinculado"):
+                assets.link_resource(self.store, self.pid, body)
+            with self.assertRaises(StorageError):
+                resource_catalog.search({"text": "cenário", "path": str(catalog)})
+            self.assertEqual(catalog.read_bytes(), before)
+        restarted = Storage(self.store.projects_dir)
+        with patch.dict("os.environ", {resource_catalog.ENV_PATH: ""}):
+            self.assertEqual(assets.list_resource_links(restarted, self.pid), [linked])
+            self.assertEqual(assets.list_assets(restarted, self.pid), [asset])
+            self.assertFalse(resource_catalog.configured())
+            with self.assertRaises(StorageError):
+                resource_catalog.search({"text": "cenario"})
+            self.assertFalse((self.folder / "qa.json").exists())
+            self.assertEqual(planning.get_modules(restarted, self.pid)[0]["tasks"][0]["status"], "pendente")
+            restarted.archive_project(self.pid)
+            with self.assertRaises(StorageError):
+                assets.unlink_resource(restarted, self.pid, linked["id"], {"confirm": True})
+            restarted.reopen_project(self.pid)
+            with self.assertRaises(StorageError):
+                assets.unlink_resource(restarted, self.pid, asset["id"], {"confirm": True})
+            self.assertTrue(assets.unlink_resource(restarted, self.pid, linked["id"], {"confirm": True})["removed"])
+            self.assertEqual(assets.list_resource_links(restarted, self.pid), [])
 
 if __name__=="__main__": unittest.main()

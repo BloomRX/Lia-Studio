@@ -160,7 +160,7 @@ def save_modules(storage: Storage, project_id: str, modules: List[Dict[str, Any]
 
 
 @_serialized
-def create_module(storage: Storage, project_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+def create_module(storage: Storage, project_id: str, data: Dict[str, Any], *, purpose: str = "") -> Dict[str, Any]:
     _validate_input(data, ("name", "description"), ("depends_on", "acceptance"))
     modules = get_modules(storage, project_id)
     if data.get("status", "pendente") not in EDITABLE_TASK_STATES:
@@ -174,6 +174,8 @@ def create_module(storage: Storage, project_id: str, data: Dict[str, Any]) -> Di
         "status": data.get("status", "pendente"),
         "tasks": [],
     }
+    if purpose:
+        mod["purpose"] = purpose
     modules.append(mod)
     if mod["status"] in ("em andamento", "concluído"):
         _require_dependencies_ready(modules, mod["id"])
@@ -211,7 +213,7 @@ def update_module(storage: Storage, project_id: str, module_id: str, data: Dict[
 
 
 @_serialized
-def create_task(storage: Storage, project_id: str, module_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
+def create_task(storage: Storage, project_id: str, module_id: str, data: Dict[str, Any], *, request: dict | None = None) -> Dict[str, Any]:
     _validate_input(data, ("name", "objective", "verify"), ("files", "permissions"))
     modules = get_modules(storage, project_id)
     for m in modules:
@@ -239,6 +241,8 @@ def create_task(storage: Storage, project_id: str, module_id: str, data: Dict[st
                 "review_status": "required",  # aceite criativo do Dev após validação
                 "created": _now(),
             }
+            if request is not None:
+                task["operational_request"] = request
             m["tasks"].append(task)
             save_modules(storage, project_id, modules)
             _journal(storage, project_id, f"Tarefa criada em '{m['name']}': {task['name']}.")

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import editor_runs, engine_process, godot, godot_runs, planning, run_history
+from app.lia import editor_runs, engine_process, godot, godot_runs, planning, resource_admission, run_history
 from app.lia.storage import Storage, StorageError
 
 
@@ -34,6 +34,8 @@ class FakeProcess:
 
 class EditorRunsTest(unittest.TestCase):
     def setUp(self):
+        if not os.environ.get("LIA_TEST_UNREAL_EDITOR"):
+            self.enterContext(patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(16 * 1024**3, 8 * 1024**3, 8)))
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.store = Storage(root / 'studio')
         self.pid = self.store.create_project('Jogo')['id']
@@ -45,6 +47,8 @@ class EditorRunsTest(unittest.TestCase):
         self.unity.write_text('m_EditorVersion: 2017.4.40f1\n')
         self.unreal = self.game / 'Older.uproject'
         self.unreal.write_text('{"FileVersion":3}')
+        self.fixture_marker = self.game / editor_runs.UNREAL_FIXTURE_MARKER
+        self.fixture_marker.touch()
         self.binaries = {}
         for engine, name in (('unity', 'Unity.exe'), ('unreal', 'UE4Editor.exe')):
             exe = root / name
@@ -96,6 +100,38 @@ class EditorRunsTest(unittest.TestCase):
         start.assert_not_called()
         self.assertEqual(editor_runs._load(self.store, self.pid), [])
 
+    def test_unattended_flags_are_scoped_to_the_editor_launch(self):
+        for engine, flags in (("unity", ("-batchmode", "-nographics", "-quit")),
+                              ("unreal", ("-unattended", "-NoCrashDialog", "-NoTraceServer", "-UDPMESSAGING_TRANSPORT_ENABLE=false"))):
+            with self.subTest(engine=engine):
+                config = self.config(engine)
+                process = FakeProcess()
+                process.done.set()
+                with (patch.object(editor_runs, "_platform", return_value=True),
+                      patch.object(engine_process, "start", return_value=process) as start):
+                    run = editor_runs.launch(self.store, self.pid, engine, dict(self.payload(config), unattended=True))
+                    self.terminal(run["id"])
+                self.assertTrue(start.call_args.kwargs["unattended"])
+                self.assertTrue(set(flags) <= set(start.call_args.args[0]))
+
+    def test_unreal_launch_requires_a_current_disposable_fixture_marker(self):
+        config = self.config('unreal')
+        self.assertTrue(config['disposable'])
+        self.fixture_marker.unlink()
+        self.fixture_marker.mkdir()
+        with patch.object(editor_runs, '_platform', return_value=True), \
+             patch.object(engine_process, 'start') as start:
+            self.assertFalse(editor_runs.get_config(self.store, self.pid)['unreal']['disposable'])
+            with self.assertRaisesRegex(StorageError, 'Unreal em R0'):
+                editor_runs.launch(self.store, self.pid, 'unreal', self.payload(config))
+            self.fixture_marker.rmdir()
+            config = self.config('unreal')
+            self.assertFalse(config['disposable'])
+            with self.assertRaisesRegex(StorageError, 'Unreal em R0'):
+                editor_runs.launch(self.store, self.pid, 'unreal', self.payload(config))
+        start.assert_not_called()
+        self.assertEqual(editor_runs._load(self.store, self.pid), [])
+
     def test_start_arglists_history_review_and_cancellation(self):
         configs = {kind: self.config(kind) for kind in ('unity', 'unreal')}
         for engine in ('unity', 'unreal'):
@@ -114,7 +150,7 @@ class EditorRunsTest(unittest.TestCase):
                 start.assert_not_called()
                 launched = editor_runs.launch(self.store, self.pid, engine, self.payload(configs[engine]))
                 rid = launched['id']
-                start.assert_called_once_with(argv, self.game)
+                start.assert_called_once_with(argv, self.game, unattended=False)
                 self.assertEqual(launched['kind'], engine)
                 self.assertIsNone(launched['result'])
                 with self.assertRaises(StorageError):

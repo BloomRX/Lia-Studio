@@ -6,6 +6,7 @@ Sessions simuladas legadas continuam no seu arquivo/validador próprios.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 import threading
@@ -15,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
-from . import planning, runtime_policy
+from . import engine_process, planning, runtime_policy
 from .storage import Storage, StorageError
 
 NAME = "validation_sessions.json"
@@ -44,7 +45,7 @@ PARSER = ("import ast,sys\n"
           "except (SyntaxError, ValueError, TypeError, UnicodeError):\n"
           " sys.exit(2)\n")
 _process_lock = threading.RLock()
-_processes: Dict[tuple[str, str], subprocess.Popen] = {}
+_processes: Dict[tuple[str, str], subprocess.Popen | engine_process.EngineProcess] = {}
 _cancel_requests: set[tuple[str, str]] = set()
 _active_runs: set[tuple[str, str]] = set()
 
@@ -155,6 +156,62 @@ def _source(storage: Storage, project_id: str, path: str) -> bytes:
     return data
 
 
+def _start_parser():
+    argv = [sys.executable, "-I", "-S", "-B", "-c", PARSER]
+    if os.name == "nt":
+        return engine_process.start(argv, Path(sys.executable).parent, stdin_pipe=True)
+    # The fixed parser uses a stdin pipe and never launches subprocesses.
+    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def _wait_parser(proc, data):
+    if os.name != "nt":
+        proc.communicate(data, timeout=TIMEOUT)
+        return proc.returncode
+
+    # The source can exceed pipe capacity. Waiting in parallel lets the Job
+    # close on timeout or cancellation even if the child stops reading.
+    write_failed = threading.Event()
+
+    def feed():
+        try:
+            try:
+                if data:
+                    proc.write_stdin(data)
+            finally:
+                proc.close_stdin()
+        except OSError:
+            write_failed.set()
+
+    writer = threading.Thread(target=feed, name="lia-parser-stdin", daemon=True)
+    writer.start()
+    try:
+        code = proc.wait(timeout=TIMEOUT)["exit_code"]
+    finally:
+        writer.join(1)
+    if code in (0, 2) and (writer.is_alive() or write_failed.is_set()):
+        raise OSError("envio da fonte ao parser incompleto")
+    return code
+
+
+def _stop_parser(proc):
+    if os.name == "nt":
+        proc.cancel()
+    else:
+        proc.terminate()
+
+
+def _close_parser(proc):
+    try:
+        if os.name == "nt":
+            proc.close()
+        elif proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass  # A cleanup error does not make uncertain validation a success.
+
+
 def run_syntax_check(storage: Storage, project_id: str, module_id: str,
                      task_id: str, path: str, confirmed: bool) -> Dict[str, Any]:
     """Ação limitada: parser subprocessado, resultado persistido; nenhum gate muda."""
@@ -193,33 +250,24 @@ def run_syntax_check(storage: Storage, project_id: str, module_id: str,
     try:
         proc = None
         try:
-            proc = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", PARSER],
-                                    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL)
-            with _process_lock:
+            proc = _start_parser()
+            with storage.stage_lock, _process_lock:
                 _processes[(project_id, sid)] = proc
-            try:
-                proc.communicate(data, timeout=TIMEOUT)
-                with _process_lock:
-                    cancelled = (project_id, sid) in _cancel_requests
-                if cancelled and proc.returncode != 0:
-                    state = "cancelled"
-                else:
-                    state = ("completed" if proc.returncode == 0 else
-                             "failed" if proc.returncode == 2 else "error")
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.communicate()
-                state = "timed_out"
-        except (OSError, ValueError):
+                if (project_id, sid) in _cancel_requests:
+                    _stop_parser(proc)
+            code = _wait_parser(proc, data)
+            with _process_lock:
+                cancelled = (project_id, sid) in _cancel_requests
+            cancel_exit = code == engine_process.CANCEL_EXIT_CODE if os.name == "nt" else code != 0
+            state = ("cancelled" if cancelled and cancel_exit else
+                     "completed" if code == 0 else "failed" if code == 2 else "error")
+        except (subprocess.TimeoutExpired, TimeoutError):
+            state = "timed_out"
+        except (OSError, ValueError, RuntimeError):
             state = "error"
         finally:
-            if proc is not None and proc.poll() is None:
-                try:
-                    proc.kill()
-                    proc.communicate(timeout=1)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass  # resultado incerto; o histórico running não vira sucesso
+            if proc is not None:
+                _close_parser(proc)
             with _process_lock:
                 _processes.pop((project_id, sid), None)
                 _cancel_requests.discard((project_id, sid))
@@ -250,19 +298,21 @@ def request_cancel(storage: Storage, project_id: str, session_id: str, confirmed
         if not record or record["state"] != "running":
             raise StorageError("Session não está executando; confira estado antes de cancelar")
         with _process_lock:
-            proc = _processes.get((project_id, session_id))
-            if proc is None:
+            key = (project_id, session_id)
+            if key not in _active_runs:
                 raise StorageError("processo não está ativo neste Studio; inspecione o histórico")
-            _cancel_requests.add((project_id, session_id))
+            proc = _processes.get(key)
+            _cancel_requests.add(key)
         record.update(state="cancellation_pending", result_code="cancel_requested")
         try:
             storage.write_history(project_id, NAME, records)
         except Exception:
             with _process_lock:
-                _cancel_requests.discard((project_id, session_id))
+                _cancel_requests.discard(key)
             raise
     try:
-        proc.terminate()
+        if proc is not None:
+            _stop_parser(proc)
     except OSError as exc:
         raise StorageError("cancelamento solicitado, mas parada do processo incerta; inspecione estado") from exc
     return {"id": session_id, "state": "cancellation_pending",

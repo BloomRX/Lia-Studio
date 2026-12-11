@@ -1,8 +1,14 @@
 """A divisão curta deve preservar todos os testes da suíte anterior."""
 import ast
 import io
+import json
+import os
+import shutil
 import sys
+import tempfile
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -55,6 +61,49 @@ class TestParts(unittest.TestCase):
             run.reset_mock()
             self.assertEqual(verify_alpha.main(["--part", "11"]), 2)
             run.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "supervisão do verificador no Windows")
+    def test_supervisor_start_failure_is_a_failed_check_without_fallback(self):
+        with (patch("app.lia.engine_process.start", side_effect=OSError("fixture")) as start,
+              patch.object(verify_alpha.subprocess, "run") as fallback,
+              redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as stderr):
+            self.assertFalse(verify_alpha.check("Fixture", [sys.executable, "-c", "pass"]))
+        start.assert_called_once()
+        fallback.assert_not_called()
+        self.assertIn("Falha na supervisão", stderr.getvalue())
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("node"), "regressão de Node no Windows")
+    def test_node_gate_reaps_descendant_after_nonzero_exit(self):
+        import _winapi
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        pid_file = root / "child.txt"
+        stop_file = root / "exit.txt"
+        script = f"""
+const fs = require('fs');
+const child = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'],
+                                              {{ stdio: 'inherit', windowsHide: true }});
+fs.writeFileSync({json.dumps(str(pid_file))}, String(child.pid));
+setInterval(() => {{ if (fs.existsSync({json.dumps(str(stop_file))})) process.exit(7); }}, 20);
+setTimeout(() => process.exit(9), 10000);
+"""
+        with ThreadPoolExecutor(max_workers=1) as executor, redirect_stdout(io.StringIO()):
+            result = executor.submit(verify_alpha.check, "Node controlado", [shutil.which("node"), "-e", script])
+            deadline = time.monotonic() + 5
+            pid = ""
+            while time.monotonic() < deadline and not pid.isdecimal():
+                if pid_file.exists():
+                    pid = pid_file.read_text(encoding="ascii")
+                time.sleep(.02)
+            self.assertTrue(pid.isdecimal(), "o Node da fixture deve registrar o PID do descendente")
+            handle = _winapi.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+            try:
+                self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_TIMEOUT)
+                stop_file.touch()
+                self.assertFalse(result.result(7))
+                self.assertEqual(_winapi.WaitForSingleObject(handle, 5000), _winapi.WAIT_OBJECT_0)
+            finally:
+                _winapi.CloseHandle(handle)
 
 
 if __name__ == "__main__":

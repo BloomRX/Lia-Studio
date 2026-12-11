@@ -131,14 +131,16 @@ class TestStartRoutes(unittest.TestCase):
                 self.assertEqual(self.store.list_projects(), [])
                 with self.assertRaises(HTTPError) as invalid:
                     post("/api/projects", {"name": "Errado", "start_route": "auto"})
-                self.assertEqual(invalid.exception.code, 400)
+                with invalid.exception as response:
+                    self.assertEqual(response.code, 400)
                 self.assertEqual(self.store.list_projects(), [])
                 p = post("/api/projects", {"name": "Ilhas", "start_route": "brief"})
                 self.assertEqual(p["start_route"], "brief")
                 pid = p["id"]
                 with self.assertRaises(HTTPError) as missing:
                     post(f"/api/projects/{pid}/bootstrap", {"answers": {"idea": "Ilhas"}})
-                self.assertEqual(missing.exception.code, 400)
+                with missing.exception as response:
+                    self.assertEqual(response.code, 400)
                 result = post(f"/api/projects/{pid}/bootstrap", {"answers": {"idea": "Ilhas", "delivery": "Demo"}})
                 self.assertIn("EXECUTION_BRIEF.md", result["docs"])
                 with urlopen(base + f"/api/projects/{pid}", timeout=5) as reply:

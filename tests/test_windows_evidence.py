@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired, run
 from unittest.mock import patch
@@ -124,7 +125,9 @@ class WindowsEvidenceTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "['engine_process']")
 
     def test_save_is_new_and_stays_inside_repo(self):
-        with tempfile.TemporaryDirectory(dir=we.ROOT) as temp, patch.object(we, 'REPORTS', Path(temp)):
+        with tempfile.TemporaryDirectory(dir=we.ROOT) as temp, \
+             patch.object(we, 'REPORTS', Path(temp)), patch.object(we, 'datetime') as clock:
+            clock.now.return_value = datetime(2026, 12, 6, 5, 0, 0, tzinfo=timezone.utc)
             path = we.save({'revision_tested':'a'*40, 'checks':[]})
             self.assertIn('windows-check-', path.name)
             self.assertEqual(json.loads(path.read_text())['checks'], [])

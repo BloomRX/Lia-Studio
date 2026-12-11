@@ -19,7 +19,7 @@ ACTIONS = ("run", "editor")
 STATES = ("running", "cancellation_pending", "completed", "failed", "cancelled")
 OUTCOMES = {
     "completed": ("exit_zero",),
-    "failed": ("exit_nonzero", "start_error", "supervision_error"),
+    "failed": ("exit_nonzero", "start_error", "supervision_error", "windows_dialog_required", "windows_elevation_required"),
     "cancelled": ("cancelled",),
 }
 LOG_LIMIT = 65536
@@ -131,7 +131,8 @@ def validate_entries(records):
         if ((code == "exit_zero" and exit_code != 0)
             or (code == "exit_nonzero" and (exit_code is None or exit_code == 0))
             or (code == "cancelled" and exit_code != engine_process.CANCEL_EXIT_CODE)
-            or (code in ("start_error", "supervision_error") and exit_code is not None)):
+            or (code in ("start_error", "supervision_error", "windows_dialog_required", "windows_elevation_required")
+                and exit_code is not None)):
             raise StorageError("código de saída Godot incompatível com o resultado")
 
 
@@ -148,6 +149,12 @@ def _key(storage, pid, rid):
 def has_active(storage, pid):
     with _active_lock:
         return any(key[:2] == (storage.projects_dir, pid) for key in _active)
+
+
+def active_paths(storage, pid):
+    with _active_lock:
+        ids = {key[2] for key in _active if key[:2] == (storage.projects_dir, pid)}
+    return [Path(item["project_path"]).parent for item in _load(storage, pid) if item["id"] in ids] if ids else []
 
 
 def public_run(storage, pid, run, *, logs=False):
@@ -208,7 +215,7 @@ def _finish(storage, pid, rid, output, failure=None):
         if not current or current["finished_at"] is not None:
             raise StorageError("estado terminal Godot não pode ser substituído")
         if failure:
-            state, result = "failed", _result(failure)
+            state, result = "failed", _result(failure, **(output or {}))
         else:
             exit_code = output["exit_code"]
             cancelled = current["state"] == "cancellation_pending" and exit_code == engine_process.CANCEL_EXIT_CODE
@@ -221,10 +228,12 @@ def _finish(storage, pid, rid, output, failure=None):
         return current
 
 
-def _wait(storage, pid, rid, process):
+def _wait(storage, pid, rid, process, reservation=None):
     failure = None
     try:
         output = process.wait()
+    except engine_process.InteractionRequired as exc:
+        output, failure = process.snapshot(), exc.code
     except Exception:
         output, failure = None, "supervision_error"
         try:
@@ -240,11 +249,14 @@ def _wait(storage, pid, rid, process):
         finally:
             with _active_lock:
                 _active.pop(_key(storage, pid, rid), None)
+            if reservation:
+                reservation.release()
 
 
 def launch(storage, pid, data):
-    from . import editor_runs
-    if (type(data) is not dict or set(data) != {"action", "module_id", "task_id", "confirm", "revision"}
+    from . import agent_runtime, editor_runs, resource_admission
+    if (type(data) is not dict or set(data) - {"unattended"} != {"action", "module_id", "task_id", "confirm", "revision"}
+        or type(data.get("unattended", False)) is not bool
         or data["confirm"] is not True or data["action"] not in ACTIONS
         or any(type(data[k]) is not str for k in ("module_id", "task_id", "revision"))):
         raise StorageError("confirme abrir ou executar a Godot com a configuração exibida")
@@ -259,11 +271,18 @@ def launch(storage, pid, data):
             raise StorageError("já existe uma engine ativa neste projeto")
     prepared = godot.prepare(storage, pid, config["executable"], config["project_path"])
     argv = [prepared["executable"], "--path", prepared["project_dir"]]
+    if data.get("unattended"):
+        if not prepared["version"].startswith("4."):
+            raise StorageError("a execução Godot sem interface exige Godot 4.x")
+        argv.append("--headless")
     if data["action"] == "editor":
         argv.append("--editor")
-    with storage.stage_lock:
+    kind = "editor" if data["action"] == "editor" else "game"
+    with storage.stage_lock, resource_admission.reserve(kind) as reservation:
         _require_active_project(storage, pid)
         _validate_target(storage, pid, mid, tid)
+        if agent_runtime.has_edit_at(storage, pid, prepared["project_dir"]):
+            raise agent_runtime.ProjectBusy("uma edição usa este projeto Godot; aguarde sua conclusão")
         if _config(storage, pid) != config or has_active(storage, pid) or editor_runs.has_active(storage, pid):
             raise StorageError("a configuração ou a execução mudou; revise antes de continuar")
         current_descriptor = godot.inspect_descriptor(storage, pid, config["project_path"])
@@ -282,22 +301,23 @@ def launch(storage, pid, data):
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
-            process = engine_process.start(argv, Path(prepared["project_dir"]))
-        except (OSError, StorageError):
-            return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
+            process = engine_process.start(argv, Path(prepared["project_dir"]), unattended=data.get("unattended", False))
+        except (OSError, StorageError) as exc:
+            code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
+            return public_run(storage, pid, _finish(storage, pid, rid, None, code))
         with _active_lock:
             _active[_key(storage, pid, rid)] = process
-        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process), daemon=True)
         try:
+            worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, reservation), daemon=True)
             worker.start()
         except RuntimeError:
             try:
-                process.cancel()
-                process.wait()
+                process.close()
             finally:
                 with _active_lock:
                     _active.pop(_key(storage, pid, rid), None)
             return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
+        reservation.retain()
         return public_run(storage, pid, record)
 
 

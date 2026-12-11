@@ -1,0 +1,242 @@
+"""One Studio server per local store, with discovery via its live file lock."""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import errno
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import stat
+import subprocess
+import tempfile
+
+from .storage import StorageError
+
+LOCK_NAME = ".lia-server"
+MAX_INFO = 512
+OWNER_VERIFIER = ".lia-owner-verifier"
+_OWNER_TOKEN_LENGTH = 43
+OWNER_TOKEN = re.compile(rf"[A-Za-z0-9_-]{{{_OWNER_TOKEN_LENGTH}}}\Z")
+OWNER_GENERATION = re.compile(r"[0-9a-f]{32}\Z")
+_OWNER_DIGEST = re.compile(rb"[0-9a-f]{64}\Z")
+_OWNER_TOKEN_RUN = re.compile(rf"[A-Za-z0-9_-]{{{_OWNER_TOKEN_LENGTH},}}")
+
+
+def _digest_owner_token(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest().encode("ascii")
+
+
+def enroll_owner(root):
+    token = secrets.token_urlsafe(32)
+    with claim(root, ("127.0.0.1", 0)):
+        path = root / OWNER_VERIFIER
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            raise StorageError("este armazenamento já tem uma credencial do proprietário; use --reset-owner se a perdeu") from None
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(_digest_owner_token(token))
+            stream.flush()
+            os.fsync(stream.fileno())
+    return token
+
+
+def _owner_file(root):
+    path = root / OWNER_VERIFIER
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise StorageError("verificador local do proprietário inválido")
+    return path, info
+
+
+def owner_credential(root):
+    """Read the legacy digest or the atomically rotated digest and grant generation."""
+    found = _owner_file(root)
+    if found is None:
+        return None
+    path, info = found
+    if not 0 < info.st_size <= MAX_INFO:
+        raise StorageError("verificador local do proprietário inválido")
+    with path.open("rb") as stream:
+        value = stream.read(MAX_INFO + 1)
+    if _OWNER_DIGEST.fullmatch(value):
+        return value, None
+    try:
+        record = json.loads(value)
+    except (ValueError, RecursionError):
+        raise StorageError("verificador local do proprietário inválido") from None
+    if (len(value) > MAX_INFO or type(record) is not dict or record.keys() != {"version", "verifier", "generation"}
+            or record["version"] != 2 or not isinstance(record["verifier"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", record["verifier"])
+            or not isinstance(record["generation"], str) or not OWNER_GENERATION.fullmatch(record["generation"])):
+        raise StorageError("verificador local do proprietário inválido")
+    return record["verifier"].encode("ascii"), record["generation"]
+
+
+def owner_verifier(root):
+    credential = owner_credential(root)
+    return credential[0] if credential else None
+
+
+def reset_owner(root, *, confirm):
+    """Rotate offline under the existing storage lock, only after Windows verifies its owner."""
+    if os.name != "nt":
+        raise StorageError("a redefinição local exige Windows 11 com Windows Hello")
+    from . import windows_consent
+    with claim(root, ("127.0.0.1", 0)):
+        found = _owner_file(root)
+        if found is None:
+            raise StorageError("este armazenamento ainda não tem credencial; use --init-owner")
+        path, original = found
+        windows_consent.require_current_file_owner(path)
+        if not confirm():
+            raise StorageError("redefinição cancelada")
+        windows_consent.verify_at_desktop("Lia Studio: redefinir a credencial do proprietário e suspender autorizações anteriores.")
+        current = _owner_file(root)
+        if current is None or current[1] != original or current[1].st_mtime_ns != original.st_mtime_ns:
+            raise StorageError("o verificador mudou durante a confirmação; revise o armazenamento e repita")
+        windows_consent.require_current_file_owner(path)
+        token = secrets.token_urlsafe(32)
+        replacement = {"version": 2, "verifier": _digest_owner_token(token).decode("ascii"),
+                       "generation": secrets.token_hex(16)}
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=root, prefix=".lia-owner-", delete=False) as stream:
+                temporary = stream.name
+                json.dump(replacement, stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+        return token
+
+
+def owner_authorized(header, verifier):
+    scheme, _, token = (header or "").partition(" ")
+    return bool(verifier and scheme == "Bearer" and OWNER_TOKEN.fullmatch(token)
+                and hmac.compare_digest(_digest_owner_token(token), verifier))
+
+
+def contains_owner_token(value, verifier):
+    """Recognize the current credential in inherited input without retaining it."""
+    if not verifier:
+        return False
+    for match in _OWNER_TOKEN_RUN.finditer(value):
+        start, end = match.span()
+        for offset in range(start, end - _OWNER_TOKEN_LENGTH + 1):
+            if hmac.compare_digest(_digest_owner_token(value[offset:offset + _OWNER_TOKEN_LENGTH]), verifier):
+                return True
+    return False
+
+
+def source_revision(root):
+    """Snapshot once per server startup. Packaged installs without Git report unknown."""
+    identity = {"revision": None, "revision_dirty": None}
+    if not (root / ".git").exists():
+        return identity
+    prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]
+    from .engine_process import build_env, run_command
+    try:
+        env = {**build_env(), "GIT_TERMINAL_PROMPT": "0"}
+        revision = run_command([*prefix, "rev-parse", "HEAD"], timeout=3, env=env)
+        revision.check_returncode()
+        head = revision.stdout.strip()
+        if re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", head):
+            identity["revision"] = head.decode("ascii")
+        status = run_command([*prefix, "status", "--porcelain", "--untracked-files=no"], timeout=3, env=env)
+        status.check_returncode()
+        identity["revision_dirty"] = bool(status.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return identity
+
+
+def _file(root, *, create):
+    path = root / LOCK_NAME
+    flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        if not create:
+            return None
+        before = None
+    if before is not None and (not stat.S_ISREG(before.st_mode)
+            or getattr(before, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise StorageError("registro local do serviço inválido")
+    fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    stream = os.fdopen(fd, "r+b", buffering=0)
+    if path.is_symlink() or not stat.S_ISREG(os.fstat(fd).st_mode):
+        stream.close()
+        raise StorageError("registro local do serviço inválido")
+    return stream
+
+
+def _acquire(stream):
+    stream.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+            raise
+        return False
+    return True
+
+
+def _release(stream):
+    stream.seek(0)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+def active(root):
+    stream = _file(root, create=False)
+    if stream is None:
+        return False, None
+    with stream:
+        if _acquire(stream):
+            _release(stream)
+            return False, None
+        stream.seek(1)
+        content = stream.read(MAX_INFO + 1)
+        try:
+            info = json.loads(content) if len(content) <= MAX_INFO else None
+        except ValueError:
+            info = None
+        if not isinstance(info, dict) or info.keys() != {"host", "port"} or type(info["port"]) is not int:
+            info = None
+        return True, info
+
+
+@contextmanager
+def claim(root, address):
+    root.mkdir(parents=True, exist_ok=True)
+    with _file(root, create=True) as stream:
+        if not _acquire(stream):
+            raise StorageError("já existe um Studio ativo para este armazenamento")
+        try:
+            host, port = address
+            stream.seek(1)
+            stream.write(json.dumps({"host": host, "port": port}).encode("ascii"))
+            stream.truncate()
+            yield
+        finally:
+            stream.truncate(0)
+            _release(stream)

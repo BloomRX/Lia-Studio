@@ -11,11 +11,24 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $bundle = (Resolve-Path -LiteralPath $BundleDirectory).Path
 $hub = (Resolve-Path -LiteralPath $HubCheckout).Path
 $locked = Get-Content -Raw (Join-Path $PSScriptRoot 'hub-skills.lock.json') | ConvertFrom-Json
-# Nunca executar um script de checkout diferente do commit revisado no lock.
+# Nunca executar script/CLI de um checkout diferente da revisão do Hub fixada no lock.
+# sourceCommit é a PROCEDÊNCIA do conteúdo (commit do Studio, conferido nos *-origin.json);
+# hubCommit é a revisão do Hub cujo bootstrap e CLI materializam o lote.
 $actualCommit = (& git -C $hub rev-parse HEAD 2>$null)
-if ($LASTEXITCODE -ne 0 -or $actualCommit -cne $locked.sourceCommit) {
-    throw 'Checkout do Hub não corresponde ao sourceCommit fixado; não executar bootstrap.'
+if ($LASTEXITCODE -ne 0 -or -not $locked.hubCommit -or $actualCommit -cne $locked.hubCommit) {
+    throw 'Checkout do Hub não corresponde ao hubCommit fixado; não executar bootstrap.'
 }
+if (@(& git -C $hub status --porcelain -- scripts src 2>$null).Count -ne 0) {
+    throw 'Hub com alterações locais em scripts/src; use checkout limpo do hubCommit.'
+}
+foreach ($property in $locked.hubFiles.PSObject.Properties) {
+    $hubFile = Join-Path $hub $property.Name
+    if (-not (Test-Path -LiteralPath $hubFile -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $hubFile).Hash -ine $property.Value) {
+        throw "Arquivo do Hub diverge do lock: $($property.Name)"
+    }
+}
+if (@($locked.hubFiles.PSObject.Properties).Count -lt 1) { throw 'Lock sem hubFiles; revisão necessária.' }
 $runnerScript = Join-Path $hub 'scripts/bootstrap_studio_library.ps1'
 if (-not (Test-Path -LiteralPath $runnerScript -PathType Leaf)) {
     throw 'Bootstrap de Skills indisponível neste checkout do Hub.'
@@ -28,9 +41,24 @@ if ($locked.locks.Count -ne 16 -or @($locked.locks.file | Select-Object -Unique)
     throw 'Lock de Skills incompleto ou duplicado; revisão necessária.'
 }
 foreach ($entry in $locked.locks) {
-    if ($entry.file -cnotmatch '^lia-[a-z0-9-]+\.lock\.json$' -or
-        (Get-FileHash -LiteralPath (Join-Path $bundle $entry.file)).Hash -ine $entry.sha256) {
+    if ($entry.file -cnotmatch '^lia-[a-z0-9-]+\.lock\.json$') {
+        throw "Nome de manifesto de Skill inválido: $($entry.file)"
+    }
+    $skillLock = Join-Path $bundle $entry.file
+    if ((Get-FileHash -LiteralPath $skillLock).Hash -ine $entry.sha256) {
         throw "Manifesto de Skill divergente: $($entry.file)"
+    }
+    $pinned = Get-Content -Raw -LiteralPath $skillLock -Encoding utf8 | ConvertFrom-Json
+    if ($entry.treeSha256 -cnotmatch '^[a-f0-9]{64}$' -or $pinned.treeSha256 -cne $entry.treeSha256) {
+        throw "Árvore de Skill divergente do lock: $($entry.file)"
+    }
+}
+# Proveniência: cada pacote declara o commit/repositório de origem do conteúdo.
+foreach ($entry in $locked.locks) {
+    $originFile = Join-Path $bundle ($entry.file -creplace '\.lock\.json$', '-origin.json')
+    $origin = Get-Content -Raw -LiteralPath $originFile -Encoding utf8 | ConvertFrom-Json
+    if ($origin.commit -cne $locked.sourceCommit -or $origin.repository -cne $locked.sourceRepository) {
+        throw "Proveniência divergente do lock: $($entry.file)"
     }
 }
 $runner = @{}

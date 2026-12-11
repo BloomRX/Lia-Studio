@@ -634,6 +634,22 @@ assert.equal(reloads, 1);
   editorFields['editor-exe-unity'].value = 'C:/other.exe';
   editorHandlers['editor-exe-unity:input']();
   assert.equal(editorFields['editor-launch-unity'].disabled,true);
+  const unrealConfig = {revision:'sha-unreal', executable:'F:/UnrealEditor.exe',
+    project_path:'J:/Relatos/Relatos.uproject', disposable:false};
+  context.fetch=async(url,options)=>{
+    editorCalls.push({url,options});
+    return {ok:true,json:async()=>options.method === 'GET' ? {configurations:{unreal:unrealConfig}} : unrealConfig};
+  };
+  await context.wireConfig('project-1',{entry:{archived:false},modules:[]});
+  assert.equal(editorFields['editor-project-unreal'].value,unrealConfig.project_path);
+  assert.equal(editorFields['editor-launch-unreal'].disabled,true);
+  assert.match(editorFields['editor-status-unreal'].textContent,/R0/);
+  await editorHandlers['editor-save-unreal:click']();
+  assert.equal(editorFields['editor-launch-unreal'].disabled,true);
+  assert.match(editorFields['editor-status-unreal'].textContent,/R0/);
+  unrealConfig.disposable = true;
+  await editorHandlers['editor-save-unreal:click']();
+  assert.equal(editorFields['editor-launch-unreal'].disabled,false);
   assert.match(configHtml, /Encontrar apps locais/);
   const appHandlers = {};
   const appButton = {disabled:false,addEventListener:(_,fn)=>appHandlers.search=fn};
@@ -679,6 +695,7 @@ assert.equal(reloads, 1);
   await context.renderGlobalConfig();
   assert.match(view.innerHTML, /Verificar serviço local/);
   assert.match(view.innerHTML, /Conexão de IA/);
+  assert.match(view.innerHTML, /href="#\/config\/engines">Engines/);
   assert.deepEqual(configCalls.map(call => call.url),
     ['/api/providers/settings', '/api/providers', '/api/combos/declarations', '/api/gateway/connection']);
   assert.match(view.innerHTML, /cota free_quota pode acabar/);
@@ -733,10 +750,130 @@ assert.equal(reloads, 1);
   assert.match(comboResult.textContent,/foto/);
   assert.equal(comboSave.disabled,false);
   assert.doesNotMatch(view.innerHTML,/Agent Runtime conectado/);
+
+  // Engines central consulta adapters locais e deixa os vínculos existentes acessíveis.
+  const globalSettingsGet = context.document.getElementById;
+  const hashBeforeEngines = context.location.hash;
+  const engineControls = new Map();
+  function engineControl(name) {
+    if (!engineControls.has(name)) engineControls.set(name, {value:'', focus(){}, querySelectorAll(){return [];}});
+    return engineControls.get(name);
+  }
+  context.document.getElementById = id => id.startsWith('engines-') ? engineControl(id.slice(8)) : globalSettingsGet(id);
+  context.location.hash = '#/config/engines/project-1';
+  const engineCalls = [];
+  const engineInventory = {
+    schema_version:1, engine:'unreal', status:'available', binding_revision:'link-a', inventory_revision:'snapshot-a',
+    installation:{root:'F:/UE_5.9', version:'5.9.0', verified:true}, project:{name:'Jogo <local>', mode:'r0'},
+    plugins:[
+      {id:'ControlRig', name:'Control Rig <local>', version:'1.2', source:'marketplace', descriptor:'F:/<meta>/ControlRig.uplugin',
+        editor:{state:'enabled', reason:'Declaração do .uproject'}, shipping:{state:'excluded', reason:'Alvo Editor'},
+        dependencies:[{id:'Core <editor>', optional:false, editor:true, shipping:false}]},
+      ...Array.from({length:24}, (_,i) => ({id:`Plugin${i}`, name:`Plugin ${i}`, source:'engine',
+        editor:{state:'disabled'}, shipping:{state:'unknown'}, dependencies:[]})),
+    ],
+    issues:[{code:'warning', message:'Metadado <local>', plugin:'ControlRig'}],
+    profile:{id:'unreal-ai-editor', name:'Perfil de desenvolvimento com IA', plugins:['ModelContextProtocol','ToolsetRegistry']},
+  };
+  const planResultFixture = {status:'ready', changes:[{id:'ControlRig', reason:'Motivo <local>'}], blockers:[],
+    affected_files:['Game<local>.uproject'], restart_required:true, risks:['Risco <local>'],
+    dependencies:[{id:'Core <editor>', state:'enabled', optional:false}]};
+  let finishEnginePlan, deferEnginePlan = false, fixtureMayApply = false;
+  const okEngine = data => ({ok:true, json:async () => data});
+  context.fetch = async (url, opts) => {
+    engineCalls.push({url, method:opts.method, body:opts.body && JSON.parse(opts.body)});
+    if (url === '/api/engines/unreal/installs') return okEngine({installs:[
+      {root:'F:/UE_5.9',version:'5.9.0',verified:true}, {root:'G:/<candidato>',version:'5.8.1',verified:false},
+    ]});
+    if (url === '/api/projects') return okEngine({projects:[{id:'project-1',name:'Projeto <local>'},{id:'other',name:'Outro'}]});
+    if (url.endsWith('/project-1/unreal/plugins')) return okEngine(engineInventory);
+    if (url.endsWith('/other/unreal/plugins')) return okEngine({status:'unlinked',plugins:[]});
+    if (url.endsWith('/unreal/plugins/plan')) {
+      if (deferEnginePlan) return new Promise(resolve => { finishEnginePlan = resolve; });
+      return okEngine({...planResultFixture, can_apply:fixtureMayApply, plan_revision:'confirmed-plan'});
+    }
+    if (url.endsWith('/unreal/plugins/apply')) return okEngine({status:'applied',descriptor:'Game<local>.uproject',backup:'qa/<backup>.bak'});
+    if (url === '/api/apps/discover') return okEngine({candidates:[
+      {app:'godot',path:'C:/<Godot>.exe',source:'PATH'}, {app:'unity',path:'C:/Unity.exe'}, {app:'blender',path:'C:/Blender.exe'},
+    ]});
+    assert.fail(`URL inesperada em Engines: ${url}`);
+  };
+  await context.navigate();
+  assert.deepEqual(engineCalls.map(({url,method}) => [method,url]), [
+    ['GET','/api/engines/unreal/installs'], ['GET','/api/projects'], ['GET','/api/projects/project-1/unreal/plugins'],
+  ]);
+  assert.match(view.innerHTML, /href="#\/config\/engines" aria-current="page">Engines/);
+  assert.match(engineControl('installs').innerHTML, /Unreal 5\.9\.0/);
+  assert.doesNotMatch(engineControl('installs').innerHTML, /5\.8\.1|<candidato>/);
+  assert.match(engineControl('project').innerHTML, /Projeto &lt;local&gt;/);
+  assert.match(engineControl('project-links').innerHTML, /\/project-1\/godot\/preparation/);
+  assert.match(engineControl('project-links').innerHTML, /\/project-1\/config\/preparation/);
+  assert.match(engineControl('inventory-status').textContent, /Jogo <local>.*R0/);
+  assert.match(engineControl('issues').innerHTML, /Metadado &lt;local&gt;/);
+  assert.match(engineControl('plugin-list').innerHTML, /Control Rig &lt;local&gt;/);
+  assert.match(engineControl('plugin-list').innerHTML, /Pasta Marketplace da engine/);
+  assert.match(engineControl('plugin-list').innerHTML, /Core &lt;editor&gt;.*obrigatória/);
+  assert.match(engineControl('plugin-list').innerHTML, /Editor: Aplicável · Shipping: Fora dos filtros/);
+  assert.equal(engineControl('page-status').textContent,'1–12 de 25 plugins');
+  engineControl('next').onclick();
+  assert.equal(engineControl('page-status').textContent,'13–24 de 25 plugins');
+  engineControl('filter').value = 'core <editor>';
+  engineControl('filter').oninput();
+  assert.equal(engineControl('page-status').textContent,'1 plugin');
+  engineControl('plugin-list').onchange({target:{dataset:{enginePlugin:'ControlRig'},checked:true}});
+  await engineControl('plan-selection').onclick();
+  assert.deepEqual(engineCalls.at(-1), {url:'/api/projects/project-1/unreal/plugins/plan', method:'POST',
+    body:{binding_revision:'link-a', inventory_revision:'snapshot-a', plugin_ids:['ControlRig']}});
+  assert.match(engineControl('plan-result').innerHTML, /Game&lt;local&gt;\.uproject/);
+  assert.match(engineControl('plan-result').innerHTML, /Risco &lt;local&gt;/);
+  assert.match(engineControl('plan-result').innerHTML, /Dependências transitivas \(1\)/);
+  assert.match(engineControl('plan-result').innerHTML, /Core &lt;editor&gt;.*obrigatória.*Habilitado/);
+  assert.match(engineControl('plan-result').innerHTML, /reiniciar o editor/);
+  assert.doesNotMatch(engineControl('plan-result').innerHTML, /<button/);
+  await engineControl('scan').onclick();
+  assert.deepEqual(engineCalls.at(-1), {url:'/api/apps/discover',method:'POST',body:{confirm:true,roots:[]}});
+  assert.match(engineControl('candidates').innerHTML, /C:\/&lt;Godot&gt;\.exe/);
+  assert.match(engineControl('candidates').innerHTML, /Unity\.exe/);
+  assert.doesNotMatch(engineControl('candidates').innerHTML, /Blender/);
+  assert.match(engineControl('scan-status').textContent,/versões.*aguardam verificação/);
+  deferEnginePlan = true;
+  const pendingEnginePlan = engineControl('plan-profile').onclick();
+  assert.deepEqual(engineCalls.at(-1).body, {binding_revision:'link-a',inventory_revision:'snapshot-a',profile:'unreal-ai-editor'});
+  engineControl('project').value = 'other';
+  await engineControl('project').onchange();
+  finishEnginePlan(okEngine({status:'blocked',blockers:[{message:'Prévia desatualizada'}]}));
+  await pendingEnginePlan;
+  assert.match(engineControl('inventory-status').textContent,/ainda não tem vínculo Unreal/);
+  assert.equal(engineControl('inventory').hidden,true);
+  assert.equal(engineControl('plan-result').innerHTML,'');
+
+  fixtureMayApply = true;
+  deferEnginePlan = false;
+  engineInventory.project.mode = 'fixture';
+  engineControl('project').value = 'project-1';
+  await engineControl('project').onchange();
+  await engineControl('plan-profile').onclick();
+  assert.match(engineControl('plan-result').innerHTML,/Aplicar na fixture/);
+  context.confirm = () => false;
+  await engineControl('apply-plan').onclick();
+  assert.ok(!engineCalls.some(call=>call.url.endsWith('/apply')));
+  let activationConsent;
+  context.confirm = message => { activationConsent = message; return true; };
+  await engineControl('apply-plan').onclick();
+  assert.match(activationConsent,/Game<local>\.uproject[\s\S]*ControlRig[\s\S]*editor está fechado/);
+  assert.deepEqual(engineCalls.find(call=>call.url.endsWith('/apply')).body,
+    {binding_revision:'link-a',inventory_revision:'snapshot-a',profile:'unreal-ai-editor',plan_revision:'confirmed-plan',confirm:true});
+  assert.match(engineControl('plan-result').innerHTML,/Prévia aplicada na fixture/);
+  assert.match(engineControl('plan-result').innerHTML,/qa\/&lt;backup&gt;\.bak/);
+  assert.doesNotMatch(engineControl('plan-result').innerHTML,/<button/);
+  context.confirm = () => true;
+
+  context.document.getElementById = globalSettingsGet;
+  context.location.hash = hashBeforeEngines;
   // Alpha UI.1: contextos visuais não alteram o estágio nem duplicam a pipeline.
   const phase = context.renderStageContext('project-1', 'delivery', {
     stage_gate: project.stage_gate, docs: ['GDD.md'], modules: [], qa: [],
-  });
+  }, null);
   assert.match(phase, /04 \/ FINALIZAÇÃO/);
   assert.match(phase, /Build, Run e Agent reais ainda não estão conectados/);
   assert.match(phase, /estágio salvo continua/);
@@ -757,8 +894,12 @@ assert.equal(reloads, 1);
     'toggle-left': leftToggle, 'toggle-right': rightToggle,
     'skill-title': skillTitle, 'skill-content': skillContent})[id];
   const pageCalls = [];
+  let agentRuntimeEnabled = false;
+  let agentRuns = [];
+  let agentError = '';
   context.fetch = async (url, options) => {
     pageCalls.push({url, options});
+    if (agentError && url.endsWith(agentError)) return {ok:false, json:async () => ({error:'Indisponível'})};
     let data = {};
     if (url === '/api/projects/project-1') data = {
       ...project, entry: {name:'Jogo',status:'ativo',next_step:'Revisar ideia'},
@@ -766,6 +907,8 @@ assert.equal(reloads, 1);
     };
     else if (url === '/api/projects') data = {projects:[{id:'project-1', name:'Jogo',
       stage:'preparation', status:'ativo'}]};
+    else if (url === '/api/projects/project-1/agent-runtime') data = {enabled:agentRuntimeEnabled};
+    else if (url === '/api/projects/project-1/agent-runs') data = {runs:agentRuns};
     else if (url === '/api/skills') data = {skills:[{id:'lia-project-resume',title:'Retomar',
       description:'Revisar <img src=x onerror=alert(1)>',origin:'hub'},
       {id:'lia-user-abcdef123456',title:'Minha Skill',origin:'user'}]};
@@ -793,6 +936,40 @@ assert.equal(reloads, 1);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/qa\/production"/);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/assets\/production"/);
   assert.equal(context.document.body.dataset.space, 'project');
+  assert.match(view.innerHTML, /Build, Run e Agent reais ainda não estão conectados/);
+  assert.match(view.innerHTML, /Ainda não há Sessions neste projeto/);
+  assert.ok(!pageCalls.some(({url}) => url.endsWith('/agent-runs')));
+
+  agentRuntimeEnabled = true;
+  agentRuns = [{status:'running'}, {status:'completed'}];
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.equal((view.innerHTML.match(/2 execuções de agente\. Há execução ativa\./g) || []).length, 2);
+  assert.equal((view.innerHTML.match(/href="#\/project\/project-1\/agents\/production">Conversas e agentes →/g) || []).length, 2);
+  assert.doesNotMatch(view.innerHTML, /ainda não estão conectados|runtime de código não conectado|Ainda não há Sessions/);
+
+  agentRuns = [{status:'cancellation_pending'}];
+  await context.renderProject('project-1', 'stage', 'mvp');
+  assert.match(view.innerHTML, /1 execução de agente\. Há execução ativa\./);
+  assert.doesNotMatch(view.innerHTML, /hoje só existe Session simulada/);
+
+  agentRuns = [{status:'completed'}];
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.match(view.innerHTML, /1 execução de agente\. Nenhuma execução ativa\./);
+
+  agentRuns = [];
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.match(view.innerHTML, /0 execuções de agente\. Nenhuma execução ativa\./);
+
+  agentError = '/agent-runs';
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.match(view.innerHTML, /Runtime de agente habilitado\. Histórico de execuções indisponível/);
+  assert.doesNotMatch(view.innerHTML, /0 execuções de agente|ainda não estão conectados|Ainda não há Sessions/);
+
+  agentError = '/agent-runtime';
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.match(view.innerHTML, /Não foi possível consultar o runtime de agente/);
+  assert.doesNotMatch(view.innerHTML, /ainda não estão conectados|Ainda não há Sessions/);
+  agentError = '';
   await context.renderProject('project-1', 'qa', 'delivery');
   assert.match(view.innerHTML, /Contexto: Finalização/);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/release\/delivery"/);
@@ -1014,16 +1191,19 @@ assert.equal(reloads, 1);
       sha256:'a'.repeat(64), bytes:128, integrity:'unavailable', recorded_at:'2026-11-15T12:02:00Z'}],
     reviews:[{id:'review-1', decision:'rejected', reviewer:'Dev', comment:'<observação>', recorded_at:'2026-11-15T12:03:00Z'},
       {id:'review-2', decision:'approved', reviewer:'Dev 2', comment:'Reavaliado', recorded_at:'2026-11-15T12:04:00Z',
-        supersedes:'review-1', evidence_ids:['evidence-1']}],
+        supersedes:'review-1', evidence_ids:['evidence-1'], criterion:{id:'task-verify', text:'Aceite <anterior>'}}],
+    review_context:{revision:'a'.repeat(64), criteria:[{id:'task-verify', text:'Aceite <atual>'}]},
   };
   const runRequests = [];
   const runHost = '/api/projects/project-1/runs';
+  let staleCriterion = false;
   context.fetch = async (url, options) => {
     runRequests.push({url, options});
     if (url === runHost) return {ok:true, json:async () => ({runs:[{...run, id:'elsewhere', task_id:'other'}, run]})};
     if (url === runHost+'/run-1') return {ok:true, json:async () => runDetail};
     if (url.endsWith('/not-found')) return {ok:false, json:async () => ({error:'<Inexistente>'})};
-    if (url.endsWith('/reviews')) return {ok:true, json:async () => ({id:'review-3'})};
+    if (url.endsWith('/reviews')) return staleCriterion ?
+      {ok:false, json:async () => ({error:'Os critérios mudaram.'})} : {ok:true, json:async () => ({id:'review-3'})};
     return {ok:false, json:async () => ({error:'Arquivo ausente'})};
   };
   const runListHtml = await context.projectRunHistory('project-1', historyData, 'mvp', ['task','m','t']);
@@ -1040,6 +1220,22 @@ assert.equal(reloads, 1);
   assert.match(runDetailsHtml, /Revisão anterior <code>review-1<\/code>/);
   assert.match(runDetailsHtml, /Evidências na revisão <code>evidence-1<\/code>/);
   assert.match(runDetailsHtml, /id="history-review"/);
+  assert.match(runDetailsHtml, /Aceite &lt;anterior&gt;/);
+  assert.match(runDetailsHtml, /id="history-criterion".*a{64}/);
+  assert.match(runDetailsHtml, /Aceite &lt;atual&gt;/);
+  const archivedPackageSource = {schema_version:1, comparison:'changed', engine_changelist:60738873,
+    start:{git:{commit:'b'.repeat(40), branch:'fixture<release>', dirty:false},descriptor_sha256:'3'.repeat(64)},
+    finish:{git:{commit:'c'.repeat(40), branch:null, dirty:true},descriptor_sha256:'4'.repeat(64)}};
+  const playtestDetails = context.runDetails('project-1', historyData, 'mvp', {...runDetail, run:{
+    ...run, kind:'unreal-playtest',action:'playtest',result:{package_prerequisite:{id:'source-package',
+      source_provenance:archivedPackageSource}}
+  }});
+  assert.match(playtestDetails, /Origem registrada no pacote/);
+  assert.match(playtestDetails, /Git ou descritor mudou durante a execução/);
+  assert.match(playtestDetails, /60738873/);
+  assert.match(playtestDetails, /fixture&lt;release&gt;/);
+  assert.match(playtestDetails, /HEAD destacado · mudanças locais/);
+  assert.match(playtestDetails, /\/run\/source-package/);
   assert.doesNotMatch(context.runDetails('project-1', historyData, 'mvp',
     {...runDetail, run:{...run, status:'interrupted', finished_at:null, result:null}}), /id="history-review"/);
   const missingRun = await context.projectRunHistory('project-1', historyData, 'mvp', ['run','not-found']);
@@ -1075,6 +1271,25 @@ assert.equal(reloads, 1);
   assert.match(evidenceList.innerHTML, /evidence-1/);
   assert.equal(reviewForm.resets, 1);
   assert.equal(evidenceForm.resets, 0);
+  const criterion = {value:'task-verify', dataset:{revision:'b'.repeat(64)}, form:reviewForm,
+    selectedOptions:[{textContent:'Aceite <atual>'}], set innerHTML(value) { this.optionsHtml = value; this.value = ''; }};
+  const criterionText = {}, refreshCriteria = {};
+  const formsGet = context.document.getElementById;
+  context.document.getElementById = id => ({'history-criterion':criterion, 'history-criterion-text':criterionText,
+    'history-refresh-criteria':refreshCriteria})[id] ?? formsGet(id);
+  context.wireRunHistory('project-1', 'mvp', ['run','run-1'], () => true);
+  criterion.onchange();
+  assert.equal(criterionText.textContent, 'Aceite <atual>');
+  staleCriterion = true;
+  await reviewForm.onsubmit({preventDefault() {}});
+  assert.deepEqual(JSON.parse(runRequests.at(-1).options.body).criterion, {id:'task-verify', revision:'b'.repeat(64)});
+  assert.match(reviewForm.status.textContent, /Os critérios mudaram/);
+  assert.equal(reviewForm.resets, 1);
+  await refreshCriteria.onclick();
+  assert.equal(criterion.dataset.revision, 'a'.repeat(64));
+  assert.match(criterion.optionsHtml, /Aceite &lt;atual&gt;/);
+  assert.equal(criterionText.hidden, true);
+  assert.equal(reviewForm.resets, 1);
   context.document.getElementById = originalGet;
   context.fetch = originalFetch;
 

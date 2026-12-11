@@ -137,7 +137,8 @@ class TestRuntimePolicy(unittest.TestCase):
                 with self.assertRaises(HTTPError) as denied:
                     post(route, {"capability":"project.python.write", "action":"allow",
                                  "revision":rev,"confirm":False})
-                self.assertEqual(denied.exception.code, 400)
+                with denied.exception as response:
+                    self.assertEqual(response.code, 400)
                 with post(route, {"capability":"project.python.write", "action":"allow",
                                   "revision":rev,"confirm":True}) as response:
                     updated = json.load(response)
@@ -145,7 +146,8 @@ class TestRuntimePolicy(unittest.TestCase):
                 with self.assertRaises(HTTPError) as stale:
                     post(route, {"capability":"project.python.read", "action":"allow",
                                  "revision":rev,"confirm":True})
-                self.assertEqual(stale.exception.code, 400)
+                with stale.exception as response:
+                    self.assertEqual(response.code, 400)
                 self.assertFalse(self.path.exists())
             finally:
                 http.shutdown()

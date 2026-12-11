@@ -436,6 +436,7 @@ body[data-space="recovery"] .topnav [data-nav="recovery"] { background: #542b48;
 .history-note { white-space: pre-wrap; }
 .history-form fieldset { margin: 0; padding: 0; border: 0; min-inline-size: 0; }
 .history-form textarea { min-height: 90px; }
+.history-form .history-note { overflow-wrap: anywhere; }
 .history-form button { margin-top: 12px; }
 .history-form [role=status]:empty { margin: 0; }
 @media (max-width: 640px) {
@@ -471,3 +472,30 @@ body[data-space="recovery"] .topnav [data-nav="recovery"] { background: #542b48;
 .start-route input { margin-top: 5px; accent-color: var(--accent); }
 .start-route small { display: block; color: var(--muted); margin-top: 3px; }
 .short-text { min-height: 74px; }
+
+.settings-nav { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 16px; }
+.settings-nav a { padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; text-decoration: none; }
+.settings-nav a[aria-current="page"] { color: var(--ink); background: var(--panel-2); border-color: var(--accent); }
+.engines-view > .card { margin-block: 14px; overflow-wrap: anywhere; }
+.engines-view .actions { align-items: center; }
+.engines-view .actions:empty { display: none; }
+.engines-view details { margin-block: 10px; }
+.engines-view summary { cursor: pointer; }
+.engine-profile, .engine-inventory-toolbar, .engine-pager { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; }
+.engine-profile, .engine-pager { justify-content: space-between; }
+.engine-profile { padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.engine-profile p { margin: 0; }
+.engine-search { flex: 1 1 260px; }
+.engines-view .engine-pager .actions { margin: 0; }
+#engines-plugin-list { margin-top: 0; padding: 0; list-style: none; }
+.engine-plugin { border-top: 1px solid var(--line); padding: 12px 0; }
+.engine-plugin p { margin-block: 5px; }
+.engine-targets { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-block: 8px; }
+.engine-targets > div { padding: 8px; background: var(--panel-2); border-radius: 8px; }
+.engine-targets dt { color: var(--muted); font-size: 13px; }
+.engine-targets dd { margin: 0; }
+.engine-plugin-pick { display: flex; align-items: baseline; gap: 6px; width: fit-content; cursor: pointer; }
+.engine-plugin-pick input { accent-color: var(--accent); }
+@media (max-width: 500px) {
+  .engine-targets { grid-template-columns: minmax(0, 1fr); }
+}

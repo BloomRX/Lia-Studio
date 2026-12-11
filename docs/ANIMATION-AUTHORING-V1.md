@@ -125,7 +125,7 @@ python -m unittest discover -s tests -p "test_forge_animation.py" -v
 node --check app/static/forge-animation.js
 node --test tests/test_forge_animation_webview.mjs
 node --check tools/verify_forge_v1_electron.cjs
-node tools/verify_forge_v1_electron.cjs --electron <electron.exe> --forge <checkout-Forge> --output <diretório-novo>
+python tools/verify_forge_v1_electron.py --electron <electron.exe> --forge <checkout-Forge> --output <diretório-novo>
 ```
 
 | Verificação | Resultado |

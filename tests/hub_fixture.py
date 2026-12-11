@@ -24,5 +24,10 @@ def installed(root: Path):
     receipt.write_text(json.dumps({"schemaVersion": 1, "sourceCommit": lock["sourceCommit"],
                                    "manifestSha256": lock["manifestSha256"],
                                    "skills": skills}), encoding="utf-8")
-    with patch.object(hub_skills, "SKILLS_DIR", root), patch.object(hub_skills, "RECEIPT", receipt):
+    for pin, skill_id in zip(lock["locks"], ids):
+        pin["treeSha256"] = hub_skills._tree_sha256(skills[skill_id])
+    fixture_lock = root / "synthetic-hub-lock.json"
+    fixture_lock.write_text(json.dumps(lock), encoding="utf-8")
+    with (patch.object(hub_skills, "SKILLS_DIR", root), patch.object(hub_skills, "RECEIPT", receipt),
+          patch.object(hub_skills, "LOCK_PATH", fixture_lock)):
         yield root

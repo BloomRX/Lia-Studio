@@ -24,9 +24,9 @@ class TestExternalEngineInspection(unittest.TestCase):
         self.pid = self.storage.create_project('Jogo')['id']
         self.game = root / 'jogo-externo'
         (self.game / 'ProjectSettings').mkdir(parents=True)
-        (self.game / 'project.godot').write_text('config_version=42\n[application]\nconfig/name="Segredo"\n')
+        (self.game / 'project.godot').write_text('config_version=42\n[application]\nconfig/name="Segredo"\n', encoding='utf-8')
         (self.game / 'Futuro.uproject').write_text('{"FileVersion":250,"EngineAssociation":"histórico"}', encoding='utf-8')
-        (self.game / 'ProjectSettings' / 'ProjectVersion.txt').write_text('m_EditorVersion: 5.6.7f1\n')
+        (self.game / 'ProjectSettings' / 'ProjectVersion.txt').write_text('m_EditorVersion: 5.6.7f1\n', encoding='utf-8')
 
     def test_versions_are_declared_only_and_project_folder_unchanged(self):
         before_gate = stages.evaluate(self.storage, self.pid)
@@ -95,13 +95,15 @@ class TestExternalEngineInspection(unittest.TestCase):
                     if host == '127.0.0.1':
                         for bad in ({'engine':'unity', 'path': body['path']}, {**body, 'verified_result': True}):
                             with self.assertRaises(HTTPError) as error: post(bad)
-                            self.assertEqual(error.exception.code, 400)
+                            with error.exception as response:
+                                self.assertEqual(response.code, 400)
                         result = post(body)
                         self.assertFalse(result['engine_verified'])
                         self.assertEqual(result['declared_editor_version'], '5.6.7f1')
                     else:
                         with self.assertRaises(HTTPError) as error: post(body)
-                        self.assertEqual(error.exception.code, 403)
+                        with error.exception as response:
+                            self.assertEqual(response.code, 403)
                 finally:
                     http.shutdown(); thread.join(timeout=5); http.server_close()
         request('127.0.0.1')

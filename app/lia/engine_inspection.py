@@ -82,7 +82,7 @@ def _declared_version(kind: str, content: bytes) -> str:
     return declared
 
 
-def inspect_external(storage: Storage, project_id: str, kind: Any, path: Any, confirm: Any) -> dict:
+def inspect_external(storage: Storage | None, project_id: str, kind: Any, path: Any, confirm: Any) -> dict:
     """Prévia local de descritor externo; não vincula, executa ou grava nada.
 
     Cada componente passa pela defesa canônica de caminhos locais da Godot,
@@ -98,7 +98,8 @@ def inspect_external(storage: Storage, project_id: str, kind: Any, path: Any, co
         (kind == "unreal" and (requested.suffix.casefold() != ".uproject" or not requested.stem)) or
         (kind == "unity" and requested.parts[-2:] != ("ProjectSettings", "ProjectVersion.txt"))):
         raise StorageError("descritor não corresponde à engine escolhida")
-    storage.project_path(project_id)  # projeto Studio deve existir; nunca trocar sua pasta
+    if storage is not None:
+        storage.project_path(project_id)  # projeto Studio deve existir; nunca trocar sua pasta
     descriptor = _local_path(requested)
     try:
         before = descriptor.lstat()

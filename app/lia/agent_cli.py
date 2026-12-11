@@ -10,12 +10,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
+
+from . import engine_process
 
 MAX_STDOUT = 256 * 1024
 MAX_STDERR = 16 * 1024
@@ -83,6 +87,39 @@ def parse_agent_stream(raw: bytes, exit_code: int) -> Dict[str, Any]:
             "verified_result":False}
 
 
+def _run_windows(command, cwd, env, timeout):
+    exe = shutil.which(command[0], path=env.get("PATH"))
+    if not exe:
+        raise TransportError("não foi possível iniciar o CLI")
+    stdout = bytearray()
+    stderr_size = 0
+
+    def receive_stdout(chunk):
+        if len(stdout) + len(chunk) > MAX_STDOUT:
+            raise TransportError("saída de CLI excedeu o limite")
+        stdout.extend(chunk)
+
+    def receive_stderr(chunk):
+        nonlocal stderr_size
+        stderr_size += len(chunk)
+        if stderr_size > MAX_STDERR:
+            raise TransportError("saída de CLI excedeu o limite")
+
+    try:
+        process = engine_process.start([str(Path(exe).resolve()), *command[1:]], cwd.resolve(), env)
+        try:
+            result = process.wait(timeout, on_stdout=receive_stdout, on_stderr=receive_stderr)
+        finally:
+            process.close()
+    except TimeoutError as exc:
+        raise TransportError("CLI excedeu o tempo limite") from exc
+    except (OSError, ValueError) as exc:
+        raise TransportError("não foi possível iniciar o CLI") from exc
+    if result["truncated"]:
+        raise TransportError("saída de CLI incompleta/grande demais")
+    return parse_agent_stream(bytes(stdout), result["exit_code"])
+
+
 def run_bounded(command: Sequence[str], *, cwd: Path, env: Mapping[str, str],
                 timeout: float = 10) -> Dict[str, Any]:
     """Transporte para testes com executável falso; NÃO aceita CLI via HTTP/UI.
@@ -97,6 +134,9 @@ def run_bounded(command: Sequence[str], *, cwd: Path, env: Mapping[str, str],
                                          or "\x00" in k + v for k, v in env.items())
         or type(timeout) not in (int, float) or not 0 < timeout <= MAX_TIMEOUT):
         raise TransportError("parâmetros de transporte inválidos")
+    if os.name == "nt":
+        return _run_windows(command, cwd, env, timeout)
+    # Fallback fora do Windows, onde o supervisor Win32 não está disponível.
     # As duas pipes são drenadas em paralelo. communicate() poderia acumular
     # bytes ilimitados antes de retornar e travar o servidor com stdout hostil.
     buffers = [bytearray(), bytearray()]
@@ -144,7 +184,7 @@ def run_bounded(command: Sequence[str], *, cwd: Path, env: Mapping[str, str],
     finally:
         if proc is not None:
             if proc.poll() is None:
-                proc.kill()  # não promete matar árvore de processos no Windows
+                proc.kill()
             proc.wait(timeout=2)
             if proc.stdout is not None: proc.stdout.close()
             if proc.stderr is not None: proc.stderr.close()

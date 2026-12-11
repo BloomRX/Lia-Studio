@@ -1,7 +1,9 @@
 """Teste do ciclo de vida da shell sem exigir Windows, GUI ou rede externa."""
 import contextlib
 import io
+import json
 import sys
+import tempfile
 import unittest
 from unittest import mock
 from urllib.request import urlopen
@@ -21,6 +23,7 @@ class FakeWebView:
         self.gui = None
         self.health = None
         self.index = None
+        self.headless = None
 
     def create_window(self, *args, **kwargs):
         self.window = (args, kwargs)
@@ -30,6 +33,8 @@ class FakeWebView:
         url = self.window[0][1]
         with urlopen(url + "api/health", timeout=2) as response:
             self.health = response.read().decode("utf-8")
+        with urlopen(url + "api/headless/status", timeout=2) as response:
+            self.headless = json.load(response)
         with urlopen(url, timeout=2) as response:
             self.index = response.read().decode("utf-8")
         if self.fail:
@@ -37,6 +42,13 @@ class FakeWebView:
 
 
 class TestDesktopShell(unittest.TestCase):
+    def setUp(self):
+        from app import server
+        from app.lia.storage import Storage
+        sandbox = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(server, "storage", Storage(Path(sandbox))))
+
+
     def test_window_uses_existing_api_on_random_loopback_port_then_closes_it(self):
         view = FakeWebView()
         desktop.run_window(view)
@@ -48,11 +60,23 @@ class TestDesktopShell(unittest.TestCase):
         self.assertEqual(parts.hostname, "127.0.0.1")
         self.assertNotEqual(parts.port, 8080)  # sem conflito com o preview/CLI normal
         self.assertIn('"offline": true', view.health)
+        self.assertEqual(view.headless["owner_channel"], "unconfigured")
         self.assertIn("Lia Studio", view.index)
         self.assertFalse(view.settings["ALLOW_FILE_URLS"])
         self.assertFalse(view.settings["ALLOW_DOWNLOADS"])
         with socket.socket() as sock:
             self.assertNotEqual(sock.connect_ex((parts.hostname, parts.port)), 0)
+
+    def test_window_loads_the_same_owner_verifier_as_the_cli(self):
+        from app import server
+        from app.lia.storage import storage_id
+
+        token = server.local_server.enroll_owner(server.storage.projects_dir)
+        view = FakeWebView()
+        desktop.run_window(view)
+        self.assertEqual(view.headless["owner_channel"], "available")
+        self.assertEqual(view.headless["store"], storage_id(server.storage.projects_dir))
+        self.assertNotIn(token, json.dumps(view.headless))
 
     def test_server_is_closed_even_when_webview_fails(self):
         view = FakeWebView(fail=True)
@@ -61,6 +85,43 @@ class TestDesktopShell(unittest.TestCase):
         parts = urlsplit(view.window[0][1])
         with socket.socket() as sock:
             self.assertNotEqual(sock.connect_ex((parts.hostname, parts.port)), 0)
+
+    def test_second_instance_points_to_open_window_and_data_folder(self):
+        from app import server
+
+        projects_dir = server.storage.projects_dir
+        view = FakeWebView()
+        with server.local_server.claim(projects_dir, ("127.0.0.1", 12345)), \
+             mock.patch.object(desktop.sys, "platform", "win32"), \
+             mock.patch.dict("os.environ", {"HOST": "127.0.0.1"}), \
+             mock.patch.dict(sys.modules, {"webview": view}), \
+             mock.patch.object(desktop, "webview2_available", return_value=True), \
+             mock.patch.object(desktop, "_show_error") as show:
+            self.assertEqual(desktop.main(), 1)
+            self.assertTrue(server.local_server.active(projects_dir)[0])
+        self.assertIsNone(view.window)
+        show.assert_called_once_with(
+            "Já existe um Lia Studio aberto com esta pasta de dados. "
+            "Use a janela aberta ou feche-a antes de tentar novamente.\n\n"
+            f"Pasta de dados: {projects_dir}"
+        )
+
+    def test_other_storage_error_keeps_generic_message_without_paths(self):
+        from app import server
+        from app.lia.storage import StorageError
+
+        view = FakeWebView()
+        with mock.patch.object(desktop.sys, "platform", "win32"), \
+             mock.patch.dict("os.environ", {"HOST": "127.0.0.1"}), \
+             mock.patch.dict(sys.modules, {"webview": view}), \
+             mock.patch.object(desktop, "webview2_available", return_value=True), \
+             mock.patch.object(server.local_server, "claim", side_effect=StorageError(r"C:\privado\arquivo")), \
+             mock.patch.object(desktop, "_show_error") as show:
+            self.assertEqual(desktop.main(), 1)
+        show.assert_called_once_with(
+            "Não foi possível iniciar a janela desktop. Confira o WebView2 Runtime "
+            "e as dependências opcionais antes de tentar novamente."
+        )
 
     def test_linux_launcher_does_not_attempt_to_start_gui(self):
         with mock.patch.object(desktop.sys, "platform", "linux"), contextlib.redirect_stderr(io.StringIO()) as errors:

@@ -1,0 +1,454 @@
+"use strict";
+
+const agentAccountsPath = "/api/agent-accounts";
+const agentAccountStates = new Map([
+  ["unchecked", "Autenticação ainda não verificada"],
+  ["connecting", "Login em andamento"],
+  ["connected", "Autenticação confirmada"],
+  ["disconnected", "Desconectada"],
+  ["unavailable", "Autenticação indisponível"],
+  ["expired", "Autenticação expirada"],
+  ["limited", "Limite de uso atingido"],
+  ["api_paid", "Autenticada por API paga"],
+  ["unsupported_auth", "Modo de autenticação incompatível"],
+  ["identity_unavailable", "O CLI não informou a identidade da conta"],
+  ["identity_changed", "Identidade alterada. Reconecte a conta."],
+]);
+const agentAccountProviders = new Map([["openai", "OpenAI"], ["anthropic", "Anthropic"]]);
+const agentAccountActivities = new Map([
+  ["session_in_use", "Em uso pelo Studio"],
+  ["account_operation", "Operação de conta em andamento"],
+  ["idle", "Ociosa no Studio"],
+]);
+const agentAccountQuotaSources = new Map([
+  ["current", "ATUAL"], ["history", "HISTÓRICA"], ["unavailable", "INDISPONÍVEL"],
+]);
+const agentAccountTokenLabels = [["input", "Entrada sem cache"], ["cached", "Cache"],
+  ["output", "Saída"], ["reasoning", "Raciocínio"]];
+
+function agentAccountDate(value) {
+  if (value == null) return "Indisponível";
+  const date = new Date(typeof value === "number" ? value * 1000 : value);
+  return Number.isNaN(date.getTime()) ? "Indisponível" : date.toLocaleString("pt-BR");
+}
+
+function agentAccountAge(seconds) {
+  if (!Number.isInteger(seconds)) return "";
+  if (seconds < 60) return "há menos de 1 min";
+  if (seconds < 3600) return `há ${Math.floor(seconds / 60)} min`;
+  if (seconds < 86400) return `há ${Math.floor(seconds / 3600)} h`;
+  return `há ${Math.floor(seconds / 86400)} d`;
+}
+
+function agentAccountQuota(windows) {
+  if (!windows?.length) return "Indisponível";
+  const provenance = [...new Set(windows.filter(window => window.source !== "unavailable").map(window =>
+    window.source === "current" ? "Última consulta nesta execução" : `Histórico de ${agentAccountDate(window.sample_at)}`))];
+  return `${provenance.map(label => `<p>${esc(label)}</p>`).join("")}<ul class="clean">${windows.map(window => {
+    const kind = window.kind === "five_hour" ? "5 horas" : window.kind === "weekly" ? "semanal" : "";
+    const name = [window.label, kind].filter(Boolean).join(" · ") || "Limite do plano";
+    const source = agentAccountQuotaSources.get(window.source) || "INDISPONÍVEL";
+    const usage = Number.isFinite(window.used_percent) ? ` · ${Math.round((100 - window.used_percent) * 100) / 100}% restante` : "";
+    const age = agentAccountAge(window.age_seconds);
+    const renewal = window.source === "unavailable" ? "" : window.renews_at == null ? " · Renovação indisponível" :
+      ` · Renovação em ${agentAccountDate(window.renews_at)}`;
+    const warning = window.renewed_since_sample ? " · O horário de renovação informado na amostra já passou" : "";
+    return `<li>${esc(`${name} · ${source}${usage}${age ? ` · ${age}` : ""}${renewal}${warning}`)}</li>`;
+  }).join("")}</ul>`;
+}
+
+function agentAccountSession(session) {
+  if (!session) return "Indisponível";
+  const mission = session.mission?.name || session.mission?.task_id;
+  return esc([session.id || `Execução ${session.run_id} · ID da sessão indisponível`, mission].filter(Boolean).join(" · "));
+}
+
+function agentAccountDetails(account) {
+  const models = Array.isArray(account.models) ? account.models : [];
+  const count = account.last_verification?.model_count;
+  const sessions = Array.isArray(account.sessions) ? account.sessions.length : account.sessions;
+  const tokens = account.tokens && agentAccountTokenLabels.map(([key, label]) =>
+    `${label} ${Number.isInteger(account.tokens[key]) ? account.tokens[key].toLocaleString("pt-BR") : "indisponível"}`).join(" · ");
+  return `<dl class="history-fields">
+    <dt>Plano</dt><dd>${esc(account.plan || "Indisponível")}</dd>
+    <dt>Expiração do login</dt><dd>${esc(agentAccountDate(account.login_expires_at))}</dd>
+    <dt>Modelos</dt><dd>${models.length ? `<details><summary>${models.length} ${models.length === 1 ? "modelo informado" : "modelos informados"}</summary>
+      <ul class="clean">${models.map(model => `<li>${esc(typeof model === "string" ? model : model.label || model.id)}</li>`).join("")}</ul></details>` :
+        Number.isInteger(count) ? `${esc(count)} ${count === 1 ? "modelo informado" : "modelos informados"}` :
+          account.agent === "claude" ? "Consulte /model no Claude Code" : "Indisponível"}</dd>
+    <dt>Franquia informada</dt><dd>${account.agent === "claude" ? "Consulte /usage no Claude Code" : agentAccountQuota(account.quota_windows)}</dd>
+    <dt>Atividade</dt><dd>${esc(agentAccountActivities.get(account.activity) || "Indisponível")}</dd>
+    <dt>Sessões associadas</dt><dd>${Number.isInteger(sessions) ? esc(sessions) : "Indisponível"}</dd>
+    ${account.agent === "codex" ? `
+      <dt>Tokens da última execução</dt><dd>${esc(tokens || "Indisponível")}</dd>
+      <dt>Última missão</dt><dd>${esc(account.last_mission?.name || account.last_mission?.task_id || "Indisponível")}</dd>
+      <dt>Última sessão registrada</dt><dd>${agentAccountSession(account.last_session)}</dd>
+      <dt>Sessão ativa</dt><dd>${account.active_session ? agentAccountSession(account.active_session) : "Sem sessão ativa"}</dd>` : ""}
+  </dl>`;
+}
+
+function agentAccountCard(account, agent, draft = {}) {
+  const verification = account.last_verification;
+  if (account.state === "unchecked" && verification) account = {...account, ...verification};
+  const id = esc(account.id);
+  const values = { ...account, ...draft };
+  const state = agentAccountStates.get(account.state) || "Estado de autenticação indisponível";
+  const login = ["connected", "expired", "limited", "api_paid", "unsupported_auth", "identity_changed",
+    "identity_unavailable"].includes(account.state) ? "Reautenticar" : "Conectar";
+  const cli = agent.available ? "" : " disabled";
+  return `<form class="card history-form history-list" data-account-id="${id}" aria-labelledby="account-heading-${id}">
+    <h3 id="account-heading-${id}">${esc(account.name)}</h3>
+    <p>${esc(agent.label)} · ${esc(state)}${verification ? ` · Verificada em ${esc(agentAccountDate(verification.verified_at))}` : ""}${account.default ? " · Padrão" : ""}${account.enabled ? "" : " · Desabilitada no Studio"}</p>
+    ${agent.available ? "" : '<p class="muted">CLI oficial indisponível neste computador.</p>'}
+    ${agent.native ? '<p class="muted">As sessões são abertas no CLI oficial.</p>' : ""}
+    ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}
+    ${account.catalog_stale ? '<p class="banner warn">O executável do CLI mudou. Atualize o catálogo desta conta.</p>' : ""}
+    ${agentAccountDetails(account)}
+    ${account.agent === "claude" ? `<p class="muted" id="account-native-help-${id}">
+      A consulta de autenticação do Claude Code informa o plano e a expiração, quando disponíveis. No terminal oficial, use <code>/model</code>
+      para ver os modelos e as opções de esforço. Use <code>/usage</code> para ver as janelas de cinco horas e semanal, limites por modelo e horários de renovação que o plano disponibiliza.</p>` : ""}
+    <fieldset>
+      <label for="account-name-${id}">Nome da conta</label>
+      <input id="account-name-${id}" name="name" type="text" value="${esc(values.name)}" maxlength="80" required />
+      <label><input type="checkbox" name="enabled"${values.enabled ? " checked" : ""} /> Habilitar no Studio</label>
+      <label><input type="checkbox" name="default"${values.enabled ? (values.default ? " checked" : "") : " disabled"} /> Usar como padrão para ${esc(agent.label)}</label>
+      <label><input type="checkbox" name="subscription_only" aria-describedby="account-billing-note"${values.subscription_only ? " checked" : ""} /> Confirmei o uso exclusivo da franquia incluída</label>
+      <div class="actions">
+        <button type="submit" id="account-save-${id}">Salvar alterações</button>
+        <button type="button" id="account-login-${id}" class="ghost" data-account-action="login"${account.state === "connecting" ? " disabled" : cli}>${login}</button>
+        <button type="button" id="account-status-${id}" class="ghost" data-account-action="status"${cli}>${agent.id === "codex" ? "Verificar e atualizar catálogo" : "Verificar autenticação"}</button>
+        ${account.agent === "claude" ? `<button type="button" id="account-inspect-${id}" class="ghost" data-account-action="inspect"
+          aria-describedby="account-native-help-${id}"${account.client_open || account.state === "connecting" ? " disabled" : cli}>Consultar modelos e uso no Claude Code</button>` : ""}
+        <button type="button" id="account-logout-${id}" class="ghost" data-account-action="logout"${cli}>Desconectar</button>
+        <button type="button" id="account-remove-${id}" class="ghost" data-account-action="remove">Remover perfil</button>
+      </div>
+    </fieldset>
+    <p data-account-message role="status" class="muted"></p>
+  </form>`;
+}
+
+function agentAccountValues(form) {
+  return {
+    name: form.elements.namedItem("name").value.trim(),
+    enabled: form.elements.namedItem("enabled").checked,
+    default: form.elements.namedItem("enabled").checked && form.elements.namedItem("default").checked,
+    subscription_only: form.elements.namedItem("subscription_only").checked,
+  };
+}
+
+function agentAccountsGroups(data, drafts) {
+  const providers = new Map();
+  for (const agent of data.agents) {
+    const provider = agentAccountProviders.get(agent.provider) || agent.provider;
+    if (!providers.has(provider)) providers.set(provider, []);
+    providers.get(provider).push(agent);
+  }
+  return [...providers].map(([provider, agents]) => `<section>
+    <h2>${esc(provider)}</h2>
+    ${agents.map(agent => {
+      const accounts = data.accounts.filter(account => account.agent === agent.id);
+      const cli = agent.cli;
+      const build = cli ? `<dl class="history-fields"><dt>Versão do CLI</dt><dd>${esc(cli.version || "Indisponível")}</dd>
+        <dt>Executável</dt><dd><code>${esc(cli.path)}</code></dd></dl>` : "";
+      const update = cli?.outdated ? `<p class="banner warn">Codex CLI desatualizado. GPT-6.2 Astra e Sol exigem ${esc(cli.minimum_version)} ou superior.</p>` : "";
+      return build + update + (accounts.length ? accounts.map(account => agentAccountCard(account, agent, drafts.get(account.id))).join("") :
+        `<p class="muted">Nenhuma conta de ${esc(agent.label)} cadastrada.</p>`);
+    }).join("")}
+  </section>`).join("");
+}
+
+const hygieneLabels = new Map(Object.entries({
+  console_openconsole_sem_cliente: "Consoles OpenConsole sem cliente",
+  console_conhost_pai_morto: "Consoles conhost sem processo pai",
+  descendente_orfao: "Processos órfãos de execuções supervisionadas",
+  worker_concluido_vivo: "Processos ativos após a conclusão da execução",
+  temporarios_antigos: "Diretórios com temporários antigos",
+  caches_grandes: "Caches acima do limite",
+  worktrees_abandonadas: "Worktrees acima do limite de idade",
+  processos: "Processos observados",
+  processos_sem_consulta: "Processos sem consulta",
+  candidatos_limpeza: "Candidatos à limpeza",
+  sessao_sem_progresso: "Execuções sem progresso",
+  servidor_sem_consumidor: "Servidores sem consumidor observado",
+  cpu_total_alta: "CPU total acima do limite",
+  ram_livre_baixa: "RAM livre abaixo do limite",
+  ram_uso_alto: "Uso de RAM acima do limite",
+  vram_alta: "Uso de VRAM acima do limite",
+  disco_livre_baixo: "Espaço em disco abaixo do limite",
+  proc_ram_alta: "Processos acima do limite de RAM",
+  proc_cpu_alta: "Processos acima do limite de CPU",
+  cmdline_indisponivel: "Linhas de comando indisponíveis",
+  janelas_indisponiveis: "Coleta de janelas indisponível",
+  tcp_indisponivel: "Coleta de conexões TCP indisponível",
+  ram_indisponivel: "Coleta de RAM indisponível",
+  cpu_indisponivel: "Coleta de CPU indisponível",
+  disco_indisponivel: "Coleta de discos indisponível",
+  saida_indisponivel: "Coleta de saída indisponível",
+  worktrees_coleta_incompleta: "Coleta de worktrees incompleta",
+  contador_sem_amostra: "Contador sem amostra",
+  contador_timeout: "Contador excedeu o tempo limite",
+  contador_indisponivel: "Contador indisponível",
+  plataforma_indisponivel: "Coleta indisponível nesta plataforma",
+  sem_amostra: "Sem amostra",
+  limite_de_limpeza_excedido: "Limite de candidatos à limpeza excedido",
+  limpeza_concluida: "Limpeza concluída",
+  falha_limpeza: "Falha na limpeza",
+  candidato: "Candidato à limpeza",
+  simular: "Simular encerramento",
+  encerrar: "Encerrar processo",
+  observado: "Observado",
+  encerraria: "Encerramento simulado",
+  encerrado: "Encerrado",
+  limite_excedido: "Limite excedido",
+  acesso_negado: "Acesso negado",
+  condicao_mudou: "Condição mudou",
+  erro: "Erro",
+  info: "Informação",
+  aviso: "Aviso",
+  critico: "Crítico",
+}));
+
+function hygieneLabel(value) {
+  const key = value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/[ -]+/g, "_");
+  return hygieneLabels.get(key) || value.replaceAll("_", " ");
+}
+
+function hygieneReportDetails(report) {
+  const notice = report.reason ? `<p>${esc(report.reason)}</p>` : "";
+  if (report.status === "unavailable") return notice || "<p>Relatório indisponível.</p>";
+
+  const number = (value, unit = "") => value == null ? "Indisponível" : value.toLocaleString("pt-BR") + unit;
+  const fields = rows => rows.length ? `<dl class="history-fields">${rows.map(([label, value]) =>
+    `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join("")}</dl>` : "";
+  const list = rows => rows.length ? `<ul class="clean">${rows.map(row =>
+    `<li>${esc(row.filter(Boolean).join(" · "))}</li>`).join("")}</ul>` : "";
+  const metrics = (data, labels) => Object.entries(labels)
+    .filter(([key]) => key in data)
+    .map(([key, [label, unit]]) => [label, number(data[key], unit)]);
+
+  const host = [];
+  if (report.generated_at) {
+    const age = Math.max(0, Math.floor((Date.now() - Date.parse(report.generated_at)) / 1000));
+    host.push(["Gerado em", agentAccountDate(report.generated_at)], ["Idade do relatório", agentAccountAge(age)]);
+  }
+  if (typeof report.host_ok === "boolean") host.push(["Coleta do host", report.host_ok ? "OK" : "Incompleta"]);
+  const resources = report.recursos || {};
+  host.push(...metrics(resources, {
+    ram_livre_gb: ["RAM livre", " GiB"], ram_uso_pct: ["Uso de RAM", "%"], cpu_pct: ["CPU", "%"],
+    menor_disco_livre_gb: ["Menor espaço livre em disco", " GiB"],
+  }));
+  if ("vram_gb" in resources || resources.vram_motivo) {
+    host.push(["VRAM", resources.vram_gb == null && resources.vram_motivo
+      ? hygieneLabel(resources.vram_motivo) : number(resources.vram_gb, " GiB")]);
+  }
+
+  const counts = Object.entries(report.contagens || {}).map(([key, value]) => [hygieneLabel(key), number(value)]);
+  const anomalies = (report.anomalias || []).slice(0, 5).map(({codigo, severidade, qtd, resumo}) =>
+    [hygieneLabel(codigo), severidade && hygieneLabel(severidade), qtd && number(qtd), resumo]);
+  const actions = (report.acoes || []).map(({categoria, acao, resultado, recuperado_mb}) =>
+    [...[categoria, acao, resultado].filter(Boolean).map(hygieneLabel),
+      recuperado_mb > 0 && number(recuperado_mb, " MiB recuperados")]);
+  const recovered = metrics(report.recuperado || {}, {
+    processos: ["Processos encerrados"], ram_mb: ["RAM recuperada", " MiB"],
+  });
+  const inventory = report.relatado_apenas || {};
+  const inventoryGroups = Object.entries({temporarios: "Temporários", caches: "Caches", worktrees: "Worktrees"})
+    .filter(([key]) => key in inventory)
+    .map(([key, label]) => `<dt>${label}</dt><dd>${number(inventory[key].length)}
+      ${list(inventory[key].map(row => [
+        "bytes" in row && number(row.bytes, " bytes"),
+        "entradas" in row && number(row.entradas, " entradas"),
+        "antigos" in row && number(row.antigos, " antigas"),
+        "alteracoes" in row && number(row.alteracoes, " alterações"),
+        row.idade_dias != null && number(row.idade_dias, " dias"),
+        row.parcial && "Coleta parcial",
+      ]))}</dd>`).join("");
+
+  return `${notice}${fields(host)}
+    ${counts.length ? `<h3>Contagens por categoria</h3>${fields(counts)}` : ""}
+    ${"anomalias_total" in report ? `<h3>Anomalias (${number(report.anomalias_total)})</h3>${list(anomalies)}` : ""}
+    ${"acoes" in report ? `<h3>Ações do Agent Hub</h3>${list(actions) || "<p>Nenhuma ação informada.</p>"}` : ""}
+    ${recovered.length ? `<h3>Recuperado</h3>${fields(recovered)}` : ""}
+    ${inventoryGroups ? `<h3>Somente relatado</h3><dl class="history-fields">${inventoryGroups}</dl>` : ""}`;
+}
+
+function loadHygieneSection(current) {
+  const button = document.getElementById("hygiene-refresh");
+  const status = document.getElementById("hygiene-status");
+  const details = document.getElementById("hygiene-details");
+  const states = new Map([["ok", "OK"], ["attention", "Atenção"], ["alert", "Alerta"], ["unavailable", "Indisponível"]]);
+  button.onclick = async () => {
+    if (button.disabled || !current()) return;
+    button.disabled = true;
+    status.textContent = "Consultando relatório…";
+    details.innerHTML = "";
+    try {
+      const report = await api("GET", "/api/supervision/hygiene");
+      if (!current()) return;
+      if (!states.has(report?.status)) throw new Error();
+      details.innerHTML = hygieneReportDetails(report);
+      status.textContent = states.get(report.status);
+    } catch {
+      if (!current()) return;
+      status.textContent = "Indisponível";
+      details.textContent = "Não foi possível consultar o relatório de higiene.";
+    } finally {
+      if (current()) button.disabled = false;
+    }
+  };
+  return button.onclick();
+}
+
+async function renderAgentAccounts() {
+  const current = beginRender();
+  view.innerHTML = `<h1>Configurações — Contas e agentes</h1>${settingsNavigation("accounts")}
+    <p id="account-billing-note">Desative créditos extras e recargas automáticas nas configurações do provedor antes de confirmar o uso exclusivo da franquia incluída.</p>
+    <section class="card" aria-labelledby="account-add-heading">
+      <h2 id="account-add-heading">Adicionar conta</h2>
+      <form id="account-add" class="history-form">
+        <fieldset disabled>
+          <label for="account-agent">Agente</label>
+          <select id="account-agent" name="agent" required></select>
+          <label for="account-add-name">Nome da conta</label>
+          <input id="account-add-name" name="name" type="text" maxlength="80" required />
+          <button id="account-add-submit" type="submit">Cadastrar perfil</button>
+        </fieldset>
+      </form>
+    </section>
+    <p id="account-list-status" role="status">Carregando contas…</p>
+    <button id="account-list-retry" class="ghost" type="button" hidden>Recarregar contas</button>
+    <div id="account-list"></div>
+    <section class="card" aria-labelledby="hygiene-heading">
+      <h2 id="hygiene-heading">Supervisão — Higiene operacional</h2>
+      <button id="hygiene-refresh" class="ghost" type="button">Atualizar</button>
+      <p id="hygiene-status" role="status"></p>
+      <div id="hygiene-details"></div>
+    </section>`;
+  void loadHygieneSection(current);
+  const form = document.getElementById("account-add");
+  const list = document.getElementById("account-list");
+  const status = document.getElementById("account-list-status");
+  const retry = document.getElementById("account-list-retry");
+  const agentSelect = form.elements.namedItem("agent");
+  let data = { accounts: [], agents: [] };
+  let busy = false;
+
+  function focusAccountControl(id) {
+    if (!id) return;
+    const control = document.getElementById(id);
+    (control && !control.disabled ? control : agentSelect).focus();
+  }
+
+  async function load(keepFocus, savedId, message) {
+    const response = await api("GET", agentAccountsPath);
+    if (!current()) return;
+    const drafts = new Map();
+    for (const editor of list.querySelectorAll("form[data-account-id]")) {
+      const id = editor.dataset.accountId;
+      if (id === savedId) continue;
+      const saved = data.accounts.find(account => account.id === id);
+      const values = {...agentAccountValues(editor), name: editor.elements.namedItem("name").value};
+      const changed = Object.entries(values).filter(([key, value]) => value !== saved?.[key]);
+      if (changed.length) drafts.set(id, Object.fromEntries(changed));
+    }
+    data = response;
+    if (!agentSelect.options.length) {
+      agentSelect.innerHTML = data.agents.map(agent => `<option value="${esc(agent.id)}">${esc(agent.label)}</option>`).join("");
+      form.querySelector("fieldset").disabled = !data.agents.length;
+    }
+    list.innerHTML = agentAccountsGroups(data, drafts);
+    status.textContent = message || (data.accounts.length ? "" : "Nenhuma conta cadastrada.");
+    retry.hidden = true;
+    focusAccountControl(keepFocus);
+  }
+
+  async function change(editor, method, path, body, message, {focusId, nextFocusId, savedId, reset = false} = {}) {
+    if (busy || !current()) return;
+    busy = true;
+    const activeFieldset = editor.querySelector("fieldset");
+    const progress = editor.querySelector("[data-account-message]") || status;
+    let restoreFocus = focusId;
+    activeFieldset.disabled = true;
+    progress.textContent = "Executando solicitação…";
+    try {
+      const result = await api(method, path, body);
+      if (!current()) return;
+      if (reset) editor.reset();
+      try {
+        await load(null, savedId, message);
+        restoreFocus = reset && result?.id ? `account-login-${result.id}` : nextFocusId || focusId;
+      }
+      catch (error) {
+        if (current()) {
+          status.textContent = `${message} Não foi possível recarregar a lista. ${error.message}`;
+          if (progress !== status) progress.textContent = "";
+          retry.hidden = false;
+        }
+      }
+    } catch (error) {
+      if (current()) progress.textContent = error.message;
+    } finally {
+      activeFieldset.disabled = false;
+      if (current()) focusAccountControl(restoreFocus);
+      busy = false;
+    }
+  }
+
+  form.onsubmit = event => {
+    event.preventDefault();
+    const name = form.elements.namedItem("name").value.trim();
+    if (!name) { status.textContent = "Informe o nome da conta."; return; }
+    return change(form, "POST", agentAccountsPath, {agent: agentSelect.value, name},
+      "Perfil cadastrado. Use Conectar para abrir o login oficial.", {focusId: "account-add-submit", reset: true});
+  };
+  list.onsubmit = event => {
+    const editor = event.target;
+    event.preventDefault();
+    const id = editor.dataset.accountId;
+    const values = agentAccountValues(editor);
+    if (!values.name) { editor.querySelector("[data-account-message]").textContent = "Informe o nome da conta."; return; }
+    return change(editor, "PUT", `${agentAccountsPath}/${encodeURIComponent(id)}`, values,
+      "Alterações salvas.", {focusId: `account-save-${id}`, savedId: id});
+  };
+  list.onchange = event => {
+    if (event.target.name !== "enabled") return;
+    const preferred = event.target.form.elements.namedItem("default");
+    preferred.disabled = !event.target.checked;
+    if (preferred.disabled) preferred.checked = false;
+  };
+  const actions = {
+    login: "Conclua a autenticação no terminal oficial e depois selecione Verificar autenticação.",
+    status: "Consulta de autenticação concluída.",
+    logout: "Solicitação de desconexão concluída.",
+    remove: "Perfil removido do cadastro.",
+    inspect: "Terminal oficial aberto para esta conta. Digite /model ou /usage para consultar.",
+  };
+  list.onclick = event => {
+    const button = event.target.closest("[data-account-action]");
+    if (!button || button.disabled || busy || !current()) return;
+    const action = button.dataset.accountAction;
+    if (!Object.hasOwn(actions, action)) return;
+    const editor = button.closest("form[data-account-id]");
+    const id = editor.dataset.accountId;
+    if (action === "logout" && !confirm("Desconectar esta conta do CLI oficial?")) return;
+    if (action === "remove" && !confirm("Remover este perfil do cadastro do Studio?")) return;
+    const nextFocusId = action === "remove" ? "account-add-name" : ["login", "inspect"].includes(action) ? `account-status-${id}` : button.id;
+    return change(editor, "POST", `${agentAccountsPath}/${encodeURIComponent(id)}/${action}`, {confirm: true}, actions[action],
+      {focusId: button.id, nextFocusId});
+  };
+  retry.onclick = async () => {
+    if (busy || !current()) return;
+    busy = retry.disabled = true;
+    try { await load("account-agent"); }
+    catch (error) {
+      if (current()) status.textContent = `Não foi possível carregar contas. ${error.message}`;
+    } finally { busy = retry.disabled = false; }
+  };
+  try { await load(); }
+  catch (error) {
+    if (current()) {
+      status.textContent = `Não foi possível carregar contas. ${error.message}`;
+      retry.hidden = false;
+    }
+  }
+}

@@ -11,23 +11,52 @@ import json
 from datetime import datetime, timezone
 import os
 import re
+import socket
+from contextlib import contextmanager, nullcontext
+from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .lia import animation_authoring, forge_animation, app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, editor_runs, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
-from .lia.storage import Storage, StorageError
+from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
+from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
+from .lia import hygiene_report
+from .lia.storage import FieldError, Storage, StorageError, storage_id
+from .lia import resource_admission
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
-storage = Storage()
+class _ServerStorage(Storage):
+    """Aprende com o recibo publicado pelo supervisor Unreal, inclusive em ferramentas delegadas."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._unreal_unfinished = {}
+
+    def write_history(self, pid, name, data):
+        if name != unreal_adapter.NAME:
+            return super().write_history(pid, name, data)
+        with self.stage_lock:
+            super().write_history(pid, name, data)
+            previous = self._unreal_unfinished.pop(pid, set())
+            unfinished = {run["id"] for run in data if run["finished_at"] is None}
+            if unfinished:
+                self._unreal_unfinished[pid] = unfinished
+            completed = previous - unfinished
+            for run in data:
+                if run["id"] in completed:
+                    usage = (run["result"] or {}).get("resource_usage") or {}
+                    resource_admission.learn(self, run["action"], usage.get("job_peak_memory_bytes"))
+
+
+storage = _ServerStorage()
 
 # ---------- helpers ----------
 
 
-def _read_body(handler) -> Dict[str, Any]:
+def _body_length(handler):
     try:
         length = int(handler.headers.get("Content-Length", 0) or 0)
     except ValueError as exc:
@@ -36,6 +65,28 @@ def _read_body(handler) -> Dict[str, Any]:
         raise StorageError("Content-Length inválido")
     if length > 4 * 1024 * 1024:
         raise StorageError("requisição excede o limite de 4 MB")
+    return length
+
+
+def _drain_denied_body(handler):
+    """Consume a bounded body before closing, so TCP does not replace the 403 with a reset."""
+    timeout = handler.connection.gettimeout()
+    try:
+        remaining = _body_length(handler)
+        handler.connection.settimeout(3)
+        while remaining:
+            chunk = handler.rfile.read(min(remaining, 65536))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+    except (OSError, StorageError):
+        pass
+    finally:
+        handler.connection.settimeout(timeout)
+
+
+def _read_body(handler) -> Dict[str, Any]:
+    length = _body_length(handler)
     if length == 0:
         return {}
     raw = handler.rfile.read(length)
@@ -83,6 +134,18 @@ def _local_engine_access(handler):
     # Acesso à engine e logs só na API local, nunca no preview de rede.
     return (handler is not None and handler.server.server_address[0] == "127.0.0.1"
             and handler.client_address[0] == "127.0.0.1")
+
+
+def _require_local_owner(handler):
+    if not _local_engine_access(handler) or not local_server.owner_authorized(
+            handler.headers.get("Authorization"), getattr(handler.server, "owner_verifier", None)):
+        raise FieldError("Authorization", "operação reservada ao proprietário local", "credencial Bearer do proprietário",
+                         "use o terminal privado do proprietário e a credencial configurada neste armazenamento", status=403)
+
+
+def _require_policy_owner(handler, pid):
+    if headless.coordinator_required(storage, pid):
+        _require_local_owner(handler)
 
 
 def _inspect_forge_source(handler) -> None:
@@ -202,14 +265,16 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "DELETE" and not sub:
         confirm = query.get("confirm", ["false"])[0].lower() == "true"
         with storage.stage_lock:
-            if godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid):
+            if (godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid)
+                or unreal_adapter.has_active(storage, pid)):
                 raise StorageError("encerre a engine antes de excluir este projeto")
             storage.delete_project(pid, confirm=confirm)
         return {"deleted": True}
 
     if method == "POST" and sub == ["archive"]:
         with storage.stage_lock:
-            if godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid):
+            if (godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid)
+                or unreal_adapter.has_active(storage, pid)):
                 raise StorageError("encerre a engine antes de arquivar este projeto")
             return storage.archive_project(pid)
     if method == "POST" and sub == ["reopen"]:
@@ -298,10 +363,184 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "PUT" and len(sub) == 2 and sub[1] in editor_runs.ENGINES:
             return editor_runs.save_config(storage, pid, sub[1], body)
         if method == "POST" and len(sub) == 3 and sub[1] in editor_runs.ENGINES and sub[2] == "launch":
+            _require_policy_owner(handler, pid)
             return editor_runs.launch(storage, pid, sub[1], body), 201
         if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
             return editor_runs.cancel(storage, pid, sub[2], body)
         raise StorageError("rota do editor desconhecida")
+    if sub and sub[0] == "unreal-mcp":
+        if not _local_engine_access(handler):
+            return {"error": "o Unreal MCP requer o Studio local em loopback"}, 403
+        raise StorageError("use a descoberta Unreal MCP no editor vinculado; chamadas diretas aguardam autorização por ferramenta")
+    if (sub, method) in ((["capabilities"], "GET"), (["engine-readiness"], "GET"), (["delegate"], "POST")):
+        if not _local_engine_access(handler):
+            return {"error": "as operações headless exigem o Studio em loopback"}, 403
+        if sub == ["engine-readiness"]:
+            return headless.engine_readiness(storage, pid)
+        if method == "GET":
+            return headless.capabilities(storage, pid)
+        result = headless.delegate(storage, pid, body)
+        if result.get("status") == "queued":
+            return result, 202
+        return result, 200 if result["reused"] else 201
+
+    if sub[:1] == ["approvals"]:
+        if not _local_engine_access(handler):
+            return {"error": "autorizações exigem o Studio local em loopback"}, 403
+        if sub == ["approvals"] and method == "POST":
+            if body.get("action") == headless.DEVELOPMENT:
+                _require_local_owner(handler)
+                return headless.grant_development(storage, pid, body)
+            return headless.request_approval(storage, pid, body)
+        if method == "GET" and len(sub) <= 2:
+            return headless.approval_status(storage, pid, sub[1] if len(sub) == 2 else None)
+        if len(sub) == 2 and method == "PUT":
+            _require_local_owner(handler)
+            return headless.decide_approval(storage, pid, sub[1], body)
+        raise StorageError("rota de autorizações desconhecida")
+
+    if sub == ["context"] and method == "GET":
+        if not _local_engine_access(handler):
+            return {"error": "o contexto do jogo requer o Studio local em loopback"}, 403
+        if query.keys() - {"doc"}:
+            raise StorageError("use apenas parâmetros doc para selecionar documentos")
+        return project_source.context(storage, pid, query.get("doc", []))
+
+    if sub == ["knowledge"] and method == "GET":
+        if not _local_engine_access(handler):
+            return {"error": "o conhecimento técnico do projeto exige Studio local"}, 403
+        terms = query.get("query", [])
+        candidates = query.get("include_candidates", ["false"])
+        if (query.keys() - {"query", "include_candidates"} or len(terms) != 1 or not 1 <= len(terms[0]) <= 600
+                or candidates not in (["false"], ["true"])):
+            raise FieldError("query", "consulta técnica inválida", "um texto de até 600 caracteres",
+                             "informe um problema, código de erro ou recurso da engine")
+        return {"references": project_source.knowledge_for_task(storage, pid, terms[0], include_candidates=candidates == ["true"])}
+
+    if sub and sub[0] in ("agent-runtime", "agent-runs", "agent-chains"):
+        if not _local_engine_access(handler):
+            return {"error": "o Agent Runtime requer o Studio local em loopback"}, 403
+        if method == "POST" and sub == ["agent-runtime", "suggest"]:
+            if set(body) != {"module_id", "task_id"}:
+                raise StorageError("informe module_id e task_id")
+            return agent_runtime.suggest(storage, pid, body["module_id"], body["task_id"])
+        if method == "GET" and sub == ["agent-runtime", "auth"]:
+            return agent_runtime.auth_overview(storage, pid)
+        if sub == ["agent-runtime"]:
+            if method == "GET":
+                return agent_runtime.get_config(storage, pid)
+            if method == "PUT":
+                _require_policy_owner(handler, pid)
+                return agent_runtime.save_config(storage, pid, body)
+        if method == "PUT" and sub == ["agent-runtime", "parallel-edits"]:
+            _require_local_owner(handler)
+            return agent_runtime.set_parallel_edits(storage, pid, body)
+        if sub == ["agent-runs"]:
+            if method == "GET":
+                return {"runs": agent_runtime.list_runs(storage, pid)}
+            if method == "POST":
+                if set(body) >= {"mode", "instruction"} and "prompt" not in body:
+                    body = dict(body)
+                    body["prompt"] = agent_runtime.compose_brief(
+                        storage, pid, body.get("module_id", ""), body.get("task_id", ""), body.pop("instruction"),
+                        mode=body["mode"], tier=body.get("tier", "T1"))
+                result = agent_runtime.run(storage, pid, body)
+                return result, 202 if result.get("status") == "queued" else 201
+        if method == "POST" and sub == ["agent-runs", "coordinate"]:
+            return agent_runtime.coordinate(storage, pid, body), 201
+        if method == "GET" and sub == ["agent-chains"]:
+            return {"chains": agent_runtime.list_chains(storage, pid)}
+        if method == "POST" and len(sub) == 3 and sub[0] == "agent-chains" and sub[2] == "resume":
+            return agent_runtime.resume_chain(storage, pid, sub[1], body), 201
+        if method == "GET" and len(sub) == 2 and sub[0] == "agent-chains":
+            return agent_runtime.get_chain(storage, pid, sub[1])
+        if sub[0] == "agent-runs" and len(sub) >= 2:
+            if method == "POST" and sub[2:] == ["editor"]:
+                return headless.editor_operation(storage, pid, sub[1], body)
+            if method == "PUT" and sub[2:] == ["owner-review"]:
+                _require_local_owner(handler)
+                return headless.accept_as_owner(storage, pid, sub[1], body)
+            if method == "POST" and sub[2:] == ["continue"]:
+                return headless.resume(storage, pid, sub[1], body), 201
+            if method == "POST" and sub[2:] == ["unreal"]:
+                scoped = getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid)
+                if not scoped:
+                    run = agent_runtime.get_run(storage, pid, sub[1])
+                    scoped = bool(run.get("execution_policy", {}).get("unreal_contained"))
+                validate = headless.validate_edit if scoped else agent_runtime.verify_with_unreal
+                outcome = validate(storage, pid, sub[1], body)
+                return outcome, 200 if outcome.get("reused") else 201
+            if method == "POST" and sub[2:] == ["reconcile"]:
+                return headless.reconcile_edit(storage, pid, sub[1], body)
+            if method == "GET" and len(sub) == 2:
+                return agent_runtime.get_run(storage, pid, sub[1], include_handoff=query.get("handoff") == ["1"])
+            if method == "GET" and sub[2:] == ["diff"]:
+                return agent_runtime.read_diff(storage, pid, sub[1])
+            if method == "GET" and sub[2:] == ["reply"]:
+                return agent_runtime.read_reply(storage, pid, sub[1])
+            if method == "POST" and sub[2:] == ["cancel"]:
+                return agent_runtime.cancel(storage, pid, sub[1], body)
+            if method == "POST" and sub[2:] == ["review"]:
+                if getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid):
+                    return headless.review_edit(storage, pid, sub[1], body)
+                return agent_runtime.review(storage, pid, sub[1], body)
+        raise StorageError("rota do Agent Runtime desconhecida")
+    if method == "GET" and (sub == ["development-resources"]
+                            or sub == ["unreal", "development-resources"] and "query" in query):
+        if not _local_engine_access(handler):
+            return {"error": "a consulta de recursos exige o Studio local em loopback"}, 403
+        terms = query.get("query", [])
+        if (body or query.keys() != {"query"} or len(terms) != 1
+                or not terms[0].strip() or len(terms[0]) > 1200):
+            raise FieldError("query", "consulta de recursos inválida", "um texto de até 1200 caracteres",
+                             "envie GET com um único parâmetro query e sem corpo")
+        return {"references": project_source.resources_for_task(storage, pid, terms[0]),
+                "context_authority": "reference"}
+
+    if sub and sub[0] == "unreal":
+        if not _local_engine_access(handler):
+            return {"error": "o adapter Unreal requer o Studio local em loopback"}, 403
+        if method == "POST" and sub == ["unreal", "mcp", "discover"]:
+            return unreal_mcp.discover(storage, pid, body)
+        if method == "POST" and sub == ["unreal", "mcp", "tags"]:
+            return unreal_mcp.read_tags(storage, pid, body), 201
+        if method == "POST" and sub == ["unreal", "mcp", "plugins"]:
+            return unreal_mcp.read_plugins(storage, pid, body), 201
+        if method == "GET" and sub == ["unreal", "installs"]:
+            return {"installs": unreal_adapter.discover_installs()}
+        if method == "GET" and sub == ["unreal", "plugins"]:
+            if getattr(handler.server, "coordinator_only", False):
+                return headless.unreal_plugin_status(storage, pid, query)
+            return unreal_plugins.inventory(storage, pid)
+        if sub == ["unreal", "development-resources"]:
+            if method != "GET":
+                return {"error": "o inventário de recursos Unreal aceita apenas GET"}, 405
+            if body or urlparse(handler.path).query:
+                raise StorageError("use GET sem corpo, com query de até 1200 caracteres ou sem parâmetros para o inventário")
+            if getattr(handler.server, "coordinator_only", False):
+                return headless.unreal_resource_inventory(storage, pid)
+            return unreal_development_resources.inventory(storage, pid)
+        if method == "POST" and sub == ["unreal", "plugins", "plan"]:
+            return unreal_plugins.plan(storage, pid, body)
+        if method == "POST" and sub == ["unreal", "plugins", "apply"]:
+            _require_policy_owner(handler, pid)
+            return unreal_plugins.apply_plan(storage, pid, body)
+        if method == "POST" and sub == ["unreal", "inspect"]:
+            if set(body) != {"uproject"} or type(body["uproject"]) is not str:
+                raise StorageError("informe o caminho do .uproject")
+            return unreal_adapter.inspect_project(body["uproject"])
+        if method == "GET" and sub == ["unreal", "workspace"]:
+            return unreal_adapter.workspace(storage, pid)
+        if method == "GET" and sub == ["unreal", "runs"]:
+            return {"runs": unreal_adapter.list_runs(storage, pid)}
+        if method == "GET" and len(sub) == 3 and sub[1] == "runs":
+            return unreal_adapter.get_run(storage, pid, sub[2])
+        if method == "POST" and sub == ["unreal", "run"]:
+            _require_policy_owner(handler, pid)
+            return unreal_adapter.run(storage, pid, body), 201
+        if method == "POST" and len(sub) == 3 and sub[1] == "cancel":
+            return unreal_adapter.cancel(storage, pid, sub[2], body)
+        raise StorageError("rota Unreal desconhecida")
     if sub and sub[0] == "godot":
         if not _local_engine_access(handler):
             return {"error": "a integração Godot requer o Studio local"}, 403
@@ -312,6 +551,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "PUT" and sub == ["godot"]:
             return godot_runs.save_config(storage, pid, body)
         if method == "POST" and sub == ["godot", "runs"]:
+            _require_policy_owner(handler, pid)
             return godot_runs.launch(storage, pid, body), 201
         if method == "POST" and len(sub) == 4 and sub[1] == "runs" and sub[3] == "cancel":
             return godot_runs.cancel(storage, pid, sub[2], body)
@@ -354,6 +594,21 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "POST" and sub == ["gameplay-loop", "observations"]:
         return gameplay_loop.add_observation(storage, pid, body), 201
 
+    if sub[:2] == ["assets", "resource-catalog"]:
+        if not _local_engine_access(handler):
+            return {"error": "Resource Catalog disponível somente no Studio local"}, 403
+        if method == "GET" and len(sub) == 2:
+            return {"configured": resource_catalog.configured(), "links": assets.list_resource_links(storage, pid)}
+        if method == "POST" and sub[2:] == ["search"]:
+            storage.project_path(pid)
+            return resource_catalog.search(body)
+        if method == "POST" and sub[2:] == ["links"]:
+            return assets.link_resource(storage, pid, body), 201
+        if method == "POST" and len(sub) == 5 and sub[2] == "links" and sub[4] == "materialize":
+            return assets.materialize_resource(storage, pid, sub[3], body)
+        if method == "DELETE" and len(sub) == 4 and sub[2] == "links":
+            return assets.unlink_resource(storage, pid, sub[3], body)
+        raise StorageError("rota do Resource Catalog desconhecida")
     if method == "GET" and sub == ["assets"]:
         return {"assets": assets.list_assets(storage, pid)}
     if method == "POST" and sub == ["assets"]:
@@ -435,6 +690,24 @@ def create_example_project() -> Dict[str, Any]:
 # ---------- handler ----------
 
 
+@contextmanager
+def _coordinator_mutation(server, parts):
+    validation = len(parts) == 6 and parts[3] == "agent-runs" and parts[5] == "unreal"
+    if not validation:
+        with server.coordinator_mutation:
+            yield
+        return
+    # Hashing a retained engine can take minutes. Stop must see that work, but
+    # independent requests and revocation must still reach their own storage locks.
+    with server.coordinator_mutation:
+        server.pending_validations = getattr(server, "pending_validations", 0) + 1
+    try:
+        yield
+    finally:
+        with server.coordinator_mutation:
+            server.pending_validations -= 1
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silencia logs verbosos
         pass
@@ -451,7 +724,50 @@ class Handler(BaseHTTPRequestHandler):
             parts[2] = legacy_ids.canonical(parts[2])
         try:
             if parts == ["api", "health"]:
-                return {"ok": True, "app": "Lia Studio", "offline": True}, 200
+                identity = getattr(self.server, "running_revision", {"revision": None, "revision_dirty": None})
+                return {"ok": True, "app": "Lia Studio", "offline": True, **identity}, 200
+            if parts == ["api", "headless", "status"] and method == "GET":
+                if not _local_engine_access(self):
+                    return {"error": "a descoberta exige o Studio local em loopback"}, 403
+                mode = "coordinator" if getattr(self.server, "coordinator_only", False) else "owner"
+                channel = getattr(self.server, "owner_channel", "unconfigured")
+                return {"api": "lia-studio-headless", "version": 1, "store": storage_id(storage.projects_dir),
+                        "mode": mode, "owner_channel": channel}, 200
+            if parts == ["api", "headless", "stop"] and method == "POST":
+                if not _local_engine_access(self) or not getattr(self.server, "coordinator_only", False):
+                    return {"error": "somente o serviço do coordenador pode ser encerrado por esta rota"}, 403
+                if body != {"confirm": True} or body["confirm"] is not True:
+                    raise StorageError("confirme o encerramento do serviço headless")
+                if getattr(self.server, "pending_validations", 0) or headless.has_jobs(storage):
+                    raise headless.Blocked("jobs_active", "dependency", "há execuções em andamento",
+                                           "aguarde o término ou cancele pelo histórico")
+                self.server.coordinator_stopping = True
+                return {"state": "stopping"}, 202
+            if parts == ["api", "headless", "projects"] and method == "POST":
+                if not _local_engine_access(self):
+                    return {"error": "o vínculo local requer o Studio em loopback"}, 403
+                linked = project_source.link(storage, body)
+                return linked, 201 if linked["created"] else 200
+            if parts == ["api", "headless", "development-policy"] and method == "POST":
+                _require_local_owner(self)
+                return headless.development_policy(storage, body)
+            if parts == ["api", "supervision", "hygiene"] and method == "GET":
+                if not _local_engine_access(self):
+                    return {"error": "o relatório de higiene exige o Studio local em loopback"}, 403
+                return hygiene_report.get_report(), 200
+            if parts[:2] == ["api", "agent-accounts"]:
+                if not _local_engine_access(self):
+                    return {"error": "contas de agentes requerem o Studio local em loopback"}, 403
+                if len(parts) == 2 and method == "GET":
+                    return agent_accounts.list_accounts(storage, agent_runtime.discover_clis(),
+                                                        include_execution=True), 200
+                if len(parts) == 2 and method == "POST":
+                    return agent_accounts.create(storage, body), 201
+                if len(parts) == 3 and method == "PUT":
+                    return agent_accounts.update(storage, parts[2], body), 200
+                if len(parts) == 4 and method == "POST":
+                    return agent_accounts.operate(storage, parts[2], parts[3], body, agent_runtime.discover_clis()), 200
+                raise StorageError("rota de contas de agentes desconhecida")
             if parts == ["api", "start-routes", "recommend"] and method == "POST":
                 if set(body) != {"intent"}:
                     raise StorageError("descreva apenas a intenção; a sugestão não cria projeto")
@@ -510,6 +826,10 @@ class Handler(BaseHTTPRequestHandler):
                                             confirm=body.get("confirm")), 200
             if parts == ["api", "projects"]:
                 return api_projects(self, None, [], method, self._body, query)
+            if parts == ["api", "engines", "unreal", "installs"] and method == "GET":
+                if not _local_engine_access(self):
+                    return {"error": "o inventário de engines requer Studio local em loopback"}, 403
+                return {"installs": unreal_adapter.discover_installs()}, 200
             if len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
                 pid = parts[2]
                 sub = parts[3:]
@@ -611,6 +931,21 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "example"] and method == "POST":
                 return create_example_project(), 201
             return None
+        except headless.Blocked as e:
+            return e.payload(), 409
+        except agent_budget.Blocked as e:
+            return headless.Blocked(e.code, "dependency", str(e),
+                                    "revise o histórico e o orçamento desta Task").payload(), 409
+        except agent_runtime.ProjectBusy as e:
+            return headless.Blocked("project_busy", "dependency", str(e),
+                                    "aguarde a execução ativa ou revise a divisão dos arquivos e das Tasks").payload(), 409
+        except resource_admission.Busy as e:
+            payload = headless.Blocked("resource_pressure", "dependency", str(e),
+                                       "aguarde os recursos e repita o mesmo pedido").payload()
+            payload["resource_admission"] = e.pressure
+            return payload, 409
+        except FieldError as e:
+            return e.payload, e.status
         except StorageError as e:
             return {"error": str(e)}, 400
         except (ValueError, KeyError):
@@ -623,6 +958,7 @@ class Handler(BaseHTTPRequestHandler):
         # HOST=0.0.0.0 é opt-in para preview/rede confiável.
         host = self.headers.get("Host", "").split(":")[0].lower()
         if self.server.server_address[0] == "127.0.0.1" and host not in ("localhost", "127.0.0.1"):
+            _drain_denied_body(self)
             _err(self, 403, "host não autorizado")
             return
         # Mutations must originate from this app. Plain CLI requests (no Origin)
@@ -631,10 +967,20 @@ class Handler(BaseHTTPRequestHandler):
             origin = self.headers.get("Origin")
             host = self.headers.get("Host", "")
             if (origin and origin not in (f"http://{host}", f"https://{host}")) or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                _drain_denied_body(self)
                 _err(self, 403, "origem não autorizada")
                 return
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
+        coordinator_only = getattr(self.server, "coordinator_only", False)
+        if coordinator_only and not headless.coordinator_route(self.command, parts):
+            _drain_denied_body(self)
+            _send_json(self, {"error": "operação indisponível no serviço do coordenador",
+                              "validation": {"field": "permissions", "reason": "rota administrativa",
+                                             "expected": "uma operação autorizada ao coordenador",
+                                             "action": headless.OWNER_ACTION["action"]},
+                              "blocker": headless.OWNER_ACTION}, 403)
+            return
         if parts == ["api", "animation", "forge-v1", "inspect"] and self.command == "POST":
             _inspect_forge_source(self)
             return
@@ -644,12 +990,24 @@ class Handler(BaseHTTPRequestHandler):
             _err(self, 400, str(exc))
             return
         if parts and parts[0] == "api":
-            result = self._dispatch_api()
-            if result is None:
-                _err(self, 404, "rota não encontrada")
-                return
-            payload, status = result if isinstance(result, tuple) else (result, 200)
-            _send_json(self, payload, status)
+            guard = _coordinator_mutation(self.server, parts) if coordinator_only and self.command in ("POST", "PUT") else nullcontext()
+            with guard:
+                if (coordinator_only and getattr(self.server, "coordinator_stopping", False)
+                        and parts != ["api", "headless", "status"]):
+                    _err(self, 503, "serviço headless em encerramento")
+                    return
+                result = self._dispatch_api()
+                if result is None:
+                    _err(self, 404, "rota não encontrada")
+                    return
+                payload, status = result if isinstance(result, tuple) else (result, 200)
+                stopping = parts == ["api", "headless", "stop"] and status == 202
+                try:
+                    _send_json(self, payload, status)
+                finally:
+                    if stopping:
+                        # ThreadingHTTPServer already runs this handler outside serve_forever.
+                        self.server.shutdown()
             return
 
         # arquivos estáticos
@@ -681,15 +1039,34 @@ class Handler(BaseHTTPRequestHandler):
         self._route()
 
 
-def run(host: str = "127.0.0.1", port: int = 8080) -> None:
-    server = ThreadingHTTPServer((host, port), Handler)
-    print(f"Lia Studio em http://{host}:{port}  (Ctrl+C para parar)")
-    print(f"Projetos locais em: {storage.projects_dir}")
+def configure_local_runtime(httpd, host):
+    resource_admission.configure(storage)
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        server.shutdown()
+        httpd.owner_verifier = local_server.owner_verifier(storage.projects_dir) if host == "127.0.0.1" else None
+        httpd.owner_channel = "available" if httpd.owner_verifier else "unconfigured"
+    except (OSError, StorageError):
+        httpd.owner_verifier = None
+        httpd.owner_channel = "invalid"
 
 
-if __name__ == "__main__":
-    run(host=os.environ.get("HOST", "127.0.0.1"), port=int(os.environ.get("PORT", "8080")))
+def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False) -> None:
+    if coordinator_only and host != "127.0.0.1":
+        raise ValueError("o serviço do coordenador aceita apenas loopback")
+    with ThreadingHTTPServer((host, port), Handler, bind_and_activate=False) as server:
+        server.coordinator_only = coordinator_only
+        server.coordinator_mutation = Lock()
+        server.coordinator_stopping = False
+        server.running_revision = local_server.source_revision(ROOT_DIR)
+        if os.name == "nt":
+            server.allow_reuse_address = False
+            server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        server.server_bind()
+        with local_server.claim(storage.projects_dir, server.server_address):
+            configure_local_runtime(server, host)
+            server.server_activate()
+            print(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)")
+            print(f"Projetos locais em: {storage.projects_dir}")
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass

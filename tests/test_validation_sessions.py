@@ -2,10 +2,10 @@
 from pathlib import Path
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import ThreadingHTTPServer
 from unittest.mock import patch
@@ -85,27 +85,28 @@ class TestLocalSyntaxValidation(unittest.TestCase):
         self.assertFalse(path.exists())
 
     def test_timeout_and_process_error_are_explicit(self):
+        self.file.write_bytes(b"#" * validation_sessions.MAX_SOURCE)
         with patch.object(validation_sessions, "PARSER", "import time;time.sleep(10)"), \
              patch.object(validation_sessions, "TIMEOUT", 0.05):
             timeout = self.run_check()
         self.assertEqual(timeout["state"], "timed_out")
-        with patch.object(validation_sessions.subprocess, "Popen", side_effect=OSError("path: secret")):
+        with patch.object(validation_sessions, "_start_parser", side_effect=OSError("path: secret")):
             error = self.run_check()
         self.assertEqual(error["state"], "error")
         self.assertNotIn("secret", json.dumps(validation_sessions.list_sessions(self.store, self.pid)))
 
     def test_cancel_running_parser_waits_for_terminal_confirmation(self):
         started = threading.Event()
-        original_popen = subprocess.Popen
+        start_parser = validation_sessions._start_parser
         outcome = []
         def spawn(*args, **kwargs):
-            proc = original_popen(*args, **kwargs)
+            proc = start_parser(*args, **kwargs)
             started.set()
             return proc
         def check():
             outcome.append(self.run_check())
         with patch.object(validation_sessions, "PARSER", "import time;time.sleep(10)"), \
-             patch.object(validation_sessions.subprocess, "Popen", side_effect=spawn):
+             patch.object(validation_sessions, "_start_parser", side_effect=spawn):
             worker = threading.Thread(target=check, daemon=True)
             worker.start()
             self.assertTrue(started.wait(2))
@@ -125,7 +126,7 @@ class TestLocalSyntaxValidation(unittest.TestCase):
         self.assertFalse(outcome[0]["verified_result"])
 
     def test_interrupted_run_and_malformed_history_do_not_become_success(self):
-        with patch.object(validation_sessions.subprocess, "Popen", side_effect=KeyboardInterrupt):
+        with patch.object(validation_sessions, "_start_parser", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 self.run_check()
         records = validation_sessions.list_sessions(self.store, self.pid)
@@ -137,10 +138,84 @@ class TestLocalSyntaxValidation(unittest.TestCase):
         with self.assertRaises(storage.StorageError):
             validation_sessions.list_sessions(self.store, self.pid)
 
+    def test_parser_receives_the_end_of_a_source_larger_than_a_pipe_buffer(self):
+        self.file.write_bytes(b"#" * (validation_sessions.MAX_SOURCE - 32) + b"\ndef broken(:\n")
+        self.assertEqual(self.run_check()["result_code"], "syntax_error")
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object required")
+    def test_writer_start_failure_reaps_the_started_parser(self):
+        import _winapi
+
+        start_parser = validation_sessions._start_parser
+        handles = []
+
+        def start_and_track():
+            proc = start_parser()
+            self.addCleanup(proc.close)
+            handle = _winapi.OpenProcess(0x00100000, False, proc.pid)  # SYNCHRONIZE
+            self.addCleanup(_winapi.CloseHandle, handle)
+            handles.append(handle)
+            return proc
+
+        with (patch.object(validation_sessions, "_start_parser", side_effect=start_and_track),
+              patch.object(validation_sessions.threading.Thread, "start", side_effect=RuntimeError("fixture"))):
+            result = self.run_check()
+        self.assertEqual(result["result_code"], "process_error")
+        self.assertFalse(validation_sessions.is_active(self.pid, result["id"]))
+        self.assertEqual(len(handles), 1)
+        self.assertEqual(_winapi.WaitForSingleObject(handles[0], 2000), _winapi.WAIT_OBJECT_0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows Job Object required")
+    def test_cancel_parser_closes_its_fixture_descendant(self):
+        import _winapi
+
+        marker = Path(self.tmp.name) / "fixture-child.txt"
+        program = (
+            "import pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-I', '-S', '-B', '-c', 'import time; time.sleep(60)'], "
+            "creationflags=subprocess.CREATE_NO_WINDOW)\n"
+            f"pathlib.Path({str(marker)!r}).write_text(str(child.pid), encoding='ascii')\n"
+            "time.sleep(60)\n"
+        )
+        outcomes = []
+        with (patch.object(validation_sessions, "PARSER", program),
+              patch.object(validation_sessions, "TIMEOUT", 10)):
+            worker = threading.Thread(target=lambda: outcomes.append(self.run_check()), daemon=True)
+            worker.start()
+            try:
+                deadline = time.monotonic() + 6
+                while time.monotonic() < deadline:
+                    if marker.exists() and (value := marker.read_text(encoding="ascii")).isdecimal():
+                        break
+                    time.sleep(0.02)
+                else:
+                    self.fail("fixture parser did not report its child")
+                child = _winapi.OpenProcess(0x00100000, False, int(value))  # SYNCHRONIZE
+                self.addCleanup(_winapi.CloseHandle, child)
+                self.assertEqual(_winapi.WaitForSingleObject(child, 0), _winapi.WAIT_TIMEOUT)
+                record = validation_sessions.list_sessions(self.store, self.pid)[0]
+                validation_sessions.request_cancel(self.store, self.pid, record["id"], True)
+                self.assertEqual(_winapi.WaitForSingleObject(child, 3000), _winapi.WAIT_OBJECT_0)
+            finally:
+                worker.join(12)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual([result["state"] for result in outcomes], ["cancelled"])
+
     def test_http_cancellation_from_second_tab_during_validation(self):
         from app import server
+        spawning = threading.Event()
+        allow_spawn = threading.Event()
+        start_parser = validation_sessions._start_parser
+
+        def delayed_spawn(*args, **kwargs):
+            spawning.set()
+            if not allow_spawn.wait(5):
+                raise OSError("o teste não liberou o início do parser")
+            return start_parser(*args, **kwargs)
+
         with patch.object(server, "storage", self.store), \
-             patch.object(validation_sessions, "PARSER", "import time;time.sleep(10)"):
+             patch.object(validation_sessions, "PARSER", "import time;time.sleep(10)"), \
+             patch.object(validation_sessions, "_start_parser", side_effect=delayed_spawn):
             http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
             service = threading.Thread(target=http.serve_forever, daemon=True)
             service.start()
@@ -150,30 +225,28 @@ class TestLocalSyntaxValidation(unittest.TestCase):
             results = []
             def validate():
                 with urlopen(Request(endpoint, data=json.dumps(payload).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"}), timeout=4) as response:
+                                     headers={"Content-Type": "application/json"}), timeout=10) as response:
                     results.append(json.load(response))
             job = threading.Thread(target=validate, daemon=True)
             try:
                 job.start()
-                sid = None
-                for _ in range(200):
-                    with urlopen(endpoint, timeout=2) as response:
-                        listed = json.load(response)["sessions"]
-                    if listed and listed[0]["display_state"] == "running":
-                        sid = listed[0]["id"]
-                        break
-                    threading.Event().wait(0.01)
-                self.assertIsNotNone(sid)
+                self.assertTrue(spawning.wait(5))
+                with urlopen(endpoint, timeout=2) as response:
+                    session = json.load(response)["sessions"][0]
+                self.assertEqual(session["display_state"], "running")
+                sid = session["id"]
                 with urlopen(Request(endpoint + f"/{sid}/cancel", data=b'{"confirm":true}',
                                      method="POST", headers={"Content-Type": "application/json"}),
                              timeout=2) as response:
                     self.assertEqual(json.load(response)["state"], "cancellation_pending")
+                allow_spawn.set()
                 job.join(timeout=3)
                 self.assertFalse(job.is_alive())
                 self.assertEqual(results[0]["state"], "cancelled")
                 with urlopen(endpoint, timeout=2) as response:
                     self.assertEqual(json.load(response)["sessions"][0]["display_state"], "cancelled")
             finally:
+                allow_spawn.set()
                 http.shutdown()
                 http.server_close()
                 service.join(timeout=2)
@@ -217,12 +290,14 @@ class TestLocalSyntaxValidation(unittest.TestCase):
                 with self.assertRaises(HTTPError) as ended:
                     urlopen(Request(endpoint + f"/{saved['id']}/cancel", data=b'{"confirm":true}',
                                     method="POST", headers={"Content-Type": "application/json"}))
-                self.assertEqual(ended.exception.code, 400)
+                with ended.exception as response:
+                    self.assertEqual(response.code, 400)
                 payload["confirm"] = False
                 with self.assertRaises(HTTPError) as exc:
                     urlopen(Request(endpoint, data=json.dumps(payload).encode(), method="POST",
                                     headers={"Content-Type": "application/json"}))
-                self.assertEqual(exc.exception.code, 400)
+                with exc.exception as response:
+                    self.assertEqual(response.code, 400)
             finally:
                 http.shutdown()
                 http.server_close()

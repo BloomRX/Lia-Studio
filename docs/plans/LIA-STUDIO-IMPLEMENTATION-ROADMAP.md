@@ -6,7 +6,7 @@ O Studio coordena projetos, Tasks, execução, testes e distribuição. O **Lia 
 
 | Ordem | Trilha | Dependência e critério |
 | --- | --- | --- |
-| 1 | Engine Integration | Godot 4.x instalada pelo Dev. Validar projeto e executável escolhidos, supervisionar o processo, vincular resultado e logs ao histórico. Primeira execução para projetos próprios e confiáveis. |
+| 1 | Engine Integration | Manter os adapters Godot e Unreal e centralizar instalações, vínculos e plugins em Configurações → Engines. Vincular execuções supervisionadas e evidências ao histórico. |
 | 2 | Gameplay & QA | Usa execuções da engine e histórico. Separar saída do processo, evidência, veredito e aceite humano. |
 | 3 | Development Workspace | Evoluir arquivos, edição e fluxo de Tasks sobre o vínculo do workspace e as evidências. |
 | 4 | Git & Collaboration | Integrar status, diffs e colaboração sobre workspaces identificados e alterações atribuíveis. |
@@ -16,6 +16,33 @@ O Studio coordena projetos, Tasks, execução, testes e distribuição. O **Lia 
 
 A Fase 3 autoriza descoberta, configuração, inspeção e abertura/execução confirmada de projetos Godot confiáveis. No Windows, o processo deve entrar em um Job Object antes de executar, com encerramento da árvore se o Studio fechar. Controle de ciclo de vida não isola arquivos, rede, credenciais ou identidade. Não há instalação, importação de código externo, build, alteração de gates ou acesso ao Hub/Forge nesta fase.
 
+## Diretriz operacional de engines, plugins e permissões
+
+Preservar a [homologação Unreal 5.9 no Windows](../UNREAL-ADAPTER-CHECKPOINT-2026-12-06.md) como referência de regressão. O Relatos permanece em R0. Alterações de descritor, inicialização e homologação de plugins usam fixtures descartáveis até autorização de R1. CI/CD local-first, orçamento adicional zero.
+
+| Incremento | Responsável | Entrega e dependências |
+| --- | --- | --- |
+| Inventário + prévia | Codex | Configurações → Engines reutiliza a descoberta e os vínculos de Unreal, Godot e Unity. O adapter Unreal lista descritores locais, dependências e estimativas Win64 para Editor Development e Game Shipping. A prévia identifica alterações, riscos, reinício e arquivos afetados. |
+| Estado observado | Codex | O painel Unreal registra plugins habilitados numa sessão supervisionada, divergências do inventário e evidência por Task. Confirmar Shipping separadamente pelo UBT. Evoluir inventário de versões e extensões de Godot/Unity nos respectivos adapters. |
+| Ativação supervisionada | Codex | A aplicação confirmada em fixture grava uma cópia de recuperação e atualiza somente o descritor. O UBT foi usado para conferir módulos resolvidos no Editor e em Shipping. Validar o pacote Shipping e integrar a reutilização da autorização do perfil com a mesma revisão de escopo e dependências. |
+| Modos e conversa | Claude | Expandir o Agent Runtime existente para Planejamento, Solicitar aprovação, Automático, Aceitar edições e Acesso completo ao escopo autorizado. Configurar globalmente, por projeto e por sessão. Apresentar pedidos de plugin na conversa com justificativa, dependências, arquivos, reinício, riscos e decisão consultável. |
+| Capacidades e proveniência | Agent Hub | Manter catálogo, origem, direitos, compatibilidade e distribuição de capacidades. Evidências locais do Studio podem informar o catálogo. Aquisição no Fab e licença exigem fonte verificável. |
+
+O perfil `unreal-ai-editor` agrupa `ModelContextProtocol`, `AllToolsets`, `ToolsetRegistry` e `PythonScriptPlugin`. Resolver a disponibilidade e as dependências a partir da instalação e do projeto vinculados. Reutilizar plugins instalados e preservar os descritores da Epic. Verificar Enhanced Input, Control Rig, Niagara e MetaSounds no inventário. Gameplay Ability System, Motion Warping, Pose Search/Motion Matching, Chooser e PCG ficam disponíveis para seleção ou recomendação contextual. O agente recebe a vista consultiva dos plugins disponíveis antes de propor uma implementação própria.
+
+Os modos do Runtime regem autorização. A conta do Windows, a engine e o executor determinam as permissões técnicas efetivas. Allowlists, worktrees, Job Objects, metadados MCP e declarações de permissão têm escopo próprio e são insuficientes para comprovar isolamento de arquivos, rede e credenciais. [Contrato de integração e divisão de arquivos](../ENGINE-ADAPTER-ARCHITECTURE.md#integração-do-inventário-com-o-agent-runtime)
+
+### Limitações abertas da candidata (prioritárias, NÃO concluídas)
+
+| Pendência | Estado real em 2026-12-06 |
+| --- | --- |
+| Modos de permissão | Só existem `read_only` e `edit`, com confirmação por execução e revisão de diff. Planejamento, Solicitar aprovação, Automático, Aceitar edições e Acesso completo continuam **propostos**; configuração global/projeto/sessão não existe. |
+| Aprovação durante a execução | Não existe. Os CLIs rodam com `approval_policy="never"`; o Studio não recebe nem retransmite pedidos de permissão do agente. A aprovação é antes (confirm) e depois (diff). |
+| Ativação de plugins | A aplicação confirmada do Codex só vale em fixtures descartáveis. Relatos exige autorização do Dev; a validação do pacote Shipping e a reversão pela UI seguem pendentes. Nada disso é sandbox. |
+| Operações modificadoras via Unreal MCP | **Recusadas** para agentes e rotas diretas. Só há descoberta e leituras por contrato por ferramenta (ListTags). Escrita exige autorização por ferramenta, fixture `.lia-disposable`, confirmação e revisão própria: não coberta pelo diff. |
+| Live Coding / editor aberto | Antes do build, o adapter verifica o mutex do executável confirmado pelo recibo do target Editor. O próprio UBT decide quando o recibo está indisponível ou a situação muda durante o build. A Automation e os projetos de outras instalações podem continuar. |
+| Agente LLM real | NÃO EXECUTADO; depende do Dev testar `claude -p` atrás do gateway. |
+
 ## Plano histórico (Agent 0)
 
 As ondas abaixo registram a proposta anterior e seus critérios. A ordem e a distribuição de responsabilidades vigentes estão na tabela acima.

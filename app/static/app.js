@@ -65,7 +65,11 @@ function navigate(event) {
   if (parts.length === 0) return renderHome();
   const [first, ...rest] = parts;
   if (first === "home") return renderHome();
-  if (first === "config") { setShellSpace("config", "Preferências globais"); return renderGlobalConfig(); }
+  if (first === "config") {
+    setShellSpace("config", "Preferências globais");
+    if (rest[0] === "accounts") return renderAgentAccounts();
+    return rest[0] === "engines" ? renderEngineSettings(rest[1]) : renderGlobalConfig();
+  }
   if (first === "skills") { setShellSpace("skills", "Workspace de Skills"); return renderSkills(rest[0], rest[1]); }
   if (first === "recovery") { setShellSpace("recovery", "Dados locais"); return renderRecovery(); }
   if (first === "project" && rest[0]) {
@@ -317,6 +321,8 @@ const SECTIONS = [
   ["gameplay-loop", "Loop do jogo"],
   ["handoff", "Handoff"],
   ["execute", "Execução"],
+  ["agents", "Conversas e agentes"],
+  ["conversa", "Conversa"],
   ["godot", "Godot"],
   ["runs", "Histórico de execuções"],
   ["assets", "Assets"],
@@ -349,6 +355,23 @@ function togglePanel(which) {
   }
 }
 
+async function projectAgentStatus(pid) {
+  const base = `/api/projects/${encodeURIComponent(pid)}`;
+  let enabled;
+  try { ({enabled} = await api("GET", `${base}/agent-runtime`)); }
+  catch (_) { return "Não foi possível consultar o runtime de agente."; }
+  if (enabled === false) return null;
+  if (enabled !== true) return "Não foi possível consultar o runtime de agente.";
+  try {
+    const {runs} = await api("GET", `${base}/agent-runs`);
+    const count = runs.length;
+    const active = runs.some(run => ["running", "cancellation_pending"].includes(run.status));
+    return `${count} ${count === 1 ? "execução de agente" : "execuções de agente"}. ${active ? "Há execução ativa." : "Nenhuma execução ativa."}`;
+  } catch (_) {
+    return "Runtime de agente habilitado. Histórico de execuções indisponível.";
+  }
+}
+
 async function renderProject(pid, section, visualStage, historySelection = []) {
   const current = beginRender();
   let data;
@@ -365,6 +388,9 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   }
   const selectedStage = STAGE_ORDER.includes(visualStage) ? visualStage : gate.stage;
   if (section !== "stage" && !SECTIONS.some(([name]) => name === section)) section = "stage";
+  const agentStatus = await projectAgentStatus(pid);
+  if (!current()) return;
+  const agentsLink = `#/project/${esc(pid)}/agents/${selectedStage}`;
   const activeSections = ({preparation: ["bootstrap", "docs", "decisions", "gameplay-loop", "plan"],
     mvp: ["gameplay-loop", "plan", "execute", "qa", "evidence"],
     production: ["plan", "execute", "assets", "gameplay-loop", "qa"],
@@ -384,7 +410,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
       <a class="context-home" href="#/home">← Voltar ao launcher</a>
     </div></aside>`;
   let content = "";
-  if (section === "stage") content = renderStageContext(pid, selectedStage, data);
+  if (section === "stage") content = renderStageContext(pid, selectedStage, data, agentStatus);
   else if (section === "overview") content = await projectOverview(pid, data);
   else if (section === "bootstrap") content = await projectBootstrap(pid, data);
   else if (section === "docs") content = await projectDocs(pid, data);
@@ -393,6 +419,11 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   else if (section === "gameplay-loop") content = await projectGameplayLoop(pid, data);
   else if (section === "handoff") content = await projectHandoff(pid, data);
   else if (section === "execute") content = projectExecute(pid, data, selectedStage);
+  else if (section === "agents") content = `<h2>Conversas e agentes</h2>
+    <p><a class="quick-link" href="#/project/${esc(pid)}/conversa/${selectedStage}">Abrir Conversa →</a></p>
+    <div id="agent-panel"><p role="status">Carregando Agent Runtime…</p></div>`;
+  else if (section === "conversa") content = `<h2>Conversa</h2>
+    <div id="conversation-panel"></div>`;
   else if (section === "godot") content = await projectGodot(pid, data, selectedStage);
   else if (section === "runs") content = await projectRunHistory(pid, data, selectedStage, historySelection);
   else if (section === "qa") {
@@ -413,14 +444,14 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
       <p class="lia-message">${gate.blockers.length ? `Há ${gate.blockers.length} pendência(s) no gate. Você pode revisar os critérios na Visão geral.` : "Nenhum bloqueio no gate atual. A decisão de avançar ainda é sua."}</p>
       <a class="quick-link" href="#/project/${esc(pid)}/overview/${selectedStage}">Ver bloqueios e decisões →</a>
       <div class="agent-status"><span class="nav-group-title">AGENT / STATUS</span>
-        <p>Agent Runtime: não conectado · Parser de sintaxe Python: local e limitado · Skills: opcionais · Tools/MCP: indisponíveis para execução do jogo.</p>
-        <p>Single Agent, Smart Delegation e Multi-Agent manual são modos futuros, não ações ativas.</p>
-        <a class="quick-link" href="#/project/${esc(pid)}/config/${selectedStage}">Ver perfil e provedores →</a></div>
-      <div class="lia-separator"></div><span class="nav-group-title">SESSIONS E RESULTADOS</span>
+        ${agentStatus === null
+          ? `<a class="quick-link" href="${agentsLink}">Conversar ou delegar uma Task →</a>`
+          : `<p>${agentStatus}</p><a class="quick-link" href="${agentsLink}">Conversas e agentes →</a>`}</div>
+      ${agentStatus === null ? `<div class="lia-separator"></div><span class="nav-group-title">SESSIONS E RESULTADOS</span>
       <p>${recent.length ? `${recent.length} Session(s) recente(s). A simulação não valida o resultado.` : "Ainda não há Sessions neste projeto."}</p>
-      <a class="quick-link" href="#/project/${esc(pid)}/execute/${selectedStage}">Acompanhar execução →</a>
+      <a class="quick-link" href="#/project/${esc(pid)}/execute/${selectedStage}">Acompanhar execução →</a>` : ""}
       <div class="lia-separator"></div><span class="nav-group-title">FEEDBACK / PLAYTEST</span>
-      <p>Registre verificações e feedback manual em QA. Não há Agent nem Chat conectado nesta versão.</p>
+      <p>Registre verificações e feedback manual em QA.</p>
       <a class="quick-link" href="#/project/${esc(pid)}/qa/${selectedStage}">Abrir QA / Playtest →</a>
       <div class="lia-chat" aria-label="Chat opcional com serviço local"><strong>Conversa opcional com serviço local</strong>
         <p class="muted">Apenas sua mensagem é enviada ao modelo escolhido. Um modelo anunciado pode usar nuvem; confirme antes de cada envio. Resposta não executa tarefas.</p>
@@ -445,13 +476,17 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "gameplay-loop") wireGameplayLoop(pid, data);
   if (section === "handoff") wireHandoff(pid, data.modules, data.resume?.handoff);
   if (section === "execute") wireExecute(pid, data.modules);
+  if (section === "agents" && window.mountAgentPanel) {
+    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(entry.archived), selectedStage);
+  }
+  if (section === "conversa" && window.mountConversation) window.mountConversation(pid, Boolean(entry.archived));
   if (section === "godot") wireGodot(pid, selectedStage, current);
   if (section === "runs") wireRunHistory(pid, selectedStage, historySelection, current);
   if (section === "qa") wireQa(pid, data.slice_review);
   if (section === "assets") wireAssets(pid, data);
   if (section === "evidence") wireEvidence(pid);
   if (section === "release") wireRelease(pid, data.release);
-  if (section === "config") wireConfig(pid, data);
+  if (section === "config") wireConfig(pid, data, selectedStage);
   wireChat();
 }
 
@@ -503,7 +538,7 @@ function renderStagePipeline(gate, pid, selected = gate.stage) {
   return `<nav class="stage-pipeline" aria-label="Pipeline do projeto">${pipeline}</nav>`;
 }
 
-function renderStageContext(pid, stage, data) {
+function renderStageContext(pid, stage, data, agentStatus) {
   const id = esc(pid);
   const details = {
     preparation: { kicker: "01 / PREPARAÇÃO", question: "O que vamos construir?",
@@ -516,13 +551,13 @@ function renderStageContext(pid, stage, data) {
     mvp: { kicker: "02 / MVP JOGÁVEL", question: "O núcleo funciona?",
       intro: "Valide mecânicas e core loop com protótipos, UI básica e assets provisórios antes de investir em polish.",
       cards: [["Mecânicas e tarefas", "Planeje o greybox e seus critérios de aceite.", "plan", "PLANEJAR"],
-              ["Execução supervisionada", "Leia a proposta; hoje só existe Session simulada, sem jogo produzido.", "execute", "SIMULADO"],
+              ["Execução supervisionada", agentStatus === null ? "Leia a proposta; hoje só existe Session simulada, sem jogo produzido." : "Leia a proposta e simule a execução da tarefa.", "execute", "SIMULADO"],
               ["QA / Playtest", "Relate testes e feedback manual, separados de validação automática.", "qa", "REVISAR"],
               ["Evidências", "Vincule arquivos existentes; integridade não prova gameplay.", "evidence", "REGISTRAR"]]},
     production: { kicker: "03 / PRODUÇÃO", question: "Como evoluir sem perder o rumo?",
       intro: "Desenvolva sistemas e conteúdo em ciclos. Assets definitivos, game feel, UX e balance vêm depois do núcleo validado.",
       cards: [["Sistemas e assets", "Registre origem e integridade dos arquivos locais antes de integrar na engine.", "assets", "CATALOGAR"],
-              ["Implementação", "Prévia e Session simulada; runtime de código não conectado.", "execute", "SIMULADO"],
+              ["Implementação", agentStatus === null ? "Prévia e Session simulada; runtime de código não conectado." : "Revise a prévia e simule a execução da tarefa.", "execute", "SIMULADO"],
               ["Documentação", "Acompanhe revisões de GDD e escopo.", "docs", "ATUALIZAR"],
               ["Playtest contínuo", "Documente decisões sobre o loop, depois registre QA com evidência separada.", "gameplay-loop", "ITERAR"]]},
     delivery: { kicker: "04 / FINALIZAÇÃO", question: "O que precisa ser revisto antes de entregar?",
@@ -538,7 +573,9 @@ function renderStageContext(pid, stage, data) {
     ${otherStage ? `<div class="banner info">Você está explorando ${esc(STAGE_LABELS[stage])}. O estágio salvo continua <b>${esc(STAGE_LABELS[data.stage_gate.stage])}</b>; selecionar a fase não aprova nem avança o projeto.</div>` : ""}
     <div class="phase-summary"><span><b>${(data.docs || []).length}</b> documentos</span><span><b>${count}</b> tarefas planejadas</span><span><b>${(data.qa || []).length}</b> registros QA</span></div>
     <div class="phase-grid">${details.cards.map(([title, description, section, tag], i) => `<a class="phase-card" href="#/project/${id}/${section}/${stage}"><span class="eyebrow">${tag}</span><span class="phase-index">0${i+1}</span><h2>${title}</h2><p>${description}</p><span class="phase-arrow">Abrir área →</span></a>`).join("")}</div>
-    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>Implementar <b>→</b> Build <b>→</b> Playtest <b>→</b> Feedback <b>→</b> Ajustar <b>↺</b></p><small>Build, Run e Agent reais ainda não estão conectados. QA e evidências manuais continuam disponíveis.</small></div>
+    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>Implementar <b>→</b> Build <b>→</b> Playtest <b>→</b> Feedback <b>→</b> Ajustar <b>↺</b></p><small>${agentStatus === null
+      ? "Build, Run e Agent reais ainda não estão conectados. QA e evidências manuais continuam disponíveis."
+      : `${agentStatus} <a href="#/project/${id}/agents/${stage}">Conversas e agentes →</a>`}</small></div>
   </div>`;
 }
 
@@ -1180,8 +1217,9 @@ const RUN_RESULT = new Map([
   ["syntax_ok", "Sintaxe válida"], ["syntax_error", "Erro de sintaxe"],
   ["timeout", "Tempo limite excedido"], ["process_error", "Falha do processo"],
   ["exit_zero", "Processo encerrado com código 0"], ["exit_nonzero", "Processo encerrado com erro"],
-  ["start_error", "Falha ao iniciar o Godot"], ["supervision_error", "Falha no acompanhamento do processo"],
+  ["start_error", "Falha ao iniciar o processo"], ["supervision_error", "Falha no acompanhamento do processo"],
   ["cancelled", "Cancelamento confirmado"],
+  ["mcp_tags_read", "Gameplay Tags consultadas"],
 ]);
 const RUN_INTEGRITY = new Map([
   ["intact", "Hash confere"], ["changed", "Arquivo alterado"], ["unavailable", "Arquivo indisponível"],
@@ -1198,6 +1236,9 @@ function historyLink(pid, stage, ...selection) {
 function runType(kind, action) {
   if (kind === "godot") return action === "editor" ? "Editor Godot" : "Execução no Godot";
   if (kind === "unity" || kind === "unreal") return `Editor ${kind === "unity" ? "Unity" : "Unreal"}`;
+  if (kind === "unreal-playtest") return "Playtest do pacote Win64";
+  if (kind === "unreal-mcp-tags") return "Gameplay Tags · Unreal MCP";
+  if (kind === "unreal-mcp-plugins") return "Plugins habilitados no editor · Unreal MCP";
   return kind === "python-ast" ? "Análise sintática Python" : kind;
 }
 
@@ -1250,6 +1291,9 @@ function runEvidenceList(evidence) {
       <dt>Origem</dt><dd>${esc(item.origin === "python-ast-input" ? "Entrada lida pelo parser Python" :
         item.origin === "godot-descriptor" ? "Descritor usado para iniciar o Godot" :
         ["unity-descriptor", "unreal-descriptor"].includes(item.origin) ? "Descritor do editor selecionado" :
+        item.origin === "unreal-playtest-log" ? "Log do playtest Unreal" :
+        item.origin === "unreal-mcp-tags-report" ? "Relatório de leitura do Unreal MCP" :
+        item.origin === "unreal-mcp-plugins-report" ? "Relatório de plugins habilitados no editor" :
         item.origin === "manual_local_file" ? "Arquivo local registrado manualmente" : item.origin)}</dd>
       <dt>SHA-256 registrado</dt><dd><code>${esc(item.sha256)}</code></dd>
       <dt>Tamanho registrado</dt><dd>${esc(item.bytes)} bytes</dd>
@@ -1263,16 +1307,33 @@ function runReviewList(reviews) {
     ${pill(RUN_REVIEW_DECISION.get(review.decision) || review.decision)}
     <p>${esc(review.reviewer)} · ${esc(review.recorded_at)} · <code>${esc(review.id)}</code></p>
     <p class="history-note">${esc(review.comment)}</p>
+    ${review.criterion ? `<p class="history-note"><strong>${esc(reviewCriterionLabel(review.criterion.id))}</strong> · ${esc(review.criterion.text)}</p>` : ""}
     ${review.supersedes ? `<p class="muted">Revisão anterior <code>${esc(review.supersedes)}</code></p>` : ""}
     ${review.evidence_ids?.length ? `<p class="muted">Evidências na revisão ${review.evidence_ids.map(id => `<code>${esc(id)}</code>`).join(", ")}</p>` : ""}
   </li>`).join("")}</ol>` : '<p class="empty">Nenhuma revisão humana registrada.</p>';
 }
 
-function runDetails(pid, data, stage, {run, evidence, reviews}) {
+function reviewCriterionLabel(id) {
+  return id === "task-verify" ? "Verificação da Task" : `Aceite do módulo ${id.slice("module-acceptance-".length)}`;
+}
+
+function reviewCriterionOptions(context) {
+  return `<option value="">Revisão geral da execução</option>${(context?.criteria || []).map(item =>
+    `<option value="${esc(item.id)}">${esc(reviewCriterionLabel(item.id))} · ${esc(item.text)}</option>`).join("")}`;
+}
+
+function runDetails(pid, data, stage, {run, evidence, reviews, review_context: reviewContext}) {
   const taskLabel = historyTaskLabels(data.modules).get(`${run.module_id}/${run.task_id}`) || run.task_id || "Sem Task";
   const allowWrite = Boolean(run.finished_at) && !data.entry.archived;
   const godot = run.kind === "godot";
   const editor = run.kind === "unity" || run.kind === "unreal";
+  const unrealOperation = ["unreal-build", "unreal-test", "unreal-package", "unreal-playtest"].includes(run.kind);
+  const packageRun = run.result?.package_prerequisite?.id;
+  const buildRun = run.result?.build_prerequisite?.id;
+  const agentRun = run.result?.agent_run_id;
+  const source = run.result?.source_provenance || run.result?.package_prerequisite?.source_provenance;
+  const tags = run.result?.tag_read;
+  const plugins = run.result?.plugin_observation;
   const backLink = run.task_id ? historyLink(pid, stage, "task", run.module_id, run.task_id) :
     godot ? godotLink(pid, stage) : editor ? `#/project/${encodeURIComponent(pid)}/config/${stage}` : historyLink(pid, stage);
   const backText = run.task_id ? "Execuções desta Task" : godot ? "Godot" : editor ? "Configuração de editores" : "Histórico de execuções";
@@ -1282,6 +1343,16 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
       <dl class="history-fields">
         <dt>Execução</dt><dd><code>${esc(run.id)}</code></dd>
         <dt>Task</dt><dd>${esc(taskLabel)}${run.task_id ? ` · <code>${esc(run.task_id)}</code>` : ""}</dd>
+        ${agentRun ? `<dt>Execução de agente</dt><dd><a href="#/project/${encodeURIComponent(pid)}/agents/${esc(stage)}">${esc(agentRun)}</a></dd>` : ""}
+        ${buildRun ? `<dt>Build utilizado</dt><dd><a href="${esc(historyLink(pid, stage, "run", buildRun))}">${esc(buildRun)}</a></dd>` : ""}
+        ${packageRun ? `<dt>Pacote de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", packageRun))}">${esc(packageRun)}</a></dd>` : ""}
+        ${tags ? `<dt>Editor de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", tags.editor_run_id))}">${esc(tags.editor_run_id)}</a></dd>
+          <dt>Gameplay Tags</dt><dd>${esc(tags.count)} · ${esc(tags.parent_tag || "Todos os grupos")}${tags.truncated ? " · lista limitada" : ""}</dd>` : ""}
+        ${plugins ? `<dt>Editor de origem</dt><dd><a href="${esc(historyLink(pid, stage, "run", plugins.editor_run_id))}">${esc(plugins.editor_run_id)}</a></dd>
+          <dt>Plugins habilitados nesta sessão</dt><dd>${esc(plugins.count)}</dd>
+          <dt>Revisão do inventário</dt><dd><code>${esc(plugins.inventory_revision)}</code></dd>
+          <dt>Comparação com a estimativa</dt><dd>${esc(plugins.comparison.observed_only.length)} só no editor ·
+          ${esc(plugins.comparison.estimated_only.length)} só na estimativa · ${esc(plugins.comparison.indeterminate.length)} indeterminados</dd>` : ""}
         ${(godot || editor) && run.project_path ? `<dt>Descritor</dt><dd><code>${esc(run.project_path)}</code></dd>` : ""}
         ${editor ? `<dt>Formato/versão declarada no descritor</dt><dd>${esc(run.declared_version)}</dd>` : ""}
         <dt>Estado da execução</dt><dd>${pill(RUN_STATUS.get(run.status) || run.status)}</dd>
@@ -1290,7 +1361,9 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
         <dt>Validação automática</dt><dd>${esc(RUN_VALIDATION.get(run.result?.validation_status) || "Sem resultado de validação")}</dd>
         <dt>Resultado registrado</dt><dd>${esc(RUN_RESULT.get(run.result?.code) || run.result?.code || "Sem resultado registrado")}</dd>
       </dl>
-      ${godot || editor ? godotRunControls(run) : ""}
+      ${source?.schema_version === 1 ? unrealSourceDetails(source, Boolean(packageRun)) : ""}
+      ${tags?.tags?.length ? `<details><summary>Nomes das Gameplay Tags consultadas</summary><ul class="clean">${tags.tags.map(tag => `<li><code>${esc(tag)}</code></li>`).join("")}</ul></details>` : ""}
+      ${godot || editor || unrealOperation ? godotRunControls(run) : ""}
       ${run.kind === "python-ast" ? '<p class="muted">O parser analisa a sintaxe do arquivo Python. O jogo não foi executado.</p>' : ""}
     </section>
     <h2>Evidências vinculadas</h2>
@@ -1317,12 +1390,37 @@ function runDetails(pid, data, stage, {run, evidence, reviews}) {
         <input id="history-reviewer" name="reviewer" maxlength="120" required />
         <label for="history-decision">Decisão</label>
         <select id="history-decision" name="decision">${[...RUN_REVIEW_DECISION].map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}</select>
+        ${reviewContext ? `<label for="history-criterion">Critério avaliado</label>
+        <select id="history-criterion" name="criterion" data-revision="${esc(reviewContext.revision)}">${reviewCriterionOptions(reviewContext)}</select>
+        <p class="history-note" id="history-criterion-text" aria-live="polite" hidden></p>
+        <button type="button" class="ghost" id="history-refresh-criteria">Atualizar critérios</button>` : ""}
         <label for="history-comment">Comentário</label>
         <textarea id="history-comment" name="comment" maxlength="4000" required></textarea>
         <button type="submit">Salvar revisão humana</button>
       </fieldset>
       <p role="status"></p>
     </form>` : ""}`;
+}
+
+function unrealSourceDetails(source, fromPackage) {
+  const labels = new Map([
+    ["pending", "Aguardando a leitura ao término"],
+    ["matching_clean_checkpoints", "Mesmo commit e descritor nas duas leituras, sem mudanças apontadas pelo Git"],
+    ["changed", "Git ou descritor mudou durante a execução"],
+    ["unconfirmed", "A origem contém mudanças locais cuja versão não foi confirmada"],
+    ["unavailable", "Comparação Git indisponível"],
+  ]);
+  const checkpoints = [["Início", source.start], ["Término", source.finish]].filter(([, item]) => item);
+  return `<details class="history-list"${source.comparison === "changed" ? " open" : ""}>
+    <summary>${fromPackage ? "Origem registrada no pacote" : "Origem da execução"}</summary>
+    <p>${esc(labels.get(source.comparison) || "Comparação indisponível")}</p>
+    ${source.engine_changelist ? `<p>Changelist da Unreal <code>${esc(source.engine_changelist)}</code></p>` : ""}
+    ${checkpoints.map(([title, item]) => `<h3>${title}</h3><dl class="history-fields">
+      <dt>Git</dt><dd>${item.git ? `<code>${esc(item.git.commit)}</code> · ${esc(item.git.branch || "HEAD destacado")}${item.git.dirty ? " · mudanças locais" : ""}` : "Indisponível"}</dd>
+      <dt>SHA-256 do descritor</dt><dd><code>${esc(item.descriptor_sha256 || "Indisponível")}</code></dd>
+    </dl>`).join("")}
+    <p class="muted">Leituras no início e no término. Arquivos ignorados pelo Git e alterações transitórias podem ficar fora da comparação.</p>
+  </details>`;
 }
 
 
@@ -1360,7 +1458,9 @@ function wireGodotRunControls(pid, stage, selection, current) {
     stop.disabled = refresh.disabled = true;
     status.textContent = "Solicitando encerramento…";
     try {
-      const endpoint = stop.dataset.engine === "godot" ? `godot/runs/${encodeURIComponent(id)}/cancel` : `editor-runs/cancel/${encodeURIComponent(id)}`;
+      const runId = encodeURIComponent(id);
+      const endpoint = stop.dataset.engine === "godot" ? `godot/runs/${runId}/cancel` :
+        stop.dataset.engine.startsWith("unreal-") ? `unreal/cancel/${runId}` : `editor-runs/cancel/${runId}`;
       await api("POST", `/api/projects/${encodeURIComponent(pid)}/${endpoint}`, {confirm:true});
       if (current()) await renderProject(pid, "runs", stage, selection);
     } catch (e) {
@@ -1388,6 +1488,34 @@ function wireRunHistory(pid, stage, selection, current) {
     ["history-review", "reviews", ["reviewer", "decision", "comment"], "Revisão registrada."],
   ];
   let submitting = false;
+  const criterion = document.getElementById("history-criterion");
+  const criterionText = document.getElementById("history-criterion-text");
+  const refreshCriteria = document.getElementById("history-refresh-criteria");
+  const showCriterion = () => {
+    criterionText.hidden = !criterion.value;
+    criterionText.textContent = criterion.value ? criterion.selectedOptions[0].textContent : "";
+  };
+  if (criterion) {
+    criterion.onchange = showCriterion;
+    refreshCriteria.onclick = async () => {
+      if (submitting || !current()) return;
+      const status = criterion.form.querySelector("[role=status]");
+      submitting = refreshCriteria.disabled = true;
+      status.textContent = "Atualizando critérios…";
+      try {
+        const { review_context: context } = await api("GET", base);
+        if (!current()) return;
+        criterion.innerHTML = reviewCriterionOptions(context);
+        criterion.dataset.revision = context?.revision || "";
+        showCriterion();
+        status.textContent = context ? "Critérios atualizados. Selecione o critério avaliado." : "Sem critérios disponíveis para esta execução.";
+      } catch (e) {
+        if (current()) status.textContent = "Não foi possível atualizar os critérios. " + e.message;
+      } finally {
+        submitting = refreshCriteria.disabled = false;
+      }
+    };
+  }
   for (const [formId, endpoint, fields, message] of forms) {
     const form = document.getElementById(formId);
     if (!form) continue;
@@ -1401,12 +1529,16 @@ function wireRunHistory(pid, stage, selection, current) {
         status.textContent = "Preencha todos os campos.";
         return;
       }
+      if (endpoint === "reviews" && criterion?.value) {
+        payload.criterion = {id: criterion.value, revision: criterion.dataset.revision};
+      }
       submitting = controls.disabled = true;
       status.textContent = "Salvando…";
       try {
         await api("POST", `${base}/${endpoint}`, payload);
         if (!current()) return;
         form.reset();
+        if (endpoint === "reviews" && criterion) showCriterion();
         status.textContent = message;
         try {
           const { evidence, reviews } = await api("GET", base);
@@ -1897,7 +2029,8 @@ async function projectAssets(pid, data) {
     <td>${esc(r.integrity)} · licença/engine NÃO verificadas</td>
     <td><button type="button" class="ghost small" data-asset-edit="${i}">Editar metadados</button></td></tr>`).join("")}</tbody></table></div>` : `<div class="empty">Nenhum asset catalogado. Informe o caminho de um arquivo de mídia já presente na pasta do projeto.</div>`;
   return `<h1>Assets do projeto</h1>
-    <div class="banner warn">Catálogo local, não upload: informe apenas arquivos existentes no projeto (até 50 MB). Origem e licença são declarações suas, não validação jurídica. Um hash íntegro não prova integração na engine, QA, qualidade ou permissão de uso. Nenhum arquivo é enviado ou publicado.</div>
+    <section class="card" id="resource-catalog" aria-label="Resource Catalog"></section>
+    <div class="banner warn">Para registrar um arquivo local, informe seu caminho dentro do projeto (até 50 MB). Origem e licença são declaradas por você. O hash confere a integridade dos bytes.</div>
     ${rows}
     <div class="card"><h3 id="asset-form-title">Registrar arquivo local</h3>
       <label for="asset-path">Caminho relativo ao projeto</label><input id="asset-path" placeholder="arte/personagem.png" maxlength="512" />
@@ -1925,6 +2058,8 @@ async function projectAssets(pid, data) {
 
 function wireAssets(pid, data) {
   const get = id => document.getElementById(id);
+  const resourceHost = get("resource-catalog");
+  if (resourceHost) void mountResourceCatalog(pid, data, resourceHost);
   if (!get("asset-save")) return; // erro de leitura do catálogo: só mostrar banner, sem formulário
   const records = data._assets || [];
   // A renderização carrega os registros no próprio workspace, sem confiar no DOM.
@@ -2003,6 +2138,108 @@ function wireAssets(pid, data) {
       finally { button.disabled = false; }
     });
   }
+}
+
+async function mountResourceCatalog(pid, data, host) {
+  const base = `/api/projects/${encodeURIComponent(pid)}/assets/resource-catalog`;
+  const targets = new Map((data.modules || []).flatMap(module => [
+    [`module:${module.id}`, `Módulo ${module.name}`],
+    ...(module.tasks || []).map(task => [`task:${task.id}`, `Task ${task.name}`]),
+  ]));
+  const archived = Boolean(data.entry?.archived);
+  host.innerHTML = `<h2>Resource Catalog</h2><p role="status">Carregando referências…</p>`;
+  let catalog;
+  try { catalog = await api("GET", base); }
+  catch (error) { host.querySelector("p").textContent = `Consulta indisponível. ${error.message}`; return; }
+  if (!host.isConnected) return;
+  host.innerHTML = `<h2>Resource Catalog</h2>
+    <p class="muted">Vincule referências à Task ou ao módulo. Os arquivos e os direitos de uso devem ser conferidos antes da adoção.</p>
+    <div id="resource-links"></div>
+    ${catalog.configured ? `<form id="resource-search">
+      <label for="resource-term">Pesquisar recursos locais</label><input id="resource-term" maxlength="120" required />
+      <button type="submit">Pesquisar</button>
+    </form>
+    ${archived ? "" : `<label for="resource-target">Associar a</label><select id="resource-target"><option value="">Selecione Task ou módulo</option>${[...targets].map(([ref, label]) => `<option value="${esc(ref)}">${esc(label)}</option>`).join("")}</select>`}
+    <div id="resource-results"></div><button type="button" class="ghost" id="resource-more" hidden>Mais resultados</button>` :
+      `<p class="muted">Para pesquisar, configure <code>LIA_RESOURCE_CATALOG_DB</code> e reinicie o Studio.</p>`}
+    <p role="status" class="muted" id="resource-status"></p>`;
+  const control = name => host.querySelector(`#resource-${name}`);
+  const status = control("status");
+  const group = "<ul class=\"clean history-list\">";
+  let items = [], next = null, text = "", busy = false;
+
+  function renderLinks() {
+    control("links").innerHTML = catalog.links.length ? group + catalog.links.map(link =>
+      `<li><strong>${esc(link.resource.name)}</strong> · ${esc(targets.get(link.target_ref) || link.target_ref)}
+       <div class="muted">${esc(link.resource.resource_id)} · ${esc(link.resource.license || "Licença pendente")}</div>
+       ${archived ? "" : `<button type="button" class="ghost small" data-resource-unlink="${esc(link.id)}">Desvincular</button>`}</li>`).join("") + "</ul>" :
+      `<p class="empty">Nenhuma referência vinculada.</p>`;
+  }
+
+  function renderItems() {
+    const target = control("target")?.value;
+    control("results").innerHTML = items.length ? group + items.map((item, index) =>
+      `<li class="card"><strong>${esc(item.name)}</strong> · ${esc(item.category)}
+       ${item.compatibility ? `<div>${esc(item.compatibility)}</div>` : ""}
+       <div class="muted">Disponibilidade: ${esc(item.availability || "desconhecida")} · Aquisição: ${esc(item.acquisition || "desconhecida")}</div>
+       <div class="muted">${esc(item.license || "Licença pendente")} · ${esc(item.rights_class || "Direitos a conferir")}</div>
+       ${archived ? "" : `<button type="button" class="ghost small" data-resource-link="${index}"${target ? "" : " disabled"}>Vincular referência</button>`}</li>`).join("") + "</ul>" : "";
+    control("more").hidden = next === null;
+  }
+
+  async function search(offset) {
+    if (busy) return;
+    busy = true;
+    status.textContent = "Consultando…";
+    try {
+      const page = await api("POST", `${base}/search`, {text, offset});
+      items = offset ? [...items, ...page.items] : page.items;
+      next = page.next_offset;
+      renderItems();
+      status.textContent = items.length ? `${items.length} resultado(s) exibido(s).` : "Nenhum recurso encontrado.";
+    } catch (error) { status.textContent = `Busca indisponível. ${error.message}`; }
+    finally { busy = false; }
+  }
+
+  renderLinks();
+  control("search")?.addEventListener("submit", event => {
+    event.preventDefault();
+    if (busy) return;
+    text = control("term").value.trim();
+    if (!text) return;
+    items = [];
+    next = null;
+    renderItems();
+    void search(0);
+  });
+  control("more")?.addEventListener("click", () => { if (next !== null) void search(next); });
+  control("target")?.addEventListener("change", renderItems);
+  host.addEventListener("click", async event => {
+    if (archived || busy) return;
+    const unlink = event.target.closest("[data-resource-unlink]");
+    const link = event.target.closest("[data-resource-link]");
+    if (!link && !unlink) return;
+    try {
+      busy = true;
+      if (unlink) {
+        if (!confirm("Desvincular esta referência do projeto?")) return;
+        const id = unlink.dataset.resourceUnlink;
+        await api("DELETE", `${base}/links/${encodeURIComponent(id)}`, {confirm: true});
+        catalog.links = catalog.links.filter(item => item.id !== id);
+        status.textContent = "Referência desvinculada.";
+      } else {
+        const item = items[Number(link.dataset.resourceLink)];
+        const target = control("target").value;
+        if (!item || !targets.has(target) || !confirm(`Vincular ${item.name} a ${targets.get(target)}?`)) return;
+        const saved = await api("POST", `${base}/links`, {resource_id: item.resource_id,
+          revision: item.revision, target_ref: target, confirm: true});
+        catalog.links.push(saved);
+        status.textContent = "Referência vinculada.";
+      }
+      renderLinks();
+    } catch (error) { status.textContent = `Não foi possível salvar a referência. ${error.message}`; }
+    finally { busy = false; }
+  });
 }
 
 /* ----- evidence: arquivos locais, sem executar testes ----- */
@@ -2092,6 +2329,7 @@ function projectConfig(pid, data, stage = "preparation") {
   return `<h1>Configuração do projeto</h1>
     <div class="card"><h3>Perfil de engine</h3>
       <p class="muted">O perfil organiza o projeto. Para configurar e iniciar o adaptador local, abra <a href="${esc(godotLink(pid, stage))}">Godot</a>.</p>
+      <p><a href="#/config/engines/${encodeURIComponent(pid)}">Ver instalações e plugins em Engines</a></p>
       <select id="eng-sel">${engOpts}</select>
       <div class="row" style="margin-top:10px"><button onclick="setEngine('${esc(pid)}')">Salvar perfil</button></div>
       <div class="tag">Atual: ${esc(eng.name||"—")} · verificado: ${eng.verified? "sim":"não"}</div>
@@ -2142,13 +2380,22 @@ function projectConfig(pid, data, stage = "preparation") {
         <p id="editor-status-${kind}" class="muted" role="status" aria-live="polite">Sem seleção confirmada.</p>
       </fieldset>`).join("")}
     </div>
+    <section class="card" id="unreal-workspace" aria-label="Build e Automation da Unreal"><p role="status">Carregando vínculo Unreal…</p></section>
+    <p><a href="#/project/${esc(pid)}/agents/${esc(stage)}">Abrir conversas, delegação e contrato de agentes</a></p>
     <div class="card"><h3>Provedores de IA (offline / simulado)</h3>
       <div class="banner warn">${esc(prov.message||"Sem conexão.")}</div>
       <p class="muted">Modo: <b>${esc(prov.mode||"offline")}</b> · conectado: <b>${prov.connected?"sim":"não"}</b> · simulado: <b>${prov.simulated?"sim":"não"}</b></p>
       <p>Veja e configure provedores em <a href="#/config">Configurações globais</a>.</p>
     </div>`;
 }
-async function wireConfig(pid, data) {
+async function wireConfig(pid, data, stage = "preparation") {
+  const unrealHost = document.getElementById("unreal-workspace");
+  const refreshUnreal = () => {
+    if (unrealHost?.isConnected) {
+      window.mountUnrealPanel?.(pid, [...historyTaskLabels(data.modules || [])], Boolean(data.entry?.archived), stage);
+    }
+  };
+  refreshUnreal();
   const descriptor = document.getElementById("engine-descriptor");
   const inspect = document.getElementById("engine-inspect");
   const output = document.getElementById("engine-inspect-result");
@@ -2230,11 +2477,13 @@ async function wireConfig(pid, data) {
       const exe = get("exe"), project = get("project"), task = get("task");
       const save = get("save"), launch = get("launch"), status = get("status");
       let revision = stored[kind]?.revision || "";
+      let canOpen = kind !== "unreal" || stored[kind]?.disposable === true;
+      const r0Status = "Vínculo salvo em R0. Para abrir a Unreal pelo Studio, selecione uma fixture descartável.";
       if (stored[kind]) {
         exe.value = stored[kind].executable;
         project.value = stored[kind].project_path;
-        launch.disabled = Boolean(data.entry?.archived);
-        status.textContent = "Seleção anterior carregada. Confira os caminhos antes de abrir.";
+        launch.disabled = !canOpen || Boolean(data.entry?.archived);
+        status.textContent = canOpen ? "Seleção anterior carregada. Confira os caminhos antes de abrir." : r0Status;
       }
       const changed = () => { revision = ""; launch.disabled = true; status.textContent = "Seleção alterada. Confira e salve novamente."; };
       exe.addEventListener("input", changed); project.addEventListener("input", changed);
@@ -2246,8 +2495,10 @@ async function wireConfig(pid, data) {
         try {
           const updated = await api("PUT", `${base}/${kind}`, {executable, project_path, confirm:true});
           revision = updated.revision;
-          launch.disabled = false;
-          status.textContent = "Seleção salva. Editor e compatibilidade ainda não verificados.";
+          canOpen = kind !== "unreal" || updated.disposable === true;
+          launch.disabled = !canOpen;
+          status.textContent = canOpen ? "Seleção salva. Editor e compatibilidade ainda não verificados." : r0Status;
+          if (kind === "unreal") refreshUnreal();
         } catch (e) { status.textContent = "Não foi possível salvar: " + e.message; }
         finally { save.disabled = Boolean(data.entry?.archived); }
       });
@@ -2261,7 +2512,7 @@ async function wireConfig(pid, data) {
           const run = await api("POST", `${base}/${kind}/launch`, {revision, module_id, task_id, action:"editor", confirm:true});
           location.hash = historyLink(pid, "preparation", "run", run.id);
         } catch (e) { status.textContent = "Não foi possível abrir: " + e.message; }
-        finally { launch.disabled = !revision || Boolean(data.entry?.archived); }
+        finally { launch.disabled = !canOpen || !revision || Boolean(data.entry?.archived); }
       });
     }
   }
@@ -2356,6 +2607,350 @@ function comboDeclarationPanel(payload) {
   </div>`;
 }
 
+function settingsNavigation(section) {
+  return `<nav class="settings-nav" aria-label="Configurações">
+    <a href="#/config"${section === "providers" ? ' aria-current="page"' : ""}>Provedores de IA</a>
+    <a href="#/config/accounts"${section === "accounts" ? ' aria-current="page"' : ""}>Contas e agentes</a>
+    <a href="#/config/engines"${section === "engines" ? ' aria-current="page"' : ""}>Engines</a>
+  </nav>`;
+}
+
+const enginePluginSources = {
+  engine: "Instalação da engine", marketplace: "Pasta Marketplace da engine", project: "Projeto",
+  additional: "Pasta adicional", missing: "Descritor ausente", ambiguous: "Origem ambígua",
+};
+const enginePluginStates = {
+  enabled: "Habilitado", disabled: "Desabilitado", excluded: "Excluído para o alvo", missing: "Ausente",
+  ambiguous: "Ambíguo", blocked: "Bloqueado", unknown: "Indeterminado",
+};
+
+function enginePluginState(value) {
+  return Object.hasOwn(enginePluginStates, value) ? enginePluginStates[value] : enginePluginStates.unknown;
+}
+
+function enginePluginLabel(source) {
+  return Object.hasOwn(enginePluginSources, source) ? enginePluginSources[source] : "Origem indeterminada";
+}
+
+function engineDependencyFilter(value) {
+  return value === true ? "Aplicável" : value === false ? "Fora dos filtros" : "Indeterminado";
+}
+
+function enginePluginRow(plugin, selected, atSelectionLimit, canPlan) {
+  const status = ([target, record]) => `<div><dt>${target}</dt><dd>
+    <strong>${enginePluginState(record?.state)}</strong>${record?.reason ? ` · ${esc(record.reason)}` : ""}</dd></div>`;
+  const dependencies = plugin.dependencies || [];
+  return `<li class="engine-plugin">
+    <h3>${esc(plugin.name || plugin.id)}</h3>
+    <p class="muted"><code>${esc(plugin.id)}</code> · ${enginePluginLabel(plugin.source)}${plugin.version ? ` · ${esc(plugin.version)}` : ""}</p>
+    <dl class="engine-targets">${[["Editor", plugin.editor], ["Shipping", plugin.shipping]].map(status).join("")}</dl>
+    ${canPlan ? `<label class="engine-plugin-pick"><input type="checkbox" data-engine-plugin="${esc(plugin.id)}"${selected ? " checked" : atSelectionLimit ? " disabled" : ""}>
+      Incluir ${esc(plugin.name || plugin.id)} na prévia</label>` : ""}
+    ${plugin.descriptor || dependencies.length ? `<details>
+      <summary>Descritor e dependências (${dependencies.length})</summary>
+      ${plugin.descriptor ? `<p><code>${esc(plugin.descriptor)}</code></p>` : ""}
+      ${dependencies.length ? `<ul>${dependencies.map(item => `<li><code>${esc(item.id)}</code> · ${item.optional ? "opcional" : "obrigatória"}
+        · Editor: ${engineDependencyFilter(item.editor)} · Shipping: ${engineDependencyFilter(item.shipping)}</li>`).join("")}</ul>` : '<p class="muted">Sem dependências declaradas.</p>'}
+    </details>` : ""}
+  </li>`;
+}
+
+function enginePluginPlan(plan) {
+  const headings = { ready: "Prévia disponível", blocked: "Prévia bloqueada", no_changes: "Nenhuma mudança necessária" };
+  const changes = plan.changes || [], blockers = plan.blockers || [];
+  const files = plan.affected_files || [], risks = plan.risks || [], dependencies = plan.dependencies || [];
+  const heading = Object.hasOwn(headings, plan.status) ? headings[plan.status] : "Prévia indisponível";
+  return `<div class="banner ${plan.status === "blocked" ? "warn" : "info"}">
+    <h3>${heading}</h3>
+    ${changes.length ? `<h4>Alterações propostas</h4><ul>${changes.map(change => `<li><code>${esc(change.id)}</code> · ${esc(change.reason)}</li>`).join("")}</ul>` : ""}
+    ${blockers.length ? `<h4>Bloqueios</h4><ul>${blockers.map(item => `<li>${item.id ? `<code>${esc(item.id)}</code> · ` : ""}${esc(item.message)}</li>`).join("")}</ul>` : ""}
+    ${files.length ? `<h4>Arquivos afetados</h4><ul>${files.map(file => `<li><code>${esc(file)}</code></li>`).join("")}</ul>` : ""}
+    ${dependencies.length ? `<details><summary>Dependências transitivas (${dependencies.length})</summary>
+      <ul>${dependencies.map(item => `<li><code>${esc(item.id)}</code> · ${item.optional ? "opcional" : "obrigatória"} · ${enginePluginState(item.state)}</li>`).join("")}</ul></details>` : ""}
+    ${risks.length ? `<h4>Riscos</h4><ul>${risks.map(risk => `<li>${esc(risk)}</li>`).join("")}</ul>` : ""}
+    ${plan.restart_required ? "<p>A aplicação exigiria reiniciar o editor.</p>" : ""}
+    ${plan.apply_blockers?.length ? `<ul>${plan.apply_blockers.map(blocker => `<li>${esc(blocker)}</li>`).join("")}</ul>` : ""}
+    <p>Prévia somente. Nenhum arquivo foi alterado.</p>
+    ${plan.can_apply && plan.plan_revision ? '<button type="button" id="engines-apply-plan">Aplicar na fixture</button>' : ""}
+  </div>`;
+}
+
+async function renderEngineSettings(initialProject) {
+  const current = beginRender();
+  view.innerHTML = `<div class="engines-view">
+    <h1>Configurações — Engines</h1>
+    ${settingsNavigation("engines")}
+    <section class="card" aria-labelledby="engines-install-heading">
+      <h2 id="engines-install-heading">Instalações locais</h2>
+      <h3>Unreal</h3>
+      <div id="engines-installs" role="status">Verificando instalações Unreal…</div>
+      <div class="actions"><button id="engines-reload-installs" type="button" class="ghost">Atualizar instalações Unreal</button>
+        <button id="engines-scan" type="button" class="ghost">Buscar executáveis das engines</button></div>
+      <p id="engines-scan-status" class="muted" role="status">A busca identifica candidatos para Unreal, Godot e Unity.</p>
+      <ul id="engines-candidates" class="clean"></ul>
+    </section>
+    <section class="card" aria-labelledby="engines-plugins-heading">
+      <h2 id="engines-plugins-heading">Plugins Unreal por projeto</h2>
+      <label for="engines-project">Projeto no Studio</label>
+      <select id="engines-project" disabled><option>Carregando projetos…</option></select>
+      <div class="actions"><button id="engines-reload-projects" type="button" class="ghost" hidden>Atualizar projetos</button></div>
+      <div id="engines-project-links" class="actions"></div>
+      <p id="engines-inventory-status" role="status" class="muted"></p>
+      <div id="engines-inventory" hidden>
+        <p class="muted">Editor e Shipping mostram estimativas pelos descritores. O estado carregado depende do editor e do build.</p>
+        <div id="engines-issues"></div>
+        <div id="engines-profile" class="engine-profile" hidden>
+          <div><h3 id="engines-profile-name"></h3>
+            <p id="engines-profile-plugins" class="muted"></p></div>
+          <button id="engines-plan-profile" type="button">Prévia do perfil</button>
+        </div>
+        <div class="engine-inventory-toolbar">
+          <div class="engine-search">
+            <label for="engines-filter">Buscar plugins por nome, ID, origem ou dependência</label>
+            <input id="engines-filter" type="text" inputmode="search" autocomplete="off" maxlength="160" />
+          </div>
+          <div id="engines-selected-plugins" class="actions" hidden>
+            <button id="engines-plan-selection" type="button" class="ghost" disabled>Prévia da seleção</button>
+            <span id="engines-selection-count" class="muted" role="status"></span>
+          </div>
+        </div>
+        <div id="engines-plan-result" aria-live="polite"></div>
+        <div class="engine-pager">
+          <p id="engines-page-status" class="muted" role="status"></p>
+          <div id="engines-pages" class="actions" role="group" aria-label="Paginação de plugins" hidden>
+            <button id="engines-prev" type="button" class="ghost">Anterior</button>
+            <button id="engines-next" type="button" class="ghost">Próxima</button>
+          </div>
+        </div>
+        <ul id="engines-plugin-list"></ul>
+      </div>
+    </section>
+  </div>`;
+  const get = name => document.getElementById(`engines-${name}`);
+  const project = get("project"), inventoryStatus = get("inventory-status"), inventoryPanel = get("inventory");
+  const filter = get("filter"), list = get("plugin-list"), planResult = get("plan-result");
+  const profilePlan = get("plan-profile"), selectionPlan = get("plan-selection");
+  const previous = get("prev"), next = get("next");
+  const selection = new Set();
+  const pageSize = 12;
+  const maxSelection = 20;
+  let inventory, page = 0, inventoryVersion = 0, planVersion = 0, projectVersion = 0;
+  let applyingPlan = false;
+  const inventoryEndpoint = pid => `/api/projects/${encodeURIComponent(pid)}/unreal/plugins`;
+
+  async function loadInstalls() {
+    const button = get("reload-installs"), output = get("installs");
+    button.disabled = true;
+    output.textContent = "Verificando instalações Unreal…";
+    try {
+      const { installs } = await api("GET", "/api/engines/unreal/installs");
+      if (!current()) return;
+      output.innerHTML = installs.length ? `<ul class="clean">${installs.map(item => `<li>
+        <strong>${item.verified ? `Unreal ${esc(item.version)}` : "Instalação com verificação incompleta"}</strong>
+        · <code>${esc(item.root)}</code>${item.problem ? ` · ${esc(item.problem)}` : ""}
+      </li>`).join("")}</ul>` : '<p class="empty">Nenhuma instalação Unreal identificada.</p>';
+    } catch (e) {
+      if (current()) output.textContent = `Não foi possível verificar instalações Unreal. ${e.message}`;
+    } finally { if (current()) button.disabled = false; }
+  }
+
+  get("scan").onclick = async () => {
+    const button = get("scan"), output = get("scan-status"), candidates = get("candidates");
+    button.disabled = true;
+    output.textContent = "Buscando executáveis locais…";
+    candidates.innerHTML = "";
+    try {
+      const result = await api("POST", "/api/apps/discover", { confirm: true, roots: [] });
+      if (!current()) return;
+      const engines = new Map([["godot", "Godot"], ["unity", "Unity"], ["unreal", "Unreal"]]);
+      const found = result.candidates.filter(item => engines.has(item.app));
+      candidates.innerHTML = found.map(item => `<li><strong>${engines.get(item.app)}</strong>
+        · <code>${esc(item.path)}</code>${item.source ? ` · ${esc(item.source)}` : ""}</li>`).join("");
+      output.textContent = found.length ? "Candidatos encontrados. As versões destes executáveis aguardam verificação."
+        : result.warning || "Nenhum executável de engine encontrado nas pastas consultadas.";
+    } catch (e) {
+      if (current()) output.textContent = `Não foi possível buscar executáveis. ${e.message}`;
+    } finally { if (current()) button.disabled = false; }
+  };
+
+  function hasPlanRevision() {
+    return Boolean(inventory?.binding_revision && inventory?.inventory_revision);
+  }
+
+  function updatePlanControls(busy = false) {
+    profilePlan.disabled = busy || applyingPlan || !hasPlanRevision() || !inventory?.profile?.id;
+    selectionPlan.disabled = busy || applyingPlan || !hasPlanRevision() || !selection.size;
+    if (applyingPlan) {
+      for (const input of list.querySelectorAll("input[data-engine-plugin]")) input.disabled = true;
+    }
+    get("selection-count").textContent = `${selection.size} de até ${maxSelection} plugins selecionados`;
+  }
+
+  function clearPlan() {
+    planVersion++;
+    planResult.innerHTML = "";
+    updatePlanControls();
+  }
+
+  function renderPage() {
+    const query = filter.value.trim().toLowerCase();
+    const plugins = inventory.plugins.filter(plugin => !query || [plugin.id, plugin.name, enginePluginLabel(plugin.source),
+      ...(plugin.dependencies || []).map(item => item.id)].join(" ").toLowerCase().includes(query));
+    const pages = Math.ceil(plugins.length / pageSize), start = page * pageSize;
+    get("page-status").textContent = plugins.length === 1 ? "1 plugin" : plugins.length ? `${start + 1}–${Math.min(start + pageSize, plugins.length)} de ${plugins.length} plugins`
+      : query ? "Nenhum plugin corresponde à busca." : "Nenhum plugin encontrado neste projeto.";
+    list.innerHTML = plugins.slice(start, start + pageSize).map(plugin =>
+      enginePluginRow(plugin, selection.has(plugin.id), selection.size === maxSelection, hasPlanRevision())).join("");
+    get("pages").hidden = pages < 2;
+    previous.disabled = page === 0;
+    next.disabled = page + 1 >= pages;
+  }
+
+  async function loadInventory() {
+    if (applyingPlan) return;
+    const version = ++inventoryVersion, pid = project.value;
+    const stillCurrent = () => current() && version === inventoryVersion && pid === project.value;
+    inventory = null;
+    inventoryPanel.hidden = true;
+    selection.clear();
+    filter.value = "";
+    page = 0;
+    clearPlan();
+    get("project-links").innerHTML = pid ? `<a href="${godotLink(pid, "preparation")}">Abrir Godot do projeto</a>
+      <a href="#/project/${encodeURIComponent(pid)}/config/preparation">Configurar vínculos Unreal e Unity</a>
+      <button id="engines-reload-inventory" type="button" class="ghost">Atualizar inventário</button>` : "";
+    if (!pid) {
+      inventoryStatus.textContent = "Selecione um projeto para consultar o inventário.";
+      return;
+    }
+    const retry = get("reload-inventory");
+    retry.disabled = true;
+    retry.onclick = loadInventory;
+    inventoryStatus.textContent = "Carregando inventário Unreal…";
+    try {
+      const data = await api("GET", inventoryEndpoint(pid));
+      if (!stillCurrent()) return;
+      if (data.status === "unlinked") {
+        inventoryStatus.textContent = "Este projeto ainda não tem vínculo Unreal. Configure o vínculo para consultar os plugins.";
+        return;
+      }
+      if (data.schema_version !== 1 || data.status !== "available" || !Array.isArray(data.plugins)) {
+        throw new Error("Contrato do inventário indisponível.");
+      }
+      inventory = data;
+      const projectName = data.project?.name || "Projeto Unreal";
+      const installation = data.installation?.verified ? `Unreal ${data.installation.version}` : "Instalação com verificação incompleta";
+      const mode = data.project?.mode === "r0" ? "R0 · somente leitura" : data.project?.mode === "fixture" ? "Fixture descartável" : "";
+      inventoryStatus.textContent = [projectName, installation, mode].filter(Boolean).join(" · ");
+      const issues = data.issues || [];
+      get("issues").innerHTML = issues.length ? `<details><summary>Avisos do inventário (${issues.length})</summary>
+        <ul>${issues.map(issue => `<li>${issue.plugin ? `<code>${esc(issue.plugin)}</code> · ` : ""}${esc(issue.message)}</li>`).join("")}</ul></details>` : "";
+      get("profile").hidden = !data.profile;
+      get("profile-name").textContent = data.profile?.name || "";
+      get("profile-plugins").textContent = (data.profile?.plugins || []).join(" · ");
+      get("selected-plugins").hidden = !hasPlanRevision();
+      updatePlanControls();
+      renderPage();
+      inventoryPanel.hidden = false;
+    } catch (e) {
+      if (stillCurrent()) inventoryStatus.textContent = `Inventário indisponível. ${e.message}`;
+    } finally { if (stillCurrent()) retry.disabled = false; }
+  }
+
+  async function loadProjects() {
+    const version = ++projectVersion, reload = get("reload-projects");
+    reload.disabled = true;
+    inventoryStatus.textContent = "Carregando projetos…";
+    try {
+      const { projects } = await api("GET", "/api/projects");
+      if (!current() || version !== projectVersion) return;
+      const selected = projects.find(entry => entry.id === project.value || encodeURIComponent(entry.id) === initialProject);
+      project.innerHTML = '<option value="">Selecione um projeto</option>' + projects.map(entry =>
+        `<option value="${esc(entry.id)}">${esc(entry.name)}${entry.archived ? " · arquivado" : ""}</option>`).join("");
+      project.disabled = !projects.length;
+      project.value = selected?.id || "";
+      reload.hidden = Boolean(projects.length);
+      if (projects.length) await loadInventory();
+      else inventoryStatus.textContent = "Nenhum projeto cadastrado no Studio.";
+    } catch (e) {
+      if (!current() || version !== projectVersion) return;
+      inventoryStatus.textContent = `Não foi possível listar projetos. ${e.message}`;
+      reload.hidden = false;
+    } finally { if (current() && version === projectVersion) reload.disabled = false; }
+  }
+
+  async function previewPlugins(input) {
+    if (!current() || !hasPlanRevision() || applyingPlan) return;
+    const version = ++planVersion, pid = project.value;
+    const { binding_revision, inventory_revision } = inventory;
+    const stillCurrent = () => current() && version === planVersion && pid === project.value;
+    updatePlanControls(true);
+    planResult.textContent = "Preparando prévia…";
+    try {
+      const request = { binding_revision, inventory_revision, ...input };
+      const result = await api("POST", `${inventoryEndpoint(pid)}/plan`, request);
+      if (!stillCurrent()) return;
+      planResult.innerHTML = enginePluginPlan(result);
+      if (result.can_apply && result.plan_revision) get("apply-plan").onclick = () => applyPluginPlan(result, request, pid, stillCurrent);
+    } catch (e) {
+      if (stillCurrent()) planResult.textContent = `Não foi possível preparar a prévia. ${e.message}`;
+    } finally { if (stillCurrent()) updatePlanControls(); }
+  }
+
+  async function applyPluginPlan(plan, request, pid, stillCurrent) {
+    if (!stillCurrent() || applyingPlan || !plan.can_apply) return;
+    const file = plan.affected_files.join(", ");
+    const changes = plan.changes.map(item => item.id).join(", ");
+    if (!confirm(["Aplicar a prévia à fixture?", "Projeto " + inventory.project.name, "Arquivo " + file,
+      "Plugins para Editor " + changes, "Confirme que o editor está fechado. O Studio salvará uma cópia de recuperação."].join("\n"))) return;
+    applyingPlan = true;
+    get("apply-plan").disabled = true;
+    project.disabled = get("reload-inventory").disabled = filter.disabled = previous.disabled = next.disabled = true;
+    updatePlanControls(true);
+    try {
+      const result = await api("POST", `${inventoryEndpoint(pid)}/apply`, {...request, plan_revision: plan.plan_revision, confirm: true});
+      if (!stillCurrent()) return;
+      applyingPlan = false;
+      await loadInventory();
+      if (!current() || project.value !== pid) return;
+      planResult.innerHTML = `<div class="banner info"><h3>Prévia aplicada na fixture</h3>
+        <p><code>${esc(result.descriptor)}</code> foi atualizado. Abra o editor novamente para conferir os plugins.</p>
+        <p>Cópia de recuperação no projeto do Studio <code>${esc(result.backup)}</code></p></div>`;
+    } catch (e) {
+      if (stillCurrent()) planResult.textContent = `Não foi possível aplicar a prévia. ${e.message} Atualize o inventário para revisar.`;
+    } finally {
+      applyingPlan = false;
+      if (current()) {
+        project.disabled = filter.disabled = false;
+        get("reload-inventory").disabled = false;
+        if (inventory) renderPage();
+        updatePlanControls();
+      }
+    }
+  }
+
+  get("reload-installs").onclick = loadInstalls;
+  get("reload-projects").onclick = loadProjects;
+  project.onchange = loadInventory;
+  filter.oninput = () => { page = 0; renderPage(); };
+  previous.onclick = () => { if (!previous.disabled) { page--; renderPage(); if (previous.disabled) next.focus(); } };
+  next.onclick = () => { if (!next.disabled) { page++; renderPage(); if (next.disabled) previous.focus(); } };
+  list.onchange = event => {
+    if (applyingPlan) return;
+    const id = event.target.dataset.enginePlugin;
+    if (!id) return;
+    if (event.target.checked && selection.size < maxSelection) selection.add(id);
+    else selection.delete(id);
+    for (const input of list.querySelectorAll("input[data-engine-plugin]")) {
+      input.disabled = !input.checked && selection.size === maxSelection;
+    }
+    clearPlan();
+  };
+  profilePlan.onclick = () => inventory?.profile?.id && previewPlugins({ profile: inventory.profile.id });
+  selectionPlan.onclick = () => selection.size && previewPlugins({ plugin_ids: [...selection] });
+  await Promise.all([loadInstalls(), loadProjects()]);
+}
+
 /* ----- global config ----- */
 async function renderGlobalConfig() {
   const current = beginRender();
@@ -2365,7 +2960,7 @@ async function renderGlobalConfig() {
     catalog = (await api("GET", "/api/providers")).catalog;
     comboDeclarations = await api("GET", "/api/combos/declarations");
     gateway = await api("GET", "/api/gateway/connection");
-  } catch (e) { if (!current()) return; view.innerHTML = `<div class="banner danger">Erro: ${esc(e.message)}</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`; return; }
+  } catch (e) { if (!current()) return; view.innerHTML = `${settingsNavigation("providers")}<div class="banner danger">Erro: ${esc(e.message)}</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`; return; }
   if (!current()) return;
   const cat = catalog.map(c => `<div class="card">
     <h3>${esc(c.name)} ${pill(c.kind)}</h3>
@@ -2378,6 +2973,7 @@ async function renderGlobalConfig() {
       <li>${esc(c.note)}</li>
     </ul></div>`).join("");
   view.innerHTML = `<h1>Configurações — provedores de IA</h1>
+    ${settingsNavigation("providers")}
     <div class="banner warn">A execução de tarefas continua <b>simulada</b>. Chave somente no cofre do sistema operacional (se disponível), nunca no JSON. Consultas opt-in enviam a chave ao endereço escolhido apenas para obter metadados, sem inferência. Nenhum modelo está aprovado; custo e Tools não foram verificados.</div>
     <div class="card"><h3>Modo de IA</h3>
       <select id="mode-sel">${["offline","local","cloud","combined"].map(m=>`<option ${m===settings.mode?"selected":""}>${m}</option>`).join("")}</select>
