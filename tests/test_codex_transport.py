@@ -186,6 +186,11 @@ class CodexLocalConfigTest(unittest.TestCase):
         self.assertNotIn(self.profile.name, str(error.exception))
         self.assertIsNone(error.exception.__cause__)
 
+    def test_accepts_missing_profile_without_creating_it(self):
+        self.profile.rmdir()
+        self.assertIsNone(self.check())
+        self.assertFalse(self.profile.exists())
+
     def test_accepts_only_trust_records_without_rewriting_them(self):
         records = trust_record(self.workspace) + trust_record(self.root / "old.workspace", "untrusted")
         raw = records.encode("utf-8")
@@ -253,6 +258,8 @@ class CodexLocalConfigTest(unittest.TestCase):
         (real_profile / "config.toml").write_text(trust_record(self.workspace), encoding="utf-8")
         self.profile = self.root / "profile-junction"
         _winapi.CreateJunction(str(real_profile), str(self.profile))
+        self.assert_profile_blocked()
+        self.profile /= "missing"
         self.assert_profile_blocked()
         self.profile = real_profile
 

@@ -303,13 +303,20 @@ def _publish_lock(parent, is_cancelled, progress=None):
             local_server._release(stream)
 
 
+def _creation_time_ns(info):
+    if os.name == "nt" and not hasattr(info, "st_birthtime_ns"):
+        # Before Python 3.12, Windows reports the creation time as st_ctime_ns.
+        return info.st_ctime_ns
+    return getattr(info, "st_birthtime_ns", None)
+
+
 def _record_staging(lease, stage=None):
     lease.seek(0)
     lease.truncate()
     if stage is not None:
-        info = stage.stat()
+        info = _entry(stage)
         receipt = {"stage": stage.name, "device": info.st_dev, "inode": info.st_ino,
-                   "created": getattr(info, "st_birthtime_ns", None)}
+                   "created": _creation_time_ns(info)}
         lease.write(json.dumps(receipt).encode("ascii"))
     os.fsync(lease.fileno())
 
@@ -326,7 +333,7 @@ def _recover_staging(parent, lease):
         if isinstance(receipt, dict) and re.fullmatch(r"\.unreal-[a-z0-9_]{8}", receipt.get("stage", "")):
             stage = godot._local_path(parent / receipt["stage"])
             info = _entry(stage)
-            created = getattr(info, "st_birthtime_ns", None)
+            created = _creation_time_ns(info)
             recorded_identity = receipt.get("device"), receipt.get("inode"), receipt.get("created")
             if (stage.parent == parent and stat.S_ISDIR(info.st_mode) and info.st_ino and created is not None
                     and (info.st_dev, info.st_ino, created) == recorded_identity):

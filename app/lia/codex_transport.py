@@ -91,7 +91,13 @@ def _lstat_if_present(path: Path):
 
 
 def _check_profile_config(profile: Path):
-    profile = godot._local_path(profile)
+    try:
+        profile = godot._local_path(profile)
+    except StorageError as exc:
+        # The path validator checks existing ancestors before reporting a missing component.
+        if isinstance(exc.__cause__, FileNotFoundError) and _lstat_if_present(profile) is None:
+            return
+        raise
     if not profile.is_dir() or any(_lstat_if_present(profile / name) for name in ("hooks.json", "rules")):
         raise ValueError
     config = profile / "config.toml"
