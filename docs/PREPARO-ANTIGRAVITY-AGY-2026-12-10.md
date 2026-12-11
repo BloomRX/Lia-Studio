@@ -27,3 +27,11 @@ Escopo: leitura e preparação. Nenhuma inferência foi executada (`agy -p` não
 
 ## Estado no Studio
 `app/lia/agent_accounts.py` só conhece `codex` e `claude`. A integração entra depois de estabilizar as contas Codex, como definido na missão. Ela deve seguir o contrato atual de contas (perfil isolado, identidade, `subscription_only`) e não criar um orquestrador novo.
+
+## Atualização 2026-12-10 (documentação oficial, leitura apenas)
+- `agy login --status` retornou autenticado (OAuth Google), código 0. Não gera inferência.
+- Headless (`agy -p`): `--output-format json|stream-json` com `usage` por execução (`input_tokens`, `output_tokens`, `cache_read_tokens`, `total_tokens`). Sem custo em USD.
+- Sessões: `-c/--continue` e `--conversation <id>`. Sem terminal e sem autenticação prévia, a execução falha com `authentication required`.
+- Permissões: sem prompt interativo. Ações que pediriam aprovação são negadas com aviso em stderr e código 0. `--dangerously-skip-permissions` aprova tudo (não usar).
+- **Bloqueio de arquitetura:** a documentação consultada NÃO informa variável nem diretório para isolar perfil ou credenciais (equivalente a `CODEX_HOME`/`CLAUDE_CONFIG_DIR`). As credenciais ficam no keyring do sistema. Sem isolamento, o Studio não tem como manter contas Antigravity independentes. Decisão pendente: aceitar uma conta única, ou aguardar documentação de perfil.
+- Páginas ainda não lidas: `/docs/install/` (autenticação), `/docs/settings?tab=cli`, `/docs/cli/commands/usage`.
