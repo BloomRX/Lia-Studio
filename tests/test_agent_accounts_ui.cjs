@@ -98,7 +98,8 @@ function fixture(serve, accounts = profiles, agents = providers) {
   assert.match(f.list.html, /C:\/CLI &lt;antigo&gt;\/codex\.exe/);
   assert.match(f.list.html, /Codex CLI desatualizado.*0\.166\.0/);
   assert.match(f.list.html, /O executável do CLI mudou/);
-  assert.match(f.list.html, /0% usado/);
+  assert.match(f.list.html, /Última consulta nesta execução/);
+  assert.match(f.list.html, /100% restante/);
   assert.match(f.list.html, /Desabilitada no Studio/);
   assert.match(f.list.html, /Autenticação expirada/);
   assert.match(f.list.html, /Sessões associadas<\/dt><dd>3/);
@@ -112,7 +113,10 @@ function fixture(serve, accounts = profiles, agents = providers) {
   const verifiedAt = "2026-12-10T12:05:06+00:00";
   const expiresAt = "2026-12-20T12:05:06+00:00";
   const reopened = fixture(response, [{...profiles[0], state: "unchecked", plan: null, models: null, limits: null,
-    last_verification: {state: "limited", plan: "Pro", model_count: 2, limits: profiles[0].limits,
+    last_verification: {state: "limited", plan: "Pro", model_count: 2, limits: [
+      {...profiles[0].limits[0], window_minutes: 300, used_percent: 70},
+      {...profiles[0].limits[0], window_minutes: 10080, used_percent: 15},
+    ],
       login_expires_at: expiresAt, verified_at: verifiedAt}}]);
   await reopened.context.renderAgentAccounts();
   assert.ok(reopened.list.html.includes(`Verificada em ${new Date(verifiedAt).toLocaleString("pt-BR")}`));
@@ -120,7 +124,10 @@ function fixture(serve, accounts = profiles, agents = providers) {
   assert.match(reopened.list.html, /Limite de uso atingido/);
   assert.match(reopened.list.html, /<dt>Plano<\/dt><dd>Pro/);
   assert.match(reopened.list.html, /<dt>Modelos<\/dt><dd>2 modelos informados/);
-  assert.match(reopened.list.html, /0% usado\s+· janela de 60 min/);
+  assert.match(reopened.list.html, /Histórico de/);
+  assert.doesNotMatch(reopened.list.html, /Última consulta nesta execução/);
+  assert.match(reopened.list.html, /30% restante\s+· 5 horas/);
+  assert.match(reopened.list.html, /85% restante\s+· semanal/);
   assert.doesNotMatch(reopened.list.html, /Autenticação ainda não verificada|test-model|<details>/);
   assert.match(reopened.list.html, /data-account-action="status">Verificar e atualizar catálogo/);
   await reopened.list.onclick(reopened.event(reopened.button("status", reopened.list.editors[0])));

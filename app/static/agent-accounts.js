@@ -25,7 +25,8 @@ function agentAccountDate(value) {
 function agentAccountDetails(account) {
   const models = Array.isArray(account.models) ? account.models : [];
   const count = account.last_verification?.model_count;
-  const limits = Array.isArray(account.limits) ? account.limits : [];
+  const currentLimits = Array.isArray(account.limits) && account.limits.length > 0;
+  const limits = currentLimits ? account.limits : account.last_verification?.limits || [];
   const sessions = Array.isArray(account.sessions) ? account.sessions.length : account.sessions;
   return `<dl class="history-fields">
     <dt>Plano</dt><dd>${esc(account.plan || "Indisponível")}</dd>
@@ -34,9 +35,9 @@ function agentAccountDetails(account) {
       <ul class="clean">${models.map(model => `<li>${esc(typeof model === "string" ? model : model.label || model.id)}</li>`).join("")}</ul></details>` :
         Number.isInteger(count) ? `${esc(count)} ${count === 1 ? "modelo informado" : "modelos informados"}` :
           account.agent === "claude" ? "Consulte /model no Claude Code" : "Indisponível"}</dd>
-    <dt>Franquia informada</dt><dd>${limits.length ? `<ul class="clean">${limits.map(limit => `<li>${esc(limit.label || "Limite do plano")}
-      ${Number.isFinite(limit.used_percent) ? ` · ${esc(limit.used_percent)}% usado` : ""}
-      ${limit.window_minutes ? ` · janela de ${esc(limit.window_minutes)} min` : ""}
+    <dt>Franquia informada</dt><dd>${limits.length ? `<p>${currentLimits ? "Última consulta nesta execução" : `Histórico de ${esc(agentAccountDate(account.last_verification.verified_at))}`}</p><ul class="clean">${limits.map(limit => `<li>${esc(limit.label || "Limite do plano")}
+      ${Number.isFinite(limit.used_percent) ? ` · ${esc(Math.round((100 - limit.used_percent) * 100) / 100)}% restante` : ""}
+      ${limit.window_minutes === 300 ? " · 5 horas" : limit.window_minutes === 10080 ? " · semanal" : limit.window_minutes ? ` · janela de ${esc(limit.window_minutes)} min` : ""}
       ${limit.resets_at ? ` · renova em ${esc(agentAccountDate(limit.resets_at))}` : ""}</li>`).join("")}</ul>` :
         account.agent === "claude" ? "Consulte /usage no Claude Code" : "Indisponível"}</dd>
     <dt>Sessões associadas</dt><dd>${Number.isInteger(sessions) ? esc(sessions) : "Indisponível"}</dd>
@@ -45,6 +46,7 @@ function agentAccountDetails(account) {
 
 function agentAccountCard(account, agent, draft = {}) {
   const verification = account.last_verification;
+  const liveLimits = account.limits;
   if (account.state === "unchecked" && verification) account = {...account, ...verification};
   const id = esc(account.id);
   const values = { ...account, ...draft };
@@ -59,7 +61,7 @@ function agentAccountCard(account, agent, draft = {}) {
     ${agent.native ? '<p class="muted">As sessões são abertas no CLI oficial.</p>' : ""}
     ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}
     ${account.catalog_stale ? '<p class="banner warn">O executável do CLI mudou. Atualize o catálogo desta conta.</p>' : ""}
-    ${agentAccountDetails(account)}
+    ${agentAccountDetails({...account, limits: liveLimits})}
     ${account.agent === "claude" ? `<p class="muted" id="account-native-help-${id}">
       A consulta de autenticação do Claude Code informa o plano e a expiração, quando disponíveis. No terminal oficial, use <code>/model</code>
       para ver os modelos e as opções de esforço. Use <code>/usage</code> para ver as janelas de cinco horas e semanal, limites por modelo e horários de renovação que o plano disponibiliza.</p>` : ""}
