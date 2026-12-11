@@ -20,4 +20,4 @@ Aplique “Git como fonte de verdade e retenção mínima” em `BloomRX/Lia-Age
 
 ## CI/CD local-first
 
-Antes de testes, builds, push ou CI, siga a [política do Lia Agent Hub](https://github.com/BloomRX/Lia-AgentHub/blob/5cc4064e136f4437170054f71d840dd9996958c1/docs/operations/LOCAL-FIRST-CI-CD.md) (revisão `5cc4064`, PR #11 em revisão). Esta referência não autoriza merge, release, instalação ou publicação.
+Antes de testes, builds, push ou CI, siga a [política do Lia Agent Hub](https://github.com/BloomRX/Lia-AgentHub/blob/58c5afe5c05f38d7d89b061d08d3b95e84510c58/docs/operations/LOCAL-FIRST-CI-CD.md) (revisão `58c5afe`, integrada na `main` pela PR #11). Esta referência não autoriza merge, release, instalação ou publicação.
