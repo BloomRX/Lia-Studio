@@ -800,6 +800,8 @@ def _remember_identity(storage, account_id, status, *, enroll=True):
         models = status.get("models")
         limits = []
         for limit in status.get("limits") or ():
+            if not isinstance(limit, dict):
+                continue
             projected = {field: limit.get(field) for field in _LIMIT_FIELDS}
             if _valid_limit(projected):
                 limits.append(projected)
