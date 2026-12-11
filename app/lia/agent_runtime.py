@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -24,11 +25,13 @@ import subprocess
 import threading
 import unicodedata
 import uuid
+from contextlib import ExitStack
+from copy import deepcopy
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 
 from . import (agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, engine_process, godot,
-               godot_runs, hub_skills, planning, snapshot_git, validation_sessions)
+               godot_runs, hub_skills, planning, resource_admission, snapshot_git, validation_sessions)
 from .storage import FieldError, StorageError
 
 NAME = "agent_runs.json"
@@ -43,7 +46,7 @@ MAX_RUN_INSTRUCTION = MAX_INSTRUCTION + 2500  # instrução com contexto selecio
 MAX_SKILLS = 3
 MAX_SKILL_CHARS = 2500
 MAX_DIFF = 1024 * 1024
-STATES = godot_runs.STATES
+STATES = (*godot_runs.STATES, "queued")
 REVIEWS = (None, "pending", "accepted", "rejected")
 MCP_DISCOVERY_TOOLS = ("list_toolsets", "describe_toolsets", "describe_tools")  # call_tool só com mcp_write
 CLAUDE_DENY = "Bash,PowerShell,WebFetch,WebSearch,Task,Agent"
@@ -52,6 +55,9 @@ BILLING_ALLOWED = ("subscription", "local_model", "api_free")
 BILLING_ALL = BILLING_ALLOWED + ("api_paid", "unknown")
 MODEL = re.compile(r"[A-Za-z0-9._:\-]{0,64}")
 _active: dict[tuple, object] = {}
+_queues: dict[Path, dict] = {}
+_queued_handoffs: dict[tuple, str] = {}
+ADMISSION_RETRY_SECONDS = 2
 _handoff: dict[tuple, str] = {}   # só memória: texto final curto p/ encadear passos; some ao reiniciar
 _chains: dict[tuple, dict] = {}   # coordenação multiagente em andamento (só memória)
 MAX_HANDOFF = 1500
@@ -629,6 +635,8 @@ def validate_entries(records) -> None:
                 or r["mode"] not in MODES or type(r["id"]) is not str
                 or not validation_sessions.ID.fullmatch(r["id"]) or r["id"] in seen
                 or r["state"] not in STATES or r["review"] not in REVIEWS
+                or (r["state"] == "queued" and (r["started_at"] is not None or r["finished_at"] is not None
+                                                or r["result"] is not None or r["review"] is not None))
                 or any(type(r[k]) is not str for k in ("workspace", "cwd"))
                 or "account" in r and not _managed_record(r)):
             raise StorageError("registro do Agent Runtime inválido")
@@ -710,6 +718,86 @@ def _key(storage, pid, rid):
     return storage.projects_dir, pid, rid
 
 
+def _queue_positions(storage, pid):
+    with _lock:
+        return {rid: position for position, (project, rid) in
+                enumerate(_queues.get(storage.projects_dir, {}), start=1) if project == pid}
+
+
+def has_queued(storage, pid) -> bool:
+    return bool(_queue_positions(storage, pid))
+
+
+def _discard_queued(storage, pid, rid):
+    with _lock:
+        _queues.get(storage.projects_dir, {}).pop((pid, rid), None)
+
+
+def _finish_queued(storage, pid, rid, state, code):
+    with storage.stage_lock:
+        record = next((r for r in _load(storage, pid) if r["id"] == rid), None)
+        if record is not None and record["state"] == "queued":
+            _update(storage, pid, rid, state=state, finished_at=godot_runs._now(),
+                    result={"code": code, "verified_result": False})
+        _discard_queued(storage, pid, rid)
+
+
+def _drain_queue(storage):
+    root = storage.projects_dir
+    while True:
+        with _lock:
+            queue = _queues[root]
+            if not queue:
+                del _queues[root]
+                return
+            (pid, rid), (mode, start) = next(iter(queue.items()))
+        try:
+            resource_admission.check(mode, storage=storage)
+            start()
+        except (resource_admission.Busy, ProjectBusy):
+            pass
+        except agent_accounts.ExecutionBlocked as exc:
+            if exc.code != "account_busy":
+                _fail_queued(storage, pid, rid)
+        except Exception:
+            _fail_queued(storage, pid, rid)
+        else:
+            continue
+        sleep(ADMISSION_RETRY_SECONDS)
+
+
+def _fail_queued(storage, pid, rid):
+    try:
+        _finish_queued(storage, pid, rid, "failed", "queued_start_blocked")
+    except (OSError, StorageError):
+        logging.getLogger(__name__).warning("Não foi possível finalizar o registro da execução em fila.")
+
+
+def _enqueue(storage, pid, record, start):
+    # Chamado sob stage_lock, que também protege o cancelamento e o início do processo.
+    root = storage.projects_dir
+    queued = {**record, "state": "queued", "started_at": None}
+    records = [*_load(storage, pid), queued]
+    validate_entries(records)
+    storage.write_history(pid, NAME, records)
+    try:
+        with _lock:
+            if root not in _queues:
+                _queues[root] = {}
+                try:
+                    threading.Thread(target=_drain_queue, args=(storage,), daemon=True).start()
+                except RuntimeError:
+                    del _queues[root]
+                    raise
+            queue = _queues[root]
+            queue[pid, queued["id"]] = (queued["mode"], start)
+            position = len(queue)
+    except RuntimeError:
+        _finish_queued(storage, pid, queued["id"], "failed", "queue_supervision_error")
+        raise StorageError("não foi possível supervisionar a fila de admissão")
+    return _public(queued, queue_position=position)
+
+
 def has_active(storage, pid) -> bool:
     with _lock:
         return any(k[:2] == (storage.projects_dir, pid) for k in _active)
@@ -769,7 +857,7 @@ def _process_for(storage, pid, record):
         return _active.get(_key(storage, pid, record["id"]))
 
 
-def _public(r, process=None, *, unreal_runs=()) -> dict:
+def _public(r, process=None, *, unreal_runs=(), queue_position=None, handoff_available=False) -> dict:
     item = {k: r[k] for k in _FIELDS if k not in ("result",)}
     if "account" in r:
         item.update(model=r["model"], effort=r["effort"], transport=r["transport"],
@@ -790,6 +878,10 @@ def _public(r, process=None, *, unreal_runs=()) -> dict:
     elif r["review"] == "pending":
         item["delivery_status"] = "pending_review" if r["state"] == "completed" else "partial"
     item["status"] = r["state"]
+    if queue_position is not None:
+        item["queue_position"] = queue_position
+    if handoff_available:
+        item["handoff_available"] = True
     item["result"] = r["result"]
     links = _unreal_links(r, unreal_runs)
     if links:
@@ -820,8 +912,15 @@ def _unreal_links(record, unreal_runs):
 
 def initial_task_run(storage, pid, mid, tid):
     with storage.stage_lock:
-        return next((r["id"] for r in _load(storage, pid)
-                     if (r["module_id"], r["task_id"]) == (mid, tid) and not r["resume_of"]), None)
+        positions = _queue_positions(storage, pid)
+        for r in _load(storage, pid):
+            if (r["module_id"], r["task_id"]) != (mid, tid) or r["resume_of"]:
+                continue
+            if r["state"] == "queued" and r["id"] not in positions:
+                _finish_queued(storage, pid, r["id"], "failed", "queue_interrupted")
+            elif (r["result"] or {}).get("code") != "queue_interrupted":
+                return r["id"]
+        return None
 
 
 def list_runs(storage, pid) -> list[dict]:
@@ -829,8 +928,13 @@ def list_runs(storage, pid) -> list[dict]:
     with storage.stage_lock:
         reconcile(storage, pid)
         observed = [(record, _process_for(storage, pid, record)) for record in _load(storage, pid)]
+        positions = _queue_positions(storage, pid)
+        with _lock:
+            handoffs = {rid for root, project, rid in _queued_handoffs if (root, project) == (storage.projects_dir, pid)}
         unreal_runs = unreal_adapter.list_runs(storage, pid) if any(r["mode"] == "edit" for r, _ in observed) else ()
-    return [_public(record, process, unreal_runs=unreal_runs) for record, process in observed]
+    return [_public(record, process, unreal_runs=unreal_runs, queue_position=positions.get(record["id"]),
+                    handoff_available=process is not None and record["id"] in handoffs)
+            for record, process in observed]
 
 
 def account_sessions(storage):
@@ -855,7 +959,7 @@ def read_reply(storage, pid, rid):
         return {"reply": _handoff.get(_key(storage, pid, rid)) or None}
 
 
-def get_run(storage, pid, rid) -> dict:
+def get_run(storage, pid, rid, *, include_handoff=False) -> dict:
     from . import unreal_adapter
     with storage.stage_lock:
         reconcile(storage, pid)
@@ -863,8 +967,14 @@ def get_run(storage, pid, rid) -> dict:
         if r is None:
             raise StorageError("execução de agente não encontrada")
         process = _process_for(storage, pid, r)
+        position = _queue_positions(storage, pid).get(rid)
+        with _lock:
+            handoff = _queued_handoffs.get(_key(storage, pid, rid)) if include_handoff and process else None
         unreal_runs = unreal_adapter.list_runs(storage, pid) if r["mode"] == "edit" else ()
-    return _public(r, process, unreal_runs=unreal_runs)
+    item = _public(r, process, unreal_runs=unreal_runs, queue_position=position)
+    if handoff:
+        item["handoff"] = handoff
+    return item
 
 
 def _update(storage, pid, rid, **changes) -> dict:
@@ -981,7 +1091,7 @@ def _finish_run(storage, pid, rid, state, result, *, worktree=None):
         budget = current.get("execution_policy", {}).get("budget", {})
         limit = budget.get("maxReportedTokens")
         if limit is not None and "observation" in result:
-            previous = [item for item in _load(storage, pid) if item["id"] != rid
+            previous = [item for item in _load(storage, pid) if item["id"] != rid and item["started_at"] is not None
                         and (item["module_id"], item["task_id"]) == (current["module_id"], current["task_id"])]
             totals = agent_budget.totals([*previous, {**current, "result": result}])
             result["budget_observation"] = {**totals, "limit": limit,
@@ -996,7 +1106,7 @@ def _native_session_metadata(storage, agent, cfg_agent, account, session):
             "session_origin": "assigned_by_studio", "identity_confirmed": confirmed}
 
 
-def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, started, account=None, native_session=None,
+def _wait(storage, pid, rid, process, cfg_agent, agent, mode, worktree, auth, started, account=None, native_session=None,
           reservation=None):
     result: dict = {}
     state = "failed"
@@ -1072,8 +1182,17 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, worktree, auth, started,
         except Exception:
             pass
     finally:
+        try:
+            job = process.process if isinstance(process, codex_transport.Session) else process
+            accounting = getattr(job, "resource_usage", None)
+            usage = accounting() if accounting else None
+            if usage:
+                resource_admission.learn(storage, mode, usage.get("job_peak_memory_bytes"))
+        except (OSError, RuntimeError, StorageError):
+            logging.getLogger(__name__).warning("Não foi possível ler o pico de memória da execução.")
         with _lock:
             _active.pop(_key(storage, pid, rid), None)
+            _queued_handoffs.pop(_key(storage, pid, rid), None)
         if reservation:
             reservation.release()
         if account:
@@ -1089,17 +1208,18 @@ def _require_coordinator(storage, pid, authority, authorize_start):
 
 
 def run(storage, pid, data: dict, *, expected_profile=None, authority=None, authorize_start=None,
-        extend_scope=False, new_session=False) -> dict:
+        extend_scope=False, new_session=False, queued_id=None) -> dict:
     if os.name != "nt":
         raise StorageError("o Agent Runtime supervisionado exige Windows")
     allowed = {"agent", "prompt", "mode", "module_id", "task_id", "workspace", "revision",
                "resume_of", "skills", "tier", "tier_reason", "unreal_mcp_port", "mcp_toolsets", "confirm",
-               "account_id", "model", "effort", "transport", "write_paths", "specs", "unattended"}
+               "account_id", "model", "effort", "transport", "write_paths", "specs", "unattended", "queue_if_busy"}
     if (type(data) is not dict or set(data) - allowed or data.get("confirm") is not True
             or data.get("agent") not in AGENTS or data.get("mode") not in MODES
             or any(type(data.get(k)) is not str for k in ("prompt", "module_id", "task_id", "workspace"))
             or type(data.get("resume_of", "")) is not str
             or type(data.get("unattended", False)) is not bool
+            or type(data.get("queue_if_busy", False)) is not bool
             or type(data.get("model", "")) is not str or not MODEL.fullmatch(data.get("model", ""))
             or not agent_accounts.valid_effort(data["agent"], data.get("effort", ""))
             or "account_id" not in data and bool({"model", "effort", "transport"} & data.keys())
@@ -1107,6 +1227,8 @@ def run(storage, pid, data: dict, *, expected_profile=None, authority=None, auth
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
     with storage.stage_lock:
         _require_coordinator(storage, pid, authority, authorize_start)
+        if queued_id and queued_id not in _queue_positions(storage, pid):
+            raise StorageError("a execução saiu da fila")
     account_id = data.get("account_id")
     if "account_id" in data and not agent_accounts.valid_id(account_id):
         raise agent_accounts.account_error("identificador inválido")
@@ -1114,26 +1236,30 @@ def run(storage, pid, data: dict, *, expected_profile=None, authority=None, auth
         if agent_accounts.has_accounts(storage, data["agent"]):
             raise agent_accounts.account_error("a seleção é obrigatória para este agente")
         return _run(storage, pid, data, None, authority=authority, authorize_start=authorize_start,
-                    extend_scope=extend_scope, new_session=new_session)
+                    extend_scope=extend_scope, new_session=new_session, queued_id=queued_id)
     account = agent_accounts.acquire(storage, account_id, data["agent"])
     try:
         if expected_profile is not None and expected_profile != account["profile"]:
             raise StorageError("o perfil da conta mudou desde a criação da coordenação")
         result = _run(storage, pid, data, account, authority=authority, authorize_start=authorize_start,
-                      extend_scope=extend_scope, new_session=new_session)
+                      extend_scope=extend_scope, new_session=new_session, queued_id=queued_id)
     except Exception:
         agent_accounts.release(storage, account_id)
         raise
+    if result["state"] == "queued":
+        agent_accounts.release(storage, account_id)
     return result
 
 
 def _check_budget(budget, records, mid, tid, estimate):
-    task_runs = [item for item in records if (item["module_id"], item["task_id"]) == (mid, tid)]
+    task_runs = [item for item in records if item["started_at"] is not None
+                 and (item["module_id"], item["task_id"]) == (mid, tid)]
     return agent_budget.check(budget, task_runs, estimate)
 
 
-def _run(storage, pid, data, account, *, authority=None, authorize_start=None, extend_scope=False, new_session=False):
-    from . import resource_admission, worker_engine
+def _run(storage, pid, data, account, *, authority=None, authorize_start=None, extend_scope=False, new_session=False,
+         queued_id=None):
+    from . import worker_engine
     if os.name == "nt" and engine_process.windows_process_launch.elevated():
         raise StorageError("o Agent Runtime exige iniciar o Studio em uma sessão Windows sem elevação")
     agent, mode = data["agent"], data["mode"]
@@ -1182,7 +1308,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
     if found:
         raise StorageError("o repositório rastreia arquivos que parecem credenciais ("
                            + ", ".join(found) + "): remova-os do Git antes de delegar a um agente")
-    rid = uuid.uuid4().hex[:12]
+    rid = queued_id or uuid.uuid4().hex[:12]
     cwd, branch, resume, prior = workspace, "", None, None
     if data.get("resume_of"):
         with storage.stage_lock:
@@ -1293,12 +1419,40 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         scope += "\nEsta nova sessão parte do checkpoint preservado no worktree. Revise as alterações existentes antes de editar.\n"
     prompt = skills_text + data["prompt"] + scope
     estimate = agent_budget.estimate(prompt)
+    record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
+              "workspace": str(workspace), "cwd": str(cwd), "branch": branch,
+              "resume_of": data.get("resume_of", ""),
+              "prompt_sha256": hashlib.sha256((data["prompt"] + scope).encode()).hexdigest(),
+              "state": "running", "review": None, "started_at": None,
+              "finished_at": None, "result": None}
+    queue_if_busy = data.get("queue_if_busy", False) and not queued_id
+
+    def enqueue():
+        # O registro persistido segue a política do histórico. Instruções e autorização
+        # para repetir as verificações ficam somente na memória do servidor.
+        request = deepcopy(data)
+        request.pop("queue_if_busy", None)
+        profile = account["profile"] if account else None
+        return _enqueue(storage, pid, {key: record[key] for key in _FIELDS},
+                        lambda: run(storage, pid, request, expected_profile=profile, authority=authority,
+                                    authorize_start=authorize_start, extend_scope=extend_scope,
+                                    new_session=new_session, queued_id=rid))
+
     with storage.stage_lock:
         records = _load(storage, pid)
         _check_admission(storage, pid, cfg, records, task=(mid, tid), workspace=workspace, cwd=cwd, mode=mode,
                          paths=paths, agent=agent, account=account)
         if budget:
             _check_budget(budget, records, mid, tid, estimate)
+        if queue_if_busy:
+            try:
+                resource_admission.check(mode, storage=storage)
+            except resource_admission.Busy:
+                return enqueue()
+            with _lock:
+                waiting = bool(_queues.get(storage.projects_dir))
+            if waiting:
+                return enqueue()
 
     env = engine_process.build_env()
     if account:
@@ -1364,12 +1518,6 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
     elif argv is None:
         argv = build_argv(agent, str(exe), prompt, mode, cwd, budget=float(agent_cfg["max_budget_usd"]),
                           resume=resume, effort=effort, model=model, managed=account is not None)
-    record = {"id": rid, "agent": agent, "mode": mode, "module_id": mid, "task_id": tid,
-              "workspace": str(workspace), "cwd": str(cwd), "branch": branch,
-              "resume_of": data.get("resume_of", ""),
-              "prompt_sha256": hashlib.sha256((data["prompt"] + scope).encode()).hexdigest(),
-              "state": "running", "review": None, "started_at": godot_runs._now(),
-              "finished_at": None, "result": None}
     record["execution_policy"] = {"estimated_prompt_tokens": estimate, "tier": tier, "effort": effort, "budget": budget}
     if unattended:
         record["execution_policy"]["unattended"] = True
@@ -1377,7 +1525,19 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         record.update(account={"id": data["account_id"], **{k: account[k] for k in ("profile", "name", "identity")}},
                       model=model, effort=effort,
                       transport="app_server" if app_server else "native" if native_session else "managed_cli")
-    with storage.stage_lock, resource_admission.reserve(mode) as reservation:
+    with storage.stage_lock, ExitStack() as stack:
+        if queued_id and queued_id not in _queue_positions(storage, pid):
+            raise StorageError("a execução saiu da fila")
+        with _lock:
+            waiting = bool(_queues.get(storage.projects_dir))
+        if queue_if_busy and waiting:
+            return enqueue()
+        try:
+            reservation = stack.enter_context(resource_admission.reserve(mode, storage=storage))
+        except resource_admission.Busy:
+            if queue_if_busy:
+                return enqueue()
+            raise
         _require_coordinator(storage, pid, authority, authorize_start)
         latest_cfg = _load_config(storage, pid)
         check_revision(latest_cfg, data["revision"])
@@ -1396,7 +1556,8 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                 remaining = budget["maxReportedTokens"] - observed["reported_tokens"]
                 reserve_tokens = agent_budget.reserve(budget["maxReportedTokens"], estimate)
         if mode == "edit" and prior is not None:
-            latest = next((item for item in reversed(records) if item["cwd"] == str(cwd)), None)
+            latest = next((item for item in reversed(records) if item["cwd"] == str(cwd)
+                           and item["started_at"] is not None), None)
             if (latest is None or latest["id"] != prior["id"] or latest["review"] in ("accepted", "rejected")
                     or latest.get("technical_review") or latest.get("integration")):
                 raise StorageError("retome a execução mais recente no worktree de edição ainda aberto")
@@ -1421,9 +1582,16 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             record["execution_policy"]["unreal_contained"] = True
         if new_session:
             record["execution_policy"]["session_strategy"] = "checkpoint_new_session"
-        records.append(record)
+        record["started_at"] = godot_runs._now()
+        if queued_id:
+            idx = next(i for i, item in enumerate(records) if item["id"] == rid and item["state"] == "queued")
+            records[idx] = record
+        else:
+            records.append(record)
         validate_entries(records)
         storage.write_history(pid, NAME, records)
+        if queued_id:
+            _discard_queued(storage, pid, rid)
         try:
             started = monotonic()
             if app_server:
@@ -1442,14 +1610,17 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             process = None
         else:
             with _lock:
-                _active[_key(storage, pid, rid)] = process
+                key = _key(storage, pid, rid)
+                _active[key] = process
+                if queued_id and native_session:
+                    _queued_handoffs[key] = prompt
             reservation.retain()
     if process is None:
         if account:
             agent_accounts.release(storage, data["account_id"])
         return get_run(storage, pid, rid)
     try:
-        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, agent,
+        worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, agent, mode,
                                   cwd if mode == "edit" else None, auth, started, record.get("account"), native_session, reservation),
                                   daemon=True)
         worker.start()
@@ -1461,6 +1632,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         finally:
             with _lock:
                 _active.pop(_key(storage, pid, rid), None)
+                _queued_handoffs.pop(_key(storage, pid, rid), None)
             reservation.release()
         _finish_run(storage, pid, rid, "failed", {"code": "supervision_error"})
         if account:
@@ -1474,6 +1646,9 @@ def cancel(storage, pid, rid, data) -> dict:
         raise StorageError("confirme o cancelamento")
     with storage.stage_lock:
         record = next((r for r in _load(storage, pid) if r["id"] == rid), None)
+        if record is not None and record["state"] == "queued":
+            _finish_queued(storage, pid, rid, "cancelled", "cancelled_while_queued")
+            return {"id": rid, "status": "cancelled"}
         process = _process_for(storage, pid, record) if record is not None else None
         if process is None:
             raise StorageError("execução não está ativa no Studio")
@@ -1953,7 +2128,13 @@ def reconcile(storage, pid) -> list:
     em edição, o diff parcial do worktree é capturado como checkpoint (revisão pendente)."""
     fixed = []
     with storage.stage_lock:
+        positions = _queue_positions(storage, pid)
         for r in _load(storage, pid):
+            if r["state"] == "queued":
+                if r["id"] not in positions:
+                    _finish_queued(storage, pid, r["id"], "failed", "queue_interrupted")
+                    fixed.append(r["id"])
+                continue
             if r["finished_at"] is not None or _process_for(storage, pid, r) is not None:
                 continue
             result = {"code": "interrupted", "verified_result": False}

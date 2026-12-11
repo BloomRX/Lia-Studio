@@ -1,13 +1,15 @@
 """Host pressure and startup reservations for the existing process supervisors."""
 from __future__ import annotations
 
+import json
+import logging
 import os
 from collections import Counter
 from dataclasses import dataclass
 from threading import Lock
 from time import monotonic
 
-from .storage import StorageError
+from .storage import Storage, StorageError
 
 MIB = 1024 ** 2
 # Provisional startup reservations, in MiB. Steady-state use is reflected in the
@@ -16,10 +18,56 @@ STARTUP_MIB = {"read_only": 192, "edit": 320, "build": 1536, "test": 1536, "pack
                "editor": 2048, "playtest": 1024, "game": 768, "archive": 512}
 ENGINE_WORK = frozenset(STARTUP_MIB) - {"read_only", "edit"}
 SETTLE_SECONDS = 12
+# A média dá 25% de peso ao último pico e começa no piso de cada tipo.
+# O teto de 16 GiB evita extrapolar demais a reserva de partida por uma amostra atípica.
+MAX_STARTUP_MIB = 16 * 1024
+ESTIMATES_FILE = "resource_admission_mib.json"
 _lock = Lock()
 _leases = {}
 _cpu_previous = None
 _cpu_percent = None
+_default_storage = None
+
+
+def configure(storage):
+    """Usa o armazenamento do servidor também nas chamadas dos adapters de engine."""
+    global _default_storage
+    with _lock:
+        _default_storage = storage
+
+
+def _read_estimates(storage):
+    path = storage.projects_dir / ESTIMATES_FILE
+    if path.is_symlink():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if type(data) is not dict:
+        return {}
+    return {kind: value for kind, value in data.items()
+            if kind in STARTUP_MIB and type(value) is int and STARTUP_MIB[kind] <= value <= MAX_STARTUP_MIB}
+
+
+def _estimate_bytes(kind, storage):
+    store = storage if storage is not None else _default_storage
+    estimates = _read_estimates(store) if store is not None else {}
+    return estimates.get(kind, STARTUP_MIB[kind]) * MIB
+
+
+def learn(storage, kind, peak_bytes):
+    if kind not in STARTUP_MIB or type(peak_bytes) is not int or peak_bytes <= 0:
+        return
+    with _lock:
+        estimates = _read_estimates(storage)
+        previous = estimates.get(kind, STARTUP_MIB[kind])
+        peak = min(MAX_STARTUP_MIB, (peak_bytes + MIB - 1) // MIB)
+        estimates[kind] = max(STARTUP_MIB[kind], (3 * previous + peak + 3) // 4)
+        try:
+            Storage._atomic_write(storage.projects_dir / ESTIMATES_FILE, json.dumps(estimates, sort_keys=True))
+        except OSError:
+            logging.getLogger(__name__).warning("Não foi possível gravar as estimativas de admissão.")
 
 
 @dataclass(frozen=True)
@@ -74,14 +122,14 @@ def _sample():
 
 
 def _pressure(sample, now):
-    reserve = sum(STARTUP_MIB[kind] * MIB for kind, started in _leases.values() if now - started < SETTLE_SECONDS)
+    reserve = sum(size for _, started, size in _leases.values() if now - started < SETTLE_SECONDS)
     return {"memory_total_bytes": sample.total_bytes, "memory_available_bytes": sample.available_bytes,
             "memory_startup_reserved_bytes": reserve,
             "memory_headroom_bytes": max(512 * MIB, sample.total_bytes // 12) if sample.total_bytes else None,
             "cpu_busy_percent": sample.cpu_busy_percent, "gpu_busy_percent": sample.gpu_busy_percent,
             "vram_available_bytes": sample.vram_available_bytes,
             "graphics": sample.graphics,
-            "active_by_kind": dict(Counter(kind for kind, _ in _leases.values()))}
+            "active_by_kind": dict(Counter(kind for kind, _, _ in _leases.values()))}
 
 
 def status():
@@ -89,17 +137,17 @@ def status():
         return _pressure(_sample(), monotonic())
 
 
-def _denial(kind, pressure):
+def _denial(kind, pressure, estimate):
     free, headroom = pressure["memory_available_bytes"], pressure["memory_headroom_bytes"]
     if free is not None and headroom is not None:
-        required = headroom + STARTUP_MIB[kind] * MIB + pressure["memory_startup_reserved_bytes"]
+        required = headroom + estimate + pressure["memory_startup_reserved_bytes"]
         if free < required:
             available_gb = f"{free / 10**9:.1f}".replace(".", ",")
             required_gb = f"{required / 10**9:.1f}".replace(".", ",")
             return (f"Há {available_gb} GB de memória disponíveis e são necessários {required_gb} GB livres "
                     "para iniciar esta operação. Feche aplicativos pesados ou aguarde o fim de outra execução do Studio.")
-    elif pressure["active_by_kind"]:
-        return "a disponibilidade de memória está desconhecida com trabalho ativo"
+    elif os.name == "nt":
+        return "a disponibilidade de memória está desconhecida"
     cpu = pressure["cpu_busy_percent"]
     if cpu is not None and cpu >= (98 if kind == "read_only" else 95):
         return "CPU sob pressão para iniciar esta operação"
@@ -110,16 +158,19 @@ def _denial(kind, pressure):
     return None
 
 
-def check(kind):
-    pressure = status()
-    if reason := _denial(kind, pressure):
-        raise Busy(reason, pressure)
+def check(kind, *, storage=None):
+    with _lock:
+        pressure = _pressure(_sample(), monotonic())
+        if reason := _denial(kind, pressure, _estimate_bytes(kind, storage)):
+            raise Busy(reason, pressure)
 
 
 def can_wait(kind, pressure):
     total, headroom = pressure.get("memory_total_bytes"), pressure.get("memory_headroom_bytes")
+    with _lock:
+        estimate = _estimate_bytes(kind, None)
     return (pressure.get("memory_available_bytes") is not None and total is not None and headroom is not None
-            and total >= headroom + STARTUP_MIB[kind] * MIB)
+            and total >= headroom + estimate)
 
 
 class _Reservation:
@@ -142,17 +193,18 @@ class _Reservation:
             _leases.pop(self, None)
 
 
-def reserve(kind):
+def reserve(kind, *, storage=None):
     with _lock:
         sample = _sample()
         now = monotonic()
         pressure = _pressure(sample, now)
-        if reason := _denial(kind, pressure):
+        estimate = _estimate_bytes(kind, storage)
+        if reason := _denial(kind, pressure, estimate):
             raise Busy(reason, pressure)
         free, headroom = pressure["memory_available_bytes"], pressure["memory_headroom_bytes"]
         budget = None
         if free is not None and headroom is not None:
             budget = free - headroom - pressure["memory_startup_reserved_bytes"]
         lease = _Reservation(budget)
-        _leases[lease] = (kind, now)
+        _leases[lease] = (kind, now, estimate)
         return lease

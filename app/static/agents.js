@@ -291,7 +291,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     try {
       rememberPreferences();
       const body = { agent: agent.value, mode: mode.value, module_id, task_id, workspace: workspace.value.trim(),
-        instruction: objective, revision: cfg.revision, confirm: true };
+        instruction: objective, revision: cfg.revision, confirm: true, queue_if_busy: true };
       const ids = skills.value.split(",").map(s => s.trim()).filter(Boolean);
       if (ids.length) body.skills = ids;
       body.tier = tier.value; body.tier_reason = tierReason.value.trim();
@@ -311,7 +311,8 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       if (!run) run = await call("POST", "/agent-runs", body);
       handoff.value = run.handoff || "";
       handoffField.hidden = !handoff.value;
-      showStartStatus(run.result?.code === "start_error" ? "O CLI não iniciou. Confira o executável e o histórico." :
+      showStartStatus(run.status === "queued" ? `Execução ${run.id} entrou na fila.` :
+        run.result?.code === "start_error" ? "O CLI não iniciou. Confira o executável e o histórico." :
         run.transport === "native" ? `Terminal aberto para ${run.account?.name || selected?.name}. Cole o contexto abaixo.` : `Execução ${run.id} iniciada.`);
       if (handoff.value) handoff.focus();
       resumeRun = null;
@@ -442,6 +443,10 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   let timer = null;
   const STATE_LABEL = { running: "em execução", cancellation_pending: "cancelando", completed: "concluída (não verificada)",
     failed: "falhou", cancelled: "cancelada", interrupted: "interrompida (Studio reiniciado)" };
+  const QUEUE_RESULT_LABEL = { cancelled_while_queued: "Cancelada enquanto aguardava recursos.",
+    queue_interrupted: "Fila interrompida pelo reinício do Studio.",
+    queued_start_blocked: "Não foi possível iniciar a delegação em fila. Confira o projeto, o contrato e a conta.",
+    queue_supervision_error: "Não foi possível supervisionar a fila." };
   const ERROR_LABEL = { usage_limit: "Limite de uso atingido nesta conta.", authentication_required: "A conta precisa de autenticação." };
   const terminalStates = ["completed", "failed", "cancelled", "interrupted"];
   const unrealDrafts = new Map();
@@ -493,13 +498,15 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     const p = r.progress || {};
     const info = r.result || {};
     const bill = info.billing || {};
-    const stateLabel = r.transport === "native" && info.code === "terminal_closed" ? "terminal encerrado" : STATE_LABEL[r.status] || r.status;
+    const queued = r.status === "queued";
+    const stateLabel = queued ? `Aguardando recursos (posição ${r.queue_position})` :
+      r.transport === "native" && info.code === "terminal_closed" ? "terminal encerrado" : STATE_LABEL[r.status] || r.status;
     const card = h("div", { className: "card" },
       h("b", {}, `${r.agent} · ${r.mode} · ${stateLabel}`),
-      ` (id ${r.id}${r.branch ? ", branch " + r.branch : ""}${r.resume_of ? ", retoma " + r.resume_of : ""})`,
-      h("div", { className: "muted" },
+      ` (id ${r.id}${r.branch ? ", branch " + r.branch : ""}${r.resume_of ? ", retoma " + r.resume_of : ""})`);
+    if (!queued) card.append(h("div", { className: "muted" },
         `eventos: ${(p.events ?? info.events) ?? 0} · ferramentas: ${JSON.stringify(p.tools || info.tools || {})}` +
-        (info.code ? ` · resultado: ${info.code}` : "") + " · resultado NÃO verificado pelo Studio"));
+        (info.code ? ` · resultado: ${QUEUE_RESULT_LABEL[info.code] || info.code}` : "") + " · resultado NÃO verificado pelo Studio"));
     if (r.account) {
       const modelLabel = r.model || "padrão da conta";
       const effortLabel = effortLabels[r.effort] || "padrão do CLI";
@@ -516,9 +523,22 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
         `franquia consumida: ${bill.quota_consumption === "not_reported" ? "não informada" : bill.quota_consumption} · ` +
         `cobrança efetiva: ${bill.effective_charge_usd == null ? "não verificável pelo Studio (esperado 0 em assinatura)" : "US$ " + bill.effective_charge_usd}`));
     }
-    if (r.status === "running" || r.status === "cancellation_pending") {
+    if (queued || unrealActive(r)) {
       const b = h("button", { type: "button", className: "ghost" }, "Cancelar");
       b.onclick = async () => { try { await call("POST", `/agent-runs/${r.id}/cancel`, { confirm: true }); refresh(); } catch (e) { notify(e.message); } };
+      card.append(b);
+    }
+    if (r.handoff_available) {
+      const b = h("button", { type: "button", className: "ghost" }, "Mostrar contexto para o terminal");
+      b.onclick = async () => {
+        try {
+          const active = await call("GET", `/agent-runs/${r.id}?handoff=1`);
+          if (!active.handoff) return notify("O contexto desta execução saiu da memória.");
+          handoff.value = active.handoff;
+          handoffField.hidden = false;
+          handoff.focus();
+        } catch (e) { notify(e.message); }
+      };
       card.append(b);
     }
     if (r.mode === "edit" && info.diff) {
@@ -585,7 +605,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     try {
       const runs = (await call("GET", "/agent-runs")).runs.slice().reverse();
       list.replaceChildren(...(runs.length ? runs.map(renderRun) : [h("p", { className: "muted" }, "Nenhuma delegação ainda.")]));
-      if (runs.some(r => unrealActive(r) || r.result?.unreal_runs?.some(unrealActive))) timer = setTimeout(refresh, 2000);
+      if (runs.some(r => r.status === "queued" || unrealActive(r) || r.result?.unreal_runs?.some(unrealActive))) timer = setTimeout(refresh, 2000);
     } catch (e) { list.textContent = "Histórico indisponível: " + e.message; }
   }
   const agentRows = Object.entries(rows).map(([name, r]) => h("div", {},

@@ -27,7 +27,30 @@ from .lia import resource_admission
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
-storage = Storage()
+class _ServerStorage(Storage):
+    """Aprende com o recibo publicado pelo supervisor Unreal, inclusive em ferramentas delegadas."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._unreal_unfinished = {}
+
+    def write_history(self, pid, name, data):
+        if name != unreal_adapter.NAME:
+            return super().write_history(pid, name, data)
+        with self.stage_lock:
+            super().write_history(pid, name, data)
+            previous = self._unreal_unfinished.pop(pid, set())
+            unfinished = {run["id"] for run in data if run["finished_at"] is None}
+            if unfinished:
+                self._unreal_unfinished[pid] = unfinished
+            completed = previous - unfinished
+            for run in data:
+                if run["id"] in completed:
+                    usage = (run["result"] or {}).get("resource_usage") or {}
+                    resource_admission.learn(self, run["action"], usage.get("job_peak_memory_bytes"))
+
+
+storage = _ServerStorage()
 
 # ---------- helpers ----------
 
@@ -356,6 +379,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if method == "GET":
             return headless.capabilities(storage, pid)
         result = headless.delegate(storage, pid, body)
+        if result.get("status") == "queued":
+            return result, 202
         return result, 200 if result["reused"] else 201
 
     if sub[:1] == ["approvals"]:
@@ -418,7 +443,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                     body["prompt"] = agent_runtime.compose_brief(
                         storage, pid, body.get("module_id", ""), body.get("task_id", ""), body.pop("instruction"),
                         mode=body["mode"], tier=body.get("tier", "T1"))
-                return agent_runtime.run(storage, pid, body), 201
+                result = agent_runtime.run(storage, pid, body)
+                return result, 202 if result.get("status") == "queued" else 201
         if method == "POST" and sub == ["agent-runs", "coordinate"]:
             return agent_runtime.coordinate(storage, pid, body), 201
         if method == "GET" and sub == ["agent-chains"]:
@@ -442,7 +468,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "POST" and sub[2:] == ["reconcile"]:
                 return headless.reconcile_edit(storage, pid, sub[1], body)
             if method == "GET" and len(sub) == 2:
-                return agent_runtime.get_run(storage, pid, sub[1])
+                return agent_runtime.get_run(storage, pid, sub[1], include_handoff=query.get("handoff") == ["1"])
             if method == "GET" and sub[2:] == ["diff"]:
                 return agent_runtime.read_diff(storage, pid, sub[1])
             if method == "GET" and sub[2:] == ["reply"]:
@@ -999,6 +1025,7 @@ def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = F
             server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         server.server_bind()
         with local_server.claim(storage.projects_dir, server.server_address):
+            resource_admission.configure(storage)
             try:
                 server.owner_verifier = local_server.owner_verifier(storage.projects_dir) if host == "127.0.0.1" else None
                 server.owner_channel = "available" if server.owner_verifier else "unconfigured"
