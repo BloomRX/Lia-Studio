@@ -5,6 +5,7 @@ and network restrictions must supply a verified AppContainer profile and ACLs.
 """
 from __future__ import annotations
 
+import atexit
 import os
 import subprocess
 import threading
@@ -75,7 +76,9 @@ _ERROR_PIPE_NOT_CONNECTED = 233
 _OUTPUT_LIMIT = 256 * 1024  # bytes per stream, including output from descendants
 _READ_SIZE = 64 * 1024
 _TAIL_LIMIT = 64 * 1024
-_LAUNCH_LOCK = threading.Lock()
+_jobs_lock = threading.Lock()
+_active_jobs: set[EngineProcess] = set()
+_shutting_down = False
 
 
 class InteractionRequired(OSError):
@@ -306,8 +309,14 @@ class EngineProcess:
                     if queried and limits.peak_job_memory:
                         self._resource_usage["job_peak_memory_bytes"] = limits.peak_job_memory
                 finally:
-                    _winapi.CloseHandle(self._job)
-                    self._job = None
+                    with _jobs_lock:
+                        self._release_job()
+
+    def _release_job(self):
+        # The caller holds both the per-process lock and the registry lock.
+        _winapi.CloseHandle(self._job)
+        self._job = None
+        _active_jobs.discard(self)
 
     def resource_usage(self) -> dict[str, int] | None:
         """Return final Windows job accounting, where available."""
@@ -342,16 +351,16 @@ class EngineProcess:
 
     def handoff(self):
         """Release a persistent service after its caller verifies readiness."""
-        with self._wait_lock, self._job_lock:
+        with self._wait_lock, self._job_lock, _jobs_lock:
             if not self._handoff:
                 raise ValueError("esta execução não permite transferência de supervisão")
-            if self._job is None or _winapi.WaitForSingleObject(self._process, 0) != _winapi.WAIT_TIMEOUT:
+            if (_shutting_down or self._job is None
+                    or _winapi.WaitForSingleObject(self._process, 0) != _winapi.WAIT_TIMEOUT):
                 return False
             limits = _ExtendedLimits()
             _check_win32(_kernel.SetInformationJobObject(self._job, _JOB_EXTENDED_LIMIT_INFORMATION,
                                                           ctypes.byref(limits), ctypes.sizeof(limits)))
-            _winapi.CloseHandle(self._job)
-            self._job = None
+            self._release_job()
             _winapi.CloseHandle(self._process)
             self._process = None
             return True
@@ -420,10 +429,10 @@ class EngineProcess:
                 return self._result.copy()
             if self._process is None:
                 raise RuntimeError("os recursos desta execução já foram encerrados")
-            deadline = None if timeout is None else time.monotonic() + timeout
-            next_dialog_check = time.monotonic() + 1
-            previous_prompts = set()
             try:
+                deadline = None if timeout is None else time.monotonic() + timeout
+                next_dialog_check = time.monotonic() + 1
+                previous_prompts = set()
                 while _winapi.WaitForSingleObject(self._process, 0) == _winapi.WAIT_TIMEOUT:
                     if self._unattended and time.monotonic() >= next_dialog_check:
                         with self._job_lock:
@@ -453,6 +462,34 @@ class EngineProcess:
                     self._dispose()
 
 
+@atexit.register
+def shutdown():
+    """Close every owned Job and prevent launches during Studio shutdown."""
+    global _shutting_down
+    with _jobs_lock:
+        _shutting_down = True
+        active = tuple(_active_jobs)
+
+    errors = []
+    for process in active:
+        try:
+            process._close_job()
+        except OSError as exc:
+            errors.append(exc)
+    for process in active:
+        # A waiter owns the handles and may be inside a caller's callback.
+        if process._wait_lock.acquire(blocking=False):
+            try:
+                if process._job is None:
+                    process._dispose()
+            except OSError as exc:
+                errors.append(exc)
+            finally:
+                process._wait_lock.release()
+    if errors:
+        raise errors[0]
+
+
 def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False,
            memory_limit_bytes: int | None = None, handoff=False, appcontainer=None, unattended=None) -> EngineProcess:
     """Start an absolute executable, with no shell and no unsupervised fallback."""
@@ -476,10 +513,14 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
                                            or not 0 < memory_limit_bytes <= ctypes.c_size_t(-1).value):
         raise ValueError("limite de memória do Job inválido")
     stdin_writer = None
-    with ExitStack() as failure, ExitStack() as temporary:
+    # Keep inheritable handles private to this launch and publish the Job before
+    # shutdown can take its snapshot.
+    with _jobs_lock, ExitStack() as failure, ExitStack() as temporary:
+        if _shutting_down:
+            raise OSError("o Studio está encerrando a supervisão de processos")
         job = _new_job(memory_limit_bytes)
         failure.callback(_winapi.CloseHandle, job)
-        with _LAUNCH_LOCK, ExitStack() as child_handles:
+        with ExitStack() as child_handles:
             if console:
                 stdout = stderr = None
                 window = subprocess.CREATE_NEW_CONSOLE
@@ -534,6 +575,9 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
         _check_win32(resume_count != 0xFFFFFFFF)
         if resume_count != 1:
             raise OSError("estado inesperado ao iniciar processo supervisionado")
+        temporary.close()
+        failure.callback(_active_jobs.discard, result)
+        _active_jobs.add(result)
         failure.pop_all()
         return result
 
@@ -551,6 +595,7 @@ def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str]
                 timeout: float, on_windows_tick=None) -> subprocess.CompletedProcess:
     """Run an existing one-shot tool contract, returning its exact output bytes."""
     if os.name != "nt":
+        # The Win32 supervisor is unavailable here. Preserve native byte capture.
         return subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
                               timeout=timeout, check=False)
 

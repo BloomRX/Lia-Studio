@@ -160,6 +160,7 @@ def _start_parser():
     argv = [sys.executable, "-I", "-S", "-B", "-c", PARSER]
     if os.name == "nt":
         return engine_process.start(argv, Path(sys.executable).parent, stdin_pipe=True)
+    # The fixed parser uses a stdin pipe and never launches subprocesses.
     return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
