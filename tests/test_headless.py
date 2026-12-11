@@ -2,7 +2,7 @@
 import http.client
 from http.server import ThreadingHTTPServer
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
@@ -51,7 +51,7 @@ class HeadlessTests(unittest.TestCase):
         self.http.coordinator_mutation = threading.Lock()
         self.http.coordinator_stopping = False
 
-    def request(self, method, path, body=None, *, authorization=None):
+    def request(self, method, path, body=None, *, authorization=None, forbidden=()):
         conn = http.client.HTTPConnection(*self.http.server_address, timeout=10)
         try:
             headers = {"Content-Type": "application/json"}
@@ -60,7 +60,11 @@ class HeadlessTests(unittest.TestCase):
             conn.request(method, path, json.dumps(body).encode() if body is not None else None,
                          headers)
             response = conn.getresponse()
-            return response.status, json.loads(response.read())
+            raw = response.read()
+            for token in forbidden:
+                self.assertFalse(token.encode() in raw or token in repr(response.getheaders()),
+                                 "credencial na resposta HTTP")
+            return response.status, json.loads(raw)
         finally:
             conn.close()
 
@@ -70,7 +74,8 @@ class HeadlessTests(unittest.TestCase):
     def owner_credential(self):
         token = local_server.enroll_owner(self.store.projects_dir)
         self.http.owner_verifier = local_server.owner_verifier(self.store.projects_dir)
-        self.assertNotIn(token.encode(), (self.store.projects_dir / local_server.OWNER_VERIFIER).read_bytes())
+        self.assertFalse(token.encode() in (self.store.projects_dir / local_server.OWNER_VERIFIER).read_bytes(),
+                         "credencial em texto claro no verificador")
         return f"Bearer {token}"
 
     def commit_fixture(self, message="fixture"):
@@ -95,18 +100,28 @@ class HeadlessTests(unittest.TestCase):
         return credential, {"path": str(self.game), "accounts": list(names), "write_roots": ["Source"], "engine_actions": ["build", "test"]}
 
     def test_development_policy_installs_existing_contract_and_grant_with_one_confirmation(self):
-        owner, request = self.policy_fixture()
+        sentinel = "owner_credential_fixture_" + "x" * 18
+        wrong = "z" * 43
+        forbidden = (sentinel, wrong)
+        stdout = self.enterContext(redirect_stdout(io.StringIO()))
+        stderr = self.enterContext(redirect_stderr(io.StringIO()))
+        with patch.object(local_server.secrets, "token_urlsafe", return_value=sentinel):
+            owner, request = self.policy_fixture()
         self.commit_fixture()
         route = "/api/headless/development-policy"
-        code, _ = self.request("POST", route, request)
-        self.assertEqual(code, 403)
-        code, preview = self.request("POST", route, request, authorization=owner)
+        for auth in (None, f"Bearer {wrong}", f"Invalid {sentinel}"):
+            code, error = self.request("POST", route, request, authorization=auth, forbidden=forbidden)
+            self.assertEqual((code, error["validation"]["field"]), (403, "Authorization"))
+        code, _ = self.request("POST", route, {}, authorization=owner, forbidden=forbidden)
+        self.assertEqual(code, 400)
+        code, preview = self.request("POST", route, request, authorization=owner, forbidden=forbidden)
         self.assertEqual(code, 200, preview)
         self.assertEqual(preview["state"], "preview")
         self.assertEqual(preview["additional_budget_usd"], 0)
         self.assertEqual(self.store.list_projects(), [])
         self.assertNotIn(".exe", json.dumps(preview))
-        code, result = self.request("POST", route, {**request, "confirm": True, "revision": preview["revision"]}, authorization=owner)
+        code, result = self.request("POST", route, {**request, "confirm": True, "revision": preview["revision"]},
+                                    authorization=owner, forbidden=forbidden)
         self.assertEqual(code, 200, result)
         pid = result["project_id"]
         authority = headless.approval_status(self.store, pid, result["authority_id"])
@@ -141,6 +156,14 @@ class HeadlessTests(unittest.TestCase):
                 self.assertEqual(code, 201, resumed)
                 self.assertEqual(resumed["task_id"], matching[0]["id"])
                 launch.assert_called_once()
+        output = stdout.getvalue() + stderr.getvalue()
+        self.assertFalse(any(token in output for token in forbidden), "credencial nos logs do serviço")
+        for path in self.root.rglob("*"):
+            for token in forbidden:
+                self.assertFalse(token in str(path.relative_to(self.root)), "credencial em nome de arquivo")
+            if path.is_file():
+                data = path.read_bytes()
+                self.assertFalse(any(token.encode() in data for token in forbidden), f"credencial em {path.name}")
 
     def test_development_policy_conflicts_on_stale_review_and_preserves_existing_contract(self):
         owner, request = self.policy_fixture(coordinator=False)

@@ -26,8 +26,25 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.lia import engine_process
-from app.lia.local_server import OWNER_TOKEN, active, enroll_owner, reset_owner
+from app.lia.local_server import OWNER_TOKEN, active, contains_owner_token, enroll_owner, owner_verifier, reset_owner
 from app.lia.storage import StorageError, default_projects_dir, storage_id  # noqa: E402
+
+
+_OWNER_ENV_NAME = re.compile(r"(?:^|_)OWNER_(?:TOKEN|CREDENTIAL|BEARER)(?:_|$)", re.IGNORECASE)
+
+
+def _available_owner_verifier(root):
+    try:
+        return owner_verifier(root)
+    except (OSError, StorageError):
+        # Server startup already reports an invalid verifier through owner_channel.
+        return None
+
+
+def _owner_environment_keys(verifier):
+    return [name for name, value in os.environ.items()
+            if (_OWNER_ENV_NAME.search(name) or contains_owner_token(name, verifier)
+                or contains_owner_token(value, verifier))]
 
 
 def _headless_status(port, expected_store):
@@ -88,7 +105,9 @@ def ensure(port):
     port = _service_port(root, port)
     if _instance(port, expected_store):
         return {"url": f"http://127.0.0.1:{port}", "state": "reused"}
-    env = dict(os.environ, HOST="127.0.0.1", PORT=str(port))
+    excluded = set(_owner_environment_keys(_available_owner_verifier(root)))
+    env = {name: value for name, value in os.environ.items() if name not in excluded}
+    env.update(HOST="127.0.0.1", PORT=str(port))
     script = Path(__file__).resolve()
     command = [sys.executable, str(script), "--coordinator"]
     bootstrap = engine_process.start(command, script.parent, env, handoff=True) if os.name == "nt" else None
@@ -164,6 +183,12 @@ def _confirm_owner_reset(root):
         return False
 
 
+def _owner_console():
+    # Write the one-time handoff to the controlling terminal, outside stdout/stderr.
+    device = "CONOUT$" if os.name == "nt" else "/dev/tty"
+    return open(device, "w", encoding="ascii")
+
+
 def _policy_port(root, fallback):
     port = _service_port(root, fallback, require_claim=True)
     status = _headless_status(port, storage_id(root))
@@ -177,6 +202,7 @@ def _policy_port(root, fallback):
 def _submit_development_policy(port, token, body):
     limit = 64 * 1024
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    connection.set_debuglevel(0)
     try:
         connection.request("POST", "/api/headless/development-policy", json.dumps(body),
                            {"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
@@ -205,7 +231,7 @@ def _submit_development_policy(port, token, body):
         connection.close()
 
 
-def _policy_summary(policy, state):
+def _policy_summary(policy, state, token):
     workspace, accounts = policy.get("workspace"), policy.get("accounts")
     roots, actions = policy.get("write_roots"), policy.get("engine_actions")
     revision = policy.get("revision")
@@ -219,8 +245,11 @@ def _policy_summary(policy, state):
             or not isinstance(actions, list) or any(action not in ("build", "test", "mcp_read", "mcp_add_tag") for action in actions)
             or type(policy.get("additional_budget_usd")) is not int or policy["additional_budget_usd"] != 0):
         raise ValueError("resposta inválida da política ou orçamento adicional diferente de zero")
-    return {"workspace": workspace, "accounts": [{"name": item["name"], "agent": item["agent"]} for item in accounts],
-            "write_roots": roots, "engine_actions": actions, "additional_budget_usd": 0}
+    summary = {"workspace": workspace, "accounts": [{"name": item["name"], "agent": item["agent"]} for item in accounts],
+               "write_roots": roots, "engine_actions": actions, "additional_budget_usd": 0}
+    if token in json.dumps([summary, revision], ensure_ascii=False):
+        raise ValueError("resposta inválida ao configurar a política")
+    return summary
 
 
 def development_policy(args):
@@ -232,6 +261,8 @@ def development_policy(args):
             token = getpass.getpass("Credencial local do proprietário: ")
     except getpass.GetPassWarning:
         raise ValueError("a credencial exige um terminal que permita digitar sem eco") from None
+    except (OSError, ValueError):
+        raise ValueError("não foi possível ler a credencial local no terminal") from None
     if not OWNER_TOKEN.fullmatch(token):
         raise ValueError("credencial local em formato inválido")
     body = {"path": str(Path(args.development_policy).absolute()), "accounts": args.account,
@@ -240,7 +271,7 @@ def development_policy(args):
     if _policy_port(root, args.port) != port:
         raise ValueError("a instância local mudou durante a configuração")
     preview = _submit_development_policy(port, token, body)
-    summary = _policy_summary(preview, "preview")
+    summary = _policy_summary(preview, "preview", token)
     print("Revise a política de desenvolvimento proposta.")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if input("Digite APLICAR para confirmar: ") != "APLICAR":
@@ -249,7 +280,7 @@ def development_policy(args):
     if _policy_port(root, args.port) != port:
         raise ValueError("a instância local mudou após a prévia")
     applied = _submit_development_policy(port, token, {**body, "confirm": True, "revision": preview["revision"]})
-    if _policy_summary(applied, "configured") != summary:
+    if _policy_summary(applied, "configured", token) != summary:
         raise ValueError("o serviço respondeu com uma política diferente da prévia")
     print("Política de desenvolvimento configurada.")
     return 0
@@ -283,7 +314,7 @@ def _run_request(args):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Servidor local do Lia Studio")
+    parser = argparse.ArgumentParser(description="Servidor local do Lia Studio", exit_on_error=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--ensure", action="store_true", help="reutiliza ou inicia o serviço do coordenador")
     modes.add_argument("--prepare-unattended", nargs="+", metavar="PASTA", help="confere em lote a preparação dos projetos para execução não assistida")
@@ -305,7 +336,18 @@ def main() -> int:
     parser.add_argument("--spec", action="append", metavar="ARQUIVO", help="especificação versionada da edição; pode ser repetido")
     parser.add_argument("--request-label", metavar="RÓTULO", help="distingue solicitações independentes para o mesmo objetivo")
     parser.add_argument("--port", type=int, default=os.environ.get("PORT", "8080"))
-    args = parser.parse_args()
+    try:
+        args, unknown = parser.parse_known_args()
+    except argparse.ArgumentError:
+        parser.error("argumentos inválidos; consulte --help")
+    if unknown:
+        parser.error("argumentos inválidos; consulte --help")
+    verifier = _available_owner_verifier(default_projects_dir())
+    if any(contains_owner_token(argument, verifier) for argument in sys.argv[1:]):
+        parser.error("a credencial local deve ser digitada no terminal privado")
+    # Downstream helpers and agents derive their own environments in this process.
+    for name in _owner_environment_keys(verifier):
+        os.environ.pop(name, None)
     if args.prepare_toolchain and not args.prepare_unattended:
         parser.error("use --prepare-toolchain com --prepare-unattended")
     if not 1 <= args.port <= 65535:
@@ -373,13 +415,17 @@ def main() -> int:
         if not sys.stdin.isatty() or not sys.stdout.isatty():
             parser.error("execute a operação no terminal privado do proprietário")
         try:
-            root = default_projects_dir().resolve()
-            token = reset_owner(root, confirm=lambda: _confirm_owner_reset(root)) if args.reset_owner else enroll_owner(root)
-        except (OSError, StorageError) as error:
+            with _owner_console() as console:
+                root = default_projects_dir().resolve()
+                token = reset_owner(root, confirm=lambda: _confirm_owner_reset(root)) if args.reset_owner else enroll_owner(root)
+                print("Guarde a credencial do proprietário em local privado. Ela é exibida uma única vez.", flush=True)
+                print(token, file=console, flush=True)
+        except StorageError as error:
             print(str(error), file=sys.stderr)
             return 1
-        print("Guarde a credencial do proprietário em local privado. Ela é exibida uma única vez.")
-        print(token)
+        except OSError:
+            print("Não foi possível concluir a operação de credencial no terminal privado.", file=sys.stderr)
+            return 1
         return 0
     if args.ensure or args.stop:
         try:
