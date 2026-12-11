@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import os
 import re
 import socket
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -463,8 +463,12 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                 return headless.resume(storage, pid, sub[1], body), 201
             if method == "POST" and sub[2:] == ["unreal"]:
                 scoped = getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid)
+                if not scoped:
+                    run = agent_runtime.get_run(storage, pid, sub[1])
+                    scoped = bool(run.get("execution_policy", {}).get("unreal_contained"))
                 validate = headless.validate_edit if scoped else agent_runtime.verify_with_unreal
-                return validate(storage, pid, sub[1], body), 201
+                outcome = validate(storage, pid, sub[1], body)
+                return outcome, 200 if outcome.get("reused") else 201
             if method == "POST" and sub[2:] == ["reconcile"]:
                 return headless.reconcile_edit(storage, pid, sub[1], body)
             if method == "GET" and len(sub) == 2:
@@ -685,6 +689,24 @@ def create_example_project() -> Dict[str, Any]:
 # ---------- handler ----------
 
 
+@contextmanager
+def _coordinator_mutation(server, parts):
+    validation = len(parts) == 6 and parts[3] == "agent-runs" and parts[5] == "unreal"
+    if not validation:
+        with server.coordinator_mutation:
+            yield
+        return
+    # Hashing a retained engine can take minutes. Stop must see that work, but
+    # independent requests and revocation must still reach their own storage locks.
+    with server.coordinator_mutation:
+        server.pending_validations = getattr(server, "pending_validations", 0) + 1
+    try:
+        yield
+    finally:
+        with server.coordinator_mutation:
+            server.pending_validations -= 1
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silencia logs verbosos
         pass
@@ -715,7 +737,7 @@ class Handler(BaseHTTPRequestHandler):
                     return {"error": "somente o serviço do coordenador pode ser encerrado por esta rota"}, 403
                 if body != {"confirm": True} or body["confirm"] is not True:
                     raise StorageError("confirme o encerramento do serviço headless")
-                if headless.has_jobs(storage):
+                if getattr(self.server, "pending_validations", 0) or headless.has_jobs(storage):
                     raise headless.Blocked("jobs_active", "dependency", "há execuções em andamento",
                                            "aguarde o término ou cancele pelo histórico")
                 self.server.coordinator_stopping = True
@@ -963,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
             _err(self, 400, str(exc))
             return
         if parts and parts[0] == "api":
-            guard = self.server.coordinator_mutation if coordinator_only and self.command in ("POST", "PUT") else nullcontext()
+            guard = _coordinator_mutation(self.server, parts) if coordinator_only and self.command in ("POST", "PUT") else nullcontext()
             with guard:
                 if (coordinator_only and getattr(self.server, "coordinator_stopping", False)
                         and parts != ["api", "headless", "status"]):

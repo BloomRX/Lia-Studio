@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import agent_budget, agent_runtime as ar, engine_process, headless, local_server, planning, project_source, resource_admission, unreal_adapter, unreal_preflight
+from app.lia import agent_budget, agent_runtime as ar, engine_process, headless, local_server, planning, project_source, resource_admission, unreal_adapter, unreal_preflight, worker_engine
 from app.lia.storage import Storage, StorageError
 from test_agent_runtime import FakeProcess
 
@@ -47,7 +47,7 @@ class RecoveryTest(unittest.TestCase):
         self.git(cwd, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", message)
         return self.git(cwd, "rev-parse", "HEAD")
 
-    def make_run(self, paths=None, authority=None):
+    def make_run(self, paths=None, authority=None, *, contained_account=None):
         self.wt.parent.mkdir()
         self.git(self.repo, "worktree", "add", "-b", self.branch, str(self.wt), self.base)
         record = {"id": self.rid, "agent": "codex", "mode": "edit", "module_id": self.mid, "task_id": self.tid,
@@ -59,6 +59,10 @@ class RecoveryTest(unittest.TestCase):
                       "write_paths": paths, "base_commit": self.base}
             if authority:
                 policy.update(authority_id=authority, engine_actions=["build"])
+            if contained_account:
+                record.update(transport="app_server", account=contained_account, model="", effort="")
+                policy.update(unreal_contained=True, engine_actions=["build", "test"],
+                              dynamic_tools=[{"name": "lia_unreal_test"}])
             record["execution_policy"] = policy
         ar.validate_entries([record])
         self.store.write_history(self.pid, ar.NAME, [record])
@@ -71,11 +75,110 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(status, 201)
         return headless.decide_approval(self.store, self.pid, request["id"], {"decision": "approve"})["id"]
 
-    def grant(self, paths):
+    def grant(self, paths, *, actions=("build",), accounts=()):
         authority, _ = headless.grant_development(self.store, self.pid, {"action": "development_scope",
-            "revision": self.config["revision"], "scope": {"agents": ["codex"], "account_ids": [],
-            "write_roots": paths, "engine_actions": ["build"]}})
+            "revision": self.config["revision"], "scope": {"agents": ["codex"], "account_ids": list(accounts),
+            "write_roots": paths, "engine_actions": list(actions)}})
         return authority["id"]
+
+    def prepare_contained_partial(self):
+        account = {"id": "1" * 32, "profile": "2" * 32, "identity": "3" * 64, "name": "fixture"}
+        grant = self.grant(["Edit.txt"], actions=("build", "test"), accounts=[account["id"]])
+        self.make_run(["Edit.txt"], grant, contained_account=account)
+        (self.wt / "Edit.txt").write_text("partial", encoding="utf-8")
+        self.finish("failed", {"code": "interrupted", "verified_result": False})
+        self.store = Storage(self.store.projects_dir)
+        return grant
+
+    def test_partial_contained_delivery_uses_preserved_build_and_rechecks_revocation(self):
+        grant = self.prepare_contained_partial()
+        before = ar.get_run(self.store, self.pid, self.rid)
+        base = self.store.project_path(self.pid) / "unreal_worker" / "generation"
+        tree = self.git(self.wt, "write-tree")
+        snapshot = unreal_adapter.worker_snapshot(base, self.rid, tree)
+        snapshot.mkdir(parents=True)
+        descriptor = snapshot / "Fixture.uproject"
+        descriptor.write_bytes((self.repo / "Fixture.uproject").read_bytes())
+        build_id = "b"*12
+        proof = {"git_tree": tree, "evidence": {"build": build_id}, "missing": ["test"]}
+        build = {"uproject": str(descriptor), "result": {"source_provenance": {
+            "engine_root": str(base / "ue"), "start": {"git": {"commit": self.base}}}}}
+        data = {"action": "test", "confirm": True, "test_filter": "Fixture.Play"}
+        plugins = {Path("Engine/Plugins/Runtime/Fixture/Fixture.uplugin"): "a" * 64}
+        with (patch.object(worker_engine, "final_evidence", return_value=proof),
+              patch.object(unreal_adapter, "get_run", return_value=build),
+              patch.object(worker_engine, "discover_prepared_inputs") as inputs,
+              patch.object(worker_engine.unreal_worker_inputs, "resolve_plugins", return_value=plugins),
+              patch.object(worker_engine, "_clean_snapshot") as clean,
+              patch.object(unreal_adapter, "run") as adapter):
+            def start(*args, **options):
+                options["authorize_launch"]()
+                return {"id": "c"*12}
+            adapter.side_effect = start
+            with self.assertRaisesRegex(StorageError, "build Editor"):
+                headless.validate_edit(self.store, self.pid, self.rid, {**data, "build_run_id": "d"*12})
+            adapter.assert_not_called()
+            inputs.assert_not_called()
+            checked = headless.validate_edit(self.store, self.pid, self.rid, data)
+            self.assertEqual((checked["agent_run_id"], checked["build_run_id"], checked["reused"]), (self.rid, build_id, False))
+            call = adapter.call_args
+            self.assertEqual(call.args[2]["uproject"], str(descriptor))
+            self.assertEqual(call.kwargs["prepared_root"], base)
+            self.assertEqual(call.kwargs["technical_approval"], grant)
+            self.assertEqual(inputs.return_value.verified_existing_installation.call_args.kwargs["plugins"], plugins)
+            clean.assert_called_once_with(snapshot, self.base)
+            adapter.reset_mock()
+            def revoke(project_dir, generation, is_cancelled, *, plugins):
+                self.assertEqual((project_dir, generation), (self.store.project_path(self.pid), base))
+                headless.decide_approval(self.store, self.pid, grant, {"decision": "revoke"})
+                self.assertTrue(is_cancelled())
+                raise StorageError("autorização revogada")
+            inputs.return_value.verified_existing_installation.side_effect = revoke
+            with self.assertRaisesRegex(StorageError, "revogada"):
+                headless.validate_edit(self.store, self.pid, self.rid, data)
+            adapter.assert_not_called()
+        after = ar.get_run(self.store, self.pid, self.rid)
+        self.assertEqual((after["state"], after["result"], after["review"]), ("failed", before["result"], "pending"))
+
+    def test_reviewed_build_uses_committed_snapshot_and_refuses_unregistered_existing_worktree(self):
+        (self.repo / "Fixture.uproject").write_text(json.dumps({"FileVersion": 3, "EngineAssociation": "5.9",
+                                                             "DisableEnginePluginsByDefault": True}))
+        self.base = self.commit(self.repo, "fixture contida")
+        grant = self.prepare_contained_partial()
+        body = {"action": "build", "target": "FixtureEditor", "confirm": True}
+        root = self.store.project_path(self.pid) / "unreal_worker" / "generation"
+        (root / "work").mkdir(parents=True)
+        with (patch.object(worker_engine, "discover_prepared_inputs") as discover,
+              patch.object(resource_admission, "check"),
+              patch.object(unreal_adapter, "run") as adapter):
+            inputs = discover.return_value
+            def prepare(*args, **kwargs):
+                kwargs["confirm_ready"]()
+                return root
+            inputs.prepare.side_effect = prepare
+            inputs.installation.return_value = {"verified": True, "version": "5.9.0", "label": "5.9",
+                                                "changelist": 123, "root": str(root / "ue")}
+            def start(*args, **kwargs):
+                kwargs["authorize_launch"]()
+                return {"id": "b" * 12}
+            adapter.side_effect = start
+            with self.assertRaisesRegex(StorageError, "AppContainer"):
+                ar.verify_with_unreal(self.store, self.pid, self.rid, body, technical_approval=grant)
+            adapter.assert_not_called()
+            outcome = headless.validate_edit(self.store, self.pid, self.rid, body)
+            self.assertFalse(outcome["reused"])
+            self.assertEqual(outcome["unreal_run_id"], "b" * 12)
+            tree = self.git(self.wt, "write-tree")
+            snapshot = unreal_adapter.worker_snapshot(root, self.rid, tree)
+            self.assertEqual((snapshot / "Edit.txt").read_text(), "partial")
+            self.assertEqual(adapter.call_args.kwargs["approved_worktree"], snapshot)
+            self.assertEqual(adapter.call_args.kwargs["prepared_root"], root)
+            self.assertEqual(adapter.call_args.kwargs["technical_approval"], grant)
+            self.assertIs(adapter.call_args.kwargs["prepared_build"], inputs.build.return_value)
+            adapter.reset_mock()
+            with self.assertRaisesRegex(StorageError, "registrada"):
+                headless.validate_edit(self.store, self.pid, self.rid, body)
+            adapter.assert_not_called()
 
     def test_legacy_interrupted_rename_reconciles_only_with_exact_approval_after_restart(self):
         self.make_run()

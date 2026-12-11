@@ -354,7 +354,7 @@ class WorkerEngineTest(unittest.TestCase):
         worker = self.fixture_worker()
         ready, cancel = Event(), Event()
 
-        def prepare(_folder, stopped, *, plugins, progress):
+        def prepare(_folder, stopped, *, plugins, progress, confirm_ready):
             progress("copying_inputs", 2, 5, 320, 800)
             ready.set()
             if not cancel.wait(5) or not stopped():

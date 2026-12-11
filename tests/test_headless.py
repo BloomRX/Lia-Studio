@@ -1476,6 +1476,31 @@ class HeadlessTests(unittest.TestCase):
         status, state = self.request("POST", "/api/headless/stop", {"confirm": True})
         self.assertEqual((status, state), (202, {"state": "stopping"}))
 
+    def test_preparing_validation_allows_independent_mutations_and_prevents_stop(self):
+        self.coordinator()
+        status, project = self.link(self.game)
+        self.assertEqual(status, 201)
+        started, release = threading.Event(), threading.Event()
+
+        def prepare(*args):
+            started.set()
+            if not release.wait(8):
+                raise StorageError("fixture de validação expirou")
+            raise StorageError("preparação cancelada na fixture")
+
+        route = f"/api/projects/{project['project_id']}/agent-runs/{'a' * 12}/unreal"
+        with ThreadPoolExecutor(1) as pool, patch.object(headless, "validate_edit", side_effect=prepare):
+            blocked_request = pool.submit(self.request, "POST", route, {"action": "test", "confirm": True})
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.link(self.game)[0], 200)
+                status, stopped = self.request("POST", "/api/headless/stop", {"confirm": True})
+                self.assertEqual((status, stopped["blocker"]["code"]), (409, "jobs_active"))
+            finally:
+                release.set()
+            self.assertEqual(blocked_request.result(timeout=3)[0], 400)
+        self.assertEqual(self.request("POST", "/api/headless/stop", {"confirm": True})[0], 202)
+
     def test_launcher_reuses_store_on_a_different_port_and_stops_only_its_role(self):
         with socket.socket() as first, socket.socket() as second:
             first.bind(("127.0.0.1", 0))

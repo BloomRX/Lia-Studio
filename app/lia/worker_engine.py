@@ -88,6 +88,7 @@ def _clean_snapshot(path, commit):
     if not godot._local_path(path / ".git").is_file():
         raise StorageError("o snapshot Unreal não é um worktree de validação")
     if (runtime._git_out(path, "rev-parse", "HEAD") != commit
+            or runtime._git_out(path, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD"
             or snapshot_git.output(path, "status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none")):
         raise StorageError("o snapshot de validação Unreal foi alterado")
 
@@ -150,7 +151,7 @@ def _verified_run(run, record, storage_path, descriptor, commit):
             and unreal_adapter.run_evidence(run, storage_path)["integrity"] == "intact")
 
 
-def final_evidence(storage, pid, record, cwd):
+def final_evidence(storage, pid, record, cwd, *, test_filter=None):
     """Match intact terminal evidence to the staged delivery and its detached worktree."""
     tree = runtime._git_out(cwd, "write-tree")
     required = record["execution_policy"]["engine_actions"]
@@ -162,6 +163,8 @@ def final_evidence(storage, pid, record, cwd):
         provenance = result.get("source_provenance") or {}
         commit = ((provenance.get("start") or {}).get("git") or {}).get("commit")
         action = run["action"]
+        if action == "test" and test_filter is not None and run.get("test_filter") != test_filter:
+            continue
         if record["execution_policy"].get("unreal_contained"):
             engine = Path(provenance.get("engine_root") or ".")
             if engine.name != "ue" or engine.parent.parent != storage_path / "unreal_worker":
@@ -212,6 +215,55 @@ def final_evidence(storage, pid, record, cwd):
         found.update(build=build_id, test=test_id)
     missing = [action for action in required if action not in found]
     return {"status": "pending" if missing else "verified", "git_tree": tree, "evidence": found, "missing": missing}
+
+
+def test_preserved_build(storage, pid, record, data, approval_id, authorize, is_cancelled):
+    """Run Automation on the terminal worker's verified snapshot in its original AppContainer recipe."""
+    allowed = {"action", "confirm", "configuration", "test_filter", "build_run_id"}
+    if (data.keys() - allowed or data.get("confirm") is not True or data.get("action") != "test"
+            or data.get("configuration", "Development") != "Development"
+            or not isinstance(data.get("test_filter"), str) or not unreal_adapter.FILTER.fullmatch(data["test_filter"])):
+        raise StorageError("confirme a Automation em Development e informe um filtro de testes válido")
+    policy = record["execution_policy"]
+    if (not record.get("finished_at") or not policy.get("unreal_contained")
+            or approval_id != policy.get("authority_id") or "test" not in policy["engine_actions"]):
+        raise StorageError("o build contido exige a autorização de teste vigente que abrangeu esta entrega")
+    cwd = Path(record["cwd"])
+    evidence = final_evidence(storage, pid, record, cwd, test_filter=data["test_filter"])
+    build_id = evidence["evidence"].get("build")
+    if not build_id or data.get("build_run_id", build_id) != build_id:
+        raise StorageError("a entrega precisa de um build Editor íntegro do mesmo snapshot e worker")
+    if test_id := evidence["evidence"].get("test"):
+        test = unreal_adapter.get_run(storage, pid, test_id)
+        if test["test_filter"] == data["test_filter"] and test["result"]["build_prerequisite"]["id"] == build_id:
+            authorize()
+            return {"unreal_run_id": test_id, "action": "test", "agent_run_id": record["id"],
+                    "build_run_id": build_id, "reused": True, "note": "Automation já verificada para este snapshot e filtro."}
+    build = unreal_adapter.get_run(storage, pid, build_id)
+    source = build["result"]["source_provenance"]
+    root = Path(source["engine_root"]).parent
+    snapshot = unreal_adapter.worker_snapshot(root, record["id"], evidence["git_tree"])
+    descriptor = _descriptor(snapshot)
+    if descriptor != Path(build["uproject"]):
+        raise StorageError("o build pertence a outra área de validação do worker")
+    inputs = discover_prepared_inputs(Path(record["workspace"]), policy["base_commit"])
+    if inputs is None:
+        raise StorageError("a instalação compatível com o build preservado está indisponível")
+    project = unreal_worker_inputs.prepared_project(descriptor)
+    plugins = unreal_worker_inputs.resolve_plugins(inputs.engine, project, is_cancelled)
+    install = inputs.verified_existing_installation(storage.project_path(pid), root, is_cancelled, plugins=plugins)
+
+    def authorize_launch():
+        authorize()
+        _clean_snapshot(snapshot, source["start"]["git"]["commit"])
+
+    started = unreal_adapter.run(storage, pid, {**data, "build_run_id": build_id, "uproject": str(descriptor),
+                                "module_id": record["module_id"], "task_id": record["task_id"]},
+                                installs=[install], agent_run_id=record["id"], approved_worktree=snapshot,
+                                technical_approval=approval_id, worker_editor_evidence=True,
+                                prepared_root=root, authorize_launch=authorize_launch, is_cancelled=is_cancelled)
+    return {"unreal_run_id": started["id"], "action": "test", "agent_run_id": record["id"],
+            "build_run_id": build_id, "reused": False, "note": "Automation do snapshot preservado. O veredito vem do adapter Unreal."}
 
 
 class WorkerEngine:
@@ -288,9 +340,15 @@ class WorkerEngine:
                 self._input_sample.update(stage=stage, files_processed=count, files_total=total_files,
                                           bytes_processed=processed_bytes, bytes_total=total_bytes)
 
+        def confirm_ready():
+            with self.storage.stage_lock:
+                self._check_active(is_cancelled)
+                self.authorize(runtime._load_config(self.storage, self.pid))
+
         state = "failed"
         try:
-            root = self.prepared_inputs.prepare(self.dir, is_cancelled, plugins=plugins, progress=progress)
+            root = self.prepared_inputs.prepare(
+                self.dir, is_cancelled, plugins=plugins, progress=progress, confirm_ready=confirm_ready)
             if root.parent != self.dir / "unreal_worker":
                 raise StorageError("a cópia Unreal preparada está fora do armazenamento do projeto")
             state = "ready"
@@ -544,3 +602,51 @@ class WorkerEngine:
                 except StorageError:
                     pass  # The process may have ended while the cancellation was requested.
             sleep(.15)
+
+
+class _ReviewedBuild(WorkerEngine):
+    """Use the worker compiler after its process ends. The caller authorizes the terminal diff."""
+    def _check_active(self, is_cancelled):
+        if is_cancelled():
+            raise StorageError("a preparação do build da entrega foi interrompida")
+
+    def _wait_for_admission(self, action, is_cancelled, busy):
+        # No provider turn is active to wait for resources.
+        raise busy
+
+    def _snapshot_commit(self):
+        tree = runtime._git_out(self.cwd, "write-tree")
+        snapshot = unreal_adapter.worker_snapshot(self._prepared_root, self.record["id"], tree)
+        if os.path.lexists(snapshot):
+            snapshot = godot._local_path(snapshot)
+            descriptor = _descriptor(snapshot)
+            commit = runtime._git_out(snapshot, "rev-parse", "HEAD")
+            if (runtime._git_out(snapshot, "rev-parse", "HEAD^{tree}") != tree or
+                    not any(_same_attempt(run, self.record, descriptor, commit)
+                            for run in unreal_adapter.list_runs(self.storage, self.pid))):
+                raise StorageError("o snapshot existente não corresponde a uma operação registrada desta entrega")
+            self._snapshots[tree] = commit
+        return super()._snapshot_commit()
+
+
+def build_reviewed_checkpoint(storage, pid, record, data, approval, authorize, is_cancelled):
+    allowed = {"action", "confirm", "configuration", "target"}
+    if (data.keys() - allowed or data.get("action") != "build" or data.get("confirm") is not True
+            or data.get("configuration", "Development") != "Development"
+            or not isinstance(data.get("target"), str) or not unreal_adapter.SAFE.fullmatch(data["target"])
+            or not data["target"].endswith("Editor")):
+        raise StorageError("confirme o build em Development e informe um target Editor do projeto")
+    policy = record["execution_policy"]
+    if (not record.get("finished_at") or not policy.get("unreal_contained") or "build" not in policy["engine_actions"]
+            or approval["id"] != policy.get("authority_id") or "build" not in approval.get("scope", {}).get("engine_actions", [])):
+        raise StorageError("o build contido exige a autorização de compilação vigente desta entrega")
+    inputs = discover_prepared_inputs(Path(record["workspace"]), policy["base_commit"])
+    if inputs is None:
+        raise StorageError("o toolchain contido do checkpoint está indisponível")
+    worker = _ReviewedBuild(storage, pid, record, approval, lambda _: authorize(), prepared_inputs=inputs)
+    existing, started = worker._start("lia_unreal_build", {"target": data["target"]}, is_cancelled)
+    if existing is not None and not existing["ok"]:
+        raise StorageError(existing.get("message") or "o build preservado contém erro de compilação")
+    return {"agent_run_id": record["id"], "action": "build",
+            "unreal_run_id": existing["run_id"] if existing is not None else started[0], "reused": existing is not None,
+            "note": "Build do checkpoint em AppContainer. O veredito vem do adapter Unreal."}
