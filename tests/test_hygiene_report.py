@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 from app import server
 from app.lia import engine_process, hygiene_report
 
@@ -244,3 +246,7 @@ class HygieneReportTest(unittest.TestCase):
         report = hygiene_report.get_report()
         self.assertEqual(report["status"], "unavailable")
         self.assertIn(reason, report["reason"])
+
+
+if __name__ == "__main__":
+    unittest.main()
