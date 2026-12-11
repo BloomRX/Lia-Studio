@@ -15,6 +15,11 @@ const agentAccountStates = new Map([
   ["identity_changed", "Identidade alterada. Reconecte a conta."],
 ]);
 const agentAccountProviders = new Map([["openai", "OpenAI"], ["anthropic", "Anthropic"]]);
+const agentAccountActivities = new Map([
+  ["session_in_use", "Em uso pelo Studio"],
+  ["account_operation", "Operação de conta em andamento"],
+  ["idle", "Ociosa no Studio"],
+]);
 
 function agentAccountDate(value) {
   if (!value) return "Indisponível";
@@ -40,6 +45,7 @@ function agentAccountDetails(account) {
       ${limit.window_minutes === 300 ? " · 5 horas" : limit.window_minutes === 10080 ? " · semanal" : limit.window_minutes ? ` · janela de ${esc(limit.window_minutes)} min` : ""}
       ${limit.resets_at ? ` · renova em ${esc(agentAccountDate(limit.resets_at))}` : ""}</li>`).join("")}</ul>` :
         account.agent === "claude" ? "Consulte /usage no Claude Code" : "Indisponível"}</dd>
+    <dt>Atividade</dt><dd>${esc(agentAccountActivities.get(account.activity) || "Indisponível")}</dd>
     <dt>Sessões associadas</dt><dd>${Number.isInteger(sessions) ? esc(sessions) : "Indisponível"}</dd>
   </dl>`;
 }

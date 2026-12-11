@@ -197,6 +197,9 @@ class TestAgentAccounts(unittest.TestCase):
                 terminated.wait(3)
                 finished.set()
 
+            def close(self):
+                pass
+
         def capture(cmd, cwd, env):
             self.assertEqual(env.get("CLAUDE_CONFIG_DIR"), str(cwd))
             self.assertNotIn("CODEX_HOME", env)
@@ -281,6 +284,9 @@ class TestAgentAccounts(unittest.TestCase):
                 self.time = timeout
                 close.wait(5)
 
+            def close(self):
+                pass
+
         with (patch.object(accounts, "find_executable", return_value="claude.exe"),
               patch.object(accounts, "probe", return_value={"state": "connected", "_identity": identity}),
               patch.object(accounts, "_native", return_value=Console()) as launch):
@@ -299,6 +305,7 @@ class TestAgentAccounts(unittest.TestCase):
                 self.assertFalse(json.loads(argv[argv.index("--settings") + 1])["autoContinueAtUsageLimit"])
                 active = next(item for item in accounts.list_accounts(self.store, {})["accounts"] if item["id"] == account_id)
                 self.assertTrue(active["client_open"])
+                self.assertEqual(active["activity"], "account_operation")
                 self.assertEqual(active["state"], "connected")
                 with self.assertRaises(StorageError):
                     self.action(account_id, "logout")

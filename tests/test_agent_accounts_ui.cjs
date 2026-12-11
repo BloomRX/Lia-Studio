@@ -15,7 +15,7 @@ const providers = [
 ];
 const profiles = [
   {id: "one", agent: "codex", name: "Principal <dev>", enabled: true, default: true, subscription_only: false,
-    state: "connected", plan: "Pro", models: [{id: "test-model", label: "Modelo <controlado>"}],
+    state: "connected", activity: "session_in_use", plan: "Pro", models: [{id: "test-model", label: "Modelo <controlado>"}],
     limits: [{label: "Codex", used_percent: 0, window_minutes: 60, resets_at: 1_800_000_000}], sessions: 0},
   {id: "two", agent: "codex", name: "Codex QA", enabled: false, default: false, subscription_only: false,
     state: "disconnected", plan: null, models: null, limits: null, sessions: null, catalog_stale: true},
@@ -103,6 +103,8 @@ function fixture(serve, accounts = profiles, agents = providers) {
   assert.match(f.list.html, /Desabilitada no Studio/);
   assert.match(f.list.html, /Autenticação expirada/);
   assert.match(f.list.html, /Sessões associadas<\/dt><dd>3/);
+  assert.match(f.list.html, /Atividade<\/dt><dd>Em uso pelo Studio/);
+  assert.match(f.list.html, /Atividade<\/dt><dd>Indisponível/);
   assert.match(f.list.html, /<dt>Franquia informada<\/dt><dd>Indisponível/);
   assert.match(f.list.html, /Versão do CLI<\/dt><dd>2\.1\.325/);
   assert.match(f.list.html, /Consulte \/model no Claude Code/);
