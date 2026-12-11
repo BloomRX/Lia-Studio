@@ -17,3 +17,7 @@ Distribuição e armazenamento desktop: `docs/PADRAO-DA-MARCA.md`. Nomes: `docs/
 ## Encerramento e retenção
 
 Aplique “Git como fonte de verdade e retenção mínima” em `BloomRX/Lia-AgentHub/AGENTS.md` na preparação e no encerramento de cada missão.
+
+## CI/CD local-first
+
+Antes de testes, builds, push ou CI, siga a [política do Lia Agent Hub](https://github.com/BloomRX/Lia-AgentHub/blob/58c5afe5c05f38d7d89b061d08d3b95e84510c58/docs/operations/LOCAL-FIRST-CI-CD.md) (revisão `58c5afe`, integrada na `main` pela PR #11). Esta referência não autoriza merge, release, instalação ou publicação.
