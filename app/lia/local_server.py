@@ -18,9 +18,15 @@ from .storage import StorageError
 LOCK_NAME = ".lia-server"
 MAX_INFO = 512
 OWNER_VERIFIER = ".lia-owner-verifier"
-OWNER_TOKEN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+_OWNER_TOKEN_LENGTH = 43
+OWNER_TOKEN = re.compile(rf"[A-Za-z0-9_-]{{{_OWNER_TOKEN_LENGTH}}}\Z")
 OWNER_GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 _OWNER_DIGEST = re.compile(rb"[0-9a-f]{64}\Z")
+_OWNER_TOKEN_RUN = re.compile(rf"[A-Za-z0-9_-]{{{_OWNER_TOKEN_LENGTH},}}")
+
+
+def _digest_owner_token(token):
+    return hashlib.sha256(token.encode("ascii")).hexdigest().encode("ascii")
 
 
 def enroll_owner(root):
@@ -32,7 +38,7 @@ def enroll_owner(root):
         except FileExistsError:
             raise StorageError("este armazenamento já tem uma credencial do proprietário; use --reset-owner se a perdeu") from None
         with os.fdopen(fd, "wb") as stream:
-            stream.write(hashlib.sha256(token.encode("ascii")).hexdigest().encode("ascii"))
+            stream.write(_digest_owner_token(token))
             stream.flush()
             os.fsync(stream.fileno())
     return token
@@ -98,7 +104,7 @@ def reset_owner(root, *, confirm):
             raise StorageError("o verificador mudou durante a confirmação; revise o armazenamento e repita")
         windows_consent.require_current_file_owner(path)
         token = secrets.token_urlsafe(32)
-        replacement = {"version": 2, "verifier": hashlib.sha256(token.encode("ascii")).hexdigest(),
+        replacement = {"version": 2, "verifier": _digest_owner_token(token).decode("ascii"),
                        "generation": secrets.token_hex(16)}
         temporary = None
         try:
@@ -117,7 +123,19 @@ def reset_owner(root, *, confirm):
 def owner_authorized(header, verifier):
     scheme, _, token = (header or "").partition(" ")
     return bool(verifier and scheme == "Bearer" and OWNER_TOKEN.fullmatch(token)
-                and hmac.compare_digest(hashlib.sha256(token.encode("ascii")).hexdigest().encode("ascii"), verifier))
+                and hmac.compare_digest(_digest_owner_token(token), verifier))
+
+
+def contains_owner_token(value, verifier):
+    """Recognize the current credential in inherited input without retaining it."""
+    if not verifier:
+        return False
+    for match in _OWNER_TOKEN_RUN.finditer(value):
+        start, end = match.span()
+        for offset in range(start, end - _OWNER_TOKEN_LENGTH + 1):
+            if hmac.compare_digest(_digest_owner_token(value[offset:offset + _OWNER_TOKEN_LENGTH]), verifier):
+                return True
+    return False
 
 
 def source_revision(root):
