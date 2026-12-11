@@ -9,7 +9,7 @@ from threading import Lock
 from time import monotonic, sleep
 
 from . import (agent_runtime as runtime, engine_process, godot, resource_admission, snapshot_git,
-               unreal_adapter, unreal_mcp, unreal_plugins, unreal_preflight)
+               unreal_adapter, unreal_mcp, unreal_plugins, unreal_preflight, unreal_worker_inputs)
 from .storage import StorageError
 
 _ERROR = re.compile(r"\b(?:fatal|error|erro|failed|falhou)\b", re.IGNORECASE)
@@ -99,28 +99,13 @@ def _descriptor(cwd):
     return godot._local_path(projects[0])
 
 
-def _prepared_project(descriptor):
-    project, _ = unreal_plugins._read_descriptor(descriptor, ".uproject")
-    root = descriptor.parent
-    plugins = project.get("Plugins", [])
-    if (project.get("DisableEnginePluginsByDefault") is not True
-            or not isinstance(plugins, list)
-            or any(type(plugin) is not dict or plugin.get("Enabled") is not False for plugin in plugins)
-            or any(project.get(name) for name in ("AdditionalPluginDirectories", "AdditionalRootDirectories"))
-            or any(os.path.lexists(root / name) for name in ("Plugins", "Mods"))):
-        raise StorageError("a receita Unreal contida exige um projeto sem plugins habilitados ou diretórios adicionais")
-    return project
-
-
 def discover_prepared_inputs(workspace, base):
     """Discover inputs for a versioned project. Launch still requires the authorized private snapshot."""
     if os.name != "nt":
         return None
-    from . import unreal_worker_inputs
-
     try:
         descriptor = _descriptor(workspace)
-        project = _prepared_project(descriptor)
+        project = unreal_worker_inputs.prepared_project(descriptor)
         entries = runtime._git_entries(workspace, base, [descriptor.name], guarded=True)
         if not entries.get(descriptor.name, b"").startswith((b"100644 blob ", b"100755 blob ")):
             return None
@@ -239,6 +224,7 @@ class WorkerEngine:
         self.actions = tuple(action for action in authority["scope"]["engine_actions"] if action in ("build", "test"))
         self.prepared_inputs = prepared_inputs
         self._prepared_root = None
+        self._prepared_plugins = None
         self._snapshots = {}
         self._snapshot_lock = Lock()
         self._input_lock = Lock()
@@ -291,7 +277,7 @@ class WorkerEngine:
                 sample["elapsed_ms"] = round((monotonic() - self._input_started) * 1000)
             return sample
 
-    def _prepare_inputs(self, is_cancelled):
+    def _prepare_inputs(self, is_cancelled, *, plugins=None):
         started = monotonic()
         with self._input_lock:
             self._input_started = started
@@ -304,7 +290,7 @@ class WorkerEngine:
 
         state = "failed"
         try:
-            root = self.prepared_inputs.prepare(self.dir, is_cancelled, progress=progress)
+            root = self.prepared_inputs.prepare(self.dir, is_cancelled, plugins=plugins, progress=progress)
             if root.parent != self.dir / "unreal_worker":
                 raise StorageError("a cópia Unreal preparada está fora do armazenamento do projeto")
             state = "ready"
@@ -345,8 +331,8 @@ class WorkerEngine:
         else:
             path = unreal_adapter.worker_snapshot(self._prepared_root, self.record["id"], tree)
             revision_dir = path.parent
-        if tree in self._snapshots:
-            commit = self._snapshots[tree]
+        if path in self._snapshots:
+            commit = self._snapshots[path]
             _clean_snapshot(path, commit)
             return path, commit
         for folder in (self.snapshot_root.parent, self.snapshot_root):
@@ -360,7 +346,7 @@ class WorkerEngine:
                                   "-m", "Snapshot de validação do worker")
         snapshot_git.output(self.cwd, "worktree", "add", "--detach", str(path), commit)
         _clean_snapshot(path, commit)
-        self._snapshots[tree] = commit
+        self._snapshots[path] = commit
         return path, commit
 
     def _runs(self, commit, installation, descriptor):
@@ -426,22 +412,27 @@ class WorkerEngine:
             raise StorageError("escolha um target Editor declarado no projeto")
         with self._snapshot_lock:
             self._check_active(is_cancelled)
-            if self.prepared_inputs is not None and self._prepared_root is None:
-                root = self._prepare_inputs(is_cancelled)
-                self._prepared_root = root
-                self.snapshot_root = root / "work"
-                self._check_active(is_cancelled)
+            if self.prepared_inputs is not None:
+                project = unreal_worker_inputs.prepared_project(_descriptor(self.cwd))
+                plugins = unreal_worker_inputs.resolve_plugins(self.prepared_inputs.engine, project, is_cancelled)
+                if self._prepared_root is None or plugins != self._prepared_plugins:
+                    self._prepared_root = self._prepare_inputs(is_cancelled, plugins=plugins)
+                    self._prepared_plugins = plugins
+                    self.snapshot_root = self._prepared_root / "work"
+                    self._check_active(is_cancelled)
             snapshot, commit = self._snapshot_commit()
+            prepared_root = self._prepared_root
         descriptor = _descriptor(snapshot)
         prepared = {}
-        if self._prepared_root is not None:
-            project = _prepared_project(descriptor)
-            install = self.prepared_inputs.installation(self._prepared_root)
+        if prepared_root is not None:
+            if unreal_worker_inputs.prepared_project(descriptor) != project:
+                raise StorageError("o descritor Unreal do snapshot mudou durante a preparação")
+            install = self.prepared_inputs.installation(prepared_root)
             if unreal_adapter._install_for(str(project.get("EngineAssociation", "")), [install]) is None:
                 raise StorageError("o snapshot requer outra instalação da Unreal")
-            prepared["prepared_root"] = self._prepared_root
+            prepared["prepared_root"] = prepared_root
             if action == "build":
-                prepared["prepared_build"] = self.prepared_inputs.build(self._prepared_root, snapshot.parent, snapshot)
+                prepared["prepared_build"] = self.prepared_inputs.build(prepared_root, snapshot.parent, snapshot)
         else:
             install = unreal_adapter.inspect_project(str(descriptor))["engine"]
         if not install:

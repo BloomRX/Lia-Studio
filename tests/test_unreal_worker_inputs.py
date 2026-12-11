@@ -59,6 +59,97 @@ class WorkerInputsTest(unittest.TestCase):
     def prepare(self):
         return self.source.prepare(self.project_dir, lambda: False)
 
+    def plugin(self, name, *, category="Runtime", **fields):
+        relative = Path("Engine/Plugins") / category / name / f"{name}.uplugin"
+        self.write(self.source.engine / relative, json.dumps({"FileVersion": 3, **fields}).encode())
+        return relative
+
+    def resolve_plugins(self, **fields):
+        descriptor = self.project_dir / "Fixture.uproject"
+        self.write(descriptor, json.dumps({"FileVersion": 3, **fields}).encode())
+        return inputs.resolve_plugins(self.source.engine, inputs.prepared_project(descriptor), lambda: False)
+
+    def test_resolves_explicit_and_default_plugins_with_transitive_dependencies(self):
+        explicit = {"Name": "Explicit", "Enabled": True}
+        middle = {"Name": "Middle", "Enabled": True}
+        leaf = {"Name": "Leaf", "Enabled": True}
+        chosen = self.plugin("Explicit", Plugins=[middle])
+        dependency = self.plugin("Middle", Plugins=[leaf])
+        nested = self.plugin("Leaf", Plugins=[explicit, {"Name": "Absent", "Enabled": False}])
+        default = self.plugin("Default", EnabledByDefault=True)
+        self.plugin("OptOut", EnabledByDefault=True)
+        self.plugin("Unselected", EnabledByDefault=False)
+        project_references = [explicit, {"Name": "optout", "Enabled": False}]
+
+        selected = self.resolve_plugins(Plugins=project_references)
+        self.assertEqual(set(selected), {chosen, dependency, nested, default})
+        self.assertEqual(set(self.resolve_plugins(DisableEnginePluginsByDefault=True, Plugins=project_references)),
+                         {chosen, dependency, nested})
+
+    def test_rejects_missing_and_marketplace_plugins_in_the_closure(self):
+        marketplace = self.plugin("StorePlugin", category="Marketplace", EnabledByDefault=True)
+        self.assertNotIn(marketplace, self.resolve_plugins())
+        for name, message in (("Missing", "Missing não encontrado"), ("StorePlugin", "Marketplace StorePlugin")):
+            with self.subTest(name=name):
+                reference = {"Name": name, "Enabled": True}
+                with self.assertRaisesRegex(StorageError, message):
+                    self.resolve_plugins(Plugins=[reference])
+                self.plugin("Dependent", Plugins=[reference])
+                with self.assertRaisesRegex(StorageError, message):
+                    self.resolve_plugins(Plugins=[{"Name": "Dependent", "Enabled": True}])
+
+    def test_rejects_project_plugin_paths_and_linked_engine_inputs(self):
+        for name in ("Plugins", "Mods"):
+            with self.subTest(name=name):
+                directory = self.project_dir / name
+                directory.mkdir()
+                with self.assertRaisesRegex(StorageError, name):
+                    self.resolve_plugins()
+                directory.rmdir()
+        for field in ("AdditionalPluginDirectories", "AdditionalRootDirectories"):
+            with self.subTest(field=field), self.assertRaisesRegex(StorageError, field):
+                self.resolve_plugins(**{field: ["external"]})
+
+        descriptor = self.plugin("Default", EnabledByDefault=True)
+        linked = self.source.engine / descriptor
+        os.link(linked, linked.with_suffix(".bak"))
+        with self.assertRaisesRegex(StorageError, "hardlinks"):
+            self.resolve_plugins()
+
+    def test_plugin_set_selects_the_generation_and_plugin_payload_uses_the_cache_checks(self):
+        plugin = self.plugin("Default", EnabledByDefault=True)
+        payload = plugin.parent / "Binaries/Win64/UnrealEditor-Default.dll"
+        self.write(self.source.engine / payload, b"fixture plugin")
+        self.plugin("Unused")
+        base = self.prepare()
+        selected = self.resolve_plugins()
+        samples = []
+        with_plugins = self.source.prepare(self.project_dir, lambda: False, plugins=selected,
+                                           progress=lambda *sample: samples.append(sample))
+        self.assertNotEqual(base.name.split("-")[0], with_plugins.name.split("-")[0])
+        self.assertFalse((base / "ue/Engine/Plugins").exists())
+        self.assertEqual((with_plugins / "ue" / payload).read_bytes(), b"fixture plugin")
+        self.assertFalse((with_plugins / "ue/Engine/Plugins/Runtime/Unused").exists())
+        expected_bytes = (self.source.engine / plugin).stat().st_size + len(b"fixture plugin")
+        base_manifest = json.loads((base / inputs._MANIFEST).read_bytes())["files"]
+        self.assertEqual(samples[-1][-1], sum(value[0][3] for value in base_manifest.values()) + expected_bytes)
+
+        rediscovered = self.resolve_plugins(DisableEnginePluginsByDefault=True,
+                                          Plugins=[{"Name": "Default", "Enabled": True}])
+        self.assertEqual(self.source.prepare(self.project_dir, lambda: False, plugins=rediscovered), with_plugins)
+        (with_plugins / "ue" / payload).write_bytes(b"tampered")
+        repaired = self.source.prepare(self.project_dir, lambda: False, plugins=selected)
+        self.assertNotEqual(repaired, with_plugins)
+        self.assertEqual((repaired / "ue" / payload).read_bytes(), b"fixture plugin")
+
+    def test_rejects_plugin_descriptor_changed_between_resolution_and_copy(self):
+        self.plugin("Default", EnabledByDefault=True)
+        selected = self.resolve_plugins()
+        self.plugin("Default", EnabledByDefault=False)
+        with self.assertRaisesRegex(StorageError, "descritor de plugin Unreal mudou"):
+            self.source.prepare(self.project_dir, lambda: False, plugins=selected)
+        self.assertEqual(list((self.project_dir / "unreal_worker").glob("*/inputs.json")), [])
+
     @unittest.skipUnless(os.name == "nt", "descoberta do registro do Windows")
     def test_discovery_uses_supported_installed_versions(self):
         install = unreal_adapter.read_install(self.source.engine, self.source.label)
@@ -271,7 +362,7 @@ from app.lia import unreal_worker_inputs as inputs, unreal_adapter
 
 engine, msvc, kits, project = map(Path, sys.argv[1:])
 tiny = inputs.WorkerInputs(engine, msvc, kits, "fixture", "5.9.0", 73)
-inputs.WorkerInputs._plan = lambda self: [(engine / unreal_adapter.CMD_REL, Path("ue/editor.exe"))]
+inputs.WorkerInputs._plan = lambda self, plugins: [(engine / unreal_adapter.CMD_REL, Path("ue/editor.exe"))]
 def crash(stage, count, *_):
     if stage == "copying_inputs" and count:
         os._exit(23)
