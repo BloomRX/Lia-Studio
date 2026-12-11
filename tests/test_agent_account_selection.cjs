@@ -38,7 +38,11 @@ const prior = {id: "prior", account: {id: "one", name: "Codex principal"}, agent
 const nodes = root => [root, ...root.children.filter(item => item instanceof Element).flatMap(nodes)];
 const text = root => (root.textContent || "") + root.children.map(child => child instanceof Element ? text(child) : child).join("");
 
-async function fixture(accounts = rows, runs = [prior], archived = false, startError = null) {
+async function fixture(accounts = rows, runs = [prior], archived = false, startError = null, {
+  preferences = new Map(), approvals = [{action: "development_scope", state: "approved"}],
+  continueError = null, modules = [], pid = "project",
+  tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]],
+} = {}) {
   const requests = [];
   let available = true;
   let liveAccounts = accounts;
@@ -46,6 +50,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   const confirmDialog = [];
   const context = {
     window: {}, document: {getElementById: () => root, createElement: tag => new Element(tag)}, Option,
+    localStorage: {getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value)},
     confirm: message => { confirmDialog.push(message); return true; }, toast() {},
     setTimeout: () => null, clearTimeout() {},
     fetch: async (url, options) => {
@@ -57,7 +62,21 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
         if (!available) return {ok: false, json: async () => ({error: "Cadastro offline"})};
         data = {accounts: liveAccounts};
       } else if (url.endsWith("/agent-runtime")) data = {revision: "rev", enabled: true, agents: {}};
-      else if (url.endsWith("/reply")) data = {reply: "Resposta literal <b>sem HTML</b>"};
+      else if (url.endsWith("/approvals")) data = {requests: approvals};
+      else if (url.endsWith("/agent-runs/prior/continue") && method === "POST") {
+        if (continueError) return {ok: false, status: 409, json: async () => continueError};
+        data = {run_id: "continued", task_id: "task2"};
+      } else if (url.endsWith("/modules")) {
+        if (method === "GET") data = {modules};
+        else {
+          data = {id: "delegations", ...body, tasks: []};
+          modules.push(data);
+        }
+      } else if (url.endsWith("/modules/delegations/tasks") && method === "POST") {
+        const module = modules.find(item => item.id === "delegations");
+        data = {id: `new-${module.tasks.length + 1}`, ...body};
+        module.tasks.push(data);
+      } else if (url.endsWith("/reply")) data = {reply: "Resposta literal <b>sem HTML</b>"};
       else if (url.endsWith("/agent-runs")) {
         if (method === "GET") data = {runs};
         else {
@@ -79,7 +98,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
     },
   };
   vm.runInNewContext(source, context);
-  await context.window.mountAgentPanel("project", [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]], archived);
+  await context.window.mountAgentPanel(pid, tasks, archived);
   const field = label => nodes(root).find(node => node.tagName === "label" && node.children[0] === label);
   const control = label => field(label).children.at(-1);
   const button = label => nodes(root).find(node => node.tagName === "button" && text(node) === label);
@@ -151,6 +170,83 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   assert.equal(f.latest("/agent-runs").body.resume_of, "prior");
   assert.equal(f.latest("/agent-runs").body.account_id, "one");
   assert.equal(f.latest("/agent-runs").body.task_id, "task2");
+  assert.equal(f.latest("/continue"), undefined);
+
+  const approvals = [{action: "development_scope", policy_configured_at: "2026-12-01", state: "stale"}];
+  const governed = await fixture(rows, [prior], false, null, {approvals});
+  governed.button("Retomar sessão").onclick();
+  governed.control("Instrução").value = "Continue a análise";
+  await governed.button("Delegar (execução real)").onclick();
+  assert.equal(governed.latest("/agent-runs"), undefined);
+  assert.deepEqual(governed.latest("/continue"), {url: "/api/projects/project/agent-runs/prior/continue",
+    method: "POST", body: {instruction: "Continue a análise"}});
+  assert.match(text(governed.root), /Execução continued iniciada/);
+
+  const denied = await fixture(rows, [prior], false, null, {approvals,
+    continueError: {error: "A operação exige autoridade de desenvolvimento vigente."}});
+  denied.button("Retomar sessão").onclick();
+  denied.control("Instrução").value = "Continue a análise";
+  await denied.button("Delegar (execução real)").onclick();
+  assert.equal(denied.latest("/agent-runs"), undefined);
+  assert.match(text(denied.root), /Não foi possível retomar a sessão\. A operação exige autoridade de desenvolvimento vigente\./);
+
+  const modules = [];
+  const preferences = new Map();
+  const reuse = await fixture(rows, [prior], false, {error: "Aguarde a execução ativa."}, {modules, preferences, tasks: []});
+  const reuseTask = reuse.control("Task");
+  const newTask = reuseTask.children.find(option => text(option) === "Nova Task a partir da instrução").value;
+  assert.equal(reuseTask.value, newTask);
+  const reuseStart = reuse.button("Delegar (execução real)");
+  await reuseStart.onclick();
+  assert.match(text(reuse.root), /Escreva a primeira linha da instrução para dar nome à Task/);
+  assert.equal(reuse.latest("/modules"), undefined);
+  reuse.control("Agente").value = "codex";
+  reuse.control("Agente").onchange();
+  reuse.control("Modelo Codex").value = "model-1";
+  reuse.control("Modelo Codex").onchange();
+  reuse.control("Esforço de raciocínio").value = "high";
+  reuse.control("Modo de permissão").value = "edit";
+  const newInstruction = "A".repeat(79) + "🚀continuação\r\nInstrução que não deve ser lembrada";
+  reuse.control("Instrução").value = newInstruction;
+  reuse.control("Workspace").value = "J:/Fixture/Reutilizar";
+  await Promise.all([reuseStart.onclick(), reuseStart.onclick()]);
+  await reuseStart.onclick({detail: 2});
+  assert.deepEqual(reuse.requests.filter(req => req.method === "POST").map(req => req.url), [
+    "/api/projects/project/modules", "/api/projects/project/modules/delegations/tasks", "/api/projects/project/agent-runs",
+  ]);
+  assert.equal(reuse.latest("/modules").body.name, "Delegações");
+  assert.deepEqual(reuse.latest("/tasks").body, {name: "A".repeat(79) + "🚀", objective: newInstruction});
+  assert.equal(reuseTask.value, "delegations/new-1");
+  const saved = {workspace: "J:/Fixture/Reutilizar", agent: "codex", mode: "edit", accountId: "one", model: "model-1", effort: "high"};
+  assert.deepEqual([...preferences.values()].map(JSON.parse), [saved]);
+  await reuseStart.onclick();
+  assert.equal(reuse.latest("/agent-runs").body.task_id, "new-1");
+  assert.equal(modules[0].tasks.length, 1);
+
+  const reopened = await fixture(rows, [], false, null, {modules, preferences});
+  assert.equal(reopened.control("Instrução").value, "");
+  for (const [label, value] of [["Workspace", saved.workspace], ["Agente", saved.agent], ["Modo de permissão", saved.mode],
+    ["Conta", saved.accountId], ["Modelo Codex", saved.model], ["Esforço de raciocínio", saved.effort]]) {
+    assert.equal(reopened.control(label).value, value);
+  }
+  reopened.control("Task").value = newTask;
+  reopened.control("Instrução").value = "Segunda delegação";
+  await reopened.button("Delegar (execução real)").onclick();
+  assert.equal(reopened.latest("/modules"), undefined);
+  assert.equal(reopened.latest("/agent-runs").body.module_id, "delegations");
+  assert.equal(reopened.latest("/agent-runs").body.task_id, "new-2");
+  assert.equal(modules.length, 1);
+  assert.equal(modules[0].tasks.length, 2);
+  assert.deepEqual([...preferences.values()].map(JSON.parse), [saved]);
+
+  const disabled = await fixture(rows.map(row => row.id === "one" ? {...row, enabled: false} : {...row, default: true}),
+    [], false, null, {preferences});
+  assert.equal(disabled.control("Conta").value, "two");
+  assert.equal(disabled.control("Modelo Codex").value, "");
+  assert.equal(disabled.control("Esforço de raciocínio").value, "");
+  const other = await fixture(rows, [], false, null, {preferences, pid: "outro projeto"});
+  assert.equal(other.control("Workspace").value, "");
+  assert.equal(other.control("Agente").value, "claude");
 
   f.changeAccounts(rows.filter(a => a.id !== "one"));
   await reload.onclick();
