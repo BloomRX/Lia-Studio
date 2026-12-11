@@ -873,7 +873,7 @@ assert.equal(reloads, 1);
   // Alpha UI.1: contextos visuais não alteram o estágio nem duplicam a pipeline.
   const phase = context.renderStageContext('project-1', 'delivery', {
     stage_gate: project.stage_gate, docs: ['GDD.md'], modules: [], qa: [],
-  });
+  }, null);
   assert.match(phase, /04 \/ FINALIZAÇÃO/);
   assert.match(phase, /Build, Run e Agent reais ainda não estão conectados/);
   assert.match(phase, /estágio salvo continua/);
@@ -894,8 +894,12 @@ assert.equal(reloads, 1);
     'toggle-left': leftToggle, 'toggle-right': rightToggle,
     'skill-title': skillTitle, 'skill-content': skillContent})[id];
   const pageCalls = [];
+  let agentRuntimeEnabled = false;
+  let agentRuns = [];
+  let agentError = '';
   context.fetch = async (url, options) => {
     pageCalls.push({url, options});
+    if (agentError && url.endsWith(agentError)) return {ok:false, json:async () => ({error:'Indisponível'})};
     let data = {};
     if (url === '/api/projects/project-1') data = {
       ...project, entry: {name:'Jogo',status:'ativo',next_step:'Revisar ideia'},
@@ -903,6 +907,8 @@ assert.equal(reloads, 1);
     };
     else if (url === '/api/projects') data = {projects:[{id:'project-1', name:'Jogo',
       stage:'preparation', status:'ativo'}]};
+    else if (url === '/api/projects/project-1/agent-runtime') data = {enabled:agentRuntimeEnabled};
+    else if (url === '/api/projects/project-1/agent-runs') data = {runs:agentRuns};
     else if (url === '/api/skills') data = {skills:[{id:'lia-project-resume',title:'Retomar',
       description:'Revisar <img src=x onerror=alert(1)>',origin:'hub'},
       {id:'lia-user-abcdef123456',title:'Minha Skill',origin:'user'}]};
@@ -930,6 +936,40 @@ assert.equal(reloads, 1);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/qa\/production"/);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/assets\/production"/);
   assert.equal(context.document.body.dataset.space, 'project');
+  assert.match(view.innerHTML, /Build, Run e Agent reais ainda não estão conectados/);
+  assert.match(view.innerHTML, /Ainda não há Sessions neste projeto/);
+  assert.ok(!pageCalls.some(({url}) => url.endsWith('/agent-runs')));
+
+  agentRuntimeEnabled = true;
+  agentRuns = [{status:'running'}, {status:'completed'}];
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.equal((view.innerHTML.match(/2 execuções de agente\. Há execução ativa\./g) || []).length, 2);
+  assert.equal((view.innerHTML.match(/href="#\/project\/project-1\/agents\/production">Conversas e agentes →/g) || []).length, 2);
+  assert.doesNotMatch(view.innerHTML, /ainda não estão conectados|runtime de código não conectado|Ainda não há Sessions/);
+
+  agentRuns = [{status:'cancellation_pending'}];
+  await context.renderProject('project-1', 'stage', 'mvp');
+  assert.match(view.innerHTML, /1 execução de agente\. Há execução ativa\./);
+  assert.doesNotMatch(view.innerHTML, /hoje só existe Session simulada/);
+
+  agentRuns = [{status:'completed'}];
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.match(view.innerHTML, /1 execução de agente\. Nenhuma execução ativa\./);
+
+  agentRuns = [];
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.match(view.innerHTML, /0 execuções de agente\. Nenhuma execução ativa\./);
+
+  agentError = '/agent-runs';
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.match(view.innerHTML, /Runtime de agente habilitado\. Histórico de execuções indisponível/);
+  assert.doesNotMatch(view.innerHTML, /0 execuções de agente|ainda não estão conectados|Ainda não há Sessions/);
+
+  agentError = '/agent-runtime';
+  await context.renderProject('project-1', 'stage', 'production');
+  assert.match(view.innerHTML, /Não foi possível consultar o runtime de agente/);
+  assert.doesNotMatch(view.innerHTML, /ainda não estão conectados|Ainda não há Sessions/);
+  agentError = '';
   await context.renderProject('project-1', 'qa', 'delivery');
   assert.match(view.innerHTML, /Contexto: Finalização/);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/release\/delivery"/);

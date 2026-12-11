@@ -70,6 +70,43 @@ class TestDesktopShell(unittest.TestCase):
         with socket.socket() as sock:
             self.assertNotEqual(sock.connect_ex((parts.hostname, parts.port)), 0)
 
+    def test_second_instance_points_to_open_window_and_data_folder(self):
+        from app import server
+
+        projects_dir = server.storage.projects_dir
+        view = FakeWebView()
+        with server.local_server.claim(projects_dir, ("127.0.0.1", 12345)), \
+             mock.patch.object(desktop.sys, "platform", "win32"), \
+             mock.patch.dict("os.environ", {"HOST": "127.0.0.1"}), \
+             mock.patch.dict(sys.modules, {"webview": view}), \
+             mock.patch.object(desktop, "webview2_available", return_value=True), \
+             mock.patch.object(desktop, "_show_error") as show:
+            self.assertEqual(desktop.main(), 1)
+            self.assertTrue(server.local_server.active(projects_dir)[0])
+        self.assertIsNone(view.window)
+        show.assert_called_once_with(
+            "Já existe um Lia Studio aberto com esta pasta de dados. "
+            "Use a janela aberta ou feche-a antes de tentar novamente.\n\n"
+            f"Pasta de dados: {projects_dir}"
+        )
+
+    def test_other_storage_error_keeps_generic_message_without_paths(self):
+        from app import server
+        from app.lia.storage import StorageError
+
+        view = FakeWebView()
+        with mock.patch.object(desktop.sys, "platform", "win32"), \
+             mock.patch.dict("os.environ", {"HOST": "127.0.0.1"}), \
+             mock.patch.dict(sys.modules, {"webview": view}), \
+             mock.patch.object(desktop, "webview2_available", return_value=True), \
+             mock.patch.object(server.local_server, "claim", side_effect=StorageError(r"C:\privado\arquivo")), \
+             mock.patch.object(desktop, "_show_error") as show:
+            self.assertEqual(desktop.main(), 1)
+        show.assert_called_once_with(
+            "Não foi possível iniciar a janela desktop. Confira o WebView2 Runtime "
+            "e as dependências opcionais antes de tentar novamente."
+        )
+
     def test_linux_launcher_does_not_attempt_to_start_gui(self):
         with mock.patch.object(desktop.sys, "platform", "linux"), contextlib.redirect_stderr(io.StringIO()) as errors:
             self.assertEqual(desktop.main(), 2)

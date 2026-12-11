@@ -9,38 +9,54 @@ from __future__ import annotations
 import os
 import re
 import sys
+from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
 from threading import Thread
+
+
+class StudioAlreadyOpenError(Exception):
+    """A pasta de dados já está em uso por outra instância."""
+
 
 def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     """Abre a janela em loopback e fecha o servidor mesmo se a GUI falhar."""
     # Só inicializar Storage depois de validar a plataforma e a dependência GUI.
     from app import server
+    from app.lia.storage import StorageError
+
+    projects_dir = server.storage.projects_dir
     httpd = server_factory(("127.0.0.1", 0), server.Handler)
     httpd.daemon_threads = True
     worker = Thread(target=httpd.serve_forever, name="lia-studio-local-api", daemon=True)
-    try:
-        with server.local_server.claim(server.storage.projects_dir, httpd.server_address):
+    with ExitStack() as claim:
+        try:
             try:
-                worker.start()
-                port = httpd.server_address[1]
-                # Nunca incluir dados do Dev na URL ou abrir endereço público.
-                webview.settings["ALLOW_FILE_URLS"] = False
-                webview.settings["ALLOW_DOWNLOADS"] = False
-                webview.settings["SHOW_DEFAULT_MENUS"] = False
-                webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-                webview.create_window("Lia Studio", f"http://127.0.0.1:{port}/",
-                                      width=1280, height=850, min_size=(760, 560),
-                                      zoomable=True)  # pywebview desabilita zoom por padrão
-                # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
-                webview.start(gui="edgechromium")
-            finally:
-                if worker.is_alive():
-                    httpd.shutdown()
-                    worker.join(timeout=10)
-                httpd.server_close()
-    finally:
-        httpd.server_close()
+                claim.enter_context(server.local_server.claim(projects_dir, httpd.server_address))
+            except StorageError as exc:
+                if str(exc) != "já existe um Studio ativo para este armazenamento":
+                    raise
+                raise StudioAlreadyOpenError(
+                    "Já existe um Lia Studio aberto com esta pasta de dados. "
+                    "Use a janela aberta ou feche-a antes de tentar novamente.\n\n"
+                    f"Pasta de dados: {projects_dir}"
+                ) from None
+            worker.start()
+            port = httpd.server_address[1]
+            # Nunca incluir dados do Dev na URL ou abrir endereço público.
+            webview.settings["ALLOW_FILE_URLS"] = False
+            webview.settings["ALLOW_DOWNLOADS"] = False
+            webview.settings["SHOW_DEFAULT_MENUS"] = False
+            webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+            webview.create_window("Lia Studio", f"http://127.0.0.1:{port}/",
+                                  width=1280, height=850, min_size=(760, 560),
+                                  zoomable=True)  # pywebview desabilita zoom por padrão
+            # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
+            webview.start(gui="edgechromium")
+        finally:
+            if worker.is_alive():
+                httpd.shutdown()
+                worker.join(timeout=10)
+            httpd.server_close()
 
 
 def _show_error(message: str) -> None:
@@ -94,6 +110,9 @@ def main() -> int:
         return 2
     try:
         run_window(webview)
+    except StudioAlreadyOpenError as exc:
+        _show_error(str(exc))
+        return 1
     except Exception:
         # Mensagem genérica: exceções de GUI podem conter caminhos pessoais.
         _show_error("Não foi possível iniciar a janela desktop. Confira o WebView2 Runtime "
