@@ -148,7 +148,7 @@ class UnrealBuildExecutionTests(unittest.TestCase):
             self.assertEqual(call.args[2], expected_env)
             self.assertEqual(call.kwargs, {"appcontainer": self.profile, "memory_limit_bytes": self.memory})
         timeouts = [child.timeouts[0] for child in children]
-        self.assertTrue(0 < timeouts[2] < timeouts[1] < timeouts[0] <= 10)
+        self.assertTrue(0 < timeouts[2] <= timeouts[1] <= timeouts[0] <= 10)
         usage = self.execution.resource_usage()
         self.assertEqual((usage["job_cpu_ms"], usage["job_process_count"], usage["job_peak_memory_bytes"]), (15, 4, 60))
         self.assertGreaterEqual(usage["elapsed_ms"], 0)

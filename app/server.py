@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import os
 import re
 import socket
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
+from .lia import hygiene_report
 from .lia.storage import FieldError, Storage, StorageError, storage_id
 from .lia import resource_admission
 
@@ -463,8 +464,12 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                 return headless.resume(storage, pid, sub[1], body), 201
             if method == "POST" and sub[2:] == ["unreal"]:
                 scoped = getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid)
+                if not scoped:
+                    run = agent_runtime.get_run(storage, pid, sub[1])
+                    scoped = bool(run.get("execution_policy", {}).get("unreal_contained"))
                 validate = headless.validate_edit if scoped else agent_runtime.verify_with_unreal
-                return validate(storage, pid, sub[1], body), 201
+                outcome = validate(storage, pid, sub[1], body)
+                return outcome, 200 if outcome.get("reused") else 201
             if method == "POST" and sub[2:] == ["reconcile"]:
                 return headless.reconcile_edit(storage, pid, sub[1], body)
             if method == "GET" and len(sub) == 2:
@@ -685,6 +690,24 @@ def create_example_project() -> Dict[str, Any]:
 # ---------- handler ----------
 
 
+@contextmanager
+def _coordinator_mutation(server, parts):
+    validation = len(parts) == 6 and parts[3] == "agent-runs" and parts[5] == "unreal"
+    if not validation:
+        with server.coordinator_mutation:
+            yield
+        return
+    # Hashing a retained engine can take minutes. Stop must see that work, but
+    # independent requests and revocation must still reach their own storage locks.
+    with server.coordinator_mutation:
+        server.pending_validations = getattr(server, "pending_validations", 0) + 1
+    try:
+        yield
+    finally:
+        with server.coordinator_mutation:
+            server.pending_validations -= 1
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):  # silencia logs verbosos
         pass
@@ -715,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
                     return {"error": "somente o serviço do coordenador pode ser encerrado por esta rota"}, 403
                 if body != {"confirm": True} or body["confirm"] is not True:
                     raise StorageError("confirme o encerramento do serviço headless")
-                if headless.has_jobs(storage):
+                if getattr(self.server, "pending_validations", 0) or headless.has_jobs(storage):
                     raise headless.Blocked("jobs_active", "dependency", "há execuções em andamento",
                                            "aguarde o término ou cancele pelo histórico")
                 self.server.coordinator_stopping = True
@@ -728,12 +751,16 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "headless", "development-policy"] and method == "POST":
                 _require_local_owner(self)
                 return headless.development_policy(storage, body)
+            if parts == ["api", "supervision", "hygiene"] and method == "GET":
+                if not _local_engine_access(self):
+                    return {"error": "o relatório de higiene exige o Studio local em loopback"}, 403
+                return hygiene_report.get_report(), 200
             if parts[:2] == ["api", "agent-accounts"]:
                 if not _local_engine_access(self):
                     return {"error": "contas de agentes requerem o Studio local em loopback"}, 403
                 if len(parts) == 2 and method == "GET":
                     return agent_accounts.list_accounts(storage, agent_runtime.discover_clis(),
-                                                        agent_runtime.account_sessions(storage)), 200
+                                                        include_execution=True), 200
                 if len(parts) == 2 and method == "POST":
                     return agent_accounts.create(storage, body), 201
                 if len(parts) == 3 and method == "PUT":
@@ -963,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
             _err(self, 400, str(exc))
             return
         if parts and parts[0] == "api":
-            guard = self.server.coordinator_mutation if coordinator_only and self.command in ("POST", "PUT") else nullcontext()
+            guard = _coordinator_mutation(self.server, parts) if coordinator_only and self.command in ("POST", "PUT") else nullcontext()
             with guard:
                 if (coordinator_only and getattr(self.server, "coordinator_stopping", False)
                         and parts != ["api", "headless", "status"]):
@@ -1012,6 +1039,16 @@ class Handler(BaseHTTPRequestHandler):
         self._route()
 
 
+def configure_local_runtime(httpd, host):
+    resource_admission.configure(storage)
+    try:
+        httpd.owner_verifier = local_server.owner_verifier(storage.projects_dir) if host == "127.0.0.1" else None
+        httpd.owner_channel = "available" if httpd.owner_verifier else "unconfigured"
+    except (OSError, StorageError):
+        httpd.owner_verifier = None
+        httpd.owner_channel = "invalid"
+
+
 def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False) -> None:
     if coordinator_only and host != "127.0.0.1":
         raise ValueError("o serviço do coordenador aceita apenas loopback")
@@ -1025,13 +1062,7 @@ def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = F
             server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         server.server_bind()
         with local_server.claim(storage.projects_dir, server.server_address):
-            resource_admission.configure(storage)
-            try:
-                server.owner_verifier = local_server.owner_verifier(storage.projects_dir) if host == "127.0.0.1" else None
-                server.owner_channel = "available" if server.owner_verifier else "unconfigured"
-            except (OSError, StorageError):
-                server.owner_verifier = None
-                server.owner_channel = "invalid"
+            configure_local_runtime(server, host)
             server.server_activate()
             print(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)")
             print(f"Projetos locais em: {storage.projects_dir}")

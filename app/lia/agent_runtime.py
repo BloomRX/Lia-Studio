@@ -2182,6 +2182,8 @@ def verify_with_unreal(storage, pid, rid, data: dict, *, technical_approval=None
         r = next((x for x in records if x["id"] == rid), None)
         if r is None or r["mode"] != "edit" or r["finished_at"] is None or r["review"] not in ("pending", "accepted"):
             raise StorageError("só execuções de edição finalizadas e não rejeitadas podem ser verificadas")
+        if r.get("execution_policy", {}).get("unreal_contained"):
+            raise StorageError("esta entrega exige a validação do coordenador no snapshot em AppContainer")
         if next(x for x in reversed(records) if x["cwd"] == r["cwd"])["id"] != rid:
             raise StorageError("verifique a execução mais recente do worktree de agente")
         _check_scope_result(r)

@@ -20,19 +20,55 @@ const agentAccountActivities = new Map([
   ["account_operation", "Operação de conta em andamento"],
   ["idle", "Ociosa no Studio"],
 ]);
+const agentAccountQuotaSources = new Map([
+  ["current", "ATUAL"], ["history", "HISTÓRICA"], ["unavailable", "INDISPONÍVEL"],
+]);
+const agentAccountTokenLabels = [["input", "Entrada sem cache"], ["cached", "Cache"],
+  ["output", "Saída"], ["reasoning", "Raciocínio"]];
 
 function agentAccountDate(value) {
-  if (!value) return "Indisponível";
+  if (value == null) return "Indisponível";
   const date = new Date(typeof value === "number" ? value * 1000 : value);
   return Number.isNaN(date.getTime()) ? "Indisponível" : date.toLocaleString("pt-BR");
+}
+
+function agentAccountAge(seconds) {
+  if (!Number.isInteger(seconds)) return "";
+  if (seconds < 60) return "há menos de 1 min";
+  if (seconds < 3600) return `há ${Math.floor(seconds / 60)} min`;
+  if (seconds < 86400) return `há ${Math.floor(seconds / 3600)} h`;
+  return `há ${Math.floor(seconds / 86400)} d`;
+}
+
+function agentAccountQuota(windows) {
+  if (!windows?.length) return "Indisponível";
+  const provenance = [...new Set(windows.filter(window => window.source !== "unavailable").map(window =>
+    window.source === "current" ? "Última consulta nesta execução" : `Histórico de ${agentAccountDate(window.sample_at)}`))];
+  return `${provenance.map(label => `<p>${esc(label)}</p>`).join("")}<ul class="clean">${windows.map(window => {
+    const kind = window.kind === "five_hour" ? "5 horas" : window.kind === "weekly" ? "semanal" : "";
+    const name = [window.label, kind].filter(Boolean).join(" · ") || "Limite do plano";
+    const source = agentAccountQuotaSources.get(window.source) || "INDISPONÍVEL";
+    const usage = Number.isFinite(window.used_percent) ? ` · ${Math.round((100 - window.used_percent) * 100) / 100}% restante` : "";
+    const age = agentAccountAge(window.age_seconds);
+    const renewal = window.source === "unavailable" ? "" : window.renews_at == null ? " · Renovação indisponível" :
+      ` · Renovação em ${agentAccountDate(window.renews_at)}`;
+    const warning = window.renewed_since_sample ? " · O horário de renovação informado na amostra já passou" : "";
+    return `<li>${esc(`${name} · ${source}${usage}${age ? ` · ${age}` : ""}${renewal}${warning}`)}</li>`;
+  }).join("")}</ul>`;
+}
+
+function agentAccountSession(session) {
+  if (!session) return "Indisponível";
+  const mission = session.mission?.name || session.mission?.task_id;
+  return esc([session.id || `Execução ${session.run_id} · ID da sessão indisponível`, mission].filter(Boolean).join(" · "));
 }
 
 function agentAccountDetails(account) {
   const models = Array.isArray(account.models) ? account.models : [];
   const count = account.last_verification?.model_count;
-  const currentLimits = Array.isArray(account.limits) && account.limits.length > 0;
-  const limits = currentLimits ? account.limits : account.last_verification?.limits || [];
   const sessions = Array.isArray(account.sessions) ? account.sessions.length : account.sessions;
+  const tokens = account.tokens && agentAccountTokenLabels.map(([key, label]) =>
+    `${label} ${Number.isInteger(account.tokens[key]) ? account.tokens[key].toLocaleString("pt-BR") : "indisponível"}`).join(" · ");
   return `<dl class="history-fields">
     <dt>Plano</dt><dd>${esc(account.plan || "Indisponível")}</dd>
     <dt>Expiração do login</dt><dd>${esc(agentAccountDate(account.login_expires_at))}</dd>
@@ -40,19 +76,19 @@ function agentAccountDetails(account) {
       <ul class="clean">${models.map(model => `<li>${esc(typeof model === "string" ? model : model.label || model.id)}</li>`).join("")}</ul></details>` :
         Number.isInteger(count) ? `${esc(count)} ${count === 1 ? "modelo informado" : "modelos informados"}` :
           account.agent === "claude" ? "Consulte /model no Claude Code" : "Indisponível"}</dd>
-    <dt>Franquia informada</dt><dd>${limits.length ? `<p>${currentLimits ? "Última consulta nesta execução" : `Histórico de ${esc(agentAccountDate(account.last_verification.verified_at))}`}</p><ul class="clean">${limits.map(limit => `<li>${esc(limit.label || "Limite do plano")}
-      ${Number.isFinite(limit.used_percent) ? ` · ${esc(Math.round((100 - limit.used_percent) * 100) / 100)}% restante` : ""}
-      ${limit.window_minutes === 300 ? " · 5 horas" : limit.window_minutes === 10080 ? " · semanal" : limit.window_minutes ? ` · janela de ${esc(limit.window_minutes)} min` : ""}
-      ${limit.resets_at ? ` · renova em ${esc(agentAccountDate(limit.resets_at))}` : ""}</li>`).join("")}</ul>` :
-        account.agent === "claude" ? "Consulte /usage no Claude Code" : "Indisponível"}</dd>
+    <dt>Franquia informada</dt><dd>${account.agent === "claude" ? "Consulte /usage no Claude Code" : agentAccountQuota(account.quota_windows)}</dd>
     <dt>Atividade</dt><dd>${esc(agentAccountActivities.get(account.activity) || "Indisponível")}</dd>
     <dt>Sessões associadas</dt><dd>${Number.isInteger(sessions) ? esc(sessions) : "Indisponível"}</dd>
+    ${account.agent === "codex" ? `
+      <dt>Tokens da última execução</dt><dd>${esc(tokens || "Indisponível")}</dd>
+      <dt>Última missão</dt><dd>${esc(account.last_mission?.name || account.last_mission?.task_id || "Indisponível")}</dd>
+      <dt>Última sessão registrada</dt><dd>${agentAccountSession(account.last_session)}</dd>
+      <dt>Sessão ativa</dt><dd>${account.active_session ? agentAccountSession(account.active_session) : "Sem sessão ativa"}</dd>` : ""}
   </dl>`;
 }
 
 function agentAccountCard(account, agent, draft = {}) {
   const verification = account.last_verification;
-  const liveLimits = account.limits;
   if (account.state === "unchecked" && verification) account = {...account, ...verification};
   const id = esc(account.id);
   const values = { ...account, ...draft };
@@ -67,7 +103,7 @@ function agentAccountCard(account, agent, draft = {}) {
     ${agent.native ? '<p class="muted">As sessões são abertas no CLI oficial.</p>' : ""}
     ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}
     ${account.catalog_stale ? '<p class="banner warn">O executável do CLI mudou. Atualize o catálogo desta conta.</p>' : ""}
-    ${agentAccountDetails({...account, limits: liveLimits})}
+    ${agentAccountDetails(account)}
     ${account.agent === "claude" ? `<p class="muted" id="account-native-help-${id}">
       A consulta de autenticação do Claude Code informa o plano e a expiração, quando disponíveis. No terminal oficial, use <code>/model</code>
       para ver os modelos e as opções de esforço. Use <code>/usage</code> para ver as janelas de cinco horas e semanal, limites por modelo e horários de renovação que o plano disponibiliza.</p>` : ""}
@@ -121,6 +157,148 @@ function agentAccountsGroups(data, drafts) {
   </section>`).join("");
 }
 
+const hygieneLabels = new Map(Object.entries({
+  console_openconsole_sem_cliente: "Consoles OpenConsole sem cliente",
+  console_conhost_pai_morto: "Consoles conhost sem processo pai",
+  descendente_orfao: "Processos órfãos de execuções supervisionadas",
+  worker_concluido_vivo: "Processos ativos após a conclusão da execução",
+  temporarios_antigos: "Diretórios com temporários antigos",
+  caches_grandes: "Caches acima do limite",
+  worktrees_abandonadas: "Worktrees acima do limite de idade",
+  processos: "Processos observados",
+  processos_sem_consulta: "Processos sem consulta",
+  candidatos_limpeza: "Candidatos à limpeza",
+  sessao_sem_progresso: "Execuções sem progresso",
+  servidor_sem_consumidor: "Servidores sem consumidor observado",
+  cpu_total_alta: "CPU total acima do limite",
+  ram_livre_baixa: "RAM livre abaixo do limite",
+  ram_uso_alto: "Uso de RAM acima do limite",
+  vram_alta: "Uso de VRAM acima do limite",
+  disco_livre_baixo: "Espaço em disco abaixo do limite",
+  proc_ram_alta: "Processos acima do limite de RAM",
+  proc_cpu_alta: "Processos acima do limite de CPU",
+  cmdline_indisponivel: "Linhas de comando indisponíveis",
+  janelas_indisponiveis: "Coleta de janelas indisponível",
+  tcp_indisponivel: "Coleta de conexões TCP indisponível",
+  ram_indisponivel: "Coleta de RAM indisponível",
+  cpu_indisponivel: "Coleta de CPU indisponível",
+  disco_indisponivel: "Coleta de discos indisponível",
+  saida_indisponivel: "Coleta de saída indisponível",
+  worktrees_coleta_incompleta: "Coleta de worktrees incompleta",
+  contador_sem_amostra: "Contador sem amostra",
+  contador_timeout: "Contador excedeu o tempo limite",
+  contador_indisponivel: "Contador indisponível",
+  plataforma_indisponivel: "Coleta indisponível nesta plataforma",
+  sem_amostra: "Sem amostra",
+  limite_de_limpeza_excedido: "Limite de candidatos à limpeza excedido",
+  limpeza_concluida: "Limpeza concluída",
+  falha_limpeza: "Falha na limpeza",
+  candidato: "Candidato à limpeza",
+  simular: "Simular encerramento",
+  encerrar: "Encerrar processo",
+  observado: "Observado",
+  encerraria: "Encerramento simulado",
+  encerrado: "Encerrado",
+  limite_excedido: "Limite excedido",
+  acesso_negado: "Acesso negado",
+  condicao_mudou: "Condição mudou",
+  erro: "Erro",
+  info: "Informação",
+  aviso: "Aviso",
+  critico: "Crítico",
+}));
+
+function hygieneLabel(value) {
+  const key = value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/[ -]+/g, "_");
+  return hygieneLabels.get(key) || value.replaceAll("_", " ");
+}
+
+function hygieneReportDetails(report) {
+  const notice = report.reason ? `<p>${esc(report.reason)}</p>` : "";
+  if (report.status === "unavailable") return notice || "<p>Relatório indisponível.</p>";
+
+  const number = (value, unit = "") => value == null ? "Indisponível" : value.toLocaleString("pt-BR") + unit;
+  const fields = rows => rows.length ? `<dl class="history-fields">${rows.map(([label, value]) =>
+    `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join("")}</dl>` : "";
+  const list = rows => rows.length ? `<ul class="clean">${rows.map(row =>
+    `<li>${esc(row.filter(Boolean).join(" · "))}</li>`).join("")}</ul>` : "";
+  const metrics = (data, labels) => Object.entries(labels)
+    .filter(([key]) => key in data)
+    .map(([key, [label, unit]]) => [label, number(data[key], unit)]);
+
+  const host = [];
+  if (report.generated_at) {
+    const age = Math.max(0, Math.floor((Date.now() - Date.parse(report.generated_at)) / 1000));
+    host.push(["Gerado em", agentAccountDate(report.generated_at)], ["Idade do relatório", agentAccountAge(age)]);
+  }
+  if (typeof report.host_ok === "boolean") host.push(["Coleta do host", report.host_ok ? "OK" : "Incompleta"]);
+  const resources = report.recursos || {};
+  host.push(...metrics(resources, {
+    ram_livre_gb: ["RAM livre", " GiB"], ram_uso_pct: ["Uso de RAM", "%"], cpu_pct: ["CPU", "%"],
+    menor_disco_livre_gb: ["Menor espaço livre em disco", " GiB"],
+  }));
+  if ("vram_gb" in resources || resources.vram_motivo) {
+    host.push(["VRAM", resources.vram_gb == null && resources.vram_motivo
+      ? hygieneLabel(resources.vram_motivo) : number(resources.vram_gb, " GiB")]);
+  }
+
+  const counts = Object.entries(report.contagens || {}).map(([key, value]) => [hygieneLabel(key), number(value)]);
+  const anomalies = (report.anomalias || []).slice(0, 5).map(({codigo, severidade, qtd, resumo}) =>
+    [hygieneLabel(codigo), severidade && hygieneLabel(severidade), qtd && number(qtd), resumo]);
+  const actions = (report.acoes || []).map(({categoria, acao, resultado, recuperado_mb}) =>
+    [...[categoria, acao, resultado].filter(Boolean).map(hygieneLabel),
+      recuperado_mb > 0 && number(recuperado_mb, " MiB recuperados")]);
+  const recovered = metrics(report.recuperado || {}, {
+    processos: ["Processos encerrados"], ram_mb: ["RAM recuperada", " MiB"],
+  });
+  const inventory = report.relatado_apenas || {};
+  const inventoryGroups = Object.entries({temporarios: "Temporários", caches: "Caches", worktrees: "Worktrees"})
+    .filter(([key]) => key in inventory)
+    .map(([key, label]) => `<dt>${label}</dt><dd>${number(inventory[key].length)}
+      ${list(inventory[key].map(row => [
+        "bytes" in row && number(row.bytes, " bytes"),
+        "entradas" in row && number(row.entradas, " entradas"),
+        "antigos" in row && number(row.antigos, " antigas"),
+        "alteracoes" in row && number(row.alteracoes, " alterações"),
+        row.idade_dias != null && number(row.idade_dias, " dias"),
+        row.parcial && "Coleta parcial",
+      ]))}</dd>`).join("");
+
+  return `${notice}${fields(host)}
+    ${counts.length ? `<h3>Contagens por categoria</h3>${fields(counts)}` : ""}
+    ${"anomalias_total" in report ? `<h3>Anomalias (${number(report.anomalias_total)})</h3>${list(anomalies)}` : ""}
+    ${"acoes" in report ? `<h3>Ações do Agent Hub</h3>${list(actions) || "<p>Nenhuma ação informada.</p>"}` : ""}
+    ${recovered.length ? `<h3>Recuperado</h3>${fields(recovered)}` : ""}
+    ${inventoryGroups ? `<h3>Somente relatado</h3><dl class="history-fields">${inventoryGroups}</dl>` : ""}`;
+}
+
+function loadHygieneSection(current) {
+  const button = document.getElementById("hygiene-refresh");
+  const status = document.getElementById("hygiene-status");
+  const details = document.getElementById("hygiene-details");
+  const states = new Map([["ok", "OK"], ["attention", "Atenção"], ["alert", "Alerta"], ["unavailable", "Indisponível"]]);
+  button.onclick = async () => {
+    if (button.disabled || !current()) return;
+    button.disabled = true;
+    status.textContent = "Consultando relatório…";
+    details.innerHTML = "";
+    try {
+      const report = await api("GET", "/api/supervision/hygiene");
+      if (!current()) return;
+      if (!states.has(report?.status)) throw new Error();
+      details.innerHTML = hygieneReportDetails(report);
+      status.textContent = states.get(report.status);
+    } catch {
+      if (!current()) return;
+      status.textContent = "Indisponível";
+      details.textContent = "Não foi possível consultar o relatório de higiene.";
+    } finally {
+      if (current()) button.disabled = false;
+    }
+  };
+  return button.onclick();
+}
+
 async function renderAgentAccounts() {
   const current = beginRender();
   view.innerHTML = `<h1>Configurações — Contas e agentes</h1>${settingsNavigation("accounts")}
@@ -139,7 +317,14 @@ async function renderAgentAccounts() {
     </section>
     <p id="account-list-status" role="status">Carregando contas…</p>
     <button id="account-list-retry" class="ghost" type="button" hidden>Recarregar contas</button>
-    <div id="account-list"></div>`;
+    <div id="account-list"></div>
+    <section class="card" aria-labelledby="hygiene-heading">
+      <h2 id="hygiene-heading">Supervisão — Higiene operacional</h2>
+      <button id="hygiene-refresh" class="ghost" type="button">Atualizar</button>
+      <p id="hygiene-status" role="status"></p>
+      <div id="hygiene-details"></div>
+    </section>`;
+  void loadHygieneSection(current);
   const form = document.getElementById("account-add");
   const list = document.getElementById("account-list");
   const status = document.getElementById("account-list-status");

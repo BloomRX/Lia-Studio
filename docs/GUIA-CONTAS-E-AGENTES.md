@@ -36,6 +36,10 @@ Em **Configurações → Contas e agentes**, confira a versão e o caminho do Cl
 
 `claude auth status` fornece autenticação e, quando disponíveis, plano e expiração do login. O catálogo da assinatura e seus contadores ficam no cliente oficial. O SDK tem descoberta de modelos para integrações programáticas, sujeitas às regras de autenticação da Anthropic. Em **Conversas e agentes**, deixe modelo e esforço em branco para usar o padrão do CLI ou informe uma opção conferida no terminal. [Política oficial de integração](https://code.claude.com/docs/en/legal-and-compliance).
 
+## Higiene operacional
+
+Em **Configurações → Contas e agentes → Supervisão**, o Studio lê o resumo `higiene-resumo-v1` e exibe o estado (OK, Atenção, Alerta ou Indisponível), a idade do relatório, o estado da coleta do host, os recursos, as contagens, as anomalias, as ações, os recursos recuperados e o inventário somente relatado. A consulta local usa `python -m lia_agenthub higiene --once --json` em modo de observação. O código 1 sinaliza Alerta. O código 2 sinaliza Atenção com coleta incompleta quando o resumo é válido e Indisponível quando não há resumo válido. **Atualizar** consulta o painel novamente, com cache de 60 segundos e prazo de 20 segundos para a coleta. `LIA_HIGIENE_RELATORIO` pode apontar para um arquivo JSON local. Para localizar um checkout do Agent Hub fora da estrutura de pastas habitual, defina `LIA_AGENTHUB_ROOT` com o caminho absoluto do checkout.
+
 ## Validação e escopo
 
 Os testes locais usam perfis vazios, adaptadores controlados e um console Windows de teste. A homologação de login, inferência sob assinaturas reais e cobrança requer o proprietário e uma conta com uso adicional desativado. A ampliação de funcionalidades Unreal fica em pausa durante esta entrega. Relatos permanece em R0.

@@ -8,6 +8,7 @@ import threading
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
+from time import monotonic
 
 from . import agent_accounts, agent_brief, agent_budget, agent_runtime as runtime, codex_transport, editor_runs, godot_runs, hub_skills, local_server, planning, project_source, skills, unreal_adapter, unreal_plugins, validation_sessions
 from . import unreal_development_resources
@@ -946,7 +947,8 @@ def validate_edit(storage, pid, rid, body):
             or previous["state"] != "completed"):
         body = dict(body)
         with storage.stage_lock:
-            approval = _grant(storage, pid, rid, body.pop("approval_id", None), partial_validation=True)
+            requested_approval = body.pop("approval_id", None)
+            approval = _grant(storage, pid, rid, requested_approval, partial_validation=True)
             if "worker_request" in body:
                 index = body.pop("worker_request")
                 requests = (previous.get("result") or {}).get("worker_engine_requests", [])
@@ -958,7 +960,33 @@ def validate_edit(storage, pid, rid, body):
                                                       or body.get("configuration", "Development") != "Development"):
                 raise Blocked("engine_scope_denied", "authorization", "operação da engine fora da autoridade de desenvolvimento",
                               "use build ou Automation autorizado ou solicite aprovação individual")
-            return runtime.verify_with_unreal(storage, pid, rid, body, technical_approval=approval["id"])
+            if not previous.get("execution_policy", {}).get("unreal_contained"):
+                return runtime.verify_with_unreal(storage, pid, rid, body, technical_approval=approval["id"])
+
+        from . import worker_engine
+        refresh_lock = threading.Lock()
+        next_check = 0.0
+        revoked = False
+
+        def is_cancelled():
+            nonlocal next_check, revoked
+            with refresh_lock:
+                if not revoked and monotonic() >= next_check:
+                    current = approval_status(storage, pid, approval["id"])
+                    revoked = current["state"] != "approved" or not current.get("contract_matches")
+                    next_check = monotonic() + 1
+                return revoked
+
+        def authorize():
+            with storage.stage_lock:
+                current = _grant(storage, pid, rid, requested_approval, partial_validation=True)
+                if (current["id"], current["diff_sha256"]) != (approval["id"], approval["diff_sha256"]):
+                    raise StorageError("a autorização ou o diff da entrega mudou antes do teste")
+
+        with _submission((str(storage.projects_dir), pid, rid, "checkpoint_validation")):
+            if body.get("action") == "build":
+                return worker_engine.build_reviewed_checkpoint(storage, pid, previous, body, approval, authorize, is_cancelled)
+            return worker_engine.test_preserved_build(storage, pid, previous, body, approval["id"], authorize, is_cancelled)
     return runtime.verify_with_unreal(storage, pid, rid, body)
 
 

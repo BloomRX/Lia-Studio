@@ -17,7 +17,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from . import godot, local_server, unreal_adapter, unreal_plugins
-from .storage import StorageError
+from .storage import FieldError, StorageError
 from .unreal_build_plan import _BuildPlanScope
 
 _MSVC_PACKAGE = "14.44.35207"
@@ -303,13 +303,20 @@ def _publish_lock(parent, is_cancelled, progress=None):
             local_server._release(stream)
 
 
+def _creation_time_ns(info):
+    if os.name == "nt" and not hasattr(info, "st_birthtime_ns"):
+        # Before Python 3.12, Windows reports the creation time as st_ctime_ns.
+        return info.st_ctime_ns
+    return getattr(info, "st_birthtime_ns", None)
+
+
 def _record_staging(lease, stage=None):
     lease.seek(0)
     lease.truncate()
     if stage is not None:
-        info = stage.stat()
+        info = _entry(stage)
         receipt = {"stage": stage.name, "device": info.st_dev, "inode": info.st_ino,
-                   "created": getattr(info, "st_birthtime_ns", None)}
+                   "created": _creation_time_ns(info)}
         lease.write(json.dumps(receipt).encode("ascii"))
     os.fsync(lease.fileno())
 
@@ -326,7 +333,7 @@ def _recover_staging(parent, lease):
         if isinstance(receipt, dict) and re.fullmatch(r"\.unreal-[a-z0-9_]{8}", receipt.get("stage", "")):
             stage = godot._local_path(parent / receipt["stage"])
             info = _entry(stage)
-            created = getattr(info, "st_birthtime_ns", None)
+            created = _creation_time_ns(info)
             recorded_identity = receipt.get("device"), receipt.get("inode"), receipt.get("created")
             if (stage.parent == parent and stat.S_ISDIR(info.st_mode) and info.st_ino and created is not None
                     and (info.st_dev, info.st_ino, created) == recorded_identity):
@@ -401,6 +408,10 @@ def _reusable_cache(parent, key, identity, files, directories, is_cancelled, pro
         sleep(.15)
 
 
+def _generation_key(identity):
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+
+
 @dataclass(frozen=True)
 class WorkerInputs:
     engine: Path
@@ -455,7 +466,7 @@ class WorkerInputs:
                 if progress:
                     progress("inspecting_installation", None, None, None, None)
                 identity = self._identity(is_cancelled, plugins)
-                key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
+                key = _generation_key(identity)
                 files, directories, size = _inventory(self._plan(plugins), is_cancelled)
                 if not plugin_files.keys() <= files.keys():
                     raise StorageError("um descritor de plugin Unreal desapareceu durante a preparação")
@@ -498,6 +509,26 @@ class WorkerInputs:
                 return godot._local_path(destination)
         except OSError as exc:
             raise StorageError("não foi possível preparar os insumos da Unreal no armazenamento local") from exc
+
+    def verified_existing_installation(self, project_dir, root, is_cancelled, *, plugins=None):
+        """Verify the exact generation that produced a retained build without creating a replacement."""
+        root = godot._local_path(root)
+        parent = godot._local_path(project_dir / "unreal_worker")
+        plugins = plugins or {}
+        identity = self._identity(is_cancelled, plugins)
+        if root.parent != parent or not re.fullmatch(_generation_key(identity) + r"-[0-9a-f]{8}", root.name):
+            raise StorageError("a geração do build preservado diverge do toolchain instalado")
+        state = unreal_adapter._prepared_operation_state(root)
+        if state != "ready":
+            action = ("aguarde o término da operação nesta cópia" if state == "active" else
+                      "retome a edição preservada e compile em uma nova cópia preparada antes de solicitar a Automation")
+            raise FieldError("build_run_id", f"a área do build preservado está em estado {state}",
+                             "um build íntegro em uma área pronta do mesmo worker", action, status=409)
+        files, directories, _ = _inventory(self._plan(plugins), is_cancelled)
+        if (not _cache_matches(root, identity, files, directories, is_cancelled, None)
+                or unreal_adapter._prepared_operation_state(root) != "ready"):
+            raise StorageError("a cópia usada pelo build preservado está indisponível ou mudou")
+        return self.installation(root)
 
     def installation(self, root: Path) -> dict:
         engine = godot._local_path(godot._local_path(root) / "ue")

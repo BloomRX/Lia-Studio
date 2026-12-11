@@ -2,10 +2,12 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -95,10 +97,14 @@ for line in sys.stdin:
         policy = request["params"]["sandboxPolicy"]
         assert policy["type"] == "workspaceWrite" and policy["networkAccess"] is False
         assert policy["writableRoots"] == [root] and request["params"]["approvalPolicy"] == "never"
+        if mode == "persist-trust":
+            config = Path("config.toml")
+            if not config.exists():
+                config.write_text(f"[projects.'{root}']\\n" 'trust_level = "trusted"\\n', encoding="utf-8")
         Path(root, "turn-started.txt").touch()
         emit({"id":ident,"result":{"turn":{"id":turn_id}}})
         notify("turn/started", {"turn":{"id":turn_id}})
-        if mode in ("complete", "resume-baseline", "resume-after-input"):
+        if mode in ("complete", "resume-baseline", "resume-after-input", "persist-trust"):
             if mode == "resume-after-input":
                 assert Path(root, "before-input.txt").read_text() == "checkpoint fixture"
             usage()
@@ -154,6 +160,154 @@ child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", "import time; 
 Path("child-pid.txt").write_text(str(child.pid), encoding="ascii")
 time.sleep(60)
 """
+
+
+def trust_record(path, level="trusted"):
+    return f"[projects.'{path}']\n" f'trust_level = "{level}"\n'
+
+
+class CodexLocalConfigTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspace = self.root / "workspace"
+        self.cwd = self.workspace / "Game" / "Source"
+        self.cwd.mkdir(parents=True)
+        (self.workspace / ".git").mkdir()
+        self.profile = self.root / "perfil-privado-fixture"
+        self.profile.mkdir()
+        self.config = self.profile / "config.toml"
+
+    def check(self):
+        return codex_transport.check_local_config(self.workspace, self.cwd, self.profile)
+
+    def assert_profile_blocked(self):
+        with self.assertRaisesRegex(codex_transport.LocalConfigBlocked, "O perfil contém camadas Codex") as error:
+            self.check()
+        self.assertNotIn(self.profile.name, str(error.exception))
+        self.assertIsNone(error.exception.__cause__)
+
+    def test_accepts_missing_profile_without_creating_it(self):
+        self.profile.rmdir()
+        self.assertIsNone(self.check())
+        self.assertFalse(self.profile.exists())
+
+    def test_accepts_only_trust_records_without_rewriting_them(self):
+        records = trust_record(self.workspace) + trust_record(self.root / "old.workspace", "untrusted")
+        raw = records.encode("utf-8")
+        raw += b"#" * (4096 - len(raw))
+        self.config.write_bytes(raw)
+        self.assertIsNone(self.check())
+        self.assertEqual(self.config.read_bytes(), raw)
+
+    def test_rejects_empty_malformed_or_non_trust_settings(self):
+        trust = trust_record(self.workspace)
+        for content in ("", "[projects]", "[projects\n", trust + trust, 'projects = "trusted"',
+                        trust_record(self.workspace, "unknown"), trust.replace('"trusted"', "true"),
+                        trust_record("relative/path"), trust + 'extra = "local"\n',
+                        trust + '\n[projects]\nextra = true\n',
+                        'approval_policy = "never"\n' + trust, trust + "\n[mcp_servers.native]\n"):
+            with self.subTest(content=content):
+                self.config.write_text(content, encoding="utf-8")
+                self.assert_profile_blocked()
+
+    def test_rejects_oversized_profile_config(self):
+        trust = trust_record(self.workspace).encode("utf-8")
+        self.config.write_bytes(trust + b"#" * (4097 - len(trust)))
+        self.assert_profile_blocked()
+
+    def test_rejects_profile_config_without_tomllib(self):
+        self.config.write_text(trust_record(self.workspace), encoding="utf-8")
+        with patch.object(codex_transport, "tomllib", None):
+            self.assert_profile_blocked()
+
+    def test_profile_hooks_and_rules_block_even_with_valid_trust(self):
+        self.config.write_text(trust_record(self.workspace), encoding="utf-8")
+        hooks, rules = self.profile / "hooks.json", self.profile / "rules"
+        hooks.touch()
+        self.assert_profile_blocked()
+        hooks.unlink()
+        rules.mkdir()
+        self.assert_profile_blocked()
+
+    def test_profile_config_rejects_symlink(self):
+        target = self.root / "target.toml"
+        target.write_text(trust_record(self.workspace), encoding="utf-8")
+        try:
+            self.config.symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) != 1314:
+                raise
+            self.skipTest("Windows exige privilégio para criar symlink de arquivo")
+        self.assert_profile_blocked()
+
+    def test_profile_config_rejects_symlink_metadata_without_opening_file(self):
+        lstat = Path.lstat
+
+        def link_metadata(path):
+            return SimpleNamespace(st_mode=stat.S_IFLNK) if path == self.config else lstat(path)
+
+        with patch.object(Path, "lstat", link_metadata), patch.object(Path, "open") as open_file:
+            self.assert_profile_blocked()
+            open_file.assert_not_called()
+
+    @unittest.skipUnless(os.name == "nt", "junction do Windows")
+    def test_rejects_reparse_points_for_profile_and_project_layer(self):
+        import _winapi
+
+        real_profile = self.profile
+        (real_profile / "config.toml").write_text(trust_record(self.workspace), encoding="utf-8")
+        self.profile = self.root / "profile-junction"
+        _winapi.CreateJunction(str(real_profile), str(self.profile))
+        self.assert_profile_blocked()
+        self.profile /= "missing"
+        self.assert_profile_blocked()
+        self.profile = real_profile
+
+        static_layer = self.root / "static"
+        static_layer.mkdir()
+        (static_layer / "config.toml").write_text(
+            '[mcp_servers.unreal-mcp]\nurl="http://127.0.0.1:7322/mcp"\n', encoding="utf-8")
+        _winapi.CreateJunction(str(static_layer), str(self.cwd.parent / ".codex"))
+        with self.assertRaisesRegex(codex_transport.LocalConfigBlocked, "revisão do proprietário"):
+            self.check()
+
+    def test_rejects_non_static_layers_between_cwd_and_git_root(self):
+        layer = self.cwd.parent / ".codex"
+        layer.mkdir()
+        for path in (layer / "config.toml", layer / "hooks.json", layer / "rules"):
+            path.write_text('model = "fixture"\n' if path.name == "config.toml" else "", encoding="utf-8")
+            for trust_path in (None, self.workspace, self.cwd, self.cwd.parent, self.root / "other"):
+                with self.subTest(layer=path.name, trust=trust_path):
+                    if trust_path is None:
+                        self.config.unlink(missing_ok=True)
+                    else:
+                        self.config.write_text(trust_record(trust_path), encoding="utf-8")
+                    with self.assertRaisesRegex(codex_transport.LocalConfigBlocked, "revisão do proprietário"):
+                        self.check()
+            path.unlink()
+
+    def test_profile_trust_preserves_static_unreal_exception_at_git_ancestor(self):
+        self.config.write_text(trust_record(self.workspace), encoding="utf-8")
+        layer = self.cwd.parent / ".codex"
+        layer.mkdir()
+        endpoint = '[mcp_servers.unreal-mcp]\nurl="http://127.0.0.1:7322/mcp"\n'
+        (layer / "config.toml").write_text(endpoint, encoding="utf-8")
+        self.assertEqual(self.check(), 7322)
+        (self.cwd / ".codex").mkdir()
+        (self.cwd / ".codex/config.toml").write_text(endpoint.replace("7322", "7323"), encoding="utf-8")
+        with self.assertRaisesRegex(codex_transport.LocalConfigBlocked, "diverge"):
+            self.check()
+
+    def test_stops_at_worktree_git_file_and_allows_pending_worktree(self):
+        outer = self.root / "worktrees"
+        pending = outer / "pending"
+        (outer / ".codex").mkdir(parents=True)
+        (outer / ".git").mkdir()
+        self.assertIsNone(codex_transport.check_local_config(self.workspace, pending, self.profile))
+        pending.mkdir()
+        (pending / ".git").write_text("gitdir: ../metadata\n", encoding="utf-8")
+        self.config.write_text(trust_record(pending), encoding="utf-8")
+        self.assertIsNone(codex_transport.check_local_config(self.workspace, pending, self.profile))
 
 
 @unittest.skipUnless(os.name == "nt", "Windows Job Object")
@@ -563,14 +717,28 @@ class CodexTransportTest(unittest.TestCase):
                 self.assertIsNone(session.observation()["protocol_problem"])
                 self.assertFalse(session._started_turn)
 
-    def test_local_config_is_detected_before_launch(self):
-        workspace, profile = self.cwd / "workspace", self.cwd / "profile"
-        workspace.mkdir()
+    def test_second_launch_accepts_trust_written_by_stub(self):
+        (self.cwd / ".git").mkdir()
+        profile = self.cwd / "profile"
         profile.mkdir()
-        codex_transport.check_local_config(workspace, workspace, profile)
-        (profile / "config.toml").touch()
-        with self.assertRaisesRegex(StorageError, "camadas Codex"):
-            codex_transport.check_local_config(workspace, workspace, profile)
+        config = profile / "config.toml"
+        launch = engine_process.start
+
+        def launch_stub(_argv, workdir, env, *, stdin_pipe):
+            return launch([sys.executable, "-I", "-S", "-B", "-c", SERVER, str(self.cwd), "persist-trust"],
+                          workdir, stdin_pipe=stdin_pipe)
+
+        env = {"CODEX_HOME": str(profile)}
+        self.assertFalse(config.exists())
+        with patch.object(engine_process, "start", side_effect=launch_stub) as spawn:
+            for _ in range(2):
+                session = codex_transport.start("codex-fixture", self.cwd, self.cwd, env, "edit", "fixture")
+                self.assertEqual(session.wait(10)["exit_code"], 0, session.observation())
+                self.assertEqual(config.read_text(encoding="utf-8"), trust_record(self.cwd))
+            (profile / "hooks.json").touch()
+            with self.assertRaises(codex_transport.LocalConfigBlocked):
+                codex_transport.start("codex-fixture", self.cwd, self.cwd, env, "edit", "fixture")
+            self.assertEqual(spawn.call_count, 2)
 
 
 if __name__ == "__main__":

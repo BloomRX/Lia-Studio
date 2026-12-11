@@ -6,16 +6,22 @@ import os
 from pathlib import Path
 import queue
 import re
+import stat
 import threading
 import time
+try:
+    import tomllib
+except ImportError:  # Other Studio workflows also support Python 3.9/3.10.
+    tomllib = None
 
-from . import agent_accounts, agent_observation, engine_process
+from . import agent_accounts, agent_observation, engine_process, godot
 from .storage import StorageError
 
 MAX_FRAME = 2 * 1024 * 1024
 GRACE_SECONDS = 7
 MAX_DYNAMIC_CALLS = 64
 MAX_DYNAMIC_PAYLOAD = 12 * 1024
+MAX_PROFILE_CONFIG_BYTES = 4 * 1024
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 _TOOL_KINDS = {"commandExecution": "command_execution", "mcpToolCall": "mcp_tool_call",
@@ -77,19 +83,89 @@ def _dynamic_configuration(specs, handler, resume, prior):
     return current
 
 
+def _lstat_if_present(path: Path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def _check_profile_config(profile: Path):
+    try:
+        profile = godot._local_path(profile)
+    except StorageError as exc:
+        # The path validator checks existing ancestors before reporting a missing component.
+        if isinstance(exc.__cause__, FileNotFoundError) and _lstat_if_present(profile) is None:
+            return
+        raise
+    if not profile.is_dir() or any(_lstat_if_present(profile / name) for name in ("hooks.json", "rules")):
+        raise ValueError
+    config = profile / "config.toml"
+    if _lstat_if_present(config) is None:
+        return
+    before = godot._local_path(config).lstat()
+    if (tomllib is None or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or before.st_size > MAX_PROFILE_CONFIG_BYTES):
+        raise ValueError
+    signature = godot._signature(before)
+    with config.open("rb") as stream:
+        if godot._signature(os.fstat(stream.fileno())) != signature:
+            raise ValueError
+        raw = stream.read(MAX_PROFILE_CONFIG_BYTES + 1)
+    if len(raw) != before.st_size or godot._signature(godot._local_path(config).lstat()) != signature:
+        raise ValueError
+
+    document = tomllib.loads(raw.decode("utf-8"))
+    projects = document.get("projects")
+    if set(document) != {"projects"} or not isinstance(projects, dict) or not projects:
+        raise ValueError
+    for path, entry in projects.items():
+        if ("\0" in path or not Path(path).is_absolute() or not isinstance(entry, dict)
+                or set(entry) != {"trust_level"} or entry["trust_level"] not in ("trusted", "untrusted")):
+            raise ValueError
+
+
+def _project_config_roots(target: Path):
+    if _lstat_if_present(target) is None:
+        # Admission can precede creation of the edit worktree. Launch checks it again.
+        return ()
+    if not godot._local_path(target).is_dir():
+        raise ValueError
+    folders = []
+    for folder in (target, *target.parents):
+        folders.append(folder)
+        marker = folder / ".git"
+        if _lstat_if_present(marker) is not None:
+            mode = godot._local_path(marker).lstat().st_mode
+            if not (stat.S_ISDIR(mode) or stat.S_ISREG(mode)):
+                raise ValueError
+            return folders
+    return (target,)
+
+
 def check_local_config(workspace: Path, cwd: Path, profile: Path):
-    """Allow a single static Unreal URL only when native MCP can be disabled."""
+    """Permit persisted trust and static Unreal config under the App Server policy."""
     from . import unreal_mcp
-    paths = {profile / name for name in ("config.toml", "hooks.json", "rules")}
-    if any(os.path.lexists(path) for path in paths):
-        raise LocalConfigBlocked("App Server exige um workspace e perfil sem camadas Codex locais. Use a execução CLI existente neste projeto.")
+    try:
+        _check_profile_config(profile)
+    except (OSError, ValueError, RecursionError, StorageError):
+        raise LocalConfigBlocked("O perfil contém camadas Codex locais ou configuração de confiança inválida. "
+                                 "Use a execução CLI existente neste projeto.") from None
     ports = set()
-    for target in {workspace, cwd}:
-        if os.path.lexists(target / ".codex"):
+    try:
+        # The first turn can persist trust, and Codex can match alternate spellings of a path.
+        for target in set(_project_config_roots(workspace)) | set(_project_config_roots(cwd)):
+            layer = target / ".codex"
+            if _lstat_if_present(layer) is None:
+                continue
+            if not godot._local_path(layer).is_dir():
+                raise ValueError
             config = unreal_mcp._project_client(target, "codex", standalone=True)
             if config["state"] not in ("configured", "disabled"):
-                raise LocalConfigBlocked("O App Server encontrou camadas Codex locais que exigem revisão do proprietário.")
+                raise ValueError
             ports.add(config["port"])
+    except (OSError, ValueError, StorageError):
+        raise LocalConfigBlocked("O App Server encontrou camadas Codex locais que exigem revisão do proprietário.") from None
     if len(ports) > 1:
         raise LocalConfigBlocked("O endpoint Codex do projeto diverge do worktree.")
     return next(iter(ports), None)

@@ -137,7 +137,12 @@ class WorkerInputsTest(unittest.TestCase):
         rediscovered = self.resolve_plugins(DisableEnginePluginsByDefault=True,
                                           Plugins=[{"Name": "Default", "Enabled": True}])
         self.assertEqual(self.source.prepare(self.project_dir, lambda: False, plugins=rediscovered), with_plugins)
+        self.source.verified_existing_installation(self.project_dir, with_plugins, lambda: False, plugins=selected)
+        with self.assertRaisesRegex(StorageError, "geração"):
+            self.source.verified_existing_installation(self.project_dir, with_plugins, lambda: False)
         (with_plugins / "ue" / payload).write_bytes(b"tampered")
+        with self.assertRaisesRegex(StorageError, "indisponível ou mudou"):
+            self.source.verified_existing_installation(self.project_dir, with_plugins, lambda: False, plugins=selected)
         repaired = self.source.prepare(self.project_dir, lambda: False, plugins=selected)
         self.assertNotEqual(repaired, with_plugins)
         self.assertEqual((repaired / "ue" / payload).read_bytes(), b"fixture plugin")
@@ -200,6 +205,24 @@ class WorkerInputsTest(unittest.TestCase):
         self.assertEqual(stale.read_bytes(), b"bad")
         self.assertEqual((new / "ue" / unreal_adapter.CMD_REL).read_bytes(), b"cmd")
         self.assertEqual(self.prepare(), new)
+
+    def test_retained_build_verifies_only_its_original_generation(self):
+        root = self.prepare()
+        ready = self.source.verified_existing_installation(self.project_dir, root, lambda: False)
+        self.assertEqual(Path(ready["root"]), root / "ue")
+        with self.assertRaises(StorageError):
+            self.source.verified_existing_installation(self.project_dir, root, lambda: True)
+        for state in ("active", "quarantined", "unverified"):
+            with self.subTest(state=state), patch.object(unreal_adapter, "_prepared_operation_state", return_value=state):
+                with self.assertRaisesRegex(StorageError, state):
+                    self.source.verified_existing_installation(self.project_dir, root, lambda: False)
+        (root / "ue" / unreal_adapter.CMD_REL).write_bytes(b"modified")
+        other = self.prepare()
+        self.assertNotEqual(other, root)
+        before = set(root.parent.iterdir())
+        with self.assertRaisesRegex(StorageError, "cópia"):
+            self.source.verified_existing_installation(self.project_dir, root, lambda: False)
+        self.assertEqual(set(root.parent.iterdir()), before)
 
     def test_ordinary_installed_update_invalidates_reusable_copy(self):
         old = self.prepare()
