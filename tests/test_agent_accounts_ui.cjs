@@ -32,8 +32,9 @@ const profiles = [
     state: "expired", plan: "Max", models: [], limits: [], sessions: 3},
 ];
 
-function fixture(serve, accounts = profiles, agents = providers) {
+function fixture(serve, accounts = profiles, agents = providers, serveHygiene = () => ({status: "unavailable"})) {
   const calls = [];
+  const hygieneCalls = [];
   const confirmations = [];
   let confirmed = true;
   let current = true;
@@ -60,6 +61,7 @@ function fixture(serve, accounts = profiles, agents = providers) {
   const controls = {
     "account-add": addForm, "account-list": list, "account-list-status": status,
     "account-list-retry": retry, "account-add-submit": element(), "account-add-name": element(),
+    "hygiene-refresh": element(), "hygiene-status": element(), "hygiene-details": element(),
   };
   function button(action, editor) {
     const id = `account-${action}-${editor.dataset.accountId}`;
@@ -74,13 +76,17 @@ function fixture(serve, accounts = profiles, agents = providers) {
     beginRender: () => () => current,
     confirm: message => { confirmations.push(message); return confirmed; },
     api: async (method, url, body) => {
+      if (url === "/api/supervision/hygiene") {
+        hygieneCalls.push([method, url, body]);
+        return serveHygiene();
+      }
       calls.push([method, url, body]);
       return serve(method, url, body, {accounts, agents});
     },
   };
   vm.runInNewContext(source, context);
   const event = target => ({target, preventDefault() { this.prevented = true; }});
-  return {context, calls, confirmations, status, retry, addForm, list, controls, event, button,
+  return {context, calls, hygieneCalls, confirmations, status, retry, addForm, list, controls, event, button,
     leave: () => { current = false; }, decline: () => { confirmed = false; }};
 }
 
@@ -225,5 +231,41 @@ function fixture(serve, accounts = profiles, agents = providers) {
   complete();
   await loading;
   assert.equal(racing.list.html, undefined);
+
+  const hygieneResponses = [
+    {status: "ok", generated_at: sampleAt, counts: {orphan_consoles: 0}},
+    {status: "attention", counts: {descendente_orfao: 2, disposable_temps: 3},
+      findings: [{kind: "descendente_orfao", count: 2, detail: "Detalhe <local>"}],
+      actions: [{action: "candidato", result: "observado"}, {action: "encerrar", result: "encerrado"}]},
+    {status: "unavailable", reason: "O relatório expirou."},
+  ];
+  const supervision = fixture(response, [], providers, () => {
+    if (!hygieneResponses.length) throw new Error("Detalhe interno");
+    return hygieneResponses.shift();
+  });
+  assert.equal(supervision.hygieneCalls.length, 0);
+  await supervision.context.renderAgentAccounts();
+  assert.match(supervision.context.view.innerHTML, /Supervisão — Higiene operacional/);
+  const { "hygiene-refresh": refresh, "hygiene-status": hygieneStatus,
+    "hygiene-details": hygieneDetails } = supervision.controls;
+  assert.equal(hygieneStatus.textContent, "OK");
+  assert.match(hygieneDetails.innerHTML, /Consoles órfãos<\/dt><dd>0/);
+  assert.ok(hygieneDetails.innerHTML.includes(new Date(sampleAt).toLocaleString("pt-BR")));
+  await refresh.onclick();
+  assert.equal(hygieneStatus.textContent, "Atenção");
+  assert.match(hygieneDetails.innerHTML, /Processos órfãos de execuções supervisionadas<\/dt><dd>2/);
+  assert.match(hygieneDetails.innerHTML, /Temporários descartáveis<\/dt><dd>3/);
+  assert.match(hygieneDetails.innerHTML, /Detalhe &lt;local&gt;/);
+  assert.match(hygieneDetails.innerHTML, /Candidato à limpeza · Observado/);
+  assert.match(hygieneDetails.innerHTML, /Encerrar processo · Encerrado/);
+  await refresh.onclick();
+  assert.equal(hygieneStatus.textContent, "Indisponível");
+  assert.match(hygieneDetails.innerHTML, /O relatório expirou/);
+  await refresh.onclick();
+  assert.equal(hygieneStatus.textContent, "Indisponível");
+  assert.match(hygieneDetails.textContent, /Não foi possível consultar o relatório/);
+  assert.equal(refresh.disabled, false);
+  assert.deepEqual(supervision.hygieneCalls, Array.from({length: 4}, () => ["GET", "/api/supervision/hygiene", undefined]));
+
   console.log("Contas e agentes — regressão da interface: OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

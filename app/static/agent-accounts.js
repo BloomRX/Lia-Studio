@@ -157,6 +157,85 @@ function agentAccountsGroups(data, drafts) {
   </section>`).join("");
 }
 
+const hygieneLabels = new Map(Object.entries({
+  orphan_consoles: "Consoles órfãos",
+  consoles_orfaos: "Consoles órfãos",
+  console_openconsole_sem_cliente: "Consoles OpenConsole sem cliente",
+  console_conhost_pai_morto: "Consoles conhost sem processo pai",
+  orphan_processes: "Processos órfãos de execuções supervisionadas",
+  processos_orfaos: "Processos órfãos de execuções supervisionadas",
+  descendente_orfao: "Processos órfãos de execuções supervisionadas",
+  worker_concluido_vivo: "Processos ativos após a conclusão da execução",
+  disposable_temps: "Temporários descartáveis",
+  disposable_temp_files: "Temporários descartáveis",
+  temporarios_descartaveis: "Temporários descartáveis",
+  temporarios_antigos: "Diretórios com temporários antigos",
+  processos: "Processos observados",
+  processos_sem_consulta: "Processos sem consulta",
+  candidatos_limpeza: "Candidatos à limpeza",
+  candidato: "Candidato à limpeza",
+  simular: "Simular encerramento",
+  encerrar: "Encerrar processo",
+  observado: "Observado",
+  encerraria: "Encerramento simulado",
+  encerrado: "Encerrado",
+  limite_excedido: "Limite excedido",
+  acesso_negado: "Acesso negado",
+  condicao_mudou: "Condição mudou",
+  erro: "Erro",
+  suggested: "Sugerida",
+  completed: "Realizada",
+}));
+
+function hygieneLabel(value) {
+  const key = value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase().replace(/[ -]+/g, "_");
+  return hygieneLabels.get(key) || value.replaceAll("_", " ");
+}
+
+function hygieneReportDetails(report) {
+  const generated = `<dl class="history-fields"><dt>Gerado em</dt><dd>${esc(agentAccountDate(report.generated_at))}</dd></dl>`;
+  if (report.status === "unavailable") return `${generated}<p>${esc(report.reason || "Relatório indisponível.")}</p>`;
+  const counts = Object.entries(report.counts || {});
+  const findings = report.findings || [];
+  const actions = report.actions || [];
+  return `${generated}
+    ${counts.length ? `<h3>Contagens por categoria</h3><dl class="history-fields">${counts.map(([kind, count]) =>
+      `<dt>${esc(hygieneLabel(kind))}</dt><dd>${esc(count.toLocaleString("pt-BR"))}</dd>`).join("")}</dl>` : ""}
+    ${findings.length ? `<h3>Achados</h3><ul class="clean">${findings.map(({kind, count, detail}) =>
+      `<li>${esc([hygieneLabel(kind), count?.toLocaleString("pt-BR"), detail].filter(Boolean).join(" · "))}</li>`).join("")}</ul>` : ""}
+    <h3>Ações sugeridas ou realizadas pelo Agent Hub</h3>
+    ${actions.length ? `<ul class="clean">${actions.map(({action, result}) =>
+      `<li>${esc([action, result].filter(Boolean).map(hygieneLabel).join(" · "))}</li>`).join("")}</ul>` :
+      '<p class="muted">Nenhuma ação informada.</p>'}`;
+}
+
+function loadHygieneSection(current) {
+  const button = document.getElementById("hygiene-refresh");
+  const status = document.getElementById("hygiene-status");
+  const details = document.getElementById("hygiene-details");
+  const states = new Map([["ok", "OK"], ["attention", "Atenção"], ["unavailable", "Indisponível"]]);
+  button.onclick = async () => {
+    if (button.disabled || !current()) return;
+    button.disabled = true;
+    status.textContent = "Consultando relatório…";
+    details.innerHTML = "";
+    try {
+      const report = await api("GET", "/api/supervision/hygiene");
+      if (!current()) return;
+      if (!states.has(report?.status)) throw new Error();
+      details.innerHTML = hygieneReportDetails(report);
+      status.textContent = states.get(report.status);
+    } catch {
+      if (!current()) return;
+      status.textContent = "Indisponível";
+      details.textContent = "Não foi possível consultar o relatório de higiene.";
+    } finally {
+      if (current()) button.disabled = false;
+    }
+  };
+  return button.onclick();
+}
+
 async function renderAgentAccounts() {
   const current = beginRender();
   view.innerHTML = `<h1>Configurações — Contas e agentes</h1>${settingsNavigation("accounts")}
@@ -175,7 +254,14 @@ async function renderAgentAccounts() {
     </section>
     <p id="account-list-status" role="status">Carregando contas…</p>
     <button id="account-list-retry" class="ghost" type="button" hidden>Recarregar contas</button>
-    <div id="account-list"></div>`;
+    <div id="account-list"></div>
+    <section class="card" aria-labelledby="hygiene-heading">
+      <h2 id="hygiene-heading">Supervisão — Higiene operacional</h2>
+      <button id="hygiene-refresh" class="ghost" type="button">Atualizar</button>
+      <p id="hygiene-status" role="status"></p>
+      <div id="hygiene-details"></div>
+    </section>`;
+  void loadHygieneSection(current);
   const form = document.getElementById("account-add");
   const list = document.getElementById("account-list");
   const status = document.getElementById("account-list-status");

@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
+from .lia import hygiene_report
 from .lia.storage import FieldError, Storage, StorageError, storage_id
 from .lia import resource_admission
 
@@ -750,6 +751,10 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "headless", "development-policy"] and method == "POST":
                 _require_local_owner(self)
                 return headless.development_policy(storage, body)
+            if parts == ["api", "supervision", "hygiene"] and method == "GET":
+                if not _local_engine_access(self):
+                    return {"error": "o relatório de higiene exige o Studio local em loopback"}, 403
+                return hygiene_report.get_report(), 200
             if parts[:2] == ["api", "agent-accounts"]:
                 if not _local_engine_access(self):
                     return {"error": "contas de agentes requerem o Studio local em loopback"}, 403

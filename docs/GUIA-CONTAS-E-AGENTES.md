@@ -36,6 +36,10 @@ Em **Configurações → Contas e agentes**, confira a versão e o caminho do Cl
 
 `claude auth status` fornece autenticação e, quando disponíveis, plano e expiração do login. O catálogo da assinatura e seus contadores ficam no cliente oficial. O SDK tem descoberta de modelos para integrações programáticas, sujeitas às regras de autenticação da Anthropic. Em **Conversas e agentes**, deixe modelo e esforço em branco para usar o padrão do CLI ou informe uma opção conferida no terminal. [Política oficial de integração](https://code.claude.com/docs/en/legal-and-compliance).
 
+## Higiene operacional
+
+Em **Configurações → Contas e agentes → Supervisão**, o Studio exibe o estado, a data, as contagens e as ações informadas pelo Agent Hub. A consulta é local e somente leitura. Use **Atualizar** para consultar novamente. O cache dura 60 segundos. Quando a variável `LIA_HIGIENE_RELATORIO` aponta para um arquivo JSON local, o Studio usa esse arquivo.
+
 ## Validação e escopo
 
 Os testes locais usam perfis vazios, adaptadores controlados e um console Windows de teste. A homologação de login, inferência sob assinaturas reais e cobrança requer o proprietário e uma conta com uso adicional desativado. A ampliação de funcionalidades Unreal fica em pausa durante esta entrega. Relatos permanece em R0.
