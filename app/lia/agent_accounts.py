@@ -237,33 +237,169 @@ def _busy(key):
     return key in _LIVE or key in _IN_USE
 
 
+_QUOTA_KINDS = {300: "five_hour", 10080: "weekly"}
+_TOKEN_FIELDS = {"input": "fresh_input_tokens", "cached": "cache_read_tokens",
+                 "output": "output_tokens", "reasoning": "reasoning_output_tokens"}
+
+
+def _quota_windows(status, verification, live, now):
+    windows = {}
+    now_timestamp = now.timestamp()
+
+    def add(limits, source, verified_at=None):
+        for limit in limits or ():
+            if not isinstance(limit, dict):
+                continue
+            projected = {field: limit.get(field) for field in _LIMIT_FIELDS}
+            sample = _auth_date(limit.get("sample_at") or verified_at)
+            if sample is None or not _valid_limit(projected):
+                continue
+            kind = _QUOTA_KINDS.get(limit["window_minutes"], "other")
+            key = kind, limit["label"], limit["window_minutes"]
+            if key in windows and sample < _auth_date(windows[key]["sample_at"]):
+                continue
+            reset = limit["resets_at"]
+            windows[key] = {**projected, "kind": kind, "source": source,
+                            "sample_at": sample.isoformat(),
+                            "age_seconds": max(0, int((now - sample).total_seconds())),
+                            "renews_at": reset, "renewed_since_sample": (
+                                reset is not None and reset <= now_timestamp)}
+
+    if status.get("state") in ("connected", "limited"):
+        add(status.get("limits"), "current", status.get("_quota_sample_at") or verification.get("verified_at"))
+    elif not status and verification.get("state") in ("connected", "limited"):
+        add(verification.get("limits"), "history", verification.get("verified_at"))
+    add(live, "current")
+    for window_minutes, kind in _QUOTA_KINDS.items():
+        if not any(key[0] == kind for key in windows):
+            windows[(kind, None, window_minutes)] = {
+                "kind": kind, "label": None, "window_minutes": window_minutes, "used_percent": None,
+                "source": "unavailable", "sample_at": None, "age_seconds": None, "renews_at": None,
+                "renewed_since_sample": False}
+    return list(windows.values())
+
+
+def _account_execution_details(storage, accounts):
+    # Reuse the validated Agent Runtime history and its process ownership lookup.
+    from . import agent_runtime
+
+    candidates = {aid: [] for aid in accounts}
+    with storage.stage_lock:
+        for project in storage.list_projects():
+            pid = project["id"]
+            for run in agent_runtime._load(storage, pid):
+                account = run.get("account") or {}
+                aid = account.get("id")
+                if (run["agent"] == "codex" and aid in accounts and run["started_at"]
+                    and (account["profile"], account["identity"]) == accounts[aid]):
+                    candidates[aid].append((pid, run, agent_runtime._process_for(storage, pid, run)))
+
+    def mission(pid, run):
+        try:
+            name = agent_runtime.task_of(storage, pid, run["module_id"], run["task_id"])["name"]
+        except StorageError:
+            name = None
+        return {"project_id": pid, "module_id": run["module_id"], "task_id": run["task_id"], "name": name}
+
+    def session_id(value):
+        return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) else None
+
+    def session(pid, run, thread):
+        return {"id": thread, "run_id": run["id"], "state": run["state"], "mission": mission(pid, run)}
+
+    details = {}
+    for aid, runs in candidates.items():
+        runs.sort(key=lambda item: (_auth_date(item[1]["started_at"]) or datetime.min.replace(tzinfo=timezone.utc),
+                                    item[1]["id"]), reverse=True)
+        latest = runs[0] if runs else None
+        threads = {}
+        active = None
+        for item in runs:
+            pid, run, process = item
+            result = run["result"] or {}
+            if process is not None and active is None:
+                active = item
+            thread = session_id(result.get("session_id"))
+            if thread and result.get("session_origin") != "assigned_by_studio":
+                threads.setdefault(thread, (pid, run))
+        observation = ((latest[1]["result"] or {}).get("observation") or {}) if latest else {}
+        live_quota = None
+        active_session = None
+        if active:
+            pid, run, process = active
+            progress = agent_runtime._public(run, process)["progress"]
+            live = progress["observation"]
+            live_quota = live.get("quota_windows")
+            thread = session_id(progress.get("session_id"))
+            if active is latest:
+                observation = live
+            active_session = session(pid, run, thread)
+        usage = observation.get("usage") or {}
+        tokens = dict.fromkeys(_TOKEN_FIELDS)
+        for key, field in _TOKEN_FIELDS.items():
+            value = usage.get(field)
+            if type(value) is int and value >= 0:
+                tokens[key] = value
+        thread, previous = next(iter(threads.items()), (None, None))
+        details[aid] = {"sessions": len(threads), "tokens": tokens if any(v is not None for v in tokens.values()) else None,
+                        "last_mission": mission(*latest[:2]) if latest else None,
+                        "last_session": session(*previous, thread) if previous else None,
+                        "active_session": active_session, "live_quota": live_quota}
+    return details
+
+
 def _public(storage, account_id, row):
     key = _key(storage, account_id)
-    status = {name: value for name, value in _AUTH.get(key, {}).items() if not name.startswith("_")}
+    auth = _AUTH.get(key, {})
+    status = {name: value for name, value in auth.items() if not name.startswith("_")}
     activity = _LIVE.get(key)
     # Only the accounts screen uses the saved verification for display.
+    verification = row.get("last_verification")
+    quota = (_quota_windows(auth, verification or {}, None, datetime.now(timezone.utc))
+             if row["agent"] == "codex" else None)
     return {"id": account_id, "agent": row["agent"], **{k: row[k] for k in _OPTIONS},
             "state": "unchecked", "plan": None, "models": None, "limits": None,
-            "login_expires_at": None, "last_verification": row.get("last_verification"), **status,
+            "login_expires_at": None, "last_verification": verification, **status,
+            **({"quota_windows": quota, "tokens": None, "last_mission": None, "last_session": None,
+                "active_session": None} if quota is not None else {}),
             "activity": "session_in_use" if key in _IN_USE else "account_operation" if activity else "idle",
             **({"state": "connecting"} if activity == "login" else {}),
             **({"client_open": True} if activity == "inspect" else {})}
 
 
-def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=True):
+def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=True, include_execution=False):
     clis = {agent: find_executable(agent, candidates) for agent in AGENTS}
     stamps = {agent: _executable_stamp(exe) for agent, exe in clis.items()}
     with _LOCK:
         accounts = []
-        for aid, row in _load(storage)["accounts"].items():
+        rows = _load(storage)["accounts"]
+        statuses = {}
+        for aid, row in rows.items():
             account = _public(storage, aid, row)
-            seen = _AUTH.get(_key(storage, aid), {}).get("_cli_stamp")
+            status = _AUTH.get(_key(storage, aid), {})
+            statuses[aid] = status
+            seen = status.get("_cli_stamp")
             if seen is not None and seen != stamps[row["agent"]]:
                 account.update(models=None, catalog_stale=True)
             accounts.append(account)
     if sessions is not None:
         for account in accounts:
             account["sessions"] = sessions.get(account["id"], 0) if account["agent"] == "codex" else None
+    if include_execution:
+        scopes = {aid: (row["profile"], row["identity"]) for aid, row in rows.items() if row["agent"] == "codex"}
+        try:
+            details = _account_execution_details(storage, scopes) if scopes else {}
+        except StorageError:
+            details = {}
+        for account in accounts:
+            detail = details.get(account["id"])
+            if detail is None:
+                continue
+            live = detail.pop("live_quota")
+            account.update(detail)
+            if live:
+                account["quota_windows"] = _quota_windows(statuses[account["id"]], account["last_verification"] or {},
+                                                          live, datetime.now(timezone.utc))
     return {"accounts": accounts, "agents": [
         {"id": agent, "provider": info["provider"], "label": info["label"],
          "available": clis[agent] is not None, "cli": cli_info(agent, clis[agent], inspect_version=inspect_cli_versions),
@@ -476,6 +612,7 @@ def parse_codex_limits(result):
         windows.append((primary.get("limitId") or "codex", primary))
     limits, reached, extra = [], False, False
     listed = set()
+    sample_at = datetime.now(timezone.utc).isoformat()
     for key, row in windows:
         if not isinstance(row, dict) or not isinstance(key, str) or not MODEL.fullmatch(key):
             continue
@@ -492,6 +629,7 @@ def parse_codex_limits(result):
                 continue
             listed.add((key, window))
             limits.append({"label": key, "used_percent": percent,
+                           "sample_at": sample_at,
                            "window_minutes": info.get("windowDurationMins") if type(info.get("windowDurationMins")) is int else None,
                            "resets_at": info.get("resetsAt") if type(info.get("resetsAt")) is int else None})
     return limits or None, reached, extra
@@ -523,7 +661,8 @@ def _read_codex_status(rpc):
         pass
     try:
         limits, reached, extra = parse_codex_limits(rpc.request("account/rateLimits/read"))
-        status.update(limits=limits, extra_credits_reported=extra)
+        status.update(limits=[{field: limit[field] for field in _LIMIT_FIELDS} for limit in limits] if limits else None,
+                      _quota_sample_at=limits[0]["sample_at"] if limits else None, extra_credits_reported=extra)
         if reached:
             status["state"] = "limited"
     except engine_process.InteractionRequired:

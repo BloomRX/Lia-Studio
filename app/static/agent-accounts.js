@@ -20,19 +20,55 @@ const agentAccountActivities = new Map([
   ["account_operation", "Operação de conta em andamento"],
   ["idle", "Ociosa no Studio"],
 ]);
+const agentAccountQuotaSources = new Map([
+  ["current", "ATUAL"], ["history", "HISTÓRICA"], ["unavailable", "INDISPONÍVEL"],
+]);
+const agentAccountTokenLabels = [["input", "Entrada sem cache"], ["cached", "Cache"],
+  ["output", "Saída"], ["reasoning", "Raciocínio"]];
 
 function agentAccountDate(value) {
-  if (!value) return "Indisponível";
+  if (value == null) return "Indisponível";
   const date = new Date(typeof value === "number" ? value * 1000 : value);
   return Number.isNaN(date.getTime()) ? "Indisponível" : date.toLocaleString("pt-BR");
+}
+
+function agentAccountAge(seconds) {
+  if (!Number.isInteger(seconds)) return "";
+  if (seconds < 60) return "há menos de 1 min";
+  if (seconds < 3600) return `há ${Math.floor(seconds / 60)} min`;
+  if (seconds < 86400) return `há ${Math.floor(seconds / 3600)} h`;
+  return `há ${Math.floor(seconds / 86400)} d`;
+}
+
+function agentAccountQuota(windows) {
+  if (!windows?.length) return "Indisponível";
+  const provenance = [...new Set(windows.filter(window => window.source !== "unavailable").map(window =>
+    window.source === "current" ? "Última consulta nesta execução" : `Histórico de ${agentAccountDate(window.sample_at)}`))];
+  return `${provenance.map(label => `<p>${esc(label)}</p>`).join("")}<ul class="clean">${windows.map(window => {
+    const kind = window.kind === "five_hour" ? "5 horas" : window.kind === "weekly" ? "semanal" : "";
+    const name = [window.label, kind].filter(Boolean).join(" · ") || "Limite do plano";
+    const source = agentAccountQuotaSources.get(window.source) || "INDISPONÍVEL";
+    const usage = Number.isFinite(window.used_percent) ? ` · ${Math.round((100 - window.used_percent) * 100) / 100}% restante` : "";
+    const age = agentAccountAge(window.age_seconds);
+    const renewal = window.source === "unavailable" ? "" : window.renews_at == null ? " · Renovação indisponível" :
+      ` · Renovação em ${agentAccountDate(window.renews_at)}`;
+    const warning = window.renewed_since_sample ? " · O horário de renovação informado na amostra já passou" : "";
+    return `<li>${esc(`${name} · ${source}${usage}${age ? ` · ${age}` : ""}${renewal}${warning}`)}</li>`;
+  }).join("")}</ul>`;
+}
+
+function agentAccountSession(session) {
+  if (!session) return "Indisponível";
+  const mission = session.mission?.name || session.mission?.task_id;
+  return esc([session.id || `Execução ${session.run_id} · ID da sessão indisponível`, mission].filter(Boolean).join(" · "));
 }
 
 function agentAccountDetails(account) {
   const models = Array.isArray(account.models) ? account.models : [];
   const count = account.last_verification?.model_count;
-  const currentLimits = Array.isArray(account.limits) && account.limits.length > 0;
-  const limits = currentLimits ? account.limits : account.last_verification?.limits || [];
   const sessions = Array.isArray(account.sessions) ? account.sessions.length : account.sessions;
+  const tokens = account.tokens && agentAccountTokenLabels.map(([key, label]) =>
+    `${label} ${Number.isInteger(account.tokens[key]) ? account.tokens[key].toLocaleString("pt-BR") : "indisponível"}`).join(" · ");
   return `<dl class="history-fields">
     <dt>Plano</dt><dd>${esc(account.plan || "Indisponível")}</dd>
     <dt>Expiração do login</dt><dd>${esc(agentAccountDate(account.login_expires_at))}</dd>
@@ -40,19 +76,19 @@ function agentAccountDetails(account) {
       <ul class="clean">${models.map(model => `<li>${esc(typeof model === "string" ? model : model.label || model.id)}</li>`).join("")}</ul></details>` :
         Number.isInteger(count) ? `${esc(count)} ${count === 1 ? "modelo informado" : "modelos informados"}` :
           account.agent === "claude" ? "Consulte /model no Claude Code" : "Indisponível"}</dd>
-    <dt>Franquia informada</dt><dd>${limits.length ? `<p>${currentLimits ? "Última consulta nesta execução" : `Histórico de ${esc(agentAccountDate(account.last_verification.verified_at))}`}</p><ul class="clean">${limits.map(limit => `<li>${esc(limit.label || "Limite do plano")}
-      ${Number.isFinite(limit.used_percent) ? ` · ${esc(Math.round((100 - limit.used_percent) * 100) / 100)}% restante` : ""}
-      ${limit.window_minutes === 300 ? " · 5 horas" : limit.window_minutes === 10080 ? " · semanal" : limit.window_minutes ? ` · janela de ${esc(limit.window_minutes)} min` : ""}
-      ${limit.resets_at ? ` · renova em ${esc(agentAccountDate(limit.resets_at))}` : ""}</li>`).join("")}</ul>` :
-        account.agent === "claude" ? "Consulte /usage no Claude Code" : "Indisponível"}</dd>
+    <dt>Franquia informada</dt><dd>${account.agent === "claude" ? "Consulte /usage no Claude Code" : agentAccountQuota(account.quota_windows)}</dd>
     <dt>Atividade</dt><dd>${esc(agentAccountActivities.get(account.activity) || "Indisponível")}</dd>
     <dt>Sessões associadas</dt><dd>${Number.isInteger(sessions) ? esc(sessions) : "Indisponível"}</dd>
+    ${account.agent === "codex" ? `
+      <dt>Tokens da última execução</dt><dd>${esc(tokens || "Indisponível")}</dd>
+      <dt>Última missão</dt><dd>${esc(account.last_mission?.name || account.last_mission?.task_id || "Indisponível")}</dd>
+      <dt>Última sessão registrada</dt><dd>${agentAccountSession(account.last_session)}</dd>
+      <dt>Sessão ativa</dt><dd>${account.active_session ? agentAccountSession(account.active_session) : "Sem sessão ativa"}</dd>` : ""}
   </dl>`;
 }
 
 function agentAccountCard(account, agent, draft = {}) {
   const verification = account.last_verification;
-  const liveLimits = account.limits;
   if (account.state === "unchecked" && verification) account = {...account, ...verification};
   const id = esc(account.id);
   const values = { ...account, ...draft };
@@ -67,7 +103,7 @@ function agentAccountCard(account, agent, draft = {}) {
     ${agent.native ? '<p class="muted">As sessões são abertas no CLI oficial.</p>' : ""}
     ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}
     ${account.catalog_stale ? '<p class="banner warn">O executável do CLI mudou. Atualize o catálogo desta conta.</p>' : ""}
-    ${agentAccountDetails({...account, limits: liveLimits})}
+    ${agentAccountDetails(account)}
     ${account.agent === "claude" ? `<p class="muted" id="account-native-help-${id}">
       A consulta de autenticação do Claude Code informa o plano e a expiração, quando disponíveis. No terminal oficial, use <code>/model</code>
       para ver os modelos e as opções de esforço. Use <code>/usage</code> para ver as janelas de cinco horas e semanal, limites por modelo e horários de renovação que o plano disponibiliza.</p>` : ""}

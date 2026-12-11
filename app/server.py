@@ -755,7 +755,7 @@ class Handler(BaseHTTPRequestHandler):
                     return {"error": "contas de agentes requerem o Studio local em loopback"}, 403
                 if len(parts) == 2 and method == "GET":
                     return agent_accounts.list_accounts(storage, agent_runtime.discover_clis(),
-                                                        agent_runtime.account_sessions(storage)), 200
+                                                        include_execution=True), 200
                 if len(parts) == 2 and method == "POST":
                     return agent_accounts.create(storage, body), 201
                 if len(parts) == 3 and method == "PUT":

@@ -13,12 +13,21 @@ const providers = [
     cli: {version: "2.1.325", path: "C:/CLI/claude.exe"}},
   {id: "future", provider: "Futuro", label: "Agente futuro", available: false},
 ];
+const sampleAt = "2026-12-10T12:05:06+00:00";
+const renewal = 1_800_000_000;
+const unavailable = kind => ({kind, source: "unavailable", sample_at: null, age_seconds: null, renews_at: null});
+const fiveHour = {kind: "five_hour", label: "codex", source: "current", sample_at: sampleAt,
+  age_seconds: 720, used_percent: 0, renews_at: renewal, renewed_since_sample: false};
 const profiles = [
   {id: "one", agent: "codex", name: "Principal <dev>", enabled: true, default: true, subscription_only: false,
     state: "connected", activity: "session_in_use", plan: "Pro", models: [{id: "test-model", label: "Modelo <controlado>"}],
-    limits: [{label: "Codex", used_percent: 0, window_minutes: 60, resets_at: 1_800_000_000}], sessions: 0},
+    quota_windows: [fiveHour, unavailable("weekly")], sessions: 0,
+    tokens: {input: 21, cached: 0, output: 7, reasoning: null},
+    last_mission: {name: "Missão <ativa>"}, last_session: {id: "thread-previous", mission: {name: "Missão anterior"}},
+    active_session: {id: "thread-live", mission: {name: "Missão <ativa>"}}},
   {id: "two", agent: "codex", name: "Codex QA", enabled: false, default: false, subscription_only: false,
-    state: "disconnected", plan: null, models: null, limits: null, sessions: null, catalog_stale: true},
+    state: "disconnected", plan: null, models: null, limits: null, sessions: null, catalog_stale: true,
+    quota_windows: [unavailable("five_hour"), unavailable("weekly")], tokens: null},
   {id: "three", agent: "claude", name: "Claude Design", enabled: true, default: true, subscription_only: true,
     state: "expired", plan: "Max", models: [], limits: [], sessions: 3},
 ];
@@ -99,27 +108,35 @@ function fixture(serve, accounts = profiles, agents = providers) {
   assert.match(f.list.html, /Codex CLI desatualizado.*0\.166\.0/);
   assert.match(f.list.html, /O executável do CLI mudou/);
   assert.match(f.list.html, /Última consulta nesta execução/);
-  assert.match(f.list.html, /100% restante/);
+  assert.ok(f.list.html.includes(`5 horas · ATUAL · 100% restante · há 12 min · Renovação em ${new Date(renewal * 1000).toLocaleString("pt-BR")}`));
+  assert.match(f.list.html, /semanal · INDISPONÍVEL/);
+  assert.match(f.list.html, /5 horas · INDISPONÍVEL/);
+  assert.match(f.list.html, /Tokens da última execução<\/dt><dd>Entrada sem cache 21 · Cache 0 · Saída 7 · Raciocínio indisponível/);
+  assert.match(f.list.html, /Tokens da última execução<\/dt><dd>Indisponível/);
+  assert.match(f.list.html, /Última missão<\/dt><dd>Missão &lt;ativa&gt;/);
+  assert.match(f.list.html, /Última sessão registrada<\/dt><dd>thread-previous · Missão anterior/);
+  assert.match(f.list.html, /Sessão ativa<\/dt><dd>thread-live · Missão &lt;ativa&gt;/);
+  assert.match(f.list.html, /Sessão ativa<\/dt><dd>Sem sessão ativa/);
   assert.match(f.list.html, /Desabilitada no Studio/);
   assert.match(f.list.html, /Autenticação expirada/);
   assert.match(f.list.html, /Sessões associadas<\/dt><dd>3/);
   assert.match(f.list.html, /Atividade<\/dt><dd>Em uso pelo Studio/);
   assert.match(f.list.html, /Atividade<\/dt><dd>Indisponível/);
-  assert.match(f.list.html, /<dt>Franquia informada<\/dt><dd>Indisponível/);
   assert.match(f.list.html, /Versão do CLI<\/dt><dd>2\.1\.325/);
   assert.match(f.list.html, /Consulte \/model no Claude Code/);
   assert.match(f.list.html, /Consulte \/usage no Claude Code/);
   assert.match(f.list.html, /janelas de cinco horas e semanal/);
-  assert.doesNotMatch(f.list.html, /<dev>|<controlado>/);
+  assert.doesNotMatch(f.list.html, /<dev>|<controlado>|<ativa>/);
 
-  const verifiedAt = "2026-12-10T12:05:06+00:00";
+  const verifiedAt = sampleAt;
   const expiresAt = "2026-12-20T12:05:06+00:00";
   const reopened = fixture(response, [{...profiles[0], state: "unchecked", plan: null, models: null, limits: null,
-    last_verification: {state: "limited", plan: "Pro", model_count: 2, limits: [
-      {...profiles[0].limits[0], window_minutes: 300, used_percent: 70},
-      {...profiles[0].limits[0], window_minutes: 10080, used_percent: 15},
+    quota_windows: [
+      {...fiveHour, source: "history", age_seconds: 10800, used_percent: 70, renewed_since_sample: true},
+      {...fiveHour, kind: "weekly", source: "history", age_seconds: 10800, used_percent: 15, renews_at: null},
+      {...fiveHour, kind: "other", label: "modelo-extra", source: "history", age_seconds: 10800},
     ],
-      login_expires_at: expiresAt, verified_at: verifiedAt}}]);
+    last_verification: {state: "limited", plan: "Pro", model_count: 2, login_expires_at: expiresAt, verified_at: verifiedAt}}]);
   await reopened.context.renderAgentAccounts();
   assert.ok(reopened.list.html.includes(`Verificada em ${new Date(verifiedAt).toLocaleString("pt-BR")}`));
   assert.ok(reopened.list.html.includes(`Expiração do login</dt><dd>${new Date(expiresAt).toLocaleString("pt-BR")}`));
@@ -128,8 +145,9 @@ function fixture(serve, accounts = profiles, agents = providers) {
   assert.match(reopened.list.html, /<dt>Modelos<\/dt><dd>2 modelos informados/);
   assert.match(reopened.list.html, /Histórico de/);
   assert.doesNotMatch(reopened.list.html, /Última consulta nesta execução/);
-  assert.match(reopened.list.html, /30% restante\s+· 5 horas/);
-  assert.match(reopened.list.html, /85% restante\s+· semanal/);
+  assert.match(reopened.list.html, /5 horas · HISTÓRICA · 30% restante · há 3 h.*O horário de renovação informado na amostra já passou/);
+  assert.match(reopened.list.html, /semanal · HISTÓRICA · 85% restante · há 3 h · Renovação indisponível/);
+  assert.match(reopened.list.html, /modelo-extra · HISTÓRICA/);
   assert.doesNotMatch(reopened.list.html, /Autenticação ainda não verificada|test-model|<details>/);
   assert.match(reopened.list.html, /data-account-action="status">Verificar e atualizar catálogo/);
   await reopened.list.onclick(reopened.event(reopened.button("status", reopened.list.editors[0])));

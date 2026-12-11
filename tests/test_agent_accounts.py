@@ -1,5 +1,5 @@
 """Multi-account persistence and independent official CLI context with controlled fixtures."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import agent_accounts as accounts, agent_runtime
+from app.lia import agent_accounts as accounts, agent_runtime, planning
 from app.lia.storage import Storage, StorageError
 
 
@@ -24,8 +24,6 @@ mode = sys.argv[1]
 child = subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", "import time; time.sleep(60)"],
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          creationflags=subprocess.CREATE_NO_WINDOW)
-if mode == "closed_input":
-    os.close(sys.stdin.fileno())
 Path("child-pid").write_text(str(child.pid), encoding="ascii")
 if mode in ("closed_input", "no_response"):
     time.sleep(60)
@@ -85,6 +83,116 @@ class TestAgentAccounts(unittest.TestCase):
 
     def action(self, account_id, action):
         return accounts.operate(self.store, account_id, action, {"confirm": True}, {})
+
+    def test_quota_sources_age_renewal_and_failed_probe(self):
+        aid = self.add("codex", "Codex")
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        sample = now - timedelta(minutes=12)
+        reset = int((now - timedelta(minutes=2)).timestamp())
+        weekly_reset = int((now + timedelta(days=2)).timestamp())
+        limits = [{"label": "codex", "used_percent": 25, "window_minutes": 300, "resets_at": reset},
+                  {"label": "codex", "used_percent": 4, "window_minutes": 10080, "resets_at": weekly_reset},
+                  {"label": "modelo-extra", "used_percent": 0, "window_minutes": 60, "resets_at": None}]
+        key = accounts._key(self.store, aid)
+        with (patch.object(accounts, "_AUTH", {}), patch.object(accounts, "find_executable", return_value=None),
+              patch.object(accounts, "datetime", wraps=datetime) as clock):
+            def quota():
+                account, = accounts.list_accounts(self.store, {}, inspect_cli_versions=False)["accounts"]
+                return account["quota_windows"]
+
+            clock.now.return_value = now
+            missing = quota()
+            self.assertEqual([window["kind"] for window in missing], ["five_hour", "weekly"])
+            self.assertTrue(all(window["source"] == "unavailable" and window["age_seconds"] is None
+                                and window["renews_at"] is None for window in missing))
+            clock.now.return_value = sample
+            accounts._remember_identity(self.store, aid, {"state": "connected", "limits": limits, "_identity": "a" * 64})
+            clock.now.return_value = now
+            current = quota()
+            self.assertEqual(current[0], {**limits[0], "kind": "five_hour", "source": "current",
+                                         "sample_at": sample.isoformat(), "age_seconds": 720,
+                                         "renews_at": reset, "renewed_since_sample": True})
+            self.assertEqual(current[1]["renews_at"], weekly_reset)
+            self.assertFalse(current[1]["renewed_since_sample"])
+            self.assertEqual((current[2]["kind"], current[2]["label"]), ("other", "modelo-extra"))
+            accounts._AUTH.clear()
+            self.assertEqual(quota(), [{**window, "source": "history"} for window in current])
+            self.assertEqual(self.action(aid, "status")["state"], "unavailable")
+            self.assertEqual(quota(), missing)
+            self.assertEqual(accounts._AUTH[key]["state"], "unavailable")
+
+    def test_execution_details_reuse_studio_history_and_live_observation(self):
+        from app import server
+
+        aid = self.add("codex", "Codex")
+        other = self.add("codex", "Sem execuções")
+        identity = "a" * 64
+        with patch.object(accounts, "_AUTH", {}):
+            accounts._remember_identity(self.store, aid, {"state": "connected", "_identity": identity})
+        pid = self.store.create_project("Projeto de teste")["id"]
+        mid = planning.create_module(self.store, pid, {"name": "Módulo"})["id"]
+        old_task = planning.create_task(self.store, pid, mid, {"name": "Missão anterior"})["id"]
+        new_task = planning.create_task(self.store, pid, mid, {"name": "Missão ativa"})["id"]
+        profile = self.row(aid)["profile"]
+        old = {"id": "1" * 12, "agent": "codex", "mode": "read_only", "module_id": mid, "task_id": old_task,
+               "workspace": str(self.root), "cwd": str(self.root), "branch": None, "resume_of": None,
+               "prompt_sha256": "b" * 64, "state": "completed", "review": None,
+               "started_at": "2026-12-10T10:00:00+00:00", "finished_at": "2026-12-10T10:10:00+00:00",
+               "account": {"id": aid, "profile": profile, "identity": identity, "name": "Codex"},
+               "model": "fixture", "effort": "", "transport": "app_server",
+               "result": {"session_id": "thread-old", "observation": {"usage": {
+                   "fresh_input_tokens": 15, "cache_read_tokens": 0, "output_tokens": 4, "reasoning_output_tokens": 2}}}}
+        foreign = {**old, "id": "2" * 12, "started_at": "2026-12-10T11:00:00+00:00",
+                   "account": {**old["account"], "profile": "f" * 32}, "result": {"session_id": "thread-foreign"}}
+        current = {**old, "id": "3" * 12, "task_id": new_task, "started_at": "2026-12-10T12:00:00+00:00",
+                   "state": "running", "finished_at": None, "result": None}
+
+        handler = Mock(path="/api/agent-accounts", command="GET", _body={}, client_address=("127.0.0.1", 0))
+        handler.server.server_address = ("127.0.0.1", 0)
+        self.enterContext(patch.object(server, "storage", self.store))
+        self.enterContext(patch.object(agent_runtime, "discover_clis", return_value={}))
+        self.enterContext(patch.object(accounts, "find_executable", return_value=None))
+
+        def listed():
+            data, status = server.Handler._dispatch_api(handler)
+            self.assertEqual(status, 200, data)
+            return {row["id"]: row for row in data["accounts"]}
+
+        self.store.write_history(pid, agent_runtime.NAME, [foreign, old])
+        rows = listed()
+        self.assertEqual(rows[aid]["tokens"], {"input": 15, "cached": 0, "output": 4, "reasoning": 2})
+        self.assertEqual(rows[aid]["sessions"], 1)
+        self.assertEqual(rows[aid]["last_session"]["id"], "thread-old")
+        self.assertEqual(rows[aid]["last_mission"]["name"], "Missão anterior")
+        self.assertIsNone(rows[aid]["active_session"])
+        for field in ("tokens", "last_mission", "last_session", "active_session"):
+            self.assertIsNone(rows[other][field])
+
+        process = agent_runtime.codex_transport.Session(Mock(), self.root, "read_only", "")
+        process._thread = "thread-live"
+        process._emit({"type": "thread.started", "thread_id": "thread-live"})
+        process._turn = "turn-live"
+        process._started_turn = True
+        process._handle({"method": "account/rateLimits/updated", "params": {"rateLimits": {
+            "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": 2_000_000_000}}}})
+        process._handle({"method": "thread/tokenUsage/updated", "params": {"threadId": "thread-live", "turnId": "turn-live", "tokenUsage": {
+            "total": {"inputTokens": 20, "cachedInputTokens": 8, "outputTokens": 3}}}})
+        self.store.write_history(pid, agent_runtime.NAME, [foreign, current, old])
+        process_key = agent_runtime._key(self.store, pid, current["id"])
+        with patch.dict(agent_runtime._active, {process_key: process}):
+            active = listed()[aid]
+        self.assertEqual(active["tokens"], {"input": 12, "cached": 8, "output": 3, "reasoning": None})
+        self.assertEqual(active["active_session"]["id"], "thread-live")
+        self.assertEqual(active["active_session"]["mission"]["task_id"], new_task)
+        self.assertEqual(active["last_session"]["id"], "thread-old")
+        self.assertEqual(active["last_mission"]["name"], "Missão ativa")
+        self.assertEqual([(w["kind"], w["source"]) for w in active["quota_windows"]],
+                         [("five_hour", "current"), ("weekly", "unavailable")])
+        self.assertEqual(active["quota_windows"][0]["sample_at"], process.observation()["quota_windows"][0]["sample_at"])
+        for private in (profile, identity, str(self.root), "thread-foreign"):
+            self.assertNotIn(private, json.dumps(active))
+        self.assertIsNone(listed()[aid]["active_session"])
+        self.assertIsNone(listed()[aid]["tokens"])
 
     def test_catalog_has_independent_ids_without_provider_slots_and_persists(self):
         codex = [self.add("codex", f"Codex {i}") for i in range(12)]
@@ -341,7 +449,10 @@ class TestAgentAccounts(unittest.TestCase):
         windows, reached, credits = accounts.parse_codex_limits(result)
         self.assertTrue(reached)
         self.assertTrue(credits)
-        self.assertEqual(windows, [{"label": "codex", "used_percent": 100, "window_minutes": 300, "resets_at": 1000},
+        self.assertIsNotNone(accounts._auth_date(windows[0]["sample_at"]))
+        self.assertEqual(windows[0]["sample_at"], windows[1]["sample_at"])
+        self.assertEqual([{key: value for key, value in window.items() if key != "sample_at"} for window in windows],
+                         [{"label": "codex", "used_percent": 100, "window_minutes": 300, "resets_at": 1000},
                                    {"label": "codex", "used_percent": 40, "window_minutes": None, "resets_at": None}])
         self.assertEqual(accounts.parse_codex_limits({}), (None, False, False))
         summary = {"rateLimits": {"credits": {"hasCredits": True}, "rateLimitReachedType": "planLimit"},
@@ -430,22 +541,16 @@ class TestAgentAccounts(unittest.TestCase):
         for mode in ("bad_bootstrap", "closed_input", "no_response"):
             with self.subTest(mode=mode):
                 row, _, process, handles = self.supervised_codex_fixture(mode)
-                write_stdin = process.write_stdin
-                broken_pipe = threading.Event()
-
-                def observe_write(frame):
-                    try:
-                        write_stdin(frame)
-                    except OSError:
-                        broken_pipe.set()
-                        raise
+                # Exercise the RPC write failure even when the child retains a Windows stdin handle.
+                if mode == "closed_input":
+                    process.close_stdin()
 
                 with (patch.object(accounts.engine_process, "start", return_value=process),
-                      patch.object(process, "write_stdin", side_effect=observe_write),
+                      patch.object(process, "write_stdin", wraps=process.write_stdin) as write,
                       patch.object(accounts, "_CODEX_METADATA_TIMEOUT", .4)):
                     self.assertEqual(accounts.probe(self.store, row, "codex.exe")["state"], "unavailable")
                 if mode == "closed_input":
-                    self.assertTrue(broken_pipe.is_set())
+                    write.assert_called_once()
                 self.assert_probe_stopped(process, handles)
 
     @unittest.skipUnless(os.name == "nt", "Windows Job Object")
