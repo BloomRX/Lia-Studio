@@ -21,17 +21,38 @@ from app.lia import engine_process  # noqa: E402
 
 PYTHON = [sys.executable, "-I", "-S", "-B", "-c"]
 STILL_ACTIVE = 259
+PROCESS_QUERY_INFORMATION = 0x0400
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
+PROCESS_CONSOLE_HOST_PROCESS = 49
 PARENT = """
 import subprocess, sys, time
 from pathlib import Path
 
+own_console = '--own-console' in sys.argv[2:]
+grandchild_code = 'import time; time.sleep(60)'
+flags = subprocess.CREATE_NO_WINDOW
+startup = None
+if own_console:
+    flags = subprocess.CREATE_NEW_CONSOLE
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0  # SW_HIDE
+    # Publish readiness from the grandchild after Windows attaches its console.
+    grandchild_code = '''
+import os, time
+from pathlib import Path
+Path('grandchild.pid').write_text(str(os.getpid()), encoding='ascii')
+time.sleep(60)
+'''
+
 grandchild = subprocess.Popen(
-    [sys.executable, '-I', '-S', '-B', '-c', 'import time; time.sleep(60)'],
-    creationflags=subprocess.CREATE_NO_WINDOW,
+    [sys.executable, '-I', '-S', '-B', '-c', grandchild_code],
+    creationflags=flags,
+    startupinfo=startup,
 )
-Path('grandchild.pid').write_text(str(grandchild.pid), encoding='ascii')
+if not own_console:
+    Path('grandchild.pid').write_text(str(grandchild.pid), encoding='ascii')
 print('reader fixture', flush=True)
 deadline = time.monotonic() + 60
 while time.monotonic() < deadline:
@@ -73,31 +94,53 @@ class TestProcessCleanup(unittest.TestCase):
             raise ctypes.WinError(ctypes.get_last_error())
         return code.value
 
-    def open_fixture(self, pid):
-        handle = self.open_process(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, False, pid)
+    def open_fixture(self, pid, *, query=PROCESS_QUERY_LIMITED_INFORMATION, job=None):
+        handle = self.open_process(query | PROCESS_TERMINATE, False, pid)
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
+        self.addCleanup(self.close_handle, handle)
+        if job is not None:
+            member = wintypes.BOOL()
+            if not engine_process._kernel.IsProcessInJob(handle, job, ctypes.byref(member)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            self.assertTrue(member.value, f"console host {pid} is outside the fixture Job")
 
         def cleanup():
-            try:
-                if self.exit_code(handle) == STILL_ACTIVE:
-                    # This handle has been retained since this fixture was running.
-                    self.terminate(handle, 1)
-            finally:
-                self.close_handle(handle)
+            if self.exit_code(handle) == STILL_ACTIVE:
+                # This handle has been retained since this fixture was running.
+                self.terminate(handle, 1)
 
         self.addCleanup(cleanup)
         self.assertEqual(self.exit_code(handle), STILL_ACTIVE)
         return handle
 
-    def start_tree(self, folder=None, parent_exit=0):
+    def start_tree(self, folder=None, parent_exit=0, *, own_console=False):
         folder = self.folder if folder is None else folder
         folder.mkdir(exist_ok=True)
-        process = engine_process.start([*PYTHON, PARENT, str(parent_exit)], folder)
+        argv = [*PYTHON, PARENT, str(parent_exit)]
+        if own_console:
+            argv.append("--own-console")
+        process = engine_process.start(argv, folder)
         self.addCleanup(process.close)
         parent = self.open_fixture(process.pid)
-        grandchild = self.open_fixture(self.read_pid(folder, "grandchild.pid"))
+        query = PROCESS_QUERY_INFORMATION if own_console else PROCESS_QUERY_LIMITED_INFORMATION
+        grandchild = self.open_fixture(self.read_pid(folder, "grandchild.pid"), query=query)
         return process, parent, grandchild
+
+    def start_console_tree(self, parent_exit=0):
+        process, parent, grandchild = self.start_tree(parent_exit=parent_exit, own_console=True)
+        ntdll = ctypes.WinDLL("ntdll")
+        query = engine_process.windows_process_launch.bind(
+            ntdll, "NtQueryInformationProcess", wintypes.LONG, wintypes.HANDLE, wintypes.ULONG,
+            ctypes.POINTER(ctypes.c_size_t), wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+        )
+        host = ctypes.c_size_t()
+        status = query(grandchild, PROCESS_CONSOLE_HOST_PROCESS, ctypes.byref(host), ctypes.sizeof(host), None)
+        self.assertEqual(status, 0, f"ProcessConsoleHostProcess failed with NTSTATUS 0x{status & 0xffffffff:08x}")
+        host_pid = host.value & ~3  # The low two bits carry flags.
+        self.assertGreater(host_pid, 0, "grandchild has no console host")
+        conhost = self.open_fixture(host_pid, job=process._job)
+        return process, parent, grandchild, conhost
 
     def assert_exited(self, *handles):
         deadline = time.monotonic() + 5
@@ -142,6 +185,31 @@ class TestProcessCleanup(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             process.wait(.05)
         self.assert_exited(parent, grandchild)
+
+    def test_parent_success_reaps_console_host(self):
+        process, *tree = self.start_console_tree()
+        (self.folder / "exit").touch()
+        self.assertEqual(process.wait(5)["exit_code"], 0)
+        self.assert_exited(*tree)
+        self.assertEqual(process.resource_usage()["job_active_processes"], 0)
+
+    def test_parent_failure_reaps_console_host(self):
+        process, *tree = self.start_console_tree(parent_exit=1)
+        (self.folder / "exit").touch()
+        self.assertEqual(process.wait(5)["exit_code"], 1)
+        self.assert_exited(*tree)
+
+    def test_cancellation_reaps_console_host(self):
+        process, *tree = self.start_console_tree()
+        self.assertTrue(process.cancel())
+        self.assertEqual(process.wait(5)["exit_code"], engine_process.CANCEL_EXIT_CODE)
+        self.assert_exited(*tree)
+
+    def test_timeout_reaps_console_host(self):
+        process, *tree = self.start_console_tree()
+        with self.assertRaises(TimeoutError):
+            process.wait(.05)
+        self.assert_exited(*tree)
 
     def test_shutdown_closes_all_registered_jobs_only(self):
         first, *first_tree = self.start_tree(self.folder / "first")

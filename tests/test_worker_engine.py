@@ -390,12 +390,12 @@ class WorkerEngineTest(unittest.TestCase):
     def test_transient_pressure_waits_in_the_same_tool_call_then_builds_the_same_snapshot(self):
         original = resource_admission.reserve
         attempts = []
-        def reserve(kind):
+        def reserve(kind, **kwargs):
             if kind == "build":
                 attempts.append(kind)
                 if len(attempts) == 1:
                     raise resource_admission.Busy("memória em uso", resource_admission.status())
-            return original(kind)
+            return original(kind, **kwargs)
 
         with patch.object(resource_admission, "reserve", side_effect=reserve):
             self.exercise_worker(changed=False)
