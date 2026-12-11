@@ -178,7 +178,7 @@ class WorkerEngineTest(unittest.TestCase):
         descriptor = create_fixture(root, "5.9")
         (root / ".lia-disposable").unlink()
         config = json.loads(descriptor.read_bytes())
-        config.update(DisableEnginePluginsByDefault=True, Plugins=[])
+        config["Plugins"] = [{"Name": "EnhancedInput", "Enabled": True}]
         descriptor.write_text(json.dumps(config), encoding="utf-8")
         install = {"label": "5.9", "root": "fixture", "verified": True, "version": "5.9.0"}
         with (patch.object(unreal_adapter, "discover_installs", return_value=[install]),
@@ -193,10 +193,70 @@ class WorkerEngineTest(unittest.TestCase):
             self.assertIs(discovered, toolchain.return_value)
             self.assertEqual([tool["name"] for tool in worker_engine.definitions(["build"], discovered)],
                              ["lia_unreal_status", "lia_unreal_build"])
-            config["Plugins"] = [{"Name": "FixturePlugin", "Enabled": True}]
-            descriptor.write_text(json.dumps(config), encoding="utf-8")
+            (root / "Plugins").mkdir()
             self.assertIsNone(worker_engine.discover_prepared_inputs(root, base))
             toolchain.assert_called_once_with(install)
+
+    def test_contained_worker_prepares_the_plugin_set_before_build_and_automation(self):
+        worker = self.fixture_worker()
+        worker.record.update(module_id="", task_id="")
+        worker.record["execution_policy"]["unreal_contained"] = True
+        engine = worker.cwd.parent / "engine"
+        plugin = Path("Engine/Plugins/EnhancedInput/EnhancedInput.uplugin")
+        (engine / plugin).parent.mkdir(parents=True)
+        (engine / plugin).write_text('{"FileVersion":3,"EnabledByDefault":true}', encoding="utf-8")
+        first = worker.dir / "unreal_worker/with-plugin"
+        second = worker.dir / "unreal_worker/without-plugin"
+        toolchain = Mock(engine=engine)
+        toolchain.prepare.side_effect = [first, second]
+        toolchain.installation.side_effect = lambda root: {
+            "root": str(root / "ue"), "label": "5.9", "version": "5.9.0", "verified": True}
+        worker.prepared_inputs = toolchain
+        live = worker.cwd / "Fixture.uproject"
+        config = {"FileVersion": 3, "EngineAssociation": "5.9",
+                  "Plugins": [{"Name": "EnhancedInput", "Enabled": True}]}
+        live.write_text(json.dumps(config), encoding="utf-8")
+
+        def snapshot():
+            project = worker.snapshot_root / "revision/project"
+            project.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(live, project / live.name)
+            return project, "a" * 40
+
+        prerequisites = []
+        active = lambda: False
+        with (patch.object(agent_runtime, "_process_for", return_value=object()),
+              patch.object(agent_runtime, "_load_config", return_value={}),
+              patch.object(resource_admission, "check"),
+              patch.object(worker, "_snapshot_commit", side_effect=snapshot) as materialize,
+              patch.object(worker, "_runs", return_value=prerequisites),
+              patch.object(worker_engine, "_verified_run", return_value=True),
+              patch.object(unreal_adapter, "run", return_value={"id": "fixture-run"}) as launch):
+            self.assertFalse(worker_engine.supervisor_supports_worker_code())
+            worker._start("lia_unreal_build", {"target": "FixtureEditor"}, active)
+            self.assertEqual(set(toolchain.prepare.call_args.kwargs["plugins"]), {plugin})
+            self.assertEqual(launch.call_args.kwargs["prepared_root"], first)
+            self.assertEqual(launch.call_args.kwargs["prepared_build"], toolchain.build.return_value)
+
+            prerequisites.append({"action": "build", "configuration": "Development",
+                                  "target": "FixtureEditor", "id": "fixture-build"})
+            worker._start("lia_unreal_test", {"test_filter": "Fixture.Traversal"}, active)
+            self.assertEqual(launch.call_args.kwargs["prepared_root"], first)
+            self.assertEqual(launch.call_args.args[2]["build_run_id"], "fixture-build")
+            self.assertEqual(toolchain.prepare.call_count, 1)
+
+            prerequisites.clear()
+            config["Plugins"][0]["Enabled"] = False
+            live.write_text(json.dumps(config), encoding="utf-8")
+            worker._start("lia_unreal_build", {"target": "FixtureEditor"}, active)
+            self.assertEqual(toolchain.prepare.call_args.kwargs["plugins"], {})
+            self.assertEqual(launch.call_args.kwargs["prepared_root"], second)
+
+            materialize.side_effect = None
+            materialize.return_value = (first / "work/revision/project", "a" * 40)
+            blocked = worker("lia_unreal_build", {"target": "FixtureEditor"}, active)
+            self.assertIn("descritor Unreal do snapshot mudou", blocked["message"])
+            self.assertEqual(launch.call_count, 3)
 
     def test_snapshot_git_ignores_external_filter_and_leaves_real_index_untouched(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -294,7 +354,7 @@ class WorkerEngineTest(unittest.TestCase):
         worker = self.fixture_worker()
         ready, cancel = Event(), Event()
 
-        def prepare(_folder, stopped, *, progress):
+        def prepare(_folder, stopped, *, plugins, progress):
             progress("copying_inputs", 2, 5, 320, 800)
             ready.set()
             if not cancel.wait(5) or not stopped():

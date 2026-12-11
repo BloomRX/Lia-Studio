@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 from uuid import uuid4
 
-from . import godot, local_server, unreal_adapter
+from . import godot, local_server, unreal_adapter, unreal_plugins
 from .storage import StorageError
 from .unreal_build_plan import _BuildPlanScope
 
@@ -30,12 +30,15 @@ _SDK_BIN = Path("bin") / _SDK_VERSION / "x64"
 _DOTNET = Path("Engine/Binaries/ThirdParty/DotNet/10.0/win-x64")
 _UBT = unreal_adapter.UBT_REL.with_suffix(".dll")
 _RESOURCE = Path("Engine/Build/Windows/Resources/Default.rc2")
+_PLUGIN_ROOT = Path("Engine/Plugins")
 _MANIFEST = "inputs.json"
 _RECIPE_VERSION = 1
-_MAX_BYTES = 7 * 1024**3
+# The UE 5.9 base and the Relatos plugin closure total 11.15 GiB and about 172k entries.
+_MAX_BYTES = 12 * 1024**3
 _DISK_MARGIN = 1024**3
-_MAX_ENTRIES = 150_000
-_MAX_MANIFEST = 32 * 1024**2
+_MAX_ENTRIES = 200_000
+# The same inventory needs about 35 MiB of file signatures, paths and hashes.
+_MAX_MANIFEST = 48 * 1024**2
 _DLL_NAME = re.compile(r"[A-Za-z0-9_.-]+\.dll", re.IGNORECASE)
 
 # Selected inputs exercised by the Win64 UBT and PIE containment probes.
@@ -83,6 +86,106 @@ def _entry(path):
             or stat.S_ISREG(info.st_mode) and info.st_nlink != 1):
         raise StorageError("os insumos Unreal devem ser arquivos locais sem redirecionamentos ou hardlinks")
     return info
+
+
+def prepared_project(descriptor: Path) -> dict:
+    """Validate the project layout allowed by the contained recipe."""
+    _entry(descriptor)
+    project, _ = unreal_plugins._read_descriptor(descriptor, ".uproject")
+    for name in ("Plugins", "Mods"):
+        if os.path.lexists(descriptor.parent / name):
+            raise StorageError(f"a receita Unreal contida não permite {name} na pasta do projeto")
+    for name in ("AdditionalPluginDirectories", "AdditionalRootDirectories"):
+        if project.get(name, []) != []:
+            raise StorageError(f"a receita Unreal contida não permite {name} no projeto")
+    _plugin_references(project, descriptor.name)
+    return project
+
+
+def _plugin_references(descriptor, label):
+    issues = []
+    references = unreal_plugins._references(descriptor, issues)
+    if issues:
+        raise StorageError(f"referências a plugins inválidas em {label}. {issues[0]['message']}")
+    return references
+
+
+def _plugin_descriptors(root, is_cancelled, *, skip_marketplace=False):
+    if not os.path.lexists(root):
+        return
+    root = godot._local_path(root)
+    pending = [root]
+    count = 0
+    while pending:
+        _check_cancelled(is_cancelled)
+        directory = pending.pop()
+        if not stat.S_ISDIR(_entry(directory).st_mode):
+            raise StorageError("diretório de plugins da Unreal inválido")
+        children, descriptors = [], []
+        for path in directory.iterdir():
+            _check_cancelled(is_cancelled)
+            count += 1
+            if count > _MAX_ENTRIES:
+                raise StorageError("inventário de plugins Unreal acima do limite de preparação local")
+            if skip_marketplace and directory == root and path.name.casefold() == "marketplace":
+                continue
+            info = _entry(path)
+            if stat.S_ISDIR(info.st_mode):
+                if path.name.casefold() != "content":
+                    children.append(path)
+            elif path.suffix.casefold() == ".uplugin":
+                descriptors.append(path)
+        # Unreal stops looking for descriptors below a plugin directory.
+        if descriptors:
+            if directory == root and skip_marketplace:
+                raise StorageError("um plugin da engine precisa de um diretório próprio em Engine/Plugins")
+            if len(descriptors) != 1:
+                raise StorageError(f"mais de um descritor de plugin Unreal em {directory.name}")
+            yield descriptors[0]
+        else:
+            pending.extend(children)
+
+
+def resolve_plugins(engine: Path, project: dict, is_cancelled) -> dict[Path, str]:
+    """Return the relative descriptors and digests in the selected engine plugin closure."""
+    _check_cancelled(is_cancelled)
+    references = _plugin_references(project, ".uproject")
+    enabled = {key: ref["Name"] for key, ref in references.items() if ref["Enabled"]}
+    defaults = project.get("DisableEnginePluginsByDefault") is not True
+    if not defaults and not enabled:
+        return {}
+
+    root = engine / _PLUGIN_ROOT
+    catalog = {}
+    selected = {}
+    try:
+        for path in _plugin_descriptors(root, is_cancelled, skip_marketplace=True):
+            spec, digest = unreal_plugins._read_descriptor(path, ".uplugin")
+            key = path.stem.casefold()
+            if key in catalog:
+                raise StorageError(f"o nome de plugin Unreal {path.stem} é ambíguo em Engine/Plugins")
+            catalog[key] = (path, spec, digest)
+            if defaults and spec.get("EnabledByDefault") is True and key not in references:
+                enabled[key] = path.stem
+
+        while enabled:
+            _check_cancelled(is_cancelled)
+            key, name = enabled.popitem()
+            if key not in catalog:
+                marketplace = _plugin_descriptors(root / "Marketplace", is_cancelled)
+                if any(path.stem.casefold() == key for path in marketplace):
+                    raise StorageError(f"a receita Unreal contida não permite o plugin Marketplace {name}")
+                raise StorageError(f"plugin Unreal {name} não encontrado em Engine/Plugins")
+            path, spec, digest = catalog[key]
+            relative = path.relative_to(engine)
+            if relative in selected:
+                continue
+            selected[relative] = digest
+            dependencies = _plugin_references(spec, path.name)
+            enabled.update((dep, ref["Name"]) for dep, ref in dependencies.items() if ref["Enabled"])
+    except OSError as exc:
+        raise StorageError("não foi possível inspecionar os plugins locais da Unreal") from exc
+    return selected
 
 
 def _stream(path, expected, is_cancelled, output=None):
@@ -307,17 +410,20 @@ class WorkerInputs:
     version: str
     changelist: int
 
-    def _identity(self, is_cancelled):
+    def _identity(self, is_cancelled, plugins):
         seeds = (self.engine / unreal_adapter.VERSION_REL, self.engine / unreal_adapter.EDITOR_MODULES_REL,
                  self.engine / _UBT, self.engine / unreal_adapter.CMD_REL,
                  self.msvc / _MSVC_BIN / "cl.exe", self.msvc / _MSVC_BIN / "link.exe",
                  self.kits / _SDK_BIN / "rc.exe")
-        return {"recipe": _RECIPE_VERSION, "version": self.version, "changelist": self.changelist,
-                "msvc": _COMPILER_VERSION, "sdk": _SDK_VERSION,
-                "seeds": {str(path): _file_hash(path, is_cancelled) for path in seeds}}
+        identity = {"recipe": _RECIPE_VERSION, "version": self.version, "changelist": self.changelist,
+                    "msvc": _COMPILER_VERSION, "sdk": _SDK_VERSION,
+                    "seeds": {str(path): _file_hash(path, is_cancelled) for path in seeds}}
+        if plugins:
+            identity["plugins"] = {path.as_posix(): digest for path, digest in plugins.items()}
+        return identity
 
-    def _plan(self):
-        engine_paths = {*_ENGINE_INPUTS, *_editor_files(self.engine)}
+    def _plan(self, plugins):
+        engine_paths = {*_ENGINE_INPUTS, *_editor_files(self.engine), *(path.parent for path in plugins)}
         msvc_paths = (_MSVC_BIN, Path("include"), Path("lib/x64"))
         sdk_paths = (_SDK_BIN, Path("Include") / _SDK_VERSION,
                      *(Path("Lib") / _SDK_VERSION / path for path in ("um/x64", "ucrt/x64")))
@@ -325,8 +431,15 @@ class WorkerInputs:
                 + [(self.msvc / path, Path("sdk") / _MSVC_DEST / path) for path in msvc_paths]
                 + [(self.kits / path, Path("sdk") / _SDK_DEST / path) for path in sdk_paths])
 
-    def prepare(self, project_dir: Path, is_cancelled, *, progress=None, confirm_ready=None) -> Path:
+    def prepare(self, project_dir: Path, is_cancelled, *, plugins=None, progress=None, confirm_ready=None) -> Path:
         """Publish a ready tree atomically. Never reuse partial or damaged inputs."""
+        plugins = dict(plugins or {})
+        for path in plugins:
+            if (not path.parent.is_relative_to(_PLUGIN_ROOT) or path.parent == _PLUGIN_ROOT
+                    or ".." in path.parts or path.parts[len(_PLUGIN_ROOT.parts)].casefold() == "marketplace"
+                    or path.suffix.casefold() != ".uplugin"):
+                raise StorageError("descritor de plugin fora do recorte permitido de Engine/Plugins")
+        plugin_files = {Path("ue") / path: digest for path, digest in plugins.items()}
         try:
             project_dir = godot._local_path(project_dir)
             if any(project_dir.is_relative_to(source) or source.is_relative_to(project_dir)
@@ -341,9 +454,11 @@ class WorkerInputs:
                 _recover_staging(parent, lease)
                 if progress:
                     progress("inspecting_installation", None, None, None, None)
-                identity = self._identity(is_cancelled)
+                identity = self._identity(is_cancelled, plugins)
                 key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
-                files, directories, size = _inventory(self._plan(), is_cancelled)
+                files, directories, size = _inventory(self._plan(plugins), is_cancelled)
+                if not plugin_files.keys() <= files.keys():
+                    raise StorageError("um descritor de plugin Unreal desapareceu durante a preparação")
                 cached = _reusable_cache(parent, key, identity, files, directories, is_cancelled, progress)
                 if cached is not None:
                     if confirm_ready:
@@ -363,13 +478,18 @@ class WorkerInputs:
                         _check_cancelled(is_cancelled)
                         with (staging / relative).open("xb") as output:
                             digest = _stream(source, signature, is_cancelled, output)
+                        if relative in plugin_files and digest != plugin_files[relative]:
+                            raise StorageError("um descritor de plugin Unreal mudou durante a preparação")
                         return relative.as_posix(), (signature, digest)
 
                     with _file_results(files, copy, progress, "copying_inputs") as copied:
                         entries = dict(copied)
-                    if self._identity(is_cancelled) != identity:
+                    if self._identity(is_cancelled, plugins) != identity:
                         raise StorageError("a instalação Unreal ou o compilador mudou durante a preparação")
-                    (staging / _MANIFEST).write_text(json.dumps({"identity": identity, "files": entries}), encoding="utf-8")
+                    manifest = json.dumps({"identity": identity, "files": entries}).encode("utf-8")
+                    if len(manifest) > _MAX_MANIFEST:
+                        raise StorageError("manifesto dos insumos Unreal acima do limite de preparação local")
+                    (staging / _MANIFEST).write_bytes(manifest)
                     _check_cancelled(is_cancelled)
                     if confirm_ready:
                         confirm_ready()
