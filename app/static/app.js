@@ -341,6 +341,23 @@ function togglePanel(which) {
   }
 }
 
+async function projectAgentStatus(pid) {
+  const base = `/api/projects/${encodeURIComponent(pid)}`;
+  let enabled;
+  try { ({enabled} = await api("GET", `${base}/agent-runtime`)); }
+  catch (_) { return "Não foi possível consultar o runtime de agente."; }
+  if (enabled === false) return null;
+  if (enabled !== true) return "Não foi possível consultar o runtime de agente.";
+  try {
+    const {runs} = await api("GET", `${base}/agent-runs`);
+    const count = runs.length;
+    const active = runs.some(run => ["running", "cancellation_pending"].includes(run.status));
+    return `${count} ${count === 1 ? "execução de agente" : "execuções de agente"}. ${active ? "Há execução ativa." : "Nenhuma execução ativa."}`;
+  } catch (_) {
+    return "Runtime de agente habilitado. Histórico de execuções indisponível.";
+  }
+}
+
 async function renderProject(pid, section, visualStage, historySelection = []) {
   const current = beginRender();
   let data;
@@ -357,6 +374,9 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   }
   const selectedStage = STAGE_ORDER.includes(visualStage) ? visualStage : gate.stage;
   if (section !== "stage" && !SECTIONS.some(([name]) => name === section)) section = "stage";
+  const agentStatus = await projectAgentStatus(pid);
+  if (!current()) return;
+  const agentsLink = `#/project/${esc(pid)}/agents/${selectedStage}`;
   const activeSections = ({preparation: ["bootstrap", "docs", "decisions", "gameplay-loop", "plan"],
     mvp: ["gameplay-loop", "plan", "execute", "qa", "evidence"],
     production: ["plan", "execute", "assets", "gameplay-loop", "qa"],
@@ -376,7 +396,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
       <a class="context-home" href="#/home">← Voltar ao launcher</a>
     </div></aside>`;
   let content = "";
-  if (section === "stage") content = renderStageContext(pid, selectedStage, data);
+  if (section === "stage") content = renderStageContext(pid, selectedStage, data, agentStatus);
   else if (section === "overview") content = await projectOverview(pid, data);
   else if (section === "bootstrap") content = await projectBootstrap(pid, data);
   else if (section === "docs") content = await projectDocs(pid, data);
@@ -407,10 +427,12 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
       <p class="lia-message">${gate.blockers.length ? `Há ${gate.blockers.length} pendência(s) no gate. Você pode revisar os critérios na Visão geral.` : "Nenhum bloqueio no gate atual. A decisão de avançar ainda é sua."}</p>
       <a class="quick-link" href="#/project/${esc(pid)}/overview/${selectedStage}">Ver bloqueios e decisões →</a>
       <div class="agent-status"><span class="nav-group-title">AGENT / STATUS</span>
-        <a class="quick-link" href="#/project/${esc(pid)}/agents/${selectedStage}">Conversar ou delegar uma Task →</a></div>
-      <div class="lia-separator"></div><span class="nav-group-title">SESSIONS E RESULTADOS</span>
+        ${agentStatus === null
+          ? `<a class="quick-link" href="${agentsLink}">Conversar ou delegar uma Task →</a>`
+          : `<p>${agentStatus}</p><a class="quick-link" href="${agentsLink}">Conversas e agentes →</a>`}</div>
+      ${agentStatus === null ? `<div class="lia-separator"></div><span class="nav-group-title">SESSIONS E RESULTADOS</span>
       <p>${recent.length ? `${recent.length} Session(s) recente(s). A simulação não valida o resultado.` : "Ainda não há Sessions neste projeto."}</p>
-      <a class="quick-link" href="#/project/${esc(pid)}/execute/${selectedStage}">Acompanhar execução →</a>
+      <a class="quick-link" href="#/project/${esc(pid)}/execute/${selectedStage}">Acompanhar execução →</a>` : ""}
       <div class="lia-separator"></div><span class="nav-group-title">FEEDBACK / PLAYTEST</span>
       <p>Registre verificações e feedback manual em QA.</p>
       <a class="quick-link" href="#/project/${esc(pid)}/qa/${selectedStage}">Abrir QA / Playtest →</a>
@@ -498,7 +520,7 @@ function renderStagePipeline(gate, pid, selected = gate.stage) {
   return `<nav class="stage-pipeline" aria-label="Pipeline do projeto">${pipeline}</nav>`;
 }
 
-function renderStageContext(pid, stage, data) {
+function renderStageContext(pid, stage, data, agentStatus) {
   const id = esc(pid);
   const details = {
     preparation: { kicker: "01 / PREPARAÇÃO", question: "O que vamos construir?",
@@ -511,13 +533,13 @@ function renderStageContext(pid, stage, data) {
     mvp: { kicker: "02 / MVP JOGÁVEL", question: "O núcleo funciona?",
       intro: "Valide mecânicas e core loop com protótipos, UI básica e assets provisórios antes de investir em polish.",
       cards: [["Mecânicas e tarefas", "Planeje o greybox e seus critérios de aceite.", "plan", "PLANEJAR"],
-              ["Execução supervisionada", "Leia a proposta; hoje só existe Session simulada, sem jogo produzido.", "execute", "SIMULADO"],
+              ["Execução supervisionada", agentStatus === null ? "Leia a proposta; hoje só existe Session simulada, sem jogo produzido." : "Leia a proposta e simule a execução da tarefa.", "execute", "SIMULADO"],
               ["QA / Playtest", "Relate testes e feedback manual, separados de validação automática.", "qa", "REVISAR"],
               ["Evidências", "Vincule arquivos existentes; integridade não prova gameplay.", "evidence", "REGISTRAR"]]},
     production: { kicker: "03 / PRODUÇÃO", question: "Como evoluir sem perder o rumo?",
       intro: "Desenvolva sistemas e conteúdo em ciclos. Assets definitivos, game feel, UX e balance vêm depois do núcleo validado.",
       cards: [["Sistemas e assets", "Registre origem e integridade dos arquivos locais antes de integrar na engine.", "assets", "CATALOGAR"],
-              ["Implementação", "Prévia e Session simulada; runtime de código não conectado.", "execute", "SIMULADO"],
+              ["Implementação", agentStatus === null ? "Prévia e Session simulada; runtime de código não conectado." : "Revise a prévia e simule a execução da tarefa.", "execute", "SIMULADO"],
               ["Documentação", "Acompanhe revisões de GDD e escopo.", "docs", "ATUALIZAR"],
               ["Playtest contínuo", "Documente decisões sobre o loop, depois registre QA com evidência separada.", "gameplay-loop", "ITERAR"]]},
     delivery: { kicker: "04 / FINALIZAÇÃO", question: "O que precisa ser revisto antes de entregar?",
@@ -533,7 +555,9 @@ function renderStageContext(pid, stage, data) {
     ${otherStage ? `<div class="banner info">Você está explorando ${esc(STAGE_LABELS[stage])}. O estágio salvo continua <b>${esc(STAGE_LABELS[data.stage_gate.stage])}</b>; selecionar a fase não aprova nem avança o projeto.</div>` : ""}
     <div class="phase-summary"><span><b>${(data.docs || []).length}</b> documentos</span><span><b>${count}</b> tarefas planejadas</span><span><b>${(data.qa || []).length}</b> registros QA</span></div>
     <div class="phase-grid">${details.cards.map(([title, description, section, tag], i) => `<a class="phase-card" href="#/project/${id}/${section}/${stage}"><span class="eyebrow">${tag}</span><span class="phase-index">0${i+1}</span><h2>${title}</h2><p>${description}</p><span class="phase-arrow">Abrir área →</span></a>`).join("")}</div>
-    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>Implementar <b>→</b> Build <b>→</b> Playtest <b>→</b> Feedback <b>→</b> Ajustar <b>↺</b></p><small>Build, Run e Agent reais ainda não estão conectados. QA e evidências manuais continuam disponíveis.</small></div>
+    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>Implementar <b>→</b> Build <b>→</b> Playtest <b>→</b> Feedback <b>→</b> Ajustar <b>↺</b></p><small>${agentStatus === null
+      ? "Build, Run e Agent reais ainda não estão conectados. QA e evidências manuais continuam disponíveis."
+      : `${agentStatus} <a href="#/project/${id}/agents/${stage}">Conversas e agentes →</a>`}</small></div>
   </div>`;
 }
 
