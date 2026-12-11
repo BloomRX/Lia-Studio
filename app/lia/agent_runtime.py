@@ -750,20 +750,31 @@ def _drain_queue(storage):
             if not queue:
                 del _queues[root]
                 return
-            (pid, rid), (mode, start) = next(iter(queue.items()))
-        try:
-            resource_admission.check(mode, storage=storage)
-            start()
-        except (resource_admission.Busy, ProjectBusy):
-            pass
-        except agent_accounts.ExecutionBlocked as exc:
-            if exc.code != "account_busy":
+            pending = list(queue.items())
+        progressed = False
+        # Resource pressure keeps arrival order, so a heavy request is not starved.
+        # A request waiting for its own account or project yields to the next one.
+        for (pid, rid), (mode, start) in pending:
+            try:
+                resource_admission.check(mode, storage=storage)
+            except resource_admission.Busy:
+                break
+            try:
+                start()
+            except ProjectBusy:
+                continue
+            except resource_admission.Busy:
+                break
+            except agent_accounts.ExecutionBlocked as exc:
+                if exc.code == "account_busy":
+                    continue
                 _fail_queued(storage, pid, rid)
-        except Exception:
-            _fail_queued(storage, pid, rid)
-        else:
-            continue
-        sleep(ADMISSION_RETRY_SECONDS)
+            except Exception:
+                _fail_queued(storage, pid, rid)
+            progressed = True
+            break
+        if not progressed:
+            sleep(ADMISSION_RETRY_SECONDS)
 
 
 def _fail_queued(storage, pid, rid):
