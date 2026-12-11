@@ -22,6 +22,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     """Abre a janela em loopback e fecha o servidor mesmo se a GUI falhar."""
     # Só inicializar Storage depois de validar a plataforma e a dependência GUI.
     from app import server
+    from app.lia import engine_process
     from app.lia.storage import StorageError
 
     projects_dir = server.storage.projects_dir
@@ -53,10 +54,15 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
             # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
             webview.start(gui="edgechromium")
         finally:
-            if worker.is_alive():
-                httpd.shutdown()
-                worker.join(timeout=10)
-            httpd.server_close()
+            try:
+                if worker.is_alive():
+                    httpd.shutdown()
+                    worker.join(timeout=10)
+            finally:
+                try:
+                    engine_process.shutdown()
+                finally:
+                    httpd.server_close()
 
 
 def _show_error(message: str) -> None:

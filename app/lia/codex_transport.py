@@ -554,10 +554,12 @@ class Session:
             return True
 
     def close(self):
-        with self._lock:
-            self._tool_stop.set()
-            self._close()
-        self.process.close()
+        try:
+            with self._lock:
+                self._tool_stop.set()
+                self._close()
+        finally:
+            self.process.close()
 
     def wait(self, timeout=None):
         with self._lock:

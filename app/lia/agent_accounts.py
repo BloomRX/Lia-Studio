@@ -323,6 +323,7 @@ def _capture(exe_and_args, cwd, env, *, timeout=15):
             process.close()
         return subprocess.CompletedProcess(exe_and_args, result["exit_code"],
                                            result["stdout"].encode("utf-8"), result["stderr"].encode("utf-8"))
+    # Preserve subprocess capture on platforms without Win32 Jobs.
     return subprocess.run(exe_and_args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
                           timeout=timeout, check=False)
 
@@ -339,24 +340,24 @@ def _wait_console(key, agent, action, process):
     except (OSError, TimeoutError):
         pass  # A terminal exit does not establish an authentication or quota result.
     finally:
-        with _LOCK:
-            _LIVE.pop(key, None)
-            if action == "login":
-                _SIGN_INS.discard(agent)
+        try:
+            process.close()
+        finally:
+            with _LOCK:
+                _LIVE.pop(key, None)
+                if action == "login":
+                    _SIGN_INS.discard(agent)
 
 
 def _launch_console(key, agent, action, argv, cwd, env):
     with _LOCK:
         process = _native(argv, cwd, env)
-        _LIVE[key] = action
         try:
+            _LIVE[key] = action
             threading.Thread(target=_wait_console, args=(key, agent, action, process), daemon=True).start()
-        except RuntimeError:
+        except BaseException:
             _LIVE.pop(key, None)
-            try:
-                process.cancel()
-            finally:
-                process.wait(5)
+            process.close()
             raise
 
 
@@ -539,6 +540,7 @@ def _codex_status(exe, cwd, env):
             return _read_codex_status(_Rpc(process, supervised=True))
         finally:
             process.close()
+    # Outside Windows, the metadata RPC uses the platform's stdio pipes.
     with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL) as process:
         try:

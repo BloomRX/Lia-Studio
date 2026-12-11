@@ -107,7 +107,10 @@ def _run_windows(command, cwd, env, timeout):
 
     try:
         process = engine_process.start([str(Path(exe).resolve()), *command[1:]], cwd.resolve(), env)
-        result = process.wait(timeout, on_stdout=receive_stdout, on_stderr=receive_stderr)
+        try:
+            result = process.wait(timeout, on_stdout=receive_stdout, on_stderr=receive_stderr)
+        finally:
+            process.close()
     except TimeoutError as exc:
         raise TransportError("CLI excedeu o tempo limite") from exc
     except (OSError, ValueError) as exc:
@@ -133,6 +136,7 @@ def run_bounded(command: Sequence[str], *, cwd: Path, env: Mapping[str, str],
         raise TransportError("parâmetros de transporte inválidos")
     if os.name == "nt":
         return _run_windows(command, cwd, env, timeout)
+    # Fallback fora do Windows, onde o supervisor Win32 não está disponível.
     # As duas pipes são drenadas em paralelo. communicate() poderia acumular
     # bytes ilimitados antes de retornar e travar o servidor com stdout hostil.
     buffers = [bytearray(), bytearray()]
@@ -180,7 +184,7 @@ def run_bounded(command: Sequence[str], *, cwd: Path, env: Mapping[str, str],
     finally:
         if proc is not None:
             if proc.poll() is None:
-                proc.kill()  # não promete matar árvore de processos no Windows
+                proc.kill()
             proc.wait(timeout=2)
             if proc.stdout is not None: proc.stdout.close()
             if proc.stderr is not None: proc.stderr.close()

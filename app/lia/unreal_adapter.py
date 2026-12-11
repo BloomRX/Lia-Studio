@@ -1522,17 +1522,18 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                     failure = "supervision_error"
             _finish(storage, pid, rid, None, failure)
             return list_runs(storage, pid)[-1]
-        with _lock:
-            _active[_key(storage, pid, rid)] = process
-        editor_scope = (scope.pop_all(), claim.pop_all(), quarantine) if prepared is not None else None
-        timeout = {"build": BUILD_TIMEOUT_S, "test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
+        editor_scope = None
         try:
+            with _lock:
+                _active[_key(storage, pid, rid)] = process
+            editor_scope = (scope.pop_all(), claim.pop_all(), quarantine) if prepared is not None else None
+            timeout = {"build": BUILD_TIMEOUT_S, "test": AUTOMATION_TIMEOUT_S, "package": PACKAGE_TIMEOUT_S}.get(action)
             worker = threading.Thread(target=_wait,
                                       args=(storage, pid, rid, process, None if playtest else uproject, timeout,
                                             reservation, editor_baseline, editor_scope, prepared_build is not None),
                                       daemon=True)
             worker.start()
-        except RuntimeError:
+        except BaseException as exc:
             try:
                 if editor_scope is None:
                     process.close()
@@ -1544,6 +1545,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                 with _lock:
                     _active.pop(_key(storage, pid, rid), None)
             try:
+                if not isinstance(exc, RuntimeError):
+                    raise
                 failed = _finish(storage, pid, rid, None, "supervision_error", contained=editor_scope is not None)
                 return public_run(storage, pid, failed)
             finally:
