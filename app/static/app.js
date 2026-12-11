@@ -309,6 +309,7 @@ const SECTIONS = [
   ["handoff", "Handoff"],
   ["execute", "Execução"],
   ["agents", "Conversas e agentes"],
+  ["conversa", "Conversa"],
   ["godot", "Godot"],
   ["runs", "Histórico de execuções"],
   ["assets", "Assets"],
@@ -406,7 +407,10 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   else if (section === "handoff") content = await projectHandoff(pid, data);
   else if (section === "execute") content = projectExecute(pid, data, selectedStage);
   else if (section === "agents") content = `<h2>Conversas e agentes</h2>
+    <p><a class="quick-link" href="#/project/${esc(pid)}/conversa/${selectedStage}">Abrir Conversa →</a></p>
     <div id="agent-panel"><p role="status">Carregando Agent Runtime…</p></div>`;
+  else if (section === "conversa") content = `<h2>Conversa</h2>
+    <div id="conversation-panel"></div>`;
   else if (section === "godot") content = await projectGodot(pid, data, selectedStage);
   else if (section === "runs") content = await projectRunHistory(pid, data, selectedStage, historySelection);
   else if (section === "qa") {
@@ -462,6 +466,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "agents" && window.mountAgentPanel) {
     window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(entry.archived), selectedStage);
   }
+  if (section === "conversa" && window.mountConversation) window.mountConversation(pid, Boolean(entry.archived));
   if (section === "godot") wireGodot(pid, selectedStage, current);
   if (section === "runs") wireRunHistory(pid, selectedStage, historySelection, current);
   if (section === "qa") wireQa(pid, data.slice_review);
