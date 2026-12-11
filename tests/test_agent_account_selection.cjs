@@ -40,7 +40,7 @@ const text = root => (root.textContent || "") + root.children.map(child => child
 
 async function fixture(accounts = rows, runs = [prior], archived = false, startError = null, {
   preferences = new Map(), approvals = [{action: "development_scope", state: "approved"}],
-  continueError = null, modules = [], pid = "project",
+  continueError = null, modules = [], pid = "project", queueDelegation = false,
   tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]],
 } = {}) {
   const requests = [];
@@ -48,11 +48,12 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   let liveAccounts = accounts;
   const root = new Element("main");
   const confirmDialog = [];
+  let refreshRuns;
   const context = {
     window: {}, document: {getElementById: () => root, createElement: tag => new Element(tag)}, Option,
     localStorage: {getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value)},
     confirm: message => { confirmDialog.push(message); return true; }, toast() {},
-    setTimeout: () => null, clearTimeout() {},
+    setTimeout: callback => { refreshRuns = callback; return 1; }, clearTimeout() {},
     fetch: async (url, options) => {
       const method = options.method;
       const body = options.body ? JSON.parse(options.body) : undefined;
@@ -77,6 +78,10 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
         data = {id: `new-${module.tasks.length + 1}`, ...body};
         module.tasks.push(data);
       } else if (url.endsWith("/reply")) data = {reply: "Resposta literal <b>sem HTML</b>"};
+      else if (url.endsWith("/agent-runs/waiting/cancel") && method === "POST") {
+        runs.find(run => run.id === "waiting").status = "cancelled";
+        data = {status: "cancelled"};
+      } else if (url.endsWith("/agent-runs/behind?handoff=1")) data = {handoff: "Contexto da fila"};
       else if (url.endsWith("/agent-runs")) {
         if (method === "GET") data = {runs};
         else {
@@ -85,9 +90,14 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
             startError = null;
             return {ok: false, status: 409, json: async () => error};
           }
-          data = body.agent === "claude" && body.account_id ?
-            {id: "run", transport: "native", account: {id: "three", name: "Claude Design"}, handoff: "Contexto <seguro>"} :
-            {id: "run", transport: "managed_cli"};
+          if (queueDelegation) {
+            data = {id: "behind", status: "queued", queue_position: 2, agent: body.agent, mode: body.mode};
+            runs.push(data);
+          } else {
+            data = body.agent === "claude" && body.account_id ?
+              {id: "run", transport: "native", account: {id: "three", name: "Claude Design"}, handoff: "Contexto <seguro>"} :
+              {id: "run", transport: "managed_cli"};
+          }
         }
       } else if (url.endsWith("/coordinate")) data = {id: "chain"};
       else if (url.endsWith("/unreal")) data = {unreal_run_id: "started-unreal"};
@@ -104,7 +114,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   const button = label => nodes(root).find(node => node.tagName === "button" && text(node) === label);
   const latest = suffix => requests.findLast(req => req.method === "POST" && req.url.endsWith(suffix));
   return {root, requests, confirmDialog, field, control, button, latest,
-    changeAccounts: next => { liveAccounts = next; }, offline: () => { available = false; }};
+    refreshRuns: () => refreshRuns(), changeAccounts: next => { liveAccounts = next; }, offline: () => { available = false; }};
 }
 
 (async () => {
@@ -127,7 +137,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   f.control("Workspace").value = "J:/Fixture/Studio";
   await start.onclick();
   assert.deepEqual(f.latest("/agent-runs").body, {agent:"claude", mode:"read_only", module_id:"mod", task_id:"task1",
-    workspace:"J:/Fixture/Studio", instruction:"Solicitação original", revision:"rev", confirm:true,
+    workspace:"J:/Fixture/Studio", instruction:"Solicitação original", revision:"rev", confirm:true, queue_if_busy:true,
     tier:"T1", tier_reason:"", account_id:"three", model:"sonnet", effort:"medium"});
   assert.equal(f.field("Contexto para colar no terminal Claude Code").hidden, false);
   assert.equal(f.control("Contexto para colar no terminal Claude Code").value, "Contexto <seguro>");
@@ -308,6 +318,23 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   await blocked.button("Delegar (execução real)").onclick();
   assert.equal(blocked.button("Tentar novamente"), undefined);
   assert.match(text(blocked.root), /Não iniciou: Aguarde a execução ativa\./);
+
+  const waiting = [{id: "waiting", agent: "claude", mode: "read_only", status: "queued", queue_position: 1}];
+  const queued = await fixture(rows, waiting, false, null, {queueDelegation: true});
+  assert.match(text(queued.root), /Aguardando recursos \(posição 1\)/);
+  const cancel = queued.button("Cancelar");
+  await queued.button("Delegar (execução real)").onclick();
+  assert.equal(queued.latest("/agent-runs").body.queue_if_busy, true);
+  assert.match(text(queued.root), /Execução behind entrou na fila/);
+  await queued.refreshRuns();
+  assert.match(text(queued.root), /Aguardando recursos \(posição 2\)/);
+  await cancel.onclick();
+  assert.deepEqual(queued.latest("/cancel").body, {confirm: true});
+  Object.assign(waiting[1], {status: "running", transport: "native", handoff_available: true});
+  await queued.refreshRuns();
+  assert.doesNotMatch(text(queued.root), /Aguardando recursos/);
+  await queued.button("Mostrar contexto para o terminal").onclick();
+  assert.equal(queued.control("Contexto para colar no terminal Claude Code").value, "Contexto da fila");
 
   const archived = await fixture(rows, [prior], true);
   assert.equal(archived.button("Delegar (execução real)").disabled, true);

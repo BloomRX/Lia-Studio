@@ -89,8 +89,10 @@ def coordinator_route(method, parts):
 
 
 def has_jobs(storage):
-    return any(supervisor.has_active(storage, row["id"]) for row in storage.list_projects()
-               for supervisor in (runtime, unreal_adapter, godot_runs, editor_runs))
+    with storage.stage_lock:
+        return any(runtime.has_queued(storage, row["id"]) or any(
+            supervisor.has_active(storage, row["id"]) for supervisor in (runtime, unreal_adapter, godot_runs, editor_runs))
+            for row in storage.list_projects())
 
 
 @contextmanager
@@ -197,7 +199,7 @@ def unreal_plugin_status(storage, pid, query):
 def _fields(body):
     required = {"request_id", "title", "agent", "mode"}
     optional = {"verify", "account_id", "model", "effort", "skills", "tier", "tier_reason", "budget", "transport",
-                "write_paths", "authority_id", "instruction", "specs", "unattended"}
+                "write_paths", "authority_id", "instruction", "specs", "unattended", "queue_if_busy"}
     if type(body) is not dict or not required <= body.keys() or body.keys() - (required | optional):
         raise StorageError("informe request_id, title, agent, mode e instrução ou especificação")
     for key, limit in (("title", 120), ("instruction", 600), ("verify", 500)):
@@ -211,6 +213,8 @@ def _fields(body):
         raise agent_accounts.account_error("identificador inválido")
     if type(body.get("unattended", False)) is not bool:
         raise StorageError("unattended exige true ou false")
+    if type(body.get("queue_if_busy", False)) is not bool:
+        raise StorageError("queue_if_busy exige true ou false")
     if ("model" in body and (type(body["model"]) is not str or not runtime.MODEL.fullmatch(body["model"]))
             or not agent_accounts.valid_effort(body["agent"], body.get("effort", ""))):
         raise StorageError("modelo ou esforço inválido")
@@ -304,13 +308,18 @@ def _delegate(storage, pid, entry, root, body):
             approval = authorize(runtime._load_config(storage, pid))
     identity = {**body, **selection}
     identity.pop("unattended", None)
+    identity.pop("queue_if_busy", None)
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     previous_digests = {hashlib.sha256(json.dumps(dict(identity, unattended=value), sort_keys=True).encode()).hexdigest()
                         for value in (True, False)}
     mid, tid = _task(storage, pid, body, digest, previous_digests)
     previous = runtime.initial_task_run(storage, pid, mid, tid)
     if previous:
-        return {"module_id": mid, "task_id": tid, "run_id": previous, "reused": True}
+        execution = runtime.get_run(storage, pid, previous)
+        return {"module_id": mid, "task_id": tid, "run_id": previous, "reused": True,
+                **(execution if execution.get("status") == "queued" else {})}
+    if "queue_if_busy" in body:
+        selection["queue_if_busy"] = body["queue_if_busy"]
     try:
         if body.get("unattended") and agent == "claude" and approved["billing"] == "subscription":
             raise Blocked("interactive_client_required", "dependency", "o transporte Claude desta assinatura exige um console interativo",
@@ -329,6 +338,7 @@ def _delegate(storage, pid, entry, root, body):
                 planning.save_modules(storage, pid, modules)
         raise
     return {"module_id": mid, "task_id": tid, "run_id": execution["id"], "reused": False,
+            **(execution if execution.get("status") == "queued" else {}),
             **({"handoff": execution["handoff"]} if "handoff" in execution else {})}
 
 

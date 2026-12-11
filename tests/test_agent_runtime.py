@@ -10,6 +10,7 @@ import unittest
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -104,6 +105,144 @@ class AgentRuntimeTest(unittest.TestCase):
                 return r
             threading.Event().wait(0.1)
         raise AssertionError("não terminou")
+
+    def test_queued_runs_start_in_order_when_memory_returns_and_skip_cancelled(self):
+        cfg = self.contract(edit_roots=[str(self.ws)])
+        tids = [planning.create_task(self.store, self.pid, self.mid, {"name": f"Fila {n}"})["id"] for n in range(3)]
+        mib = resource_admission.MIB
+        launch_order = []
+
+        def start_process(argv, cwd, env):
+            launch_order.append(next(arg for arg in argv if arg.startswith("Tarefa em fila")))
+            return FakeProcess()
+
+        queued = []
+        with (patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(8192 * mib, 600 * mib, 5)) as sample,
+              patch.object(ar, "ADMISSION_RETRY_SECONDS", 0.05),
+              patch.object(engine_process, "start", side_effect=start_process) as start):
+            try:
+                for index, tid in enumerate(tids):
+                    queued.append(ar.run(self.store, self.pid, self.payload(
+                        cfg, task_id=tid, prompt=f"Tarefa em fila {index}", mode="edit", queue_if_busy=True)))
+                self.assertEqual([run["queue_position"] for run in queued], [1, 2, 3])
+                self.assertEqual([run["status"] for run in ar.list_runs(self.store, self.pid)], ["queued"] * 3)
+                start.assert_not_called()
+                persisted = self.store.read_structured(self.pid, ar.NAME)
+                self.assertEqual([run["state"] for run in persisted], ["queued"] * 3)
+                self.assertNotIn("Tarefa em fila", json.dumps(persisted))
+                self.assertTrue(all(not Path(run["cwd"]).exists() for run in queued))
+                cancelled = queued[1]["id"]
+                self.assertEqual(ar.cancel(self.store, self.pid, cancelled, {"confirm": True})["status"], "cancelled")
+                self.assertEqual(ar.get_run(self.store, self.pid, queued[2]["id"])["queue_position"], 2)
+                # Só a primeira reserva cabe. A terceira precisa aguardar outra amostra.
+                first = FakeProcess(hold=True)
+
+                def hold_first(argv, cwd, env):
+                    started = start_process(argv, cwd, env)
+                    return first if len(launch_order) == 1 else started
+
+                start.side_effect = hold_first
+                sample.return_value = resource_admission.Sample(8192 * mib, 1100 * mib, 5)
+                try:
+                    for _ in range(100):
+                        if ar.get_run(self.store, self.pid, queued[0]["id"])["status"] == "running":
+                            break
+                        time.sleep(0.05)
+                    self.assertEqual(ar.get_run(self.store, self.pid, queued[0]["id"])["status"], "running")
+                    self.assertEqual(ar.get_run(self.store, self.pid, queued[2]["id"])["status"], "queued")
+                finally:
+                    # Este teste mede recursos, sem sobrepor edições incompatíveis.
+                    first.done.set()
+                sample.return_value = resource_admission.Sample(8192 * mib, 7000 * mib, 5)
+                for i in (0, 2):
+                    self.assertEqual(self.finish(queued[i]["id"])["status"], "completed")
+                self.assertEqual(ar.get_run(self.store, self.pid, cancelled)["result"]["code"], "cancelled_while_queued")
+                self.assertFalse(Path(queued[1]["cwd"]).exists())
+                self.assertEqual([item.splitlines()[0] for item in launch_order], ["Tarefa em fila 0", "Tarefa em fila 2"])
+            finally:
+                for run in queued:
+                    if ar.get_run(self.store, self.pid, run["id"])["status"] == "queued":
+                        ar.cancel(self.store, self.pid, run["id"], {"confirm": True})
+
+    def test_dispatch_keeps_409_without_opt_in_and_returns_queued_record_with_202(self):
+        from app import server
+
+        cfg = self.contract()
+        handler = SimpleNamespace(server=SimpleNamespace(server_address=("127.0.0.1", 0)),
+                                  client_address=("127.0.0.1", 0))
+        delegate = {"agent": "claude", "mode": "read_only", "request_id": "fila-teste",
+                    "title": "Delegação em fila", "instruction": "Verifique a Task"}
+
+        def request(method, route, body):
+            handler.command, handler.path, handler._body = method, f"/api/projects/{self.pid}/{route}", body
+            return server.Handler._dispatch_api(handler)
+
+        requests = [("agent-runs", self.payload(cfg)), ("delegate", delegate)]
+        entry = self.store.get_entry(self.pid)
+        with (patch.object(server, "storage", self.store),
+              patch.object(server.project_source, "source_of", return_value=(entry, None, None, self.ws)),
+              patch.object(resource_admission, "_sample", return_value=resource_admission.Sample(8 * 1024**3, 0, 5)),
+              patch.object(engine_process, "start") as start):
+            queued_ids = []
+            try:
+                for route, data in requests:
+                    for options in ({}, {"queue_if_busy": False}):
+                        denied, status = request("POST", route, {**data, **options})
+                        self.assertEqual(status, 409, denied)
+                        self.assertEqual(denied["blocker"]["code"], "resource_pressure")
+                    run, status = request("POST", route, {**data, "queue_if_busy": True})
+                    if "id" in run:
+                        queued_ids.append(run["id"])
+                    self.assertEqual((status, run["status"]), (202, "queued"))
+                    self.assertEqual(run["queue_position"], len(queued_ids))
+                repeated, status = request("POST", "delegate", {**delegate, "queue_if_busy": True})
+                self.assertEqual((status, repeated["id"], repeated["reused"]), (202, queued_ids[-1], True))
+                start.assert_not_called()
+                self.assertTrue(server.headless.has_jobs(self.store))
+            finally:
+                for rid in queued_ids:
+                    cancelled = request("POST", f"agent-runs/{rid}/cancel", {"confirm": True})
+                    self.assertEqual(cancelled["status"], "cancelled")
+            self.assertFalse(server.headless.has_jobs(self.store))
+
+    def test_agent_wait_learns_from_final_job_accounting(self):
+        cfg = self.contract()
+        process = FakeProcess()
+        memory = (resource_admission.STARTUP_MIB["read_only"] + 400) * resource_admission.MIB
+        process.resource_usage = lambda: {"job_peak_memory_bytes": memory, "job_process_count": 3}
+        learned = threading.Event()
+        update_estimate = resource_admission.learn
+
+        def observe(*args):
+            update_estimate(*args)
+            learned.set()
+
+        with (patch.object(engine_process, "start", return_value=process),
+              patch.object(resource_admission, "learn", side_effect=observe)):
+            run = ar.run(self.store, self.pid, self.payload(cfg))
+            self.assertEqual(self.finish(run["id"])["status"], "completed")
+            self.assertTrue(learned.wait(3))
+        path = self.store.projects_dir / resource_admission.ESTIMATES_FILE
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                         {"read_only": resource_admission.STARTUP_MIB["read_only"] + 100})
+
+    def test_unreal_completion_learns_once_per_receipt_without_launching_engine(self):
+        from app import server
+
+        store = server._ServerStorage(self.root / "learning")
+        pid = store.create_project("Medição")["id"]
+        records = [{"id": "a", "action": "build", "finished_at": None, "result": None},
+                   {"id": "b", "action": "test", "finished_at": None, "result": None}]
+        store.write_history(pid, server.unreal_adapter.NAME, records)
+        for run in records:
+            peak = resource_admission.STARTUP_MIB[run["action"]] + 400
+            run.update(finished_at=ar.godot_runs._now(), result={"resource_usage": {
+                "job_peak_memory_bytes": peak * resource_admission.MIB}})
+            store.write_history(pid, server.unreal_adapter.NAME, records)
+        store.write_history(pid, server.unreal_adapter.NAME, records)
+        path = store.projects_dir / resource_admission.ESTIMATES_FILE
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")),
+                         {kind: resource_admission.STARTUP_MIB[kind] + 100 for kind in ("build", "test")})
 
     def test_disabled_by_default_and_requires_confirmation(self):
         cfg = ar.get_config(self.store, self.pid)
