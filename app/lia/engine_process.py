@@ -301,6 +301,7 @@ class EngineProcess:
                         "elapsed_ms": round((time.monotonic() - self._started) * 1000),
                         "job_cpu_ms": (accounting.user_time + accounting.kernel_time) // 10_000,
                         "job_process_count": accounting.total_processes,
+                        "job_active_processes": accounting.active_processes,
                     }
                     limits = _ExtendedLimits()
                     queried = _kernel.QueryInformationJobObject(
