@@ -1,6 +1,7 @@
 """Teste do ciclo de vida da shell sem exigir Windows, GUI ou rede externa."""
 import contextlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -22,6 +23,7 @@ class FakeWebView:
         self.gui = None
         self.health = None
         self.index = None
+        self.headless = None
 
     def create_window(self, *args, **kwargs):
         self.window = (args, kwargs)
@@ -31,6 +33,8 @@ class FakeWebView:
         url = self.window[0][1]
         with urlopen(url + "api/health", timeout=2) as response:
             self.health = response.read().decode("utf-8")
+        with urlopen(url + "api/headless/status", timeout=2) as response:
+            self.headless = json.load(response)
         with urlopen(url, timeout=2) as response:
             self.index = response.read().decode("utf-8")
         if self.fail:
@@ -56,11 +60,23 @@ class TestDesktopShell(unittest.TestCase):
         self.assertEqual(parts.hostname, "127.0.0.1")
         self.assertNotEqual(parts.port, 8080)  # sem conflito com o preview/CLI normal
         self.assertIn('"offline": true', view.health)
+        self.assertEqual(view.headless["owner_channel"], "unconfigured")
         self.assertIn("Lia Studio", view.index)
         self.assertFalse(view.settings["ALLOW_FILE_URLS"])
         self.assertFalse(view.settings["ALLOW_DOWNLOADS"])
         with socket.socket() as sock:
             self.assertNotEqual(sock.connect_ex((parts.hostname, parts.port)), 0)
+
+    def test_window_loads_the_same_owner_verifier_as_the_cli(self):
+        from app import server
+        from app.lia.storage import storage_id
+
+        token = server.local_server.enroll_owner(server.storage.projects_dir)
+        view = FakeWebView()
+        desktop.run_window(view)
+        self.assertEqual(view.headless["owner_channel"], "available")
+        self.assertEqual(view.headless["store"], storage_id(server.storage.projects_dir))
+        self.assertNotIn(token, json.dumps(view.headless))
 
     def test_server_is_closed_even_when_webview_fails(self):
         view = FakeWebView(fail=True)

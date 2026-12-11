@@ -1034,6 +1034,16 @@ class Handler(BaseHTTPRequestHandler):
         self._route()
 
 
+def configure_local_runtime(httpd, host):
+    resource_admission.configure(storage)
+    try:
+        httpd.owner_verifier = local_server.owner_verifier(storage.projects_dir) if host == "127.0.0.1" else None
+        httpd.owner_channel = "available" if httpd.owner_verifier else "unconfigured"
+    except (OSError, StorageError):
+        httpd.owner_verifier = None
+        httpd.owner_channel = "invalid"
+
+
 def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False) -> None:
     if coordinator_only and host != "127.0.0.1":
         raise ValueError("o serviço do coordenador aceita apenas loopback")
@@ -1047,13 +1057,7 @@ def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = F
             server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         server.server_bind()
         with local_server.claim(storage.projects_dir, server.server_address):
-            resource_admission.configure(storage)
-            try:
-                server.owner_verifier = local_server.owner_verifier(storage.projects_dir) if host == "127.0.0.1" else None
-                server.owner_channel = "available" if server.owner_verifier else "unconfigured"
-            except (OSError, StorageError):
-                server.owner_verifier = None
-                server.owner_channel = "invalid"
+            configure_local_runtime(server, host)
             server.server_activate()
             print(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)")
             print(f"Projetos locais em: {storage.projects_dir}")

@@ -41,6 +41,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
                     "Use a janela aberta ou feche-a antes de tentar novamente.\n\n"
                     f"Pasta de dados: {projects_dir}"
                 ) from None
+            server.configure_local_runtime(httpd, httpd.server_address[0])
             worker.start()
             port = httpd.server_address[1]
             # Nunca incluir dados do Dev na URL ou abrir endereço público.
