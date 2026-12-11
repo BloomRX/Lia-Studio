@@ -32,6 +32,11 @@ _CLI_VERSION = re.compile(r"\b(\d+)\.(\d+)\.(\d+)(-[A-Za-z0-9.-]+)?\b")
 _CODEX_METADATA_TIMEOUT = 15
 _CODEX_METADATA_FRAME = 512 * 1024
 _OPTIONS = {"name", "enabled", "default", "subscription_only"}
+_ACCOUNT_FIELDS = _OPTIONS | {"agent", "profile", "identity"}
+_VERIFICATION_FIELDS = {"state", "plan", "login_expires_at", "model_count", "limits", "verified_at"}
+_VERIFICATION_STATES = {"connected", "disconnected", "unavailable", "expired", "limited",
+                        "unsupported_auth", "identity_unavailable", "identity_changed"}
+_LIMIT_FIELDS = ("label", "used_percent", "window_minutes", "resets_at")
 _LOCK = threading.RLock()
 _LIVE = {}
 _AUTH = {}
@@ -63,6 +68,34 @@ def _name(value):
     return value.strip()
 
 
+def _auth_date(value):
+    if isinstance(value, str):
+        try:
+            date = datetime.fromisoformat(value)
+            if date.utcoffset() is not None:
+                return date
+        except ValueError:
+            pass
+    return None
+
+
+def _valid_limit(limit):
+    return (isinstance(limit, dict) and set(limit) == set(_LIMIT_FIELDS)
+            and _public_plan(limit["label"]) is not None
+            and type(limit["used_percent"]) in (int, float) and 0 <= limit["used_percent"] <= 100
+            and all(limit[key] is None or type(limit[key]) is int for key in ("window_minutes", "resets_at")))
+
+
+def _valid_verification(summary):
+    return (isinstance(summary, dict) and set(summary) == _VERIFICATION_FIELDS
+            and isinstance(summary["state"], str) and summary["state"] in _VERIFICATION_STATES
+            and (summary["plan"] is None or _public_plan(summary["plan"]) is not None)
+            and (summary["login_expires_at"] is None or _auth_date(summary["login_expires_at"]) is not None)
+            and (summary["model_count"] is None or type(summary["model_count"]) is int and summary["model_count"] >= 0)
+            and (summary["limits"] is None or isinstance(summary["limits"], list) and all(map(_valid_limit, summary["limits"])))
+            and _auth_date(summary["verified_at"]) is not None)
+
+
 def validate(data):
     if not isinstance(data, dict) or set(data) != {"accounts"} or not isinstance(data["accounts"], dict):
         raise StorageError("cadastro de contas de agentes inválido")
@@ -70,7 +103,8 @@ def validate(data):
     profiles = set()
     for account_id, row in data["accounts"].items():
         if (not valid_id(account_id) or not isinstance(row, dict)
-            or set(row) != _OPTIONS | {"agent", "profile", "identity"}
+            or set(row) - {"last_verification"} != _ACCOUNT_FIELDS
+            or "last_verification" in row and not _valid_verification(row["last_verification"])
             or not isinstance(row["agent"], str) or row["agent"] not in AGENTS
             or not valid_id(row["profile"]) or row["profile"] in profiles or _name(row["name"]) != row["name"]
             or row["identity"] is not None and (not isinstance(row["identity"], str) or not FINGERPRINT.fullmatch(row["identity"]))
@@ -207,9 +241,10 @@ def _public(storage, account_id, row):
     key = _key(storage, account_id)
     status = {name: value for name, value in _AUTH.get(key, {}).items() if not name.startswith("_")}
     activity = _LIVE.get(key)
+    # Only the accounts screen uses the saved verification for display.
     return {"id": account_id, "agent": row["agent"], **{k: row[k] for k in _OPTIONS},
             "state": "unchecked", "plan": None, "models": None, "limits": None,
-            "login_expires_at": None, **status,
+            "login_expires_at": None, "last_verification": row.get("last_verification"), **status,
             **({"state": "connecting"} if activity == "login" else {}),
             **({"client_open": True} if activity == "inspect" else {})}
 
@@ -525,19 +560,10 @@ def _claude_status(exe, cwd, env):
         return {"state": "disconnected"}
     if info.get("authMethod") != "claude.ai" or info.get("apiProvider") != "firstParty":
         return {"state": "unsupported_auth"}
-    expiry = info.get("loginExpiresAt")
-    state = "connected"
-    try:
-        current = datetime.fromisoformat(expiry.replace("Z", "+00:00")) if isinstance(expiry, str) else None
-        if current is not None and current.utcoffset() is not None:
-            if current <= datetime.now(timezone.utc):
-                state = "expired"
-        else:
-            expiry = None
-    except ValueError:
-        expiry = None
+    expiry = _auth_date(info.get("loginExpiresAt"))
+    state = "expired" if expiry is not None and expiry <= datetime.now(timezone.utc) else "connected"
     return {"state": state, "plan": _public_plan(info.get("subscriptionType")),
-            "login_expires_at": expiry, "_subject": info.get("email")}
+            "login_expires_at": expiry.isoformat() if expiry is not None else None, "_subject": info.get("email")}
 
 
 def probe(storage, row, exe):
@@ -602,8 +628,9 @@ def operate(storage, account_id, action, body, candidates):
                     row["profile"] = uuid.uuid4().hex
                 row["identity"] = None
                 row["subscription_only"] = False
-                _AUTH.pop(key, None)
+                row.pop("last_verification", None)
                 _save(storage, data)
+                _AUTH.pop(key, None)
             path = profile_path(storage, row["profile"], create=True)
             if row["agent"] == "claude" and probe(storage, row, exe)["state"] != "disconnected":
                 raise StorageError("o Claude Code não confirmou um perfil de autenticação independente")
@@ -632,6 +659,7 @@ def operate(storage, account_id, action, body, candidates):
                 data = _load(storage)
                 row = _row(data, account_id)
                 row.update(profile=uuid.uuid4().hex, identity=None, subscription_only=False)
+                row.pop("last_verification", None)
                 _save(storage, data)
                 _AUTH[key] = {"state": "disconnected"}
         elif action == "remove":
@@ -644,9 +672,11 @@ def operate(storage, account_id, action, body, candidates):
                 _save(storage, data)
                 _AUTH.pop(key, None)
             return {"removed": True}
+        elif exe:
+            _remember_identity(storage, account_id, probe(storage, row, exe))
         else:
-            observed = probe(storage, row, exe) if exe else {"state": "unavailable"}
-            _remember_identity(storage, account_id, observed)
+            with _LOCK:
+                _AUTH[key] = {"state": "unavailable"}
         with _LOCK:
             return _public(storage, account_id, _row(_load(storage), account_id))
     except (OSError, subprocess.SubprocessError) as exc:
@@ -762,12 +792,26 @@ def _remember_identity(storage, account_id, status, *, enroll=True):
             status["state"] = "identity_unavailable"
         elif remembered and observed and observed != remembered:
             status["state"] = "identity_changed"
-            if row["subscription_only"]:
-                row["subscription_only"] = False
-                _save(storage, data)
+            row["subscription_only"] = False
         elif enroll and not remembered and observed:
             row.update(identity=observed, subscription_only=False)
-            _save(storage, data)
+        # The full probe stays in memory. Only the display summary belongs in the registry.
+        expiry = _auth_date(status.get("login_expires_at"))
+        models = status.get("models")
+        limits = []
+        for limit in status.get("limits") or ():
+            projected = {field: limit.get(field) for field in _LIMIT_FIELDS}
+            if _valid_limit(projected):
+                limits.append(projected)
+        row["last_verification"] = {
+            "state": status["state"],
+            "plan": _public_plan(status.get("plan")),
+            "login_expires_at": expiry.isoformat() if expiry is not None else None,
+            "model_count": len(models) if isinstance(models, list) else None,
+            "limits": limits or None,
+            "verified_at": datetime.now(timezone.utc).isoformat(),
+        }
+        _save(storage, data)
         _AUTH[_key(storage, account_id)] = status
 
 

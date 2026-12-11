@@ -108,6 +108,24 @@ function fixture(serve, accounts = profiles, agents = providers) {
   assert.match(f.list.html, /Consulte \/usage no Claude Code/);
   assert.match(f.list.html, /janelas de cinco horas e semanal/);
   assert.doesNotMatch(f.list.html, /<dev>|<controlado>/);
+
+  const verifiedAt = "2026-12-10T12:05:06+00:00";
+  const expiresAt = "2026-12-20T12:05:06+00:00";
+  const reopened = fixture(response, [{...profiles[0], state: "unchecked", plan: null, models: null, limits: null,
+    last_verification: {state: "limited", plan: "Pro", model_count: 2, limits: profiles[0].limits,
+      login_expires_at: expiresAt, verified_at: verifiedAt}}]);
+  await reopened.context.renderAgentAccounts();
+  assert.ok(reopened.list.html.includes(`Verificada em ${new Date(verifiedAt).toLocaleString("pt-BR")}`));
+  assert.ok(reopened.list.html.includes(`Expiração do login</dt><dd>${new Date(expiresAt).toLocaleString("pt-BR")}`));
+  assert.match(reopened.list.html, /Limite de uso atingido/);
+  assert.match(reopened.list.html, /<dt>Plano<\/dt><dd>Pro/);
+  assert.match(reopened.list.html, /<dt>Modelos<\/dt><dd>2 modelos informados/);
+  assert.match(reopened.list.html, /0% usado\s+· janela de 60 min/);
+  assert.doesNotMatch(reopened.list.html, /Autenticação ainda não verificada|test-model|<details>/);
+  assert.match(reopened.list.html, /data-account-action="status">Verificar e atualizar catálogo/);
+  await reopened.list.onclick(reopened.event(reopened.button("status", reopened.list.editors[0])));
+  assert.equal(reopened.calls.at(-2)[1], "/api/agent-accounts/one/status");
+
   await f.list.onclick(f.event(f.button("inspect", f.list.editors[2])));
   assert.deepEqual(JSON.parse(JSON.stringify(f.calls.at(-2))), ["POST", "/api/agent-accounts/three/inspect", {confirm: true}]);
   assert.match(f.status.textContent, /Digite \/model ou \/usage/);
