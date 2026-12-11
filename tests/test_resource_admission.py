@@ -28,6 +28,19 @@ class ResourceAdmissionTest(unittest.TestCase):
                 lease.release()
         self.assertEqual(admission.status()["active_by_kind"], {})
 
+    def test_low_memory_denial_reports_host_memory_and_minimum_with_reservations(self):
+        with (patch.object(admission, "_sample", return_value=admission.Sample(8 * GIB, 4 * GIB, 20)) as sample,
+              patch.object(admission, "monotonic", return_value=100),
+              admission.reserve("build")):
+            sample.return_value = admission.Sample(8 * GIB, 1_240_000_000, 20)
+            with self.assertRaises(admission.Busy) as denied:
+                admission.check("edit")
+
+            message = str(denied.exception)
+            self.assertIn("1,2 GB de memória disponíveis", message)
+            self.assertIn("são necessários 2,7 GB livres", message)
+            self.assertIn("Feche aplicativos pesados ou aguarde o fim de outra execução do Studio", message)
+
     def test_settled_processes_are_counted_by_host_memory_and_unknown_is_exposed(self):
         with (patch.object(admission, "_sample", return_value=admission.Sample(16 * GIB, 4 * GIB, 12)),
               patch.object(admission, "monotonic", return_value=100) as clock):

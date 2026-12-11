@@ -91,11 +91,15 @@ def status():
 
 def _denial(kind, pressure):
     free, headroom = pressure["memory_available_bytes"], pressure["memory_headroom_bytes"]
-    if free is None or headroom is None:
-        if pressure["active_by_kind"]:
-            return "a disponibilidade de memória está desconhecida com trabalho ativo"
-    elif free - pressure["memory_startup_reserved_bytes"] < headroom + STARTUP_MIB[kind] * MIB:
-        return "memória disponível insuficiente para iniciar esta operação"
+    if free is not None and headroom is not None:
+        required = headroom + STARTUP_MIB[kind] * MIB + pressure["memory_startup_reserved_bytes"]
+        if free < required:
+            available_gb = f"{free / 10**9:.1f}".replace(".", ",")
+            required_gb = f"{required / 10**9:.1f}".replace(".", ",")
+            return (f"Há {available_gb} GB de memória disponíveis e são necessários {required_gb} GB livres "
+                    "para iniciar esta operação. Feche aplicativos pesados ou aguarde o fim de outra execução do Studio.")
+    elif pressure["active_by_kind"]:
+        return "a disponibilidade de memória está desconhecida com trabalho ativo"
     cpu = pressure["cpu_busy_percent"]
     if cpu is not None and cpu >= (98 if kind == "read_only" else 95):
         return "CPU sob pressão para iniciar esta operação"

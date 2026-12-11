@@ -8,7 +8,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     const res = await fetch(url, { method, headers: { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body) });
     let data = null; try { data = await res.json(); } catch (e) { /* sem JSON */ }
-    if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+    if (!res.ok) throw new Error(data?.error || `HTTP ${res.status}`, { cause: data?.blocker });
     return data;
   };
   const call = (method, path, body) => request(method, base + path, body);
@@ -176,7 +176,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   const updateAccountHint = () => {
     const selected = accountById(account.value);
     if (!selected && cfg.agents?.[agent.value]?.billing === "subscription") {
-      return (startStatus.textContent = "Cadastre e selecione um perfil da assinatura em Contas e agentes.");
+      return showStartStatus("Cadastre e selecione um perfil da assinatura em Contas e agentes.");
     }
     if (catalogUnavailable) accountStatus.textContent = "Cadastro de contas indisponível. Atualize as contas para delegar.";
     else if (inventory === null) accountStatus.textContent = "Carregando perfis de conta…";
@@ -216,25 +216,31 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     resumeRun = null;
     lockResume(false);
     setAccount();
-    startStatus.textContent = "Retomada cancelada. A próxima delegação iniciará uma sessão.";
+    showStartStatus("Retomada cancelada. A próxima delegação iniciará uma sessão.");
   };
-  const start = h("button", { type: "button", disabled: archived }, "Delegar (execução real)");
+  const startLabel = "Delegar (execução real)";
+  const start = h("button", { type: "button", disabled: archived }, startLabel);
   const startStatus = h("p", { className: "muted", role: "status" });
+  const showStartStatus = (message, resourcePressure = false) => {
+    start.textContent = resourcePressure ? "Tentar novamente" : startLabel;
+    startStatus.className = resourcePressure ? "banner warn" : "muted";
+    startStatus.textContent = message;
+  };
   const target = () => { const [module_id, task_id] = task.value ? task.value.split("/") : ["", ""]; return { module_id, task_id }; };
   start.onclick = async () => {
     if (start.disabled) return;
     const { module_id, task_id } = target();
-    if (!task_id) return (startStatus.textContent = "Escolha uma Task.");
-    if (inventory === null || catalogUnavailable) return (startStatus.textContent = "Atualize as contas antes de delegar.");
+    if (!task_id) return showStartStatus("Escolha uma Task.");
+    if (inventory === null || catalogUnavailable) return showStartStatus("Atualize as contas antes de delegar.");
     const selected = accountById(account.value);
     if ((byAgent(agent.value).length || resumeRun?.account) && !useAccount(selected)) {
-      return (startStatus.textContent = "Escolha uma conta habilitada e confira a autenticação em Contas e agentes.");
+      return showStartStatus("Escolha uma conta habilitada e confira a autenticação em Contas e agentes.");
     }
     if (resumeRun && (resumeRun.account?.id || "") !== (selected?.id || "")) {
-      return (startStatus.textContent = "A sessão exige a conta original. Cancele a retomada para iniciar outra sessão.");
+      return showStartStatus("A sessão exige a conta original. Cancele a retomada para iniciar outra sessão.");
     }
     if (selected && (model.selectedOptions[0]?.disabled || effort.selectedOptions[0]?.disabled)) {
-      return (startStatus.textContent = "Escolha um modelo e esforço disponíveis ou use o padrão da conta.");
+      return showStartStatus("Escolha um modelo e esforço disponíveis ou use o padrão da conta.");
     }
     if (!confirm(`Executar ${agent.value} em modo ${mode.value}?\nWorkspace: ${workspace.value}\n` +
       (selected ? `Conta: ${selected.name}. Uso pela franquia incluída. ` : `Login legado do CLI, conforme contrato. `) +
@@ -253,14 +259,14 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       const run = await call("POST", "/agent-runs", body);
       handoff.value = run.handoff || "";
       handoffField.hidden = !handoff.value;
-      startStatus.textContent = run.result?.code === "start_error" ? "O CLI não iniciou. Confira o executável e o histórico." :
-        run.transport === "native" ? `Terminal aberto para ${run.account?.name || selected?.name}. Cole o contexto abaixo.` : `Execução ${run.id} iniciada.`;
+      showStartStatus(run.result?.code === "start_error" ? "O CLI não iniciou. Confira o executável e o histórico." :
+        run.transport === "native" ? `Terminal aberto para ${run.account?.name || selected?.name}. Cole o contexto abaixo.` : `Execução ${run.id} iniciada.`);
       if (handoff.value) handoff.focus();
       resumeRun = null;
       lockResume(false);
       setAccount({keepModel: true});
       refresh();
-    } catch (e) { startStatus.textContent = "Não iniciou: " + e.message; }
+    } catch (e) { showStartStatus("Não iniciou: " + e.message, e.cause?.code === "resource_pressure"); }
     finally { start.disabled = archived; }
   };
 
@@ -496,7 +502,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
         task.value = `${r.module_id}/${r.task_id}`;
         lockResume(true);
         setAccount();
-        startStatus.textContent = `Retomada da execução ${r.id}${r.account ? ` pela conta ${r.account.name}` : " pelo login legado"}.`;
+        showStartStatus(`Retomada da execução ${r.id}${r.account ? ` pela conta ${r.account.name}` : " pelo login legado"}.`);
         instruction.focus();
       };
       card.append(b);
