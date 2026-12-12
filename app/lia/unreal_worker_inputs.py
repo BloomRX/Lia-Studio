@@ -31,8 +31,9 @@ _DOTNET = Path("Engine/Binaries/ThirdParty/DotNet/10.0/win-x64")
 _UBT = unreal_adapter.UBT_REL.with_suffix(".dll")
 _RESOURCE = Path("Engine/Build/Windows/Resources/Default.rc2")
 _PLUGIN_ROOT = Path("Engine/Plugins")
+_STEAM_SHARED = _PLUGIN_ROOT / "Runtime/Steam/SteamShared/SteamShared.uplugin"
 _MANIFEST = "inputs.json"
-_RECIPE_VERSION = 2
+_RECIPE_VERSION = 3
 # Win64 Subversion adds about 18 MiB to the 11.15 GiB Relatos baseline.
 _MAX_BYTES = 12 * 1024**3
 _DISK_MARGIN = 1024**3
@@ -149,7 +150,7 @@ def _plugin_descriptors(root, is_cancelled, *, skip_marketplace=False):
 
 
 def resolve_plugins(engine: Path, project: dict, is_cancelled) -> dict[Path, str]:
-    """Return the relative descriptors and digests in the selected engine plugin closure."""
+    """Return the relative plugin descriptors and digests for the Win64 snapshot."""
     _check_cancelled(is_cancelled)
     references = _plugin_references(project, ".uproject")
     enabled = {key: ref["Name"] for key, ref in references.items() if ref["Enabled"]}
@@ -185,6 +186,14 @@ def resolve_plugins(engine: Path, project: dict, is_cancelled) -> dict[Path, str
             selected[relative] = digest
             dependencies = _plugin_references(spec, path.name)
             enabled.update((dep, ref["Name"]) for dep, ref in dependencies.items() if ref["Enabled"])
+
+        # EOSShared.Build.cs needs the SteamShared module on Win64 even though
+        # EOSShared.uplugin declares the plugin reference optional and disabled.
+        if any(path.stem.casefold() == "eosshared" for path in selected):
+            steam = catalog.get("steamshared")
+            if steam is None or steam[0].relative_to(engine) != _STEAM_SHARED:
+                raise StorageError(f"descritor Unreal obrigatório não encontrado em {_STEAM_SHARED.as_posix()}")
+            selected[_STEAM_SHARED] = steam[2]
     except OSError as exc:
         raise StorageError("não foi possível inspecionar os plugins locais da Unreal") from exc
     return selected
