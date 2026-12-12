@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -306,20 +307,44 @@ class WorkerInputsTest(unittest.TestCase):
                 self.assertEqual((root / path).read_bytes(), content)
         self.assertFalse((root / "ue" / _SVN_WIN64.parent / "Mac").exists())
 
-    def test_recipe_v3_snapshot_is_rejected_and_rebuilt_with_recipe_v4(self):
-        with patch.object(inputs, "_RECIPE_VERSION", 3):
+    def test_recipe_v4_snapshot_is_rejected_and_rebuilt_with_recipe_v5(self):
+        with patch.object(inputs, "_RECIPE_VERSION", 4):
             old = self.prepare()
 
         old_manifest = old / inputs._MANIFEST
-        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 3)
+        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 4)
         with self.assertRaisesRegex(StorageError, "geração"):
             self.source.verified_existing_installation(self.project_dir, old, lambda: False)
 
         new = self.prepare()
         self.assertNotEqual(old.name.split("-")[0], new.name.split("-")[0])
-        self.assertEqual(json.loads((new / inputs._MANIFEST).read_bytes())["identity"]["recipe"], 4)
-        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 3)
+        self.assertEqual(json.loads((new / inputs._MANIFEST).read_bytes())["identity"]["recipe"], 5)
+        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 4)
         self.assertEqual(self.prepare(), new)
+
+    def test_recipe_copies_and_identifies_only_the_embedded_python_runtime(self):
+        plugin = self.plugin("PythonScriptPlugin", EnabledByDefault=True)
+        selected = self.resolve_plugins()
+        source = self.source.engine / inputs._PYTHON_WIN64
+        expected = (*inputs._PYTHON_CORE, "DLLs/_socket.pyd", "Lib/unittest/__init__.py")
+        excluded = ("python.exe", "Tools/script.py", "DLLs/_testcapi.pyd", "Lib/site-packages/dependency.py",
+                    "Lib/__pycache__/cache.pyc", "Lib/test/test_fixture.py")
+        for name in (*expected, *excluded):
+            self.write(source / name, name.encode())
+        self.assertIn(plugin, selected)
+        root = self.source.prepare(self.project_dir, lambda: False, plugins=selected)
+        manifest = json.loads((root / inputs._MANIFEST).read_bytes())
+        self.assertEqual(manifest["identity"]["python_runtime"], {
+            (inputs._PYTHON_WIN64 / name).as_posix(): hashlib.sha256(name.encode()).hexdigest()
+            for name in expected
+        })
+        staged = root / "ue" / inputs._PYTHON_WIN64
+        self.assertTrue(all((staged / name).read_bytes() == name.encode() for name in expected))
+        self.assertTrue(all(not (staged / name).exists() for name in excluded))
+        self.assertFalse((self.prepare() / "ue" / inputs._PYTHON_WIN64).exists())
+        self.write(source / "python311.dll", b"new runtime")
+        with self.assertRaisesRegex(StorageError, "geração"):
+            self.source.verified_existing_installation(self.project_dir, root, lambda: False, plugins=selected)
 
     def test_retained_build_verifies_only_its_original_generation(self):
         root = self.prepare()
@@ -500,7 +525,7 @@ from app.lia import unreal_worker_inputs as inputs, unreal_adapter
 
 engine, msvc, kits, project = map(Path, sys.argv[1:])
 tiny = inputs.WorkerInputs(engine, msvc, kits, "fixture", "5.9.0", 73)
-inputs.WorkerInputs._plan = lambda self, plugins: [(engine / unreal_adapter.CMD_REL, Path("ue/editor.exe"))]
+inputs.WorkerInputs._plan = lambda self, plugins, identity: [(engine / unreal_adapter.CMD_REL, Path("ue/editor.exe"))]
 def crash(stage, count, *_):
     if stage == "copying_inputs" and count:
         os._exit(23)

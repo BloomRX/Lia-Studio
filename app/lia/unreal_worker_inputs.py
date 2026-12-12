@@ -31,8 +31,13 @@ _DOTNET = Path("Engine/Binaries/ThirdParty/DotNet/10.0/win-x64")
 _UBT = unreal_adapter.UBT_REL.with_suffix(".dll")
 _RESOURCE = Path("Engine/Build/Windows/Resources/Default.rc2")
 _PLUGIN_ROOT = Path("Engine/Plugins")
+_PYTHON_WIN64 = Path("Engine/Binaries/ThirdParty/Python3/Win64")
+_PYTHON_CORE = ("python311.dll", "python3.dll", "vcruntime140.dll", "vcruntime140_1.dll",
+                "LICENSE.txt", "Lib/os.py", "Lib/encodings/__init__.py")
+_PYTHON_LIB_EXCLUDED = {"__pycache__", "ensurepip", "idlelib", "site-packages", "test", "tkinter", "turtledemo", "venv"}
+_PYTHON_DLL_EXCLUDED = {"_ctypes_test.pyd", "_tkinter.pyd", "tcl86t.dll", "tk86t.dll"}
 _MANIFEST = "inputs.json"
-_RECIPE_VERSION = 4
+_RECIPE_VERSION = 5
 # Win64 Subversion adds about 18 MiB to the 11.15 GiB Relatos baseline.
 _MAX_BYTES = 12 * 1024**3
 _DISK_MARGIN = 1024**3
@@ -657,6 +662,8 @@ def _cache_matches(root, identity, files, directories, is_cancelled, progress):
         cached, folders, _ = _inventory(((root / name, Path(name)) for name in ("ue", "sdk")), is_cancelled)
         if files.keys() != cached.keys() or directories != folders:
             return False
+        known_digests = _required_engine_digests(identity)
+
         def matches(item):
             relative, (_, signature) = item
             _check_cancelled(is_cancelled)
@@ -664,7 +671,8 @@ def _cache_matches(root, identity, files, directories, is_cancelled, progress):
             if not isinstance(entry, list) or len(entry) != 2 or entry[0] != list(signature):
                 return False
             path, current = cached[relative]
-            return signature[3] == current[3] and entry[1] == _stream(path, current, is_cancelled)
+            return (entry[1] == known_digests.get(relative, entry[1]) and signature[3] == current[3]
+                    and entry[1] == _stream(path, current, is_cancelled))
 
         with _file_results(files, matches, progress, "verifying_copy") as checked:
             return all(checked)
@@ -704,6 +712,34 @@ def _generation_key(identity):
     return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:24]
 
 
+def _required_engine_digests(identity):
+    return {Path("ue") / name: digest for category in ("plugins", "python_runtime")
+            for name, digest in identity.get(category, {}).items()}
+
+
+def _python_runtime(engine, plugins, is_cancelled):
+    """Win64 embedded CPython used by PythonScriptPlugin and its startup scripts."""
+    if not any(path.stem.casefold() == "pythonscriptplugin" for path in plugins):
+        return {}
+    root = engine / _PYTHON_WIN64
+    files = {_PYTHON_WIN64 / name for name in _PYTHON_CORE}
+    for path in godot._local_path(root / "DLLs").iterdir():
+        if (path.suffix.casefold() in {".dll", ".pyd"} and not path.name.casefold().startswith("_test")
+                and path.name.casefold() not in _PYTHON_DLL_EXCLUDED):
+            files.add(path.relative_to(engine))
+    pending = [godot._local_path(root / "Lib")]
+    while pending:
+        _check_cancelled(is_cancelled)
+        for path in pending.pop().iterdir():
+            if path.name.casefold() in _PYTHON_LIB_EXCLUDED:
+                continue
+            if stat.S_ISDIR(_entry(path).st_mode):
+                pending.append(path)
+            elif path.suffix.casefold() == ".py":
+                files.add(path.relative_to(engine))
+    return {path: _file_hash(engine / path, is_cancelled) for path in sorted(files)}
+
+
 @dataclass(frozen=True)
 class WorkerInputs:
     engine: Path
@@ -723,10 +759,14 @@ class WorkerInputs:
                     "seeds": {str(path): _file_hash(path, is_cancelled) for path in seeds}}
         if plugins:
             identity["plugins"] = {path.as_posix(): digest for path, digest in plugins.items()}
+        python = _python_runtime(self.engine, plugins, is_cancelled)
+        if python:
+            identity["python_runtime"] = {path.as_posix(): digest for path, digest in python.items()}
         return identity
 
-    def _plan(self, plugins):
-        engine_paths = {*_ENGINE_INPUTS, *_editor_files(self.engine), *(path.parent for path in plugins)}
+    def _plan(self, plugins, identity):
+        engine_paths = {*_ENGINE_INPUTS, *_editor_files(self.engine), *(path.parent for path in plugins),
+                        *map(Path, identity.get("python_runtime", {}))}
         msvc_paths = (_MSVC_BIN, Path("include"), Path("lib/x64"))
         sdk_paths = (_SDK_BIN, Path("Include") / _SDK_VERSION,
                      *(Path("Lib") / _SDK_VERSION / path for path in ("um/x64", "ucrt/x64")))
@@ -742,7 +782,7 @@ class WorkerInputs:
                     or ".." in path.parts or path.parts[len(_PLUGIN_ROOT.parts)].casefold() == "marketplace"
                     or path.suffix.casefold() != ".uplugin"):
                 raise StorageError("descritor de plugin fora do recorte permitido de Engine/Plugins")
-        plugin_files = {Path("ue") / path: digest for path, digest in plugins.items()}
+        plugin_files = {Path("ue") / path for path in plugins}
         try:
             project_dir = godot._local_path(project_dir)
             if any(project_dir.is_relative_to(source) or source.is_relative_to(project_dir)
@@ -759,8 +799,9 @@ class WorkerInputs:
                     progress("inspecting_installation", None, None, None, None)
                 identity = self._identity(is_cancelled, plugins)
                 key = _generation_key(identity)
-                files, directories, size = _inventory(self._plan(plugins), is_cancelled)
-                if not plugin_files.keys() <= files.keys():
+                required_digests = _required_engine_digests(identity)
+                files, directories, size = _inventory(self._plan(plugins, identity), is_cancelled)
+                if not plugin_files <= files.keys():
                     raise StorageError("um descritor de plugin Unreal desapareceu durante a preparação")
                 cached = _reusable_cache(parent, key, identity, files, directories, is_cancelled, progress)
                 if cached is not None:
@@ -781,8 +822,10 @@ class WorkerInputs:
                         _check_cancelled(is_cancelled)
                         with (staging / relative).open("xb") as output:
                             digest = _stream(source, signature, is_cancelled, output)
-                        if relative in plugin_files and digest != plugin_files[relative]:
-                            raise StorageError("um descritor de plugin Unreal mudou durante a preparação")
+                        if relative in required_digests and digest != required_digests[relative]:
+                            if relative in plugin_files:
+                                raise StorageError("um descritor de plugin Unreal mudou durante a preparação")
+                            raise StorageError("um arquivo do runtime Python mudou durante a preparação")
                         return relative.as_posix(), (signature, digest)
 
                     with _file_results(files, copy, progress, "copying_inputs") as copied:
@@ -816,7 +859,7 @@ class WorkerInputs:
                       "retome a edição preservada e compile em uma nova cópia preparada antes de solicitar a Automation")
             raise FieldError("build_run_id", f"a área do build preservado está em estado {state}",
                              "um build íntegro em uma área pronta do mesmo worker", action, status=409)
-        files, directories, _ = _inventory(self._plan(plugins), is_cancelled)
+        files, directories, _ = _inventory(self._plan(plugins, identity), is_cancelled)
         if (not _cache_matches(root, identity, files, directories, is_cancelled, None)
                 or unreal_adapter._prepared_operation_state(root) != "ready"):
             raise StorageError("a cópia usada pelo build preservado está indisponível ou mudou")

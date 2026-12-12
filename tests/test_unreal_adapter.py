@@ -18,10 +18,102 @@ from unittest.mock import MagicMock, Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import (editor_runs, engine_process, planning, resource_admission, run_history, snapshot_git,
-                     windows_appcontainer, worker_engine)
+                     unreal_local_lfs, windows_appcontainer, worker_engine)
 from app.lia import unreal_adapter as ua
 from app.lia.storage import Storage, StorageError
 from app.lia.unreal_build_plan import _BuildPlanScope
+
+
+class LocalLFSFixtures(unittest.TestCase):
+    def setUp(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lia-lfs-"))).resolve()
+        self.source = home / "source"
+        self.source.mkdir()
+        self.work = home / "work"
+        self.work.mkdir()
+        self.project = self.work / "project"
+        self.body = b"fixture materialized bytes"
+        self.oid = hashlib.sha256(self.body).hexdigest()
+        self.raw = unreal_local_lfs._VERSION + f"\noid sha256:{self.oid}\nsize {len(self.body)}\n".encode()
+        self.original = self.source / "Asset.uasset"
+        self.original.write_bytes(self.raw)
+        self.target = self.project / self.original.name
+        snapshot_git.output(self.source, "init", "-q")
+        snapshot_git.output(self.source, "add", "Asset.uasset")
+        snapshot_git.output(self.source, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                            "commit", "-qm", "pointer fixture")
+        snapshot_git.output(self.source, "worktree", "add", "--detach", str(self.project), "HEAD")
+        self.checkout_pointer = self.target.read_bytes()
+        self.object = self.source / ".git/lfs/objects" / self.oid[:2] / self.oid[2:4] / self.oid
+        self.object.parent.mkdir(parents=True)
+        self.quarantine = threading.Event()
+
+    def materialize(self):
+        return unreal_local_lfs.materialized(self.project, self.work, self.quarantine)
+
+    def test_materializes_linked_worktree_and_restores_clean_checkpoint(self):
+        self.object.write_bytes(self.body)
+        with self.materialize():
+            self.assertEqual(self.target.read_bytes(), self.body)
+            self.assertEqual(self.original.read_bytes(), self.raw)
+        self.assertEqual(self.target.read_bytes(), self.checkout_pointer)
+        self.assertEqual(snapshot_git.output(self.project, "status", "--porcelain"), "")
+        self.assertFalse(self.quarantine.is_set())
+
+    def test_corrupt_missing_and_oversized_objects_do_not_replace_pointer(self):
+        with self.assertRaisesRegex(StorageError, "ausentes.*" + self.oid + r".*Asset\.uasset"), self.materialize():
+            self.fail("o objeto ausente não pode iniciar a operação")
+        self.object.write_bytes(self.body + b"!")
+        with self.assertRaisesRegex(StorageError, "tamanho divergente"), self.materialize():
+            self.fail("o tamanho divergente não pode iniciar a operação")
+        self.object.write_bytes(b"x" * len(self.body))
+        with self.assertRaisesRegex(StorageError, "SHA-256 divergente"), self.materialize():
+            self.fail("o hash divergente não pode iniciar a operação")
+        with patch.object(unreal_local_lfs, "_MAX_OBJECT", len(self.body) - 1):
+            with self.assertRaisesRegex(StorageError, "excedem o limite"), self.materialize():
+                self.fail("o ponteiro acima do limite não pode iniciar a operação")
+        self.assertEqual(self.target.read_bytes(), self.checkout_pointer)
+        self.assertFalse(self.quarantine.is_set())
+
+    def test_rejects_a_link_in_the_object_cache(self):
+        outside = self.work / "outside"
+        outside.write_bytes(self.body)
+        os.link(outside, self.object)
+        with self.assertRaisesRegex(StorageError, "link"), self.materialize():
+            self.fail("hardlink não pode iniciar a operação")
+        self.object.unlink()
+        try:
+            self.object.symlink_to(outside)
+        except OSError as exc:
+            if os.name != "nt" or exc.winerror != 1314:
+                raise
+        else:
+            with self.assertRaisesRegex(StorageError, "link"), self.materialize():
+                self.fail("symlink não pode iniciar a operação")
+        self.assertEqual(self.target.read_bytes(), self.checkout_pointer)
+        self.assertEqual(outside.read_bytes(), self.body)
+
+    @unittest.skipUnless(os.name == "nt", "junction de fixture requer Windows")
+    def test_rejects_a_junction_in_the_object_cache_ancestry(self):
+        self.object.write_bytes(self.body)
+        folder = self.object.parent
+        outside = folder.rename(self.work / "redirected")
+        powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command",
+                        "New-Item -ItemType Junction -Path $env:LIA_FIXTURE_LINK "
+                        "-Target $env:LIA_FIXTURE_TARGET -ErrorAction Stop | Out-Null"],
+                       env={**os.environ, "LIA_FIXTURE_LINK": str(folder), "LIA_FIXTURE_TARGET": str(outside)},
+                       timeout=10, check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        with self.assertRaisesRegex(StorageError, "junction"), self.materialize():
+            self.fail("junction no cache não pode iniciar a operação")
+        self.assertEqual(self.target.read_bytes(), self.checkout_pointer)
+
+    def test_post_run_mutation_quarantines_instead_of_hiding_the_change(self):
+        self.object.write_bytes(self.body)
+        with self.assertRaisesRegex(StorageError, "restaurar"), self.materialize():
+            self.target.write_bytes(b"x" * len(self.body))
+        self.assertEqual(self.target.read_bytes(), b"x" * len(self.body))
+        self.assertTrue(self.quarantine.is_set())
 
 
 def editor_dll_bytes(payload=b"fixture Editor", *, machine=0x8664, characteristics=0x2002):

@@ -25,7 +25,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import editor_runs, engine_process, godot, godot_runs, snapshot_git, validation_sessions
+from . import editor_runs, engine_process, godot, godot_runs, snapshot_git, unreal_local_lfs, validation_sessions
 from .editor_runs import UNREAL_FIXTURE_MARKER as DISPOSABLE_MARKER
 from .storage import StorageError
 from .unreal_build_execution import BuildInputError
@@ -1498,6 +1498,10 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                         editor_baseline = _editor_baseline(uproject)
                     except (OSError, StorageError, ValueError, RecursionError) as exc:
                         raise StorageError("não foi possível verificar as saídas Editor anteriores no snapshot") from exc
+        if live_snapshot:
+            # The claim stays held until the process tree exits and the
+            # pointer bytes are restored for the closing Git checkpoint.
+            scope.enter_context(unreal_local_lfs.materialized(cwd, cwd.parent, quarantine, is_cancelled))
         record = {"id": rid, "action": action, "module_id": mid, "task_id": tid,
                   "uproject": str(uproject), "target": target,
                   "configuration": configuration,
