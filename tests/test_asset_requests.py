@@ -8,13 +8,14 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app.server as server
-from app.lia import local_server, planning
+from app.lia import asset_gateway, local_server, planning
 from app.lia.storage import Storage
 
 
@@ -151,6 +152,130 @@ class TestAssetRequests(unittest.TestCase):
         self.assertEqual(attached["export_sha256"], self.order["expected_sha256"])
         self.call("PUT", receipt_route, self.shipment(), status=400)
         self.call("PUT", f"{other_route}/{other['id']}/receipt", shipment, status=400)
+
+    def gateway_fixture(self, *, wrong_export=False, fail_call=False, fail_revoke=False):
+        gateway = asset_gateway.Gateway(["fixture"], self.store.projects_dir, {})
+        host = patch.object(asset_gateway.Gateway, "from_host", return_value=gateway)
+        host.start()
+        self.addCleanup(host.stop)
+        envelope = self.shipment()["receipt"]
+        if wrong_export:
+            envelope["result"]["compat"]["derivativeSha256"] = "e" * 64
+        grant_id = "b" * 32
+        recorded = False
+        calls = []
+
+        def run(argv, *, input_data, **kwargs):
+            nonlocal recorded
+            action, *args = argv[1:]
+            request = json.loads(input_data)
+            if action in ("grant", "revoke"):
+                self.assertEqual(request, {"operatorToken": "o" * 43})
+            calls.append((action, args, request))
+            if action == "call":
+                self.assertEqual(request["token"], "c" * 43)
+                op = request["op"]
+                if fail_call:
+                    return CompletedProcess(argv, 1, b'{"ok":false,"error":{"code":"forge_timeout"}}', b"")
+                if op == "acquire":
+                    result = {"ref": self.order["ref"], "sha256": self.order["expected_sha256"],
+                              "bytes": 1135064, "state": "cached"}
+                elif op == "recordConsumption":
+                    recorded = True
+                    result = {"sha256": self.order["expected_sha256"]}
+                else:
+                    result = copy.deepcopy(envelope["result"])
+                    if not recorded:
+                        del result["consumption"]
+                        result["authority"]["scopesUsed"] = ["query"]
+                reply = {"ok": True, "op": op, "result": result}
+            elif action == "grant":
+                reply = {"ok": True, "result": {"grantId": grant_id}}
+            else:
+                self.assertEqual(args, [grant_id])
+                reply = {"ok": True, "result": {"grantId": grant_id, "revoked": not fail_revoke}}
+            return CompletedProcess(argv, 0, json.dumps(reply).encode(), b"")
+
+        runner = patch.object(asset_gateway.engine_process, "run_command", side_effect=run)
+        runner.start()
+        self.addCleanup(runner.stop)
+        return calls
+
+    def test_separate_owner_approvals_use_persisted_request_and_revoke_each_grant(self):
+        calls = self.gateway_fixture()
+        route = self.route()
+        order = self.call("POST", route, self.order, status=201)
+        base = f"{route}/{order['id']}"
+        approve = {"confirm": True, "operator_token": "o" * 43, "consumer_token": "c" * 43}
+        consumption = {**approve, "report_text": self.shipment()["report_text"]}
+        self.call("POST", base + "/acquire", approve, owner=False, status=403)
+        self.call("POST", base + "/acquire", {**approve, "confirm": 1}, status=400)
+        self.call("POST", base + "/acquire", {**approve, "ref": "other:asset"}, status=400)
+        self.call("POST", base + "/consumption", consumption, status=400)
+        self.http.coordinator_only = True
+        self.call("POST", base + "/acquire", approve, status=403)
+        self.http.coordinator_only = False
+        self.assertEqual(calls, [])
+
+        acquired = self.call("POST", base + "/acquire", approve)
+        self.assertEqual(acquired["status"], "acquired")
+        self.assertIsNone(acquired["receipt"])
+        self.assertEqual(self.call("POST", base + "/acquire", approve), acquired)
+        self.assertEqual(calls[0][1], ["studio-m3", "--scope", "download", "--ttl", "120", "--remote", "free-game-assets"])
+        self.assertEqual(calls[1][2]["op"], "acquire")
+        self.assertEqual(calls[1][2]["req"], {"ref": self.order["ref"], "expectedSha256": self.order["expected_sha256"]})
+        self.assertEqual([call[0] for call in calls], ["grant", "call", "revoke"])
+
+        self.call("POST", base + "/consumption", consumption, owner=False, status=403)
+        self.call("POST", base + "/consumption", {**consumption, "confirm": False}, status=400)
+        self.call("POST", base + "/consumption", {**consumption, "report_text": "{}"}, status=400)
+        receipt = self.call("POST", base + "/consumption", consumption)
+        self.assertEqual(receipt["status"], "receipt_attached")
+        self.assertEqual(self.call("POST", base + "/consumption", consumption), receipt)
+        self.assertEqual(calls[3][1], ["studio-m3", "--scope", "query,import", "--ttl", "120"])
+        self.assertEqual([call[0] for call in calls[3:]], ["grant", "call", "call", "call", "revoke"])
+        self.assertEqual([call[2]["op"] for call in calls[4:7]], ["receipt", "recordConsumption", "receipt"])
+        self.assertEqual(calls[5][2]["req"], {
+            "sha256": self.order["expected_sha256"], "consumer": "unreal", "engineVersion": "5.9.0",
+            "importConfig": {"summary": {"api": "AssetImportTask", "save": True},
+                             "config": json.loads(consumption["report_text"])["config"]},
+            "result": "imported", "counts": {"StaticMesh": 1},
+            "evidenceSha256": hashlib.sha256(consumption["report_text"].encode()).hexdigest(),
+        })
+        task = planning.get_modules(Storage(self.store.projects_dir), self.pid)[0]["tasks"][0]
+        self.assertEqual(task["asset_request"], receipt)
+        self.assertEqual(task["status"], "pendente")
+        self.assertNotIn("operator_token", json.dumps(task))
+        self.assertNotIn("consumer_token", json.dumps(task))
+
+    def test_divergent_report_never_records_and_grant_is_revoked(self):
+        calls = self.gateway_fixture(wrong_export=True)
+        route = self.route()
+        order = self.call("POST", route, self.order, status=201)
+        base = f"{route}/{order['id']}"
+        approve = {"confirm": True, "operator_token": "o" * 43, "consumer_token": "c" * 43}
+        acquired = self.call("POST", base + "/acquire", approve)
+        self.call("POST", base + "/consumption", {**approve, "report_text": self.shipment()["report_text"]}, status=400)
+        self.assertEqual([call[0] for call in calls[3:]], ["grant", "call", "revoke"])
+        self.assertEqual(self.call("POST", route, self.order), acquired)
+
+    def test_gateway_failure_still_revokes(self):
+        calls = self.gateway_fixture(fail_call=True)
+        route = self.route()
+        order = self.call("POST", route, self.order, status=201)
+        approve = {"confirm": True, "operator_token": "o" * 43, "consumer_token": "c" * 43}
+        self.call("POST", f"{route}/{order['id']}/acquire", approve, status=400)
+        self.assertEqual([call[0] for call in calls], ["grant", "call", "revoke"])
+        self.assertEqual(self.call("POST", route, self.order), order)
+
+    def test_unconfirmed_revocation_does_not_advance_request(self):
+        self.gateway_fixture(fail_revoke=True)
+        route = self.route()
+        order = self.call("POST", route, self.order, status=201)
+        approve = {"confirm": True, "operator_token": "o" * 43, "consumer_token": "c" * 43}
+        error = self.call("POST", f"{route}/{order['id']}/acquire", approve, status=400)
+        self.assertIn("120 segundos", error["error"])
+        self.assertEqual(self.call("POST", route, self.order), order)
 
 
 if __name__ == "__main__":
