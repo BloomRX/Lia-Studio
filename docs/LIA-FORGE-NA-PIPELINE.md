@@ -173,3 +173,13 @@ a ponta, testada com Forge ausente/atualizado, output alterado e jogo na engine.
 "Forge completo" sozinho não entrega esses passos do lado Studio.
 
 **Critério para uma primeira integração futura:** o Dev escolhe um asset real com licença/origem conferidas, produz e revisa um resultado no Forge na versão escolhida; copia/importa explicitamente para a pasta do jogo; o Studio registra caminhos e hashes dos arquivos sem sobrescrever dados preexistentes; um teste real na engine e a revisão humana registram resultado separado. Testar também Forge ausente, output alterado, caminho externo, duplicata, tamanho excedido, falha de renderer e versão de manifesto desconhecida. Até lá, manter somente o fluxo manual e os gates atuais.
+
+## M3 — Pedido de GLB e recibo do Asset Bank
+
+No Studio local em `127.0.0.1`, use a API do proprietário com `Authorization: Bearer <credencial>` no terminal privado. O fluxo usa os arquivos de evidência do roteiro `scripts/demo/asset-to-unreal.ps1` do Forge. A revisão do Hub precisa oferecer `recordConsumption` e `receipt`. O lock de Skills do Studio é anterior a esse gateway de recibo.
+
+1. Envie `POST /api/projects/{projeto}/tasks/{módulo}/{tarefa}/asset-request` com `ref`, `expected_sha256` e `confirm: true`. Use a referência que aparecerá em `origin.ref` no recibo e o SHA-256 esperado do original. O pedido nasce em `awaiting_receipt`, com ID próprio e ID da tarefa. Esta fatia aceita um pedido por tarefa.
+2. Após obter os artefatos externos, envie `PUT /api/projects/{projeto}/tasks/{módulo}/{tarefa}/asset-request/{pedido}/receipt` com `confirm: true`, `receipt` contendo o objeto de `hub-recibo.json` e `report_text` contendo o texto UTF-8 exato de `unreal/report.json`. Preserve espaços e quebras de linha para a conferência do hash. Envie só esses campos.
+3. Consulte `GET /api/projects/{projeto}/modules`. O campo `asset_request` da tarefa guarda os dados conferidos do recibo, o SHA-256 original e de exportação, o hash do relatório, o destino e o resultado da importação. Uma repetição idêntica é idempotente. O mesmo relatório só pode ser anexado a um pedido do projeto.
+
+A conferência se limita à consistência dos artefatos da demo GLB CC0 para Unreal 5.9. O recibo do gateway é JSON sem assinatura e o Studio confere os hashes declarados do GLB por meio do recibo e do relatório. O SHA-256 do relatório é calculado sobre o texto enviado. A fatia pendente é a aquisição e o registro de consumo comandados pelo Studio, cada qual com aprovação explícita do operador. Confirmações de pedido e anexo não concedem escopo no Hub nem aprovam execução, QA ou conclusão da tarefa.
