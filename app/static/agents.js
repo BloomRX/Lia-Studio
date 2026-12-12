@@ -133,6 +133,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   let inventory = null;
   let catalogUnavailable = false;
   let resumeRun = null;
+  let pickedCodex = "";
   const unusableStates = new Set(["connecting", "disconnected", "expired", "limited", "unavailable", "unsupported_auth"]);
   const effortLabels = { minimal: "Mínimo", low: "Baixo", medium: "Médio", high: "Alto", xhigh: "Muito alto", max: "Máximo", ultracode: "Ultracode" };
   const useAccount = a => a && !accountReason(a);
@@ -146,9 +147,11 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     return typeof agentAccountStates !== "undefined" ? agentAccountStates.get(a.state) || "indisponível" : "indisponível";
   };
   const fillAccounts = (select, entries, selected = "", missing = "Conta indisponível") => {
-    const options = entries.map(a => {
+    const ordered = entries[0]?.agent === "codex" ? codexAccountOptions(entries, useAccount) :
+      entries.map(account => ({account, label: account.name}));
+    const options = ordered.map(({account: a, label}) => {
       const reason = accountReason(a);
-      return Object.assign(new Option(reason ? `${a.name} · ${reason}` : a.name, a.id), { disabled: Boolean(reason) });
+      return Object.assign(new Option(reason ? `${a.name} · ${reason}` : label, a.id), { disabled: Boolean(reason) });
     });
     if (selected && !entries.some(a => a.id === selected)) options.push(Object.assign(new Option(missing, selected), {disabled: true}));
     select.replaceChildren(new Option("Selecione uma conta", ""), ...options);
@@ -191,7 +194,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     else if (inventory === null) accountStatus.textContent = "Carregando perfis de conta…";
     else if (resumeRun && (!resumeRun.account && byAgent(agent.value).length || resumeRun.account && !useAccount(selected))) {
       accountStatus.textContent = "A conta original da sessão não está disponível para retomada. Confira o cadastro em Contas e agentes.";
-    } else if (!byAgent(agent.value).length) {
+    } else if (!byAgent(agent.value).length && !account.value) {
       accountStatus.textContent = "Sem contas cadastradas para este agente. A delegação usa o login legado do CLI definido no contrato.";
     } else if (selected && agent.value === "claude") {
       accountStatus.textContent = "O Claude Code abrirá no terminal oficial. Consulte o modelo e esforço com /model ou deixe os campos em branco para usar o padrão da conta.";
@@ -202,15 +205,17 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   const setAccount = ({preferDefault = false, keepModel = false} = {}) => {
     const listed = byAgent(agent.value);
     const old = accountById(account.value);
-    const picked = resumeRun?.account?.id || (!resumeRun && old?.agent === agent.value ? old.id : "");
-    const chosen = picked || (preferDefault && !resumeRun ? listed.find(a => a.default && useAccount(a))?.id : "");
+    const picked = resumeRun ? resumeRun.account?.id : agent.value === "codex" ? pickedCodex :
+      old?.agent === agent.value ? old.id : "";
+    const chosen = picked || (preferDefault && !resumeRun && agent.value !== "codex" ?
+      listed.find(a => a.default && useAccount(a))?.id : "");
     const oldModel = agent.value === "claude" ? alias.value : model.value;
     const oldEffort = agent.value === "claude" ? claudeEffort.value : effort.value;
     fillAccounts(account, listed, chosen || "", resumeRun?.account?.name || "Conta indisponível");
-    accountField.hidden = !listed.length && !resumeRun?.account;
+    accountField.hidden = !listed.length && !chosen;
     account.disabled = Boolean(resumeRun) || inventory === null;
-    setModel(keepModel && chosen && chosen === picked ? oldModel : resumeRun?.model || "",
-      keepModel && chosen && chosen === picked ? oldEffort : resumeRun?.effort || "");
+    const preserveModel = keepModel && chosen && chosen === old?.id;
+    setModel(preserveModel ? oldModel : resumeRun?.model || "", preserveModel ? oldEffort : resumeRun?.effort || "");
     updateAccountHint();
   };
   const rememberPreferences = () => {
@@ -227,7 +232,10 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     } catch { /* O armazenamento local pode estar indisponível. */ }
   };
   agent.onchange = () => { setAccount({preferDefault: true}); rememberPreferences(); };
-  account.onchange = () => { setModel(); updateAccountHint(); rememberPreferences(); };
+  account.onchange = () => {
+    if (agent.value === "codex") pickedCodex = account.value;
+    setModel(); updateAccountHint(); rememberPreferences();
+  };
   model.onchange = () => { fillEffort(); rememberPreferences(); };
   mode.onchange = workspace.onchange = alias.onchange = effort.onchange = claudeEffort.onchange = rememberPreferences;
   const lockResume = locked => {
@@ -272,7 +280,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     if (!previous && !createTask && !task_id) return showStartStatus("Escolha uma Task.");
     if (inventory === null || catalogUnavailable) return showStartStatus("Atualize as contas antes de delegar.");
     const selected = accountById(account.value);
-    if ((byAgent(agent.value).length || resumeRun?.account) && !useAccount(selected)) {
+    if ((byAgent(agent.value).length || account.value || resumeRun?.account) && !useAccount(selected)) {
       return showStartStatus("Escolha uma conta habilitada e confira a autenticação em Contas e agentes.");
     }
     if (resumeRun && (resumeRun.account?.id || "") !== (selected?.id || "")) {
@@ -338,9 +346,10 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   accountFieldA.hidden = accountFieldB.hidden = true;
   const chainBtn = h("button", { type: "button", className: "ghost", disabled: archived }, "Coordenar Claude → Codex");
   const chainStatus = h("p", { className: "muted", role: "status" });
+  const managedChain = () => Boolean(inventory?.length || accountA.value || accountB.value);
   const setChainAccounts = () => {
     const accounts = byAgent("codex");
-    const managed = Boolean(inventory?.length);
+    const managed = managedChain();
     accountFieldA.hidden = accountFieldB.hidden = !managed;
     fillAccounts(accountA, accounts, accountA.value);
     fillAccounts(accountB, accounts, accountB.value);
@@ -362,6 +371,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       const remembered = accountById(preferences.accountId);
       if (firstLoad && !resumeRun && remembered?.agent === agent.value && useAccount(remembered)) {
         account.value = remembered.id;
+        if (agent.value === "codex") pickedCodex = remembered.id;
         const modelId = typeof preferences.model === "string" ? preferences.model : "";
         const effortId = typeof preferences.effort === "string" ? preferences.effort : "";
         if (agent.value === "claude") setModel(modelId, effortId);
@@ -393,7 +403,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     if (inventory === null || catalogUnavailable) return (chainStatus.textContent = "Atualize as contas antes de coordenar.");
     const { module_id, task_id } = target();
     if (!task_id || !stepA.value.trim() || !stepB.value.trim()) return (chainStatus.textContent = "Task e os dois passos são obrigatórios.");
-    const managed = Boolean(inventory.length);
+    const managed = managedChain();
     if (!managed && ["claude", "codex"].some(id => cfg.agents?.[id]?.billing === "subscription")) {
       return (chainStatus.textContent = "Cadastre e selecione contas Codex para coordenar com assinaturas.");
     }
