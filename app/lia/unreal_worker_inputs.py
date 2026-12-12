@@ -40,7 +40,7 @@ _MANIFEST = "inputs.json"
 _RECIPE_VERSION = 5
 # Win64 Subversion adds about 18 MiB to the 11.15 GiB Relatos baseline.
 _MAX_BYTES = 12 * 1024**3
-_DISK_MARGIN = 1024**3
+WORKER_DISK_RESERVE_BYTES = 10 * 1024**3
 _MAX_ENTRIES = 200_000
 # The same inventory needs about 35 MiB of file signatures, paths and hashes.
 _MAX_MANIFEST = 48 * 1024**2
@@ -774,7 +774,8 @@ class WorkerInputs:
                 + [(self.msvc / path, Path("sdk") / _MSVC_DEST / path) for path in msvc_paths]
                 + [(self.kits / path, Path("sdk") / _SDK_DEST / path) for path in sdk_paths])
 
-    def prepare(self, project_dir: Path, is_cancelled, *, plugins=None, progress=None, confirm_ready=None) -> Path:
+    def prepare(self, project_dir: Path, is_cancelled, *, plugins=None, progress=None, confirm_ready=None,
+                snapshot_bytes=0) -> Path:
         """Publish a ready tree atomically. Never reuse partial or damaged inputs."""
         plugins = dict(plugins or {})
         for path in plugins:
@@ -808,8 +809,14 @@ class WorkerInputs:
                     if confirm_ready:
                         confirm_ready()
                     return cached
-                if shutil.disk_usage(parent).free < size + _DISK_MARGIN:
-                    raise StorageError("espaço local insuficiente para preparar a Unreal e guardar os artefatos")
+                required = size + snapshot_bytes + WORKER_DISK_RESERVE_BYTES
+                free = shutil.disk_usage(parent).free
+                if free < required:
+                    raise StorageError(
+                        f"espaço local insuficiente para preparar a Unreal em {parent}. "
+                        f"Disponível {free} bytes, mínimo {required} bytes com a reserva para "
+                        "o Windows, build e Automation. Libere espaço nesse volume e tente novamente."
+                    )
                 destination = parent / (key + "-" + uuid4().hex[:8])
                 with TemporaryDirectory(prefix=".unreal-", dir=parent) as temporary:
                     staging = godot._local_path(Path(temporary))
