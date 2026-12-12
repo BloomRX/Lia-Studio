@@ -43,6 +43,7 @@ MCP_REPORTS = {
 }
 BUILD_TIMEOUT_S = 60 * 60
 AUTOMATION_TIMEOUT_S = 20 * 60
+AUTOMATION_REPORT_LIMIT = 8 * 1024 ** 2
 PACKAGE_TIMEOUT_S = 25 * 60
 PLAYTEST_LOG_LIMIT = 8 * 1024 ** 2
 EDITOR_METADATA_LIMIT = 2 * 1024 ** 2
@@ -420,16 +421,31 @@ def _evidence_bytes(path: Path, max_bytes: int) -> bytes | None:
     return raw if len(raw) <= max_bytes else None
 
 
-def read_automation_report(directory: Path) -> dict | None:
-    """Valida totais e estados do relatório da Unreal Automation."""
-    raw = _evidence_bytes(directory / "index.json", 8 * 1024 * 1024)
-    if raw is None:
-        return None
+def _decode_automation_report(raw: bytes) -> dict | None:
     try:
         data = json.loads(raw.decode("utf-8-sig"))
     except (ValueError, RecursionError):
         return None
     if type(data) is not dict or type(data.get("tests")) is not list:
+        return None
+    return data
+
+
+def automation_report_tests(record: dict, expected: dict) -> list | None:
+    """Read details from the same report bytes that produced the recorded verdict."""
+    path = report_dir(Path(record["uproject"]), record["id"]) / "index.json"
+    raw = _evidence_bytes(path, AUTOMATION_REPORT_LIMIT)
+    if (raw is None or len(raw) != expected.get("bytes")
+            or hashlib.sha256(raw).hexdigest() != expected.get("sha256")):
+        return None
+    data = _decode_automation_report(raw)
+    return data["tests"] if data is not None else None
+
+
+def read_automation_report(directory: Path) -> dict | None:
+    """Valida totais e estados do relatório da Unreal Automation."""
+    raw = _evidence_bytes(directory / "index.json", AUTOMATION_REPORT_LIMIT)
+    if raw is None or (data := _decode_automation_report(raw)) is None:
         return None
     counters = ("succeeded", "succeededWithWarnings", "failed", "notRun", "inProcess")
     counts = {key: data.get(key, 0) for key in counters}
@@ -865,7 +881,7 @@ def run_evidence(record, project_root):
     if record["action"] == "test":
         expected = result.get("automation") or {}
         path = report_dir(Path(record["uproject"]), record["id"]) / "index.json"
-        origin, limit = "unreal-automation-report", 8 * 1024 * 1024
+        origin, limit = "unreal-automation-report", AUTOMATION_REPORT_LIMIT
     elif record["action"] == "build" and (result.get("worker_editor_evidence") or result.get("editor_artifacts")):
         expected = result.get("editor_artifacts") or {}
         receipt = next((item for item in expected.get("files", []) if item["path"] == expected.get("receipt")), {})
