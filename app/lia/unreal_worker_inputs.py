@@ -31,9 +31,8 @@ _DOTNET = Path("Engine/Binaries/ThirdParty/DotNet/10.0/win-x64")
 _UBT = unreal_adapter.UBT_REL.with_suffix(".dll")
 _RESOURCE = Path("Engine/Build/Windows/Resources/Default.rc2")
 _PLUGIN_ROOT = Path("Engine/Plugins")
-_STEAM_SHARED = _PLUGIN_ROOT / "Runtime/Steam/SteamShared/SteamShared.uplugin"
 _MANIFEST = "inputs.json"
-_RECIPE_VERSION = 3
+_RECIPE_VERSION = 4
 # Win64 Subversion adds about 18 MiB to the 11.15 GiB Relatos baseline.
 _MAX_BYTES = 12 * 1024**3
 _DISK_MARGIN = 1024**3
@@ -41,6 +40,26 @@ _MAX_ENTRIES = 200_000
 # The same inventory needs about 35 MiB of file signatures, paths and hashes.
 _MAX_MANIFEST = 48 * 1024**2
 _DLL_NAME = re.compile(r"[A-Za-z0-9_.-]+\.dll", re.IGNORECASE)
+_BUILD_RULE_SUFFIX = ".build.cs"
+_RULE_TOKEN = re.compile(
+    r'//[^\n]*|/\*[\s\S]*?\*/|\$?@?"(?:""|\\.|[^"\\])*"|'
+    r"'(?:\\.|[^'\\])*'|(?m:^[ \t]*\#[^\n]*)|\w+|&&|\|\||==|!=|"
+    r"\+\+|--|[+\-&|^]=|[^\s]"
+)
+_MODULE_LISTS = {
+    "PublicDependencyModuleNames", "PrivateDependencyModuleNames", "DynamicallyLoadedModuleNames",
+    "PublicIncludePathModuleNames", "PrivateIncludePathModuleNames",
+}
+_EDITOR_MODULE_TYPES = {
+    "runtime", "runtimenocommandlet", "runtimeandprogram", "uncookedonly",
+    "developer", "developertool", "editor", "editornocommandlet", "editorandprogram",
+    "serveronly", "clientonly", "clientonlynocommandlet",
+}
+_EDITOR_FLAGS = {
+    "bBuildEditor": True, "bCompileAgainstEditor": True, "bCompileAgainstEngine": True,
+    "bBuildDeveloperTools": True, "bBuildWithEditorOnlyData": True, "bCompilePython": True,
+    "bBuildRequiresCookedData": False, "bBuildShipping": False, "bBuildTest": False,
+}
 
 # Selected inputs exercised by the Win64 UBT and PIE containment probes.
 _ENGINE_INPUTS = (
@@ -149,18 +168,261 @@ def _plugin_descriptors(root, is_cancelled, *, skip_marketplace=False):
             pending.extend(children)
 
 
+def _matches_editor(record, *, module=False):
+    for field, legacy, value in (("Platform", "Platforms", "win64"),
+                                 ("Target", "Targets", "editor"),
+                                 ("TargetConfiguration", "TargetConfigurations", "development")):
+        allowed = record.get(field + "AllowList", record.get("Whitelist" + legacy))
+        denied = record.get(field + "DenyList", record.get("Blacklist" + legacy, []))
+        if (allowed or (field == "Platform" and
+                        (record.get("HasExplicitPlatforms") or module and allowed is not None))):
+            if value not in {name.casefold() for name in (allowed or [])}:
+                return False
+        if value in {name.casefold() for name in denied}:
+            return False
+    supported = record.get("SupportedTargetPlatforms", [])
+    return (module or not (supported or record.get("HasExplicitPlatforms"))
+            or "win64" in {name.casefold() for name in supported})
+
+
+def _editor_module_names(spec):
+    for module in spec.get("Modules", []):
+        if module["Type"].casefold() not in _EDITOR_MODULE_TYPES or not _matches_editor(module, module=True):
+            continue
+        allowed = module.get("PlatformArchitectureAllowList", [])
+        denied = module.get("PlatformArchitectureDenyList", [])
+        if (any(item.casefold().startswith("win64:") for item in allowed)
+                and "win64:x64" not in {item.casefold() for item in allowed}
+                or "win64:x64" in {item.casefold() for item in denied}):
+            continue
+        yield module["Name"].casefold()
+
+
+def _module_rules(root, is_cancelled):
+    """Find rules by the filename UBT uses, including modules absent from Modules."""
+    rules = {}
+    pending = [root] if os.path.lexists(root) else []
+    count = 0
+    while pending:
+        _check_cancelled(is_cancelled)
+        directory = pending.pop()
+        if not stat.S_ISDIR(_entry(directory).st_mode):
+            raise StorageError("diretório de módulos da Unreal inválido")
+        children = []
+        search_children = True
+        for path in directory.iterdir():
+            _check_cancelled(is_cancelled)
+            count += 1
+            if count > _MAX_ENTRIES:
+                raise StorageError("inventário de módulos Unreal acima do limite de preparação local")
+            if stat.S_ISDIR(_entry(path).st_mode):
+                children.append(path)
+            elif path.name.casefold().endswith(_BUILD_RULE_SUFFIX):
+                search_children = False
+                name = path.name[:-len(_BUILD_RULE_SUFFIX)].casefold()
+                if name in rules:
+                    raise StorageError(f"definição de módulo Unreal ambígua em {path.name}")
+                rules[name] = path
+            elif (path.name == ".ubtignore" or
+                  path.name.casefold().endswith((".uplugin", ".automation.csproj", ".ubtplugin.csproj"))):
+                search_children = False
+        if search_children:
+            pending.extend(children)
+    return rules
+
+
+def _condition(tokens, values):
+    """Evaluate simple C# boolean expressions with unknown values preserved."""
+    if not tokens or any(token in {"?", ":", "=", "|", "&", "^"} for token in tokens):
+        return None
+    depth = 0
+    enclosed = True
+    splits = {}
+    for index, token in enumerate(tokens):
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+        elif depth == 0 and token in ("||", "&&", "==", "!="):
+            splits[token] = index
+        if depth == 0 and index < len(tokens) - 1:
+            enclosed = False
+    for operator in ("||", "&&", "==", "!="):
+        if operator not in splits:
+            continue
+        index = splits[operator]
+        left, right = _condition(tokens[:index], values), _condition(tokens[index + 1:], values)
+        if operator == "||":
+            return True if True in (left, right) else False if left is right is False else None
+        if operator == "&&":
+            return False if False in (left, right) else True if left is right is True else None
+        if left is None or right is None:
+            return None
+        return (left == right) == (operator == "==")
+    if len(tokens) >= 2 and tokens[0] == "(" and tokens[-1] == ")" and enclosed:
+        return _condition(tokens[1:-1], values)
+    if tokens[0] == "!":
+        result = _condition(tokens[1:], values)
+        return None if result is None else not result
+    key = "".join(tokens)
+    for prefix in ("UnrealTargetPlatform.", "UnrealArch.", "UnrealTargetConfiguration.", "TargetType."):
+        if key.startswith(prefix) and re.fullmatch(r"\w+", key[len(prefix):]):
+            return key[len(prefix):]
+    return values.get(key)
+
+
+def _rule_references(path, *, include_unknown=False):
+    """Read literal module additions on statically reachable constructor paths."""
+    with path.open("rb") as stream:
+        raw = stream.read(1024**2 + 1)
+    if len(raw) > 1024**2:
+        raise StorageError(f"arquivo de regras Unreal acima do limite em {path.name}")
+    tokens = [token for token in _RULE_TOKEN.findall(raw.decode("utf-8-sig", errors="replace"))
+              if not token.startswith(("//", "/*"))]
+    if any(token.lstrip().startswith("#") for token in tokens):
+        # Conditional compilation needs the defines from the rules assembly.
+        if not include_unknown:
+            return set()
+        tokens = [token for token in tokens if not token.lstrip().startswith("#")]
+    pairs, opened = {}, []
+    for index, token in enumerate(tokens):
+        if token in ("(", "{", "["):
+            opened.append(index)
+        elif token in (")", "}", "]"):
+            if not opened or tokens[opened[-1]] != {")": "(", "}": "{", "]": "["}[token]:
+                return set()
+            pairs[opened.pop()] = index
+    if opened:
+        return set()
+
+    def statement_end(start, end):
+        while start < end:
+            if tokens[start] == ";":
+                return start + 1
+            start = pairs.get(start, start) + 1
+        return end
+
+    references = set()
+
+    def visit(start, end, values):
+        while start < end:
+            token = tokens[start]
+            if token in ("if", "for", "foreach", "while", "switch", "using", "lock") and tokens[start + 1] == "(":
+                after = pairs[start + 1] + 1
+                truth = _condition(tokens[start + 2:after - 1], values) if token == "if" else None
+                start, continues = branch(after, end, values, truth is True or include_unknown and truth is None)
+                if not continues:
+                    return False
+                if token == "if" and start < end and tokens[start] == "else":
+                    start, continues = branch(start + 1, end, values,
+                                              truth is False or include_unknown and truth is None)
+                    if not continues:
+                        return False
+                if truth is None and not include_unknown and {"return", "throw"}.intersection(tokens[after:start]):
+                    return False
+                continue
+            if token == "{":
+                start, continues = branch(start, end, values, True)
+                if not continues:
+                    return False
+                continue
+            if token in ("return", "throw") and not include_unknown:
+                return False
+            stop = statement_end(start, end)
+            statement = tokens[start:stop]
+            if token in ("bool", "var") and statement[2:3] == ["="] and statement[1] in aliases:
+                truth = _condition(statement[3:-1], values)
+                if type(truth) is bool:
+                    values[statement[1]] = truth
+            if statement[:2] == ["this", "."]:
+                statement = statement[2:]
+            if (len(statement) >= 7 and statement[0] in _MODULE_LISTS
+                    and statement[1] == "." and statement[3] == "(" and statement[-2:] == [")", ";"]):
+                method, arguments = statement[2], statement[4:-2]
+                if method == "Add" and len(arguments) == 1:
+                    literals = arguments
+                elif method == "AddRange" and arguments[:1] == ["["] and arguments[-1:] == ["]"]:
+                    literals = arguments[1:-1]
+                elif method == "AddRange" and arguments[:1] == ["new"] and arguments[-1:] == ["}"] and "{" in arguments:
+                    literals = arguments[arguments.index("{") + 1:-1]
+                else:
+                    literals = []
+                if all(token == "," if index % 2 else re.fullmatch(r'"\w+"', token)
+                       for index, token in enumerate(literals)):
+                    references.update(token[1:-1].casefold() for token in literals[::2])
+            start = stop
+        return True
+
+    def branch(start, end, values, take):
+        if tokens[start] == "{":
+            stop = pairs[start]
+            return stop + 1, not take or visit(start + 1, stop, values.copy())
+        if tokens[start] == "if" and tokens[start + 1] == "(":
+            # Include a complete nested if/else when handling an unbraced branch.
+            body = pairs[start + 1] + 1
+            stop, _ = branch(body, end, values, False)
+            if stop < end and tokens[stop] == "else":
+                stop, _ = branch(stop + 1, end, values, False)
+        else:
+            stop = statement_end(start, end)
+        return stop, not take or visit(start, stop, values.copy())
+
+    module = path.name[:-len(_BUILD_RULE_SUFFIX)].casefold()
+    for index, token in enumerate(tokens):
+        if token.casefold() != module or tokens[index + 1:index + 3] != ["(", "ReadOnlyTargetRules"]:
+            continue
+        body = pairs[index + 1] + 1
+        if tokens[body:body + 3] == [":", "base", "("]:
+            body = pairs[body + 2] + 1
+        elif tokens[body:body + 1] == [":"]:
+            continue
+        if tokens[body:body + 1] == ["{"]:
+            target = tokens[index + 3]
+            code = tokens[body + 1:pairs[body]]
+            assignments = {}
+            for previous, operator in zip(code, code[1:]):
+                if operator in ("=", "+=", "-=", "&=", "|=", "^=", "++", "--"):
+                    assignments[previous] = assignments.get(previous, 0) + 1
+            for operator, following in zip(code, code[1:]):
+                if operator in ("++", "--", "ref", "out"):
+                    assignments[following] = assignments.get(following, 0) + 1
+            aliases = {name for name, count in assignments.items() if count == 1}
+            values = {"true": True, "false": False, f"{target}.Platform": "Win64",
+                      f"{target}.Type": "Editor", f"{target}.Architecture": "X64",
+                      f"{target}.Configuration": "Development"}
+            values.update({f"{target}.{key}": value for key, value in _EDITOR_FLAGS.items()})
+            visit(body + 1, pairs[body], values)
+    return references
+
+
 def resolve_plugins(engine: Path, project: dict, is_cancelled) -> dict[Path, str]:
     """Return the relative plugin descriptors and digests for the Win64 snapshot."""
     _check_cancelled(is_cancelled)
     references = _plugin_references(project, ".uproject")
-    enabled = {key: ref["Name"] for key, ref in references.items() if ref["Enabled"]}
+    pending_plugins = {key: (ref["Name"], _matches_editor(ref))
+                       for key, ref in references.items() if ref["Enabled"]}
     defaults = project.get("DisableEnginePluginsByDefault") is not True
-    if not defaults and not enabled:
+    if not defaults and not pending_plugins:
         return {}
 
     root = engine / _PLUGIN_ROOT
     catalog = {}
     selected = {}
+    active = set()
+    visited = set()
+    pending_modules = set()
+    dependencies = {}
+    rule_catalog = {}
+
+    def rules_for(key):
+        if key not in rule_catalog:
+            rule_catalog[key] = _module_rules(catalog[key][0].parent / "Source", is_cancelled)
+        return rule_catalog[key]
+
+    def queue_plugin(key, name, activate):
+        previous = pending_plugins.get(key)
+        pending_plugins[key] = name, activate or bool(previous and previous[1])
+
     try:
         for path in _plugin_descriptors(root, is_cancelled, skip_marketplace=True):
             spec, digest = unreal_plugins._read_descriptor(path, ".uplugin")
@@ -169,31 +431,50 @@ def resolve_plugins(engine: Path, project: dict, is_cancelled) -> dict[Path, str
                 raise StorageError(f"o nome de plugin Unreal {path.stem} é ambíguo em Engine/Plugins")
             catalog[key] = (path, spec, digest)
             if defaults and spec.get("EnabledByDefault") is True and key not in references:
-                enabled[key] = path.stem
+                queue_plugin(key, path.stem, _matches_editor(spec))
 
-        while enabled:
+        while pending_plugins or pending_modules:
             _check_cancelled(is_cancelled)
-            key, name = enabled.popitem()
-            if key not in catalog:
-                marketplace = _plugin_descriptors(root / "Marketplace", is_cancelled)
-                if any(path.stem.casefold() == key for path in marketplace):
-                    raise StorageError(f"a receita Unreal contida não permite o plugin Marketplace {name}")
-                raise StorageError(f"plugin Unreal {name} não encontrado em Engine/Plugins")
-            path, spec, digest = catalog[key]
-            relative = path.relative_to(engine)
-            if relative in selected:
+            if pending_plugins:
+                key, (name, activate) = pending_plugins.popitem()
+                if key not in catalog:
+                    marketplace = _plugin_descriptors(root / "Marketplace", is_cancelled)
+                    if any(path.stem.casefold() == key for path in marketplace):
+                        raise StorageError(f"a receita Unreal contida não permite o plugin Marketplace {name}")
+                    raise StorageError(f"plugin Unreal {name} não encontrado em Engine/Plugins")
+                path, spec, digest = catalog[key]
+                activate = activate and _matches_editor(spec)
+                first = key not in dependencies
+                if activate and key not in active:
+                    active.add(key)
+                    pending_modules.update((key, module) for module in _editor_module_names(spec))
+                elif not first:
+                    continue
+                selected[path.relative_to(engine)] = digest
+                if first:
+                    dependencies[key] = _plugin_references(spec, path.name)
+                for dep, ref in dependencies[key].items():
+                    if ref["Enabled"] and not ref.get("Optional") and _matches_editor(ref):
+                        queue_plugin(dep, ref["Name"], activate)
                 continue
-            selected[relative] = digest
-            dependencies = _plugin_references(spec, path.name)
-            enabled.update((dep, ref["Name"]) for dep, ref in dependencies.items() if ref["Enabled"])
 
-        # EOSShared.Build.cs needs the SteamShared module on Win64 even though
-        # EOSShared.uplugin declares the plugin reference optional and disabled.
-        if any(path.stem.casefold() == "eosshared" for path in selected):
-            steam = catalog.get("steamshared")
-            if steam is None or steam[0].relative_to(engine) != _STEAM_SHARED:
-                raise StorageError(f"descritor Unreal obrigatório não encontrado em {_STEAM_SHARED.as_posix()}")
-            selected[_STEAM_SHARED] = steam[2]
+            key, module = pending_modules.pop()
+            visit = key, module, key in active
+            if visit in visited or module not in rules_for(key):
+                continue
+            visited.add(visit)
+            referenced = _rule_references(rules_for(key)[module])
+            pending_modules.update((key, name) for name in referenced & rules_for(key).keys()
+                                   if (key, name, key in active) not in visited)
+            # A rules-only provider does not seed its other descriptor modules.
+            # Follow only the reached modules, plus required plugin descriptors.
+            for dep, ref in dependencies[key].items():
+                if dep not in catalog or not referenced:
+                    continue
+                needed = referenced & rules_for(dep).keys()
+                if needed:
+                    queue_plugin(dep, ref["Name"], key in active and ref["Enabled"] and _matches_editor(ref))
+                    pending_modules.update((dep, name) for name in needed)
     except OSError as exc:
         raise StorageError("não foi possível inspecionar os plugins locais da Unreal") from exc
     return selected
