@@ -104,6 +104,26 @@ class WorkerInputsTest(unittest.TestCase):
                 with self.assertRaisesRegex(StorageError, message):
                     self.resolve_plugins(Plugins=[{"Name": "Dependent", "Enabled": True}])
 
+    def test_snapshot_includes_steam_shared_build_rules_with_eos_shared(self):
+        steam = self.plugin("SteamShared", category="Runtime/Steam", EnabledByDefault=False)
+        sibling = self.plugin("OtherSteam", category="Runtime/Steam")
+        eos = self.plugin("EOSShared", category="Online", Plugins=[
+            {"Name": "SteamShared", "Enabled": False, "Optional": True},
+        ])
+        rules = steam.parent / "Source/SteamShared/SteamShared.Build.cs"
+        self.write(self.source.engine / rules, b"fixture SteamShared rules")
+        self.assertEqual(self.resolve_plugins(), {})
+
+        selected = self.resolve_plugins(DisableEnginePluginsByDefault=True,
+                                        Plugins=[{"Name": "EOSShared", "Enabled": True}])
+        self.assertEqual(set(selected), {eos, steam})
+        root = self.source.prepare(self.project_dir, lambda: False, plugins=selected)
+        manifest = json.loads((root / inputs._MANIFEST).read_bytes())
+        self.assertEqual(manifest["identity"]["plugins"], {path.as_posix(): digest for path, digest in selected.items()})
+        self.assertEqual((root / "ue" / rules).read_bytes(), b"fixture SteamShared rules")
+        self.assertEqual((root / "ue" / eos).read_bytes(), (self.source.engine / eos).read_bytes())
+        self.assertFalse((root / "ue" / sibling.parent).exists())
+
     def test_rejects_project_plugin_paths_and_linked_engine_inputs(self):
         for name in ("Plugins", "Mods"):
             with self.subTest(name=name):
@@ -223,21 +243,19 @@ class WorkerInputsTest(unittest.TestCase):
                 self.assertEqual((root / path).read_bytes(), content)
         self.assertFalse((root / "ue" / _SVN_WIN64.parent / "Mac").exists())
 
-    def test_recipe_v1_snapshot_is_rejected_and_rebuilt_with_recipe_v2(self):
-        old_inputs = tuple(path for path in inputs._ENGINE_INPUTS if path != _SVN_WIN64)
-        with (patch.object(inputs, "_RECIPE_VERSION", 1),
-              patch.object(inputs, "_ENGINE_INPUTS", old_inputs)):
+    def test_recipe_v2_snapshot_is_rejected_and_rebuilt_with_recipe_v3(self):
+        with patch.object(inputs, "_RECIPE_VERSION", 2):
             old = self.prepare()
 
         old_manifest = old / inputs._MANIFEST
-        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 1)
+        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 2)
         with self.assertRaisesRegex(StorageError, "geração"):
             self.source.verified_existing_installation(self.project_dir, old, lambda: False)
 
         new = self.prepare()
         self.assertNotEqual(old.name.split("-")[0], new.name.split("-")[0])
-        self.assertEqual(json.loads((new / inputs._MANIFEST).read_bytes())["identity"]["recipe"], 2)
-        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 1)
+        self.assertEqual(json.loads((new / inputs._MANIFEST).read_bytes())["identity"]["recipe"], 3)
+        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 2)
         self.assertEqual(self.prepare(), new)
 
     def test_retained_build_verifies_only_its_original_generation(self):
