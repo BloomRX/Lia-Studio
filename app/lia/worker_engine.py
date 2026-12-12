@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +12,7 @@ from threading import Lock
 from time import monotonic, sleep
 
 from . import (agent_runtime as runtime, codex_transport, engine_process, godot, resource_admission, snapshot_git,
-               unreal_adapter, unreal_mcp, unreal_plugins, unreal_preflight, unreal_worker_inputs)
+               unreal_adapter, unreal_local_lfs, unreal_mcp, unreal_plugins, unreal_preflight, unreal_worker_inputs)
 from .storage import StorageError
 
 _ERROR = re.compile(r"\b(?:fatal|error|erro|failed|falhou)\b", re.IGNORECASE)
@@ -163,6 +164,36 @@ def _private_directory(path):
         path.mkdir(exist_ok=True)
     if not godot._local_path(path).is_dir():
         raise StorageError("o diretório de snapshots da Unreal é inválido")
+
+
+def _check_snapshot_space(cwd, tree, destination, *, include_lfs):
+    listing = snapshot_git.command(cwd, "ls-tree", "-r", "-l", "-z", tree, timeout=90)
+    if listing.returncode:
+        raise StorageError("não foi possível estimar o tamanho do snapshot Unreal")
+    size = 0
+    for entry in listing.stdout.split(b"\0"):
+        if entry:
+            _, kind, _, length = entry.split(b"\t", 1)[0].split()
+            if kind == b"blob":
+                if not length.isdigit():
+                    raise StorageError("não foi possível estimar o tamanho do snapshot Unreal")
+                size += int(length)
+    if include_lfs:
+        size += unreal_local_lfs.snapshot_payload_size(cwd, tree)
+
+    # Budget one margin for Windows and one for build and Automation outputs.
+    required = size + 2 * unreal_worker_inputs._DISK_MARGIN
+    try:
+        free = shutil.disk_usage(destination).free
+    except OSError as exc:
+        raise StorageError(f"não foi possível consultar o espaço livre para o snapshot Unreal em {destination}") from exc
+    if free < required:
+        gib = 1024**3
+        raise StorageError(
+            f"espaço livre insuficiente para criar o snapshot Unreal em {destination}. "
+            f"Disponível {free / gib:.2f} GiB ({free} bytes), mínimo {required / gib:.2f} GiB ({required} bytes) "
+            "com a margem para o Windows, build e Automation. Libere espaço nesse volume e tente novamente."
+        )
 
 
 def _clean_snapshot(path, commit):
@@ -479,6 +510,7 @@ class WorkerEngine:
             _private_directory(folder)
         if os.path.lexists(revision_dir):
             raise StorageError("já existe um worktree não reconhecido para o snapshot Unreal")
+        _check_snapshot_space(self.cwd, tree, self.snapshot_root, include_lfs=self._prepared_root is not None)
         if self._prepared_root is not None:
             _private_directory(revision_dir)
         commit = runtime._git_out(self.cwd, "-c", "commit.gpgSign=false", "-c", "user.name=Lia Studio", "-c",
@@ -707,7 +739,7 @@ class _ReviewedBuild(WorkerEngine):
                     not any(_same_attempt(run, self.record, descriptor, commit)
                             for run in unreal_adapter.list_runs(self.storage, self.pid))):
                 raise StorageError("o snapshot existente não corresponde a uma operação registrada desta entrega")
-            self._snapshots[tree] = commit
+            self._snapshots[snapshot] = commit
         return super()._snapshot_commit()
 
 

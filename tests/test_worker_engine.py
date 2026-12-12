@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -620,6 +621,54 @@ class WorkerEngineTest(unittest.TestCase):
                 worker._snapshot_commit()
         self.assertEqual(list(outside.iterdir()), [])
         git.assert_not_called()
+
+    def test_snapshot_checks_destination_and_lfs_budget_before_checkout(self):
+        worker = self.fixture_worker()
+        repo = worker.cwd
+        fixture_git(repo, "init", "-q", "-b", "worker")
+        fixture_git(repo, "config", "core.autocrlf", "false")
+        pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{'a' * 64}\nsize 123456\n".encode()
+        (repo / "Asset1.uasset").write_bytes(pointer)
+        (repo / "Asset2.uasset").write_bytes(pointer)
+        (repo / "Notes.txt").write_bytes(b"reference\n" + pointer)
+        checkout_bytes = sum(path.stat().st_size for path in repo.rglob("*")
+                             if path.is_file() and ".git" not in path.relative_to(repo).parts)
+        fixture_git(repo, "add", "--all")
+        fixture_git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit", "-qm", "base")
+        worker.record["id"] = "a" * 12
+        worker.record["execution_policy"]["base_commit"] = fixture_git(repo, "rev-parse", "HEAD")
+        worker._prepared_root = worker.dir / "unreal_worker/fixture"
+        worker.snapshot_root = worker._prepared_root / "work"
+        worker.snapshot_root.mkdir(parents=True)
+        tree = fixture_git(repo, "rev-parse", "HEAD^{tree}")
+        path = unreal_adapter.worker_snapshot(worker._prepared_root, worker.record["id"], tree)
+        required = checkout_bytes + 2 * 123456 + 2 * unreal_worker_inputs._DISK_MARGIN
+
+        with patch.object(worker_engine.shutil, "disk_usage", side_effect=OSError) as usage:
+            with self.assertRaisesRegex(StorageError, "não foi possível consultar o espaço livre"):
+                worker._snapshot_commit()
+            usage.assert_called_once_with(worker.snapshot_root)
+        with patch.object(worker_engine.shutil, "disk_usage", return_value=SimpleNamespace(free=required - 1)) as usage:
+            with self.assertRaisesRegex(StorageError, rf"espaço livre insuficiente.*{required - 1} bytes.*{required} bytes"):
+                worker._snapshot_commit()
+            usage.assert_called_once_with(worker.snapshot_root)
+        self.assertFalse(path.parent.exists())
+        self.assertEqual(fixture_git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
+
+        with patch.object(worker_engine.shutil, "disk_usage", return_value=SimpleNamespace(free=required)):
+            snapshot, commit = worker._snapshot_commit()
+        self.assertEqual(snapshot, path)
+        self.assertEqual((snapshot / "Asset1.uasset").read_bytes(), pointer)
+        with patch.object(worker_engine.shutil, "disk_usage") as usage:
+            self.assertEqual(worker._snapshot_commit(), (path, commit))
+            reviewed = worker_engine._ReviewedBuild(worker.storage, worker.pid, worker.record,
+                                                    worker.authority, worker.authorize)
+            reviewed._prepared_root, reviewed.snapshot_root = worker._prepared_root, worker.snapshot_root
+            with (patch.object(unreal_adapter, "list_runs", return_value=[{}]),
+                  patch.object(worker_engine, "_same_attempt", return_value=True)):
+                self.assertEqual(reviewed._snapshot_commit(), (path, commit))
+            usage.assert_not_called()
 
     def fixture_worker(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()

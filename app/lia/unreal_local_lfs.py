@@ -90,6 +90,24 @@ def _pointers(project, is_cancelled):
     return pointers
 
 
+def snapshot_payload_size(cwd, tree):
+    """Estimate the space needed to stage LFS objects from the exact snapshot tree."""
+    result = snapshot_git.command(cwd, "grep", "--no-color", "--no-column", "--no-textconv", "--no-recurse-submodules",
+                                  "-a", "-h", "-n", "-A2", "-F", "-e", _VERSION.decode("ascii"),
+                                  tree, "--", timeout=90)
+    if result.returncode not in (0, 1):
+        raise StorageError("não foi possível estimar o espaço dos objetos LFS do snapshot Unreal")
+    # With filenames suppressed, Git prefixes the matching line with 1: and
+    # its two context lines with 2- and 3-. Only pointers at line 1 are relevant.
+    lines = result.stdout.splitlines()
+    total = 0
+    for first, second, third in zip(lines, lines[1:], lines[2:]):
+        if first.startswith(b"1:") and second.startswith(b"2-") and third.startswith(b"3-"):
+            if match := _POINTER.fullmatch(b"\n".join((first[2:], second[2:], third[2:]))):
+                total += int(match[2])
+    return total
+
+
 def _objects(project, pointers, is_cancelled):
     result = snapshot_git.command(project, "rev-parse", "--path-format=absolute", "--git-common-dir")
     if result.returncode:
