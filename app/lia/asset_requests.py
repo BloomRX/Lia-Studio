@@ -5,9 +5,11 @@ import hashlib
 import json
 import re
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from threading import Lock
 
-from . import planning
+from . import asset_gateway, planning
 from .storage import StorageError
 
 
@@ -22,6 +24,7 @@ AUTHORITY = {"source": "local-host", "grantedBy": "host", "scopesUsed": ["query"
 SUMMARY = {"api": "AssetImportTask", "save": True}
 CONFIG = {"api": "AssetImportTask", "options": {"automated": True, "replace_existing": False, "save": True},
           "projectDefaults": True, "commandlet": True, "nullrhi": True}
+_asset_lock = Lock()
 
 
 def _canonical(value):
@@ -95,24 +98,34 @@ def _report(text):
     return report, hashlib.sha256(raw).hexdigest(), engine[1]
 
 
-def _verified_receipt(envelope, request, report, report_sha, engine):
+def _receipt_asset(envelope, request, report):
     try:
         if set(envelope) != {"ok", "op", "result"} or envelope["ok"] is not True or envelope["op"] != "receipt":
             raise ValueError("resposta incompleta")
         result = envelope["result"]
         origin, content, compat = (result[key] for key in ("origin", "content", "compat"))
-        license_info, consumption = result["license"], result["consumption"]
-        config = consumption["importConfig"]
         original_sha = content["sha256"]
         export_sha = compat.get("derivativeSha256", original_sha)
-        config_sha = hashlib.sha256(_canonical(CONFIG).encode("utf-8")).hexdigest()
         if (type(result["v"]) is not int or result["v"] != 1 or result["schema"] != SCHEMA
                 or origin["ref"] != request["ref"] or origin["provider"] != request["ref"].split(":", 1)[0]
                 or original_sha != request["expected_sha256"] or content["format"] != "glb"
                 or type(content["bytes"]) is not int or not 0 < content["bytes"] < 2**53
-                or license_info["id"] != "CC0-1.0" or result["validation"]["state"] not in ("validated", "promoted")
-                or compat["profile"] != PROFILE or export_sha != report["exportSha256"]
-                or result["authority"] != AUTHORITY or consumption["confirmedBy"] != "studio"
+                or result["license"]["id"] != "CC0-1.0" or result["validation"]["state"] not in ("validated", "promoted")
+                or compat["profile"] != PROFILE or export_sha != report["exportSha256"]):
+            raise ValueError("asset incompatível")
+        return result
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        raise StorageError("recibo do Hub diverge do pedido ou do relatório Unreal") from None
+
+
+def _verified_receipt(envelope, request, report, report_sha, engine):
+    result = _receipt_asset(envelope, request, report)
+    origin, content, compat = (result[key] for key in ("origin", "content", "compat"))
+    config_sha = hashlib.sha256(_canonical(CONFIG).encode("utf-8")).hexdigest()
+    try:
+        consumption = result["consumption"]
+        config = consumption["importConfig"]
+        if (result["authority"] != AUTHORITY or consumption["confirmedBy"] != "studio"
                 or consumption["consumer"] != "unreal" or consumption["result"] != "imported"
                 or consumption["evidenceSha256"] != report_sha or consumption["engineVersion"] != engine
                 or _canonical(consumption["counts"]) != _canonical(report["counts"])
@@ -124,9 +137,10 @@ def _verified_receipt(envelope, request, report, report_sha, engine):
     # Retém os campos conferidos. A resposta externa é um artefato sem assinatura.
     return {
         "v": 1, "schema": SCHEMA, "origin": {"ref": origin["ref"], "provider": origin["provider"]},
-        "content": {"sha256": original_sha, "format": "glb", "bytes": content["bytes"]},
-        "license": {"id": license_info["id"]}, "validation": {"state": result["validation"]["state"]},
-        "compat": {"profile": PROFILE, **({"derivativeSha256": export_sha} if "derivativeSha256" in compat else {})},
+        "content": {"sha256": content["sha256"], "format": "glb", "bytes": content["bytes"]},
+        "license": {"id": "CC0-1.0"}, "validation": {"state": result["validation"]["state"]},
+        "compat": {"profile": PROFILE, **({"derivativeSha256": compat["derivativeSha256"]}
+                                          if "derivativeSha256" in compat else {})},
         "authority": AUTHORITY,
         "consumption": {"consumer": "unreal", "engineVersion": engine, "confirmedBy": "studio",
                         "result": "imported", "counts": report["counts"], "evidenceSha256": report_sha,
@@ -134,27 +148,114 @@ def _verified_receipt(envelope, request, report, report_sha, engine):
     }
 
 
+@contextmanager
+def _asset_operation():
+    if not _asset_lock.acquire(blocking=False):
+        raise StorageError("aguarde a operação de asset em andamento")
+    try:
+        yield
+    finally:
+        _asset_lock.release()
+
+
+def _request(storage, project_id, module_id, task_id, request_id):
+    modules, task = _task(storage, project_id, module_id, task_id)
+    request = task.get("asset_request")
+    if request is None or request["id"] != request_id:
+        raise StorageError("pedido de asset não encontrado nesta tarefa")
+    return modules, request
+
+
+def _available_report(modules, request, report_sha):
+    for module in modules:
+        for task in module.get("tasks", []):
+            other = task.get("asset_request") or {}
+            receipt = other.get("receipt")
+            if receipt and other["id"] != request["id"] and receipt["consumption"]["evidenceSha256"] == report_sha:
+                raise StorageError("o relatório Unreal já está vinculado a outro pedido deste projeto")
+
+
+def _save_receipt(storage, project_id, modules, request, receipt, report):
+    request.update(status="receipt_attached", receipt=receipt, attached_at=_now(),
+                   export_sha256=report["exportSha256"], import_destination=report["destination"])
+    storage.write_history(project_id, "modules.json", modules)
+    return request
+
+
 def attach_receipt(storage, project_id, module_id, task_id, request_id, data):
     if (set(data) != {"receipt", "report_text", "confirm"} or data["confirm"] is not True
             or type(data["receipt"]) is not dict):
         raise StorageError("envie o recibo do Hub, o relatório Unreal e confirme o vínculo")
     report, report_sha, engine = _report(data["report_text"])
-    with storage.stage_lock:
-        modules, task = _task(storage, project_id, module_id, task_id)
-        request = task.get("asset_request")
-        if request is None or request["id"] != request_id:
-            raise StorageError("pedido de asset não encontrado nesta tarefa")
+    with _asset_operation(), storage.stage_lock:
+        modules, request = _request(storage, project_id, module_id, task_id, request_id)
         receipt = _verified_receipt(data["receipt"], request, report, report_sha, engine)
         if request["receipt"] == receipt:
             return request
         if request["receipt"] is not None:
             raise StorageError("o pedido já tem um recibo anexado")
-        for module in modules:
-            for other in module.get("tasks", []):
-                attached = (other.get("asset_request") or {}).get("receipt")
-                if attached and attached["consumption"]["evidenceSha256"] == report_sha:
-                    raise StorageError("o relatório Unreal já está vinculado a outro pedido deste projeto")
-        request.update(status="receipt_attached", receipt=receipt, attached_at=_now(),
-                       export_sha256=report["exportSha256"], import_destination=report["destination"])
-        storage.write_history(project_id, "modules.json", modules)
-        return request
+        _available_report(modules, request, report_sha)
+        return _save_receipt(storage, project_id, modules, request, receipt, report)
+
+
+def _approval(data, *extra):
+    if (data.keys() != {"confirm", "operator_token", "consumer_token", *extra} or data["confirm"] is not True
+            or any(not _matches(asset_gateway.TOKEN, data[key]) for key in ("operator_token", "consumer_token"))):
+        raise StorageError("confirme esta operação e informe as duas credenciais do Hub")
+    return data["operator_token"], data["consumer_token"]
+
+
+def acquire(storage, project_id, module_id, task_id, request_id, data):
+    credentials = _approval(data)
+    with _asset_operation():
+        with storage.stage_lock:
+            _, request = _request(storage, project_id, module_id, task_id, request_id)
+            if request.get("acquisition") or request["receipt"] is not None:
+                return request
+        ref, sha = request["ref"], request["expected_sha256"]
+        gateway = asset_gateway.Gateway.from_host()
+        with gateway.approved(*credentials, "download", remote=ref.split(":", 1)[0] == asset_gateway.REMOTE) as call:
+            result = call("acquire", {"ref": ref, "expectedSha256": sha})["result"]
+            size = result.get("bytes")
+            if (result.get("ref") != ref or result.get("sha256") != sha
+                    or result.get("state") not in ("cached", "validated", "promoted")
+                    or type(size) is not int or not 0 < size < 2**53):
+                raise StorageError("aquisição sem confirmação do asset solicitado")
+        with storage.stage_lock:
+            modules, request = _request(storage, project_id, module_id, task_id, request_id)
+            request.update(status="acquired", acquisition={"sha256": sha, "bytes": size, "at": _now()})
+            storage.write_history(project_id, "modules.json", modules)
+            return request
+
+
+def record_consumption(storage, project_id, module_id, task_id, request_id, data):
+    credentials = _approval(data, "report_text")
+    report, report_sha, engine = _report(data["report_text"])
+    with _asset_operation():
+        with storage.stage_lock:
+            modules, request = _request(storage, project_id, module_id, task_id, request_id)
+            if request["receipt"] is not None:
+                if request["receipt"]["consumption"]["evidenceSha256"] == report_sha:
+                    return request
+                raise StorageError("o pedido já tem um recibo anexado")
+            if not request.get("acquisition"):
+                raise StorageError("adquira o asset deste pedido antes de registrar o consumo")
+            _available_report(modules, request, report_sha)
+        sha = request["expected_sha256"]
+        config_hash = hashlib.sha256(_canonical(CONFIG).encode("utf-8")).hexdigest()
+        query = {"sha256": sha, "importConfigHash": config_hash}
+        gateway = asset_gateway.Gateway.from_host()
+        with gateway.approved(*credentials, "query,import") as call:
+            envelope = call("receipt", query)
+            found = _receipt_asset(envelope, request, report)
+            if "consumption" not in found:
+                call("recordConsumption", {
+                    "sha256": sha, "consumer": "unreal", "engineVersion": engine,
+                    "importConfig": {"summary": SUMMARY, "config": CONFIG}, "result": "imported",
+                    "counts": report["counts"], "evidenceSha256": report_sha,
+                })
+                envelope = call("receipt", query)
+            receipt = _verified_receipt(envelope, request, report, report_sha, engine)
+        with storage.stage_lock:
+            modules, request = _request(storage, project_id, module_id, task_id, request_id)
+            return _save_receipt(storage, project_id, modules, request, receipt, report)

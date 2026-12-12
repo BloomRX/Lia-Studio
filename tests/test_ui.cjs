@@ -130,6 +130,41 @@ assert.equal(reloads, 1);
   });
   assert.equal(taskDescription.textContent, 'Novo nome — Objetivo');
   context.fetch = originalFetch;
+
+  const assetRequest = {id:'order', ref:'free-game-assets:3d:props/barrel#glb', expected_sha256:'a'.repeat(64)};
+  const assetMarkup = context.taskAssetRequest('m', {id:'t', asset_request:assetRequest});
+  assert.match(assetMarkup, /Adquirir pelo Forge/);
+  assert.match(assetMarkup, /Aprovo a aquisição deste asset pelo provedor Free Game Assets/);
+  assert.match(context.taskAssetRequest('m', {id:'t', asset_request:{...assetRequest, acquisition:{}}}),
+    /Registrar consumo no Hub/);
+  assert.doesNotMatch(context.taskAssetRequest('m', {id:'t', asset_request:{...assetRequest, receipt:{}}}), /<form/);
+  const approvalFields = {
+    owner:{value:'owner-fixture'}, operator:{value:'operator-fixture'}, consumer:{value:'consumer-fixture'},
+    approval:{checked:false},
+  };
+  const assetButton = {};
+  const assetStatus = {};
+  const assetForm = {
+    dataset:{module:'m', task:'t', request:'order', action:'acquire'},
+    elements:{namedItem:name => approvalFields[name]},
+    querySelector:selector => selector === '[role=status]' ? assetStatus : assetButton,
+  };
+  let approvalRequest;
+  context.fetch = async (url, options) => {
+    approvalRequest = {url, authorization:options.headers.Authorization, body:JSON.parse(options.body)};
+    return {ok:true, json:async () => ({})};
+  };
+  await context.window.approveTaskAsset(assetForm);
+  assert.equal(approvalRequest, undefined);
+  approvalFields.approval.checked = true;
+  await context.window.approveTaskAsset(assetForm);
+  assert.deepEqual(approvalRequest, {
+    url:'/api/projects/p/tasks/m/t/asset-request/order/acquire', authorization:'Bearer owner-fixture',
+    body:{confirm:true, operator_token:'operator-fixture', consumer_token:'consumer-fixture'},
+  });
+  assert.equal(approvalFields.owner.value + approvalFields.operator.value + approvalFields.consumer.value, '');
+  assert.equal(approvalFields.approval.checked, false);
+  context.fetch = originalFetch;
   const html = context.projectExecute('project-1', {
     modules: [{ id: 'module-1', name: 'Módulo', tasks: [{ id: 'task', status: 'pendente', name: 'Tarefa' }] }],
   });

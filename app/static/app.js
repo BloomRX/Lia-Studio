@@ -26,8 +26,8 @@ function toast(msg) {
   clearTimeout(toastEl._t);
   toastEl._t = setTimeout(() => (toastEl.hidden = true), 2600);
 }
-async function api(method, path, body) {
-  const opts = { method, headers: { "Content-Type": "application/json" } };
+async function api(method, path, body, headers = {}) {
+  const opts = { method, headers: { "Content-Type": "application/json", ...headers } };
   if (body !== undefined) opts.body = JSON.stringify(body);
   const res = await fetch(path, opts);
   let data = null;
@@ -862,6 +862,34 @@ function projectPlan(pid, data) {
       <div class="row" style="margin-top:10px"><button onclick="addModule('${esc(pid)}')">Adicionar módulo</button></div>
     </div>`;
 }
+function taskAssetRequest(moduleId, task) {
+  const request = task.asset_request;
+  if (!request) return "";
+  const asset = `<p>${esc(request.ref)}<br>SHA-256 <code>${esc(request.expected_sha256)}</code></p>`;
+  if (request.receipt) {
+    return `<details class="task-editor"><summary>Asset com recibo</summary>${asset}</details>`;
+  }
+  const acquired = Boolean(request.acquisition);
+  const action = acquired ? "consumption" : "acquire";
+  const label = acquired ? "Registrar consumo no Hub" : "Adquirir pelo Forge";
+  const approval = acquired ? "Aprovo o registro deste relatório Unreal para o asset acima."
+    : request.ref.startsWith("free-game-assets:") ? "Aprovo a aquisição deste asset pelo provedor Free Game Assets."
+    : "Aprovo a aquisição deste asset pelo Forge.";
+  return `<details class="task-editor">
+    <summary>${acquired ? "Asset adquirido" : "Pedido de asset"}</summary>
+    ${asset}
+    <form method="post" autocomplete="off" onsubmit="event.preventDefault(); approveTaskAsset(this)"
+        data-module="${esc(moduleId)}" data-task="${esc(task.id)}" data-request="${esc(request.id)}" data-action="${action}">
+      ${acquired ? `<label>Relatório Unreal (unreal/report.json)<input type="file" name="report" accept=".json" required /></label>` : ""}
+      <label>Credencial do proprietário do Studio <input type="password" name="owner" autocomplete="new-password" required /></label>
+      <label>Credencial do operador do Hub <input type="password" name="operator" autocomplete="new-password" required /></label>
+      <label>Credencial do consumidor studio-m3 <input type="password" name="consumer" autocomplete="new-password" required /></label>
+      <label><input type="checkbox" name="approval" required /> ${approval}</label>
+      <button type="submit" class="small">${label}</button>
+      <span role="status"></span>
+    </form>
+  </details>`;
+}
 function moduleCard(m, modules = [], blockers = []) {
   const deps = modules.filter(x => x.id !== m.id);
   const depProblems = blockers.filter(b => b.code === "DEPENDENCY_NOT_READY" || b.code === "DEPENDENCY_INVALID");
@@ -883,7 +911,7 @@ function moduleCard(m, modules = [], blockers = []) {
         </form>
       </details>`;
     return `<li>${pill(t.status)} <span data-task-description>${esc(t.name)} — ${esc(t.objective || "")}</span>
-      <button class="ghost small" onclick="resetTask('${esc(m.id)}','${esc(t.id)}')">↺ pendente</button>${edit}</li>`;
+      <button class="ghost small" onclick="resetTask('${esc(m.id)}','${esc(t.id)}')">↺ pendente</button>${edit}${taskAssetRequest(m.id, t)}</li>`;
   }).join("") || "<li class='muted'>sem tarefas</li>";
   return `<div class="card"><h3>${esc(m.name)} ${pill(m.status)}</h3>
     <div class="muted">${esc(m.description||"")} · ID: ${esc(m.id)}</div>
@@ -905,6 +933,34 @@ function moduleCard(m, modules = [], blockers = []) {
   </div>`;
 }
 async function wirePlan(pid, modules) {
+  window.approveTaskAsset = async function (form) {
+    const field = name => form.elements.namedItem(name);
+    const button = form.querySelector("[type=submit]");
+    if (button.disabled || !field("approval").checked) return;
+    const status = form.querySelector("[role=status]");
+    const data = { confirm: true, operator_token: field("operator").value, consumer_token: field("consumer").value };
+    const headers = { Authorization: `Bearer ${field("owner").value}` };
+    for (const name of ["owner", "operator", "consumer"]) field(name).value = "";
+    field("approval").checked = false;
+    button.disabled = true;
+    status.textContent = "Aguardando o Hub…";
+    try {
+      const { module, task, request, action } = form.dataset;
+      if (action === "consumption") {
+        const file = field("report").files[0];
+        if (!file || file.size > 256 * 1024) throw new Error("Selecione um relatório UTF-8 de até 256 KiB.");
+        data.report_text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
+      }
+      const route = `/api/projects/${encodeURIComponent(pid)}/tasks/${encodeURIComponent(module)}/${encodeURIComponent(task)}/asset-request/${encodeURIComponent(request)}/${action}`;
+      await api("POST", route, data, headers);
+      toast(action === "acquire" ? "Asset adquirido." : "Consumo registrado e recibo anexado.");
+      if (form.isConnected) renderProject(pid, "plan");
+    } catch (e) {
+      status.textContent = e.message;
+    } finally {
+      button.disabled = false;
+    }
+  };
   window.updateTask = async function (form) {
     const field = name => form.elements.namedItem(name).value.trim();
     const files = field("files").split("\n").map(line => line.trim()).filter(Boolean);

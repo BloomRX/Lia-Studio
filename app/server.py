@@ -311,6 +311,11 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             and sub[3] == "asset-request" and sub[5] == "receipt"):
         _require_local_owner(handler)
         return asset_requests.attach_receipt(storage, pid, sub[1], sub[2], sub[4], body)
+    if (method == "POST" and len(sub) == 6 and sub[0] == "tasks"
+            and sub[3] == "asset-request" and sub[5] in ("acquire", "consumption")):
+        _require_local_owner(handler)
+        action = asset_requests.acquire if sub[5] == "acquire" else asset_requests.record_consumption
+        return action(storage, pid, sub[1], sub[2], sub[4], body)
     if method == "POST" and len(sub) == 4 and sub[0] == "tasks" and sub[3] == "execute":
         return execution.simulate_execution(storage, pid, sub[1], sub[2],
                                             approved=body.get("approved", False),

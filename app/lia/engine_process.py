@@ -528,7 +528,7 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
                 stdio = None
             else:
                 if stdin_pipe:
-                    reader, stdin_writer = _winapi.CreatePipe(None, 0)
+                    reader, stdin_writer = _winapi.CreatePipe(None, 8192)
                     child_handles.callback(_winapi.CloseHandle, reader)
                     failure.callback(_winapi.CloseHandle, stdin_writer)
                     stdin = _inheritable(reader)
@@ -593,11 +593,14 @@ def path_executable(command, env):
 
 
 def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
-                timeout: float, on_windows_tick=None) -> subprocess.CompletedProcess:
+                timeout: float, on_windows_tick=None, input_data: bytes | None = None) -> subprocess.CompletedProcess:
     """Run an existing one-shot tool contract, returning its exact output bytes."""
+    if input_data is not None and len(input_data) > 4096:
+        raise ValueError("entrada da ferramenta excede o limite do pipe supervisionado")
     if os.name != "nt":
         # The Win32 supervisor is unavailable here. Preserve native byte capture.
-        return subprocess.run(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+        stdin = {"stdin": subprocess.DEVNULL} if input_data is None else {"input": input_data}
+        return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, **stdin,
                               timeout=timeout, check=False)
 
     directory = Path.cwd() if cwd is None else cwd.resolve()
@@ -613,8 +616,12 @@ def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str]
         raise OSError("a ferramenta supervisionada deve ser um executável .exe")
 
     stdout, stderr = bytearray(), bytearray()
-    process = _start([str(executable), *argv[1:]], directory, environment)
+    process = _start([str(executable), *argv[1:]], directory, environment, stdin_pipe=input_data is not None)
     try:
+        if input_data is not None:
+            if input_data:
+                process.write_stdin(input_data)
+            process.close_stdin()
         result = process.wait(timeout, on_stdout=stdout.extend, on_stderr=stderr.extend,
                               on_tick=on_windows_tick, require_eof=True)
     except TimeoutError as exc:
