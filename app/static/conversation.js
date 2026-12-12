@@ -113,10 +113,12 @@ window.mountConversation = async function mountConversation(pid, archived) {
   }
   function fillAccounts() {
     const entries = accounts.filter(a => a.agent === agent.value);
+    const selected = entries.find(a => a.id === account.value)?.id || "";
     account.replaceChildren(new Option("Selecione uma conta", ""),
-      ...entries.map(a => new Option(a.name, a.id)));
-    account.value = entries.find(a => a.default)?.id || "";
-    switchAccount();
+      ...codexAccountOptions(entries).map(({account: entry, label}) => new Option(label, entry.id)));
+    account.value = selected;
+    if (selected) syncControls();
+    else switchAccount();
   }
   agent.onchange = fillAccounts;
   account.onchange = switchAccount;

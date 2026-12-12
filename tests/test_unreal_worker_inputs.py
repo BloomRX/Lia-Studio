@@ -75,6 +75,13 @@ class WorkerInputsTest(unittest.TestCase):
         self.write(descriptor, json.dumps({"FileVersion": 3, **fields}).encode())
         return inputs.resolve_plugins(self.source.engine, inputs.prepared_project(descriptor), lambda: False)
 
+    def module_rules(self, plugin, module, body, *, suffix=".Build.cs"):
+        relative = plugin.parent / "Source" / module / (module + suffix)
+        source = (f"public class {module} : ModuleRules {{\n"
+                  f"public {module}(ReadOnlyTargetRules Target) : base(Target) {{\n{body}\n}}\n}}")
+        self.write(self.source.engine / relative, source.encode())
+        return relative
+
     def test_resolves_explicit_and_default_plugins_with_transitive_dependencies(self):
         explicit = {"Name": "Explicit", "Enabled": True}
         middle = {"Name": "Middle", "Enabled": True}
@@ -107,11 +114,16 @@ class WorkerInputsTest(unittest.TestCase):
     def test_snapshot_includes_steam_shared_build_rules_with_eos_shared(self):
         steam = self.plugin("SteamShared", category="Runtime/Steam", EnabledByDefault=False)
         sibling = self.plugin("OtherSteam", category="Runtime/Steam")
-        eos = self.plugin("EOSShared", category="Online", Plugins=[
-            {"Name": "SteamShared", "Enabled": False, "Optional": True},
-        ])
-        rules = steam.parent / "Source/SteamShared/SteamShared.Build.cs"
-        self.write(self.source.engine / rules, b"fixture SteamShared rules")
+        eos = self.plugin("EOSShared", category="Online",
+                          Modules=[{"Name": "EOSShared", "Type": "Runtime"}],
+                          Plugins=[{"Name": "SteamShared", "Enabled": False, "Optional": True}])
+        rules = self.module_rules(steam, "SteamShared", "")
+        self.module_rules(eos, "EOSShared", """
+            bool steam = (Target.Platform == UnrealTargetPlatform.Win64 && Target.Architecture != UnrealArch.Arm64)
+                || Target.Platform == UnrealTargetPlatform.Mac;
+            if (steam)
+                PrivateIncludePathModuleNames.Add("SteamShared");
+        """)
         self.assertEqual(self.resolve_plugins(), {})
 
         selected = self.resolve_plugins(DisableEnginePluginsByDefault=True,
@@ -120,9 +132,60 @@ class WorkerInputsTest(unittest.TestCase):
         root = self.source.prepare(self.project_dir, lambda: False, plugins=selected)
         manifest = json.loads((root / inputs._MANIFEST).read_bytes())
         self.assertEqual(manifest["identity"]["plugins"], {path.as_posix(): digest for path, digest in selected.items()})
-        self.assertEqual((root / "ue" / rules).read_bytes(), b"fixture SteamShared rules")
+        self.assertEqual((root / "ue" / rules).read_bytes(), (self.source.engine / rules).read_bytes())
         self.assertEqual((root / "ue" / eos).read_bytes(), (self.source.engine / eos).read_bytes())
         self.assertFalse((root / "ue" / sibling.parent).exists())
+
+    def test_optional_plugins_need_reachable_module_references_and_keep_their_closure(self):
+        def ref(name, enabled=False, optional=True):
+            return {"Name": name, "Enabled": enabled, "Optional": optional}
+
+        chosen = self.plugin("Chosen", Modules=[
+            {"Name": "Entry", "Type": "Runtime", "LoadingPhase": "None"},
+            {"Name": "EarlyReturn", "Type": "Runtime"},
+            {"Name": "ProgramEntry", "Type": "Program"},
+            {"Name": "LinuxEntry", "Type": "Editor", "PlatformAllowList": ["Linux"]},
+            {"Name": "GameEntry", "Type": "Runtime", "TargetAllowList": ["Game"]},
+            {"Name": "ShippingEntry", "Type": "Runtime", "TargetConfigurationAllowList": ["Shipping"]},
+        ], Plugins=[ref("Provider"), ref("Unused", enabled=True), ref("Inactive"),
+                    ref("MissingRules"), ref("SyntaxOnly")])
+        provider = self.plugin("Provider", Modules=[{"Name": "OtherEntry", "Type": "Editor"}],
+                               Plugins=[ref("Required", True, False), ref("Second"), ref("Inactive")])
+        required = self.plugin("Required")
+        second = self.plugin("Second", Plugins=[ref("Provider")])
+        missing = self.plugin("MissingRules", Modules=[{"Name": "MissingRulesModule", "Type": "Runtime"}])
+        visible = self.module_rules(missing, "VisibleModule", "")
+        self.write(self.source.engine / visible.parent / "Nested/MissingRulesModule.Build.cs",
+                   b"public class MissingRulesModule : ModuleRules {}")
+        for plugin in ("Unused", "Inactive", "SyntaxOnly", "Undeclared"):
+            self.module_rules(self.plugin(plugin), plugin + "Module", "")
+        self.module_rules(chosen, "Entry", """
+            PublicDependencyModuleNames.AddRange(new string[] { "Internal", "MissingRulesModule",
+                "UndeclaredModule", });
+            PrivateDependencyModuleNames.AddRange(["Internal"]);
+            // PublicDependencyModuleNames.Add("SyntaxOnlyModule");
+            /* PublicDependencyModuleNames.Add("SyntaxOnlyModule"); */
+            PublicDefinitions.Add("SyntaxOnlyModule");
+            if (!Target.bBuildEditor) {
+                PrivateDependencyModuleNames.Add("UnusedModule");
+            } else if (Target.Platform != UnrealTargetPlatform.Win64) {
+                PrivateDependencyModuleNames.Add("UnusedModule");
+            }
+        """, suffix=".build.cs")
+        for module in ("ProgramEntry", "LinuxEntry", "GameEntry", "ShippingEntry", "Orphan"):
+            self.module_rules(chosen, module, 'PrivateDependencyModuleNames.Add("InactiveModule");')
+        self.module_rules(chosen, "EarlyReturn", """
+            if (Target.Platform == UnrealTargetPlatform.Win64)
+                return;
+            PrivateDependencyModuleNames.Add("InactiveModule");
+        """)
+        self.module_rules(chosen, "Internal", 'DynamicallyLoadedModuleNames.Add("ProviderModule");')
+        self.module_rules(provider, "ProviderModule", 'PublicIncludePathModuleNames.Add("SecondModule");')
+        self.module_rules(provider, "OtherEntry", 'PublicIncludePathModuleNames.Add("InactiveModule");')
+        self.module_rules(second, "SecondModule", 'PublicDependencyModuleNames.Add("ProviderModule");')
+
+        self.assertEqual(set(self.resolve_plugins(Plugins=[ref("Chosen", True, False)])),
+                         {chosen, provider, required, second})
 
     def test_rejects_project_plugin_paths_and_linked_engine_inputs(self):
         for name in ("Plugins", "Mods"):
@@ -243,19 +306,19 @@ class WorkerInputsTest(unittest.TestCase):
                 self.assertEqual((root / path).read_bytes(), content)
         self.assertFalse((root / "ue" / _SVN_WIN64.parent / "Mac").exists())
 
-    def test_recipe_v2_snapshot_is_rejected_and_rebuilt_with_recipe_v3(self):
-        with patch.object(inputs, "_RECIPE_VERSION", 2):
+    def test_recipe_v3_snapshot_is_rejected_and_rebuilt_with_recipe_v4(self):
+        with patch.object(inputs, "_RECIPE_VERSION", 3):
             old = self.prepare()
 
         old_manifest = old / inputs._MANIFEST
-        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 2)
+        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 3)
         with self.assertRaisesRegex(StorageError, "geração"):
             self.source.verified_existing_installation(self.project_dir, old, lambda: False)
 
         new = self.prepare()
         self.assertNotEqual(old.name.split("-")[0], new.name.split("-")[0])
-        self.assertEqual(json.loads((new / inputs._MANIFEST).read_bytes())["identity"]["recipe"], 3)
-        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 2)
+        self.assertEqual(json.loads((new / inputs._MANIFEST).read_bytes())["identity"]["recipe"], 4)
+        self.assertEqual(json.loads(old_manifest.read_bytes())["identity"]["recipe"], 3)
         self.assertEqual(self.prepare(), new)
 
     def test_retained_build_verifies_only_its_original_generation(self):

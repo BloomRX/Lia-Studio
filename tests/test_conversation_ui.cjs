@@ -31,10 +31,13 @@ class Option extends Element {
 }
 
 const source = fs.readFileSync(path.join(__dirname, "../app/static/conversation.js"), "utf8");
+const accountSource = fs.readFileSync(path.join(__dirname, "../app/static/agent-accounts.js"), "utf8");
 const catalog = [{ id: "model-1", label: "Modelo Oficial", efforts: ["low", "high"], default_effort: "low" }];
+const renews_at = Math.floor(Date.now() / 1000) + 3600;
 const rows = [
   { id: "one", agent: "codex", name: "Codex principal", default: true, enabled: true, subscription_only: true, models: catalog },
-  { id: "two", agent: "codex", name: "Codex QA", enabled: true, subscription_only: true, models: [] },
+  { id: "two", agent: "codex", name: "Codex QA", enabled: true, subscription_only: true, models: [],
+    quota_windows: [{kind: "five_hour", used_percent: 20, renews_at}, {kind: "weekly", used_percent: 40, renews_at}] },
   { id: "three", agent: "claude", name: "Claude Design", enabled: true, subscription_only: true },
   { id: "disabled", agent: "codex", enabled: false, subscription_only: true },
   { id: "paid", agent: "codex", enabled: true, subscription_only: false },
@@ -95,6 +98,7 @@ async function fixture({ modules = [], archived = false, startError = null, fail
         result: { session_id: "session", observation: { counted_tokens: 42, tokens_complete: true } } });
     },
   };
+  vm.runInNewContext(accountSource, context);
   vm.runInNewContext(source, context);
   const mount = () => context.window.mountConversation("project", archived);
   await mount();
@@ -102,17 +106,25 @@ async function fixture({ modules = [], archived = false, startError = null, fail
   const button = label => nodes(root).find(node => node.tagName === "button" && !node.hidden && text(node) === label);
   const posts = suffix => requests.filter(req => req.url === project + suffix && req.method === "POST");
   const submit = () => nodes(root).find(node => node.tagName === "form").onsubmit({ preventDefault() {} });
+  const selectAccount = id => {
+    control("Conta").value = id;
+    control("Conta").onchange();
+  };
   const send = message => {
     control("Mensagem").value = message;
     return submit();
   };
-  return { root, requests, storageWrites, control, button, posts, mount, send, submit };
+  return { root, requests, storageWrites, control, button, posts, mount, selectAccount, send, submit };
 }
 
 (async () => {
   const f = await fixture();
-  assert.deepEqual(f.control("Conta").children.map(child => child.value), ["", "one", "two"]);
-  assert.equal(f.control("Conta").value, "one");
+  assert.deepEqual(f.control("Conta").children.map(child => child.value), ["", "two", "one"]);
+  assert.match(text(f.control("Conta")), /Codex QA · sugerida · 80% em 5 h, 60% na semana/);
+  assert.equal(f.control("Conta").value, "");
+  await f.send("Sem escolher conta");
+  assert.equal(f.posts("/agent-runs").length, 0);
+  f.selectAccount("one");
   await f.send("O projeto tem um loop jogável?");
   assert.equal(f.posts("/agent-runs").length, 0);
   assert.match(text(f.root), /Informe a raiz absoluta do repositório Git/);
@@ -138,8 +150,7 @@ async function fixture({ modules = [], archived = false, startError = null, fail
   assert.equal(f.posts("/agent-runs")[1].body.prompt, "O que devo testar primeiro?");
   assert.match(text(f.root), /O projeto tem um loop jogável\?.*Resposta literal <b>run-1<\/b>.*O que devo testar primeiro\?.*Resposta literal <b>run-2<\/b>/);
 
-  f.control("Conta").value = "two";
-  f.control("Conta").onchange();
+  f.selectAccount("two");
   assert.doesNotMatch(text(f.root), /Resposta literal/);
   await f.send("O que há neste projeto?");
   assert.equal(f.posts("/agent-runs")[2].body.account_id, "two");
@@ -149,6 +160,8 @@ async function fixture({ modules = [], archived = false, startError = null, fail
 
   await f.mount();
   assert.doesNotMatch(text(f.root), /O que há neste projeto\?|Resposta literal/);
+  assert.equal(f.control("Conta").value, "");
+  f.selectAccount("one");
   f.control("Workspace").value = "J:/Fixture/Studio";
   await f.send("Nova visita");
   assert.equal(Object.hasOwn(f.posts("/agent-runs")[3].body, "resume_of"), false);
@@ -162,6 +175,7 @@ async function fixture({ modules = [], archived = false, startError = null, fail
 
   const blocked = await fixture({ startError: { error: "Memória insuficiente.",
     blocker: { code: "resource_pressure" } } });
+  blocked.selectAccount("one");
   blocked.control("Workspace").value = "J:/Fixture/Studio";
   await blocked.send("Verificar a Task");
   assert.match(text(blocked.root), /Memória insuficiente.*Feche aplicativos pesados ou aguarde a liberação de recursos/);
@@ -173,6 +187,7 @@ async function fixture({ modules = [], archived = false, startError = null, fail
   assert.equal(nodes(blocked.root).filter(node => node.textContent === "Verificar a Task").length, 1);
 
   const interrupted = await fixture({ failPoll: true, modules: [{ id: "mod", name: "Conversas", tasks: [] }] });
+  interrupted.selectAccount("one");
   interrupted.control("Workspace").value = "J:/Fixture/Studio";
   await interrupted.send("Acompanhar");
   assert.equal(interrupted.button("Enviar").disabled, true);

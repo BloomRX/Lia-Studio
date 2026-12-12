@@ -24,6 +24,7 @@ class Option extends Element {
 }
 
 const source = fs.readFileSync(path.join(__dirname, "../app/static/agents.js"), "utf8");
+const accountSource = fs.readFileSync(path.join(__dirname, "../app/static/agent-accounts.js"), "utf8");
 const catalog = [{id: "model-1", label: "Modelo Oficial", efforts: ["low", "high"], default_effort: "low"}];
 const rows = [
   {id: "one", agent: "codex", name: "Codex principal", default: true, enabled: true, subscription_only: true, state: "connected", models: catalog},
@@ -107,6 +108,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
       return {ok: true, json: async () => data};
     },
   };
+  vm.runInNewContext(accountSource, context);
   vm.runInNewContext(source, context);
   await context.window.mountAgentPanel(pid, tasks, archived);
   const field = label => nodes(root).find(node => node.tagName === "label" && node.children[0] === label);
@@ -145,8 +147,13 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
 
   agent.value = "codex";
   agent.onchange();
-  assert.equal(account.value, "one");
+  assert.equal(account.value, "");
+  const lastExplicitRun = f.latest("/agent-runs");
+  await start.onclick();
+  assert.equal(f.latest("/agent-runs"), lastExplicitRun);
   assert.equal(account.children.find(option => option.value === "blocked").disabled, true);
+  account.value = "one";
+  account.onchange();
   model.value = "model-1";
   model.onchange();
   assert.deepEqual(effort.children.map(option => option.value), ["", "low", "high"]);
@@ -212,6 +219,8 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   assert.equal(reuse.latest("/modules"), undefined);
   reuse.control("Agente").value = "codex";
   reuse.control("Agente").onchange();
+  reuse.control("Conta").value = "one";
+  reuse.control("Conta").onchange();
   reuse.control("Modelo Codex").value = "model-1";
   reuse.control("Modelo Codex").onchange();
   reuse.control("Esforço de raciocínio").value = "high";
@@ -251,7 +260,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
 
   const disabled = await fixture(rows.map(row => row.id === "one" ? {...row, enabled: false} : {...row, default: true}),
     [], false, null, {preferences});
-  assert.equal(disabled.control("Conta").value, "two");
+  assert.equal(disabled.control("Conta").value, "");
   assert.equal(disabled.control("Modelo Codex").value, "");
   assert.equal(disabled.control("Esforço de raciocínio").value, "");
   const other = await fixture(rows, [], false, null, {preferences, pid: "outro projeto"});
@@ -290,6 +299,51 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   const before = legacy.requests.length;
   await legacy.button("Delegar (execução real)").onclick();
   assert.equal(legacy.requests.length, before);
+
+  const now = Math.floor(Date.now() / 1000);
+  const windows = (fiveHour, weekly, renewsAt = now + 3600) => [
+    {kind: "five_hour", used_percent: fiveHour, renews_at: renewsAt},
+    {kind: "weekly", used_percent: weekly, renews_at: now + 86400},
+  ];
+  const profile = (id, quota_windows, extra) => ({...rows[0], id, name: id, quota_windows, ...extra});
+  const quotaRows = [
+    profile("missing-reset", windows(99, 20, null)),
+    profile("limit", windows(15, 90)),
+    profile("busy", windows(2, 3), {activity: "session_in_use"}),
+    profile("renewed", windows(100, 0, now)),
+    profile("balanced", windows(20, 25)),
+    profile("weekly-tight", windows(0, 50, now + 60)),
+    profile("renews-first", windows(24, 26, now + 120)),
+    profile("missing-usage", windows(null, 2)),
+    profile("missing-window", windows(2, 3).slice(0, 1)),
+  ];
+  const ranked = await fixture(quotaRows, [], false, null, {preferences: new Map([
+    ["lia-agent-delegation:project", JSON.stringify({agent: "codex"})],
+  ])});
+  const rankedAccount = ranked.control("Conta");
+  assert.deepEqual(rankedAccount.children.map(option => option.value), [
+    "", "renews-first", "balanced", "weekly-tight", "missing-reset", "renewed", "missing-usage", "missing-window", "busy", "limit",
+  ]);
+  assert.match(text(rankedAccount.children[1]), /sugerida · 76% em 5 h, 74% na semana · renova antes/);
+  assert.match(text(rankedAccount.children.find(option => option.value === "renewed")), /franquia desconhecida/);
+  assert.equal(rankedAccount.value, "");
+  const chainAccount = ranked.control("Conta Codex do primeiro passo");
+  assert.deepEqual(chainAccount.children.map(option => option.value), rankedAccount.children.map(option => option.value));
+  assert.equal(chainAccount.value, "");
+  rankedAccount.value = "limit";
+  rankedAccount.onchange();
+  const newRanking = quotaRows.map(row => row.id === "renews-first" ? {...row, activity: "account_operation"} : row);
+  ranked.changeAccounts(newRanking);
+  await ranked.button("Atualizar contas").onclick();
+  assert.match(text(rankedAccount.children[1]), /balanced · sugerida/);
+  assert.equal(rankedAccount.value, "limit");
+  await ranked.button("Delegar (execução real)").onclick();
+  assert.equal(ranked.latest("/agent-runs").body.account_id, "limit");
+  ranked.changeAccounts([]);
+  await ranked.button("Atualizar contas").onclick();
+  const lastRankedRun = ranked.latest("/agent-runs");
+  await ranked.button("Delegar (execução real)").onclick();
+  assert.equal(ranked.latest("/agent-runs"), lastRankedRun);
 
   const memoryError = "Há 1,2 GB de memória disponíveis e são necessários 2,7 GB livres para iniciar esta operação. " +
     "Feche aplicativos pesados ou aguarde o fim de outra execução do Studio.";

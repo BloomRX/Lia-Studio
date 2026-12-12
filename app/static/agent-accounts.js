@@ -57,6 +57,52 @@ function agentAccountQuota(windows) {
   }).join("")}</ul>`;
 }
 
+function codexAccountOptions(accounts, canUse = () => true) {
+  const now = Date.now() / 1000;
+  const closePercent = 5;
+  let ranks = accounts.map(account => {
+    const windows = (account.quota_windows || []).filter(window =>
+      ["five_hour", "weekly"].includes(window.kind) && Number.isFinite(window.used_percent) &&
+      Number.isFinite(window.renews_at) && window.renews_at > now);
+    const used = ["five_hour", "weekly"].map(kind => {
+      const samples = windows.filter(window => window.kind === kind);
+      return samples.length ? Math.max(...samples.map(window => window.used_percent)) : null;
+    });
+    const unknown = used.includes(null);
+    const nearLimit = windows.some(window => window.used_percent >= 90);
+    const busy = Boolean(account.active_session || ["session_in_use", "account_operation"].includes(account.activity));
+    const excluded = !canUse(account) || nearLimit;
+    return {account, used, unknown, nearLimit, busy, excluded, renewsAt: Math.min(...windows.map(window => window.renews_at))};
+  });
+  ranks.sort((a, b) => Number(a.excluded) - Number(b.excluded) || Number(a.busy) - Number(b.busy) ||
+    Number(a.unknown) - Number(b.unknown) || (a.unknown || b.unknown ? 0 :
+      Math.max(...a.used) - Math.max(...b.used) || Math.min(...a.used) - Math.min(...b.used)));
+  // Compare each group to its leader so successive near ties never accumulate into a large difference.
+  const ordered = [];
+  let earlierRenewal = false;
+  while (ranks.length) {
+    const [leader, ...rest] = ranks;
+    const group = [leader];
+    ranks = leader.excluded || leader.unknown ? rest : rest.filter(next => {
+      const close = !next.excluded && !next.unknown && next.busy === leader.busy &&
+        next.used.every((used, kind) => Math.abs(used - leader.used[kind]) <= closePercent);
+      if (close) group.push(next);
+      return !close;
+    });
+    group.sort((a, b) => a.renewsAt - b.renewsAt);
+    if (!ordered.length && group.length > 1) earlierRenewal = group[0].renewsAt < group[1].renewsAt;
+    ordered.push(...group);
+  }
+  const percentage = value => (100 - value).toLocaleString("pt-BR", {maximumFractionDigits: 2});
+  return ordered.map(({account, used, unknown, nearLimit, busy, excluded}, index) => {
+    const quota = unknown ? "franquia desconhecida" : `${percentage(used[0])}% em 5 h, ${percentage(used[1])}% na semana`;
+    const reason = [busy ? "ocupada" : "", nearLimit ? "90% de uso ou mais" : quota].filter(Boolean).join(" · ");
+    const note = index === 0 && !excluded ? `sugerida · ${reason}${earlierRenewal ? " · renova antes" : ""}` :
+      nearLimit || busy || unknown ? reason : "";
+    return {account, label: [account.name, note].filter(Boolean).join(" · ")};
+  });
+}
+
 function agentAccountSession(session) {
   if (!session) return "Indisponível";
   const mission = session.mission?.name || session.mission?.task_id;
