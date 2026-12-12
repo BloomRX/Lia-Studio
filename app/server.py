@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlparse
 
-from .lia import app_discovery, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
+from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
 from .lia import hygiene_report
 from .lia.storage import FieldError, Storage, StorageError, storage_id
@@ -303,6 +303,14 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "PUT" and sub and sub[0] == "modules" and len(sub) == 4 and sub[2] == "tasks":
         return planning.update_task(storage, pid, sub[1], sub[3], body)
 
+    if method == "POST" and len(sub) == 4 and sub[0] == "tasks" and sub[3] == "asset-request":
+        _require_local_owner(handler)
+        request, created = asset_requests.create(storage, pid, sub[1], sub[2], body)
+        return request, 201 if created else 200
+    if (method == "PUT" and len(sub) == 6 and sub[0] == "tasks"
+            and sub[3] == "asset-request" and sub[5] == "receipt"):
+        _require_local_owner(handler)
+        return asset_requests.attach_receipt(storage, pid, sub[1], sub[2], sub[4], body)
     if method == "POST" and len(sub) == 4 and sub[0] == "tasks" and sub[3] == "execute":
         return execution.simulate_execution(storage, pid, sub[1], sub[2],
                                             approved=body.get("approved", False),

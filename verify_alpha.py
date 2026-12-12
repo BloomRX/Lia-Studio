@@ -107,6 +107,7 @@ CHECKS = {
     "run_history": ("Histórico persistente de execuções", [sys.executable, "tests/test_run_history.py"]),
     "integration": ("Fluxo HTTP integrado sem promover gates", [sys.executable, "tests/test_integrated_flow.py"]),
     "assets": ("Assets locais: metadados, integridade e API", [sys.executable, "tests/test_assets.py"]),
+    "asset_requests": ("Pedidos e recibos de asset por tarefa com evidência sintética", [sys.executable, "tests/test_asset_requests.py"]),
     "animation": ("Animação: projeto, keyframes, biblioteca, proveniência e API", [sys.executable, "tests/test_animation_authoring.py"]),
     "animation_ui": ("Timeline e prévia esquemática", ["node", "tests/test_animation_ui.cjs"]),
     "forge_animation": ("Inspeção Forge V1 e integridade dos bytes", [sys.executable, "tests/test_forge_animation.py"]),
@@ -139,7 +140,7 @@ PARTS = (
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "unreal_plugins", "godot", "engine_process", "process_cleanup", "windows_appcontainer", "windows_msvc_containment")),
 ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_toolchain_containment", "unreal_build_containment", "unreal_build_execution", "unreal_worker_inputs", "headless", "headless_recovery", "development_policy_cli", "headless_request_cli", "worker_engine", "resource_admission", "admission_queue", "windows_graphics_pressure", "resource_archives", "studio_knowledge", "knowledge_regression", "unreal_development_resources", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "codex_transport", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
-    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "hygiene_report", "desktop", "dependency_layers", "parts", "compile", "ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "unreal_ui", "js")),
+    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "asset_requests", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "hygiene_report", "desktop", "dependency_layers", "parts", "compile", "ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "unreal_ui", "js")),
 )
 
 
