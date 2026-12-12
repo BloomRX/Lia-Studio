@@ -64,6 +64,7 @@ class LocalLFSFixtures(unittest.TestCase):
         with self.assertRaisesRegex(StorageError, "ausentes.*" + self.oid + r".*Asset\.uasset"), self.materialize():
             self.fail("o objeto ausente não pode iniciar a operação")
         self.object.write_bytes(self.body + b"!")
+        os.link(self.object, self.work / "corrupt-link")
         with self.assertRaisesRegex(StorageError, "tamanho divergente"), self.materialize():
             self.fail("o tamanho divergente não pode iniciar a operação")
         self.object.write_bytes(b"x" * len(self.body))
@@ -75,21 +76,61 @@ class LocalLFSFixtures(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), self.checkout_pointer)
         self.assertFalse(self.quarantine.is_set())
 
-    def test_rejects_a_link_in_the_object_cache(self):
+    def test_materializes_a_hardlinked_cache_object_without_changing_its_links(self):
+        self.object.write_bytes(self.body)
+        self.object.chmod(stat.S_IREAD)
+        mode = self.object.stat().st_mode
+        first_link = self.work / "first-link"
+        second_link = self.work / "second-link"
+        os.link(self.object, first_link)
+        os.link(self.object, second_link)
+        self.assertEqual(self.object.stat().st_nlink, 3)
+
+        with self.materialize():
+            self.assertEqual(self.target.read_bytes(), self.body)
+            self.assertEqual(self.target.stat().st_nlink, 1)
+            self.assertFalse(self.target.samefile(self.object))
+            for path in (self.object, first_link, second_link):
+                self.assertEqual(path.stat().st_mode, mode)
+                self.assertEqual(path.read_bytes(), self.body)
+
+        self.assertEqual(self.target.read_bytes(), self.checkout_pointer)
+        for path in (self.object, first_link, second_link):
+            self.assertTrue(path.samefile(self.object))
+            self.assertEqual(path.stat().st_nlink, 3)
+            self.assertEqual(path.stat().st_mode, mode)
+            self.assertEqual(path.read_bytes(), self.body)
+        self.assertFalse(self.quarantine.is_set())
+
+    def test_rejects_a_hardlinked_target_pointer(self):
+        self.object.write_bytes(self.body)
+        outside = self.work / "pointer-link"
+        os.link(self.target, outside)
+        with self.assertRaisesRegex(StorageError, "link"), self.materialize():
+            self.fail("hardlink no alvo não pode iniciar a operação")
+        self.assertTrue(self.target.samefile(outside))
+        self.assertEqual(outside.read_bytes(), self.checkout_pointer)
+
+    def test_hardlinked_materialized_target_quarantines_during_restore(self):
+        self.object.write_bytes(self.body)
+        outside = self.work / "materialized-link"
+        with self.assertRaisesRegex(StorageError, "restaurar"), self.materialize():
+            os.link(self.target, outside)
+        self.assertTrue(self.quarantine.is_set())
+        self.assertTrue(self.target.samefile(outside))
+        self.assertEqual(outside.read_bytes(), self.body)
+
+    def test_rejects_a_symlink_in_the_object_cache(self):
         outside = self.work / "outside"
         outside.write_bytes(self.body)
-        os.link(outside, self.object)
-        with self.assertRaisesRegex(StorageError, "link"), self.materialize():
-            self.fail("hardlink não pode iniciar a operação")
-        self.object.unlink()
         try:
             self.object.symlink_to(outside)
         except OSError as exc:
             if os.name != "nt" or exc.winerror != 1314:
                 raise
-        else:
-            with self.assertRaisesRegex(StorageError, "link"), self.materialize():
-                self.fail("symlink não pode iniciar a operação")
+            self.skipTest("Windows não autorizou criar o symlink da fixture")
+        with self.assertRaisesRegex(StorageError, "link"), self.materialize():
+            self.fail("symlink não pode iniciar a operação")
         self.assertEqual(self.target.read_bytes(), self.checkout_pointer)
         self.assertEqual(outside.read_bytes(), self.body)
 

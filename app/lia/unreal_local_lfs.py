@@ -26,9 +26,9 @@ def _check_cancelled(is_cancelled):
         raise StorageError("a materialização local dos objetos LFS foi cancelada")
 
 
-def _regular(path):
+def _regular(path, *, allow_hardlinks=False):
     info = godot._local_path(path).lstat()
-    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+    if (not stat.S_ISREG(info.st_mode) or (not allow_hardlinks and info.st_nlink != 1)
             or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
         raise StorageError(f"arquivo LFS local inválido ou com link ({path.name})")
     return info
@@ -50,13 +50,13 @@ def _open_read(path):
 
 
 @contextmanager
-def _read(path, info):
+def _read(path, info, *, allow_hardlinks=False):
     with os.fdopen(_open_read(path), "rb") as stream:
         if (godot._signature(os.fstat(stream.fileno())) != godot._signature(info)
-                or godot._signature(_regular(path)) != godot._signature(info)):
+                or godot._signature(_regular(path, allow_hardlinks=allow_hardlinks)) != godot._signature(info)):
             raise StorageError(f"o arquivo LFS mudou durante a abertura ({path.name})")
         yield stream
-        if godot._signature(_regular(path)) != godot._signature(info):
+        if godot._signature(_regular(path, allow_hardlinks=allow_hardlinks)) != godot._signature(info):
             raise StorageError(f"o arquivo LFS mudou durante a leitura ({path.name})")
 
 
@@ -101,7 +101,8 @@ def _objects(project, pointers, is_cancelled):
         _check_cancelled(is_cancelled)
         path = cache / oid[:2] / oid[2:4] / oid
         try:
-            info = _regular(path)
+            # Local Git clones can share cache objects through hardlinks.
+            info = _regular(path, allow_hardlinks=True)
         except StorageError as exc:
             if not isinstance(exc.__cause__, FileNotFoundError):
                 raise
@@ -116,10 +117,10 @@ def _objects(project, pointers, is_cancelled):
     return objects
 
 
-def _verify(path, info, oid, size, is_cancelled=None, output=None):
+def _verify(path, info, oid, size, is_cancelled=None, output=None, *, allow_hardlinks=False):
     digest = hashlib.sha256()
     remaining = size
-    with _read(path, info) as stream:
+    with _read(path, info, allow_hardlinks=allow_hardlinks) as stream:
         while remaining:
             _check_cancelled(is_cancelled)
             data = stream.read(min(remaining, 1024**2))
@@ -159,7 +160,7 @@ def materialized(project, work, quarantine, is_cancelled=None):
                     path, info = objects[oid]
                     copy = staged / str(index)
                     with copy.open("xb") as output:
-                        _verify(path, info, oid, size, is_cancelled, output)
+                        _verify(path, info, oid, size, is_cancelled, output, allow_hardlinks=True)
                     copy.chmod(mode)
                 for index, pointer in enumerate(pointers):
                     _check_cancelled(is_cancelled)
