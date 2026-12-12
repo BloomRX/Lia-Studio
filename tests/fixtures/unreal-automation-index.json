@@ -1,0 +1,52 @@
+{
+  "devices": [],
+  "reportCreatedOn": "2026.12.12-00.00.00",
+  "succeeded": 0,
+  "succeededWithWarnings": 0,
+  "failed": 1,
+  "notRun": 0,
+  "inProcess": 0,
+  "totalDuration": 0.01,
+  "comparisonExported": false,
+  "comparisonExportDirectory": "",
+  "tests": [
+    {
+      "testDisplayName": "AnimationProfileReferences",
+      "fullTestPath": "Fixture.Animation.AnimationProfileReferences",
+      "tags": [],
+      "state": "Fail",
+      "deviceInstance": [],
+      "duration": 0.01,
+      "dateTime": "2026.12.12-00.00.00",
+      "entries": [
+        {
+          "event": {"type": "Info", "message": "Checking animation profiles.", "context": "", "artifact": ""},
+          "filename": "",
+          "lineNumber": -1,
+          "timestamp": "2026.12.12-00.00.00"
+        },
+        {
+          "event": {"type": "Error", "message": "/Game/Animation/AP_First.AP_First has a null animation sequence in field BreathingAdditive.", "context": "", "artifact": ""},
+          "filename": "C:\\Users\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
+          "lineNumber": 42,
+          "timestamp": "2026.12.12-00.00.00"
+        },
+        {
+          "event": {"type": "Error", "message": "/Game/Animation/AP_Second.AP_Second has a null animation sequence in field Pivot.", "context": "", "artifact": ""},
+          "filename": "C:\\Users\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
+          "lineNumber": 42,
+          "timestamp": "2026.12.12-00.00.00"
+        },
+        {
+          "event": {"type": "Error", "message": "/Game/Animation/AP_Second.AP_Second has a null animation sequence in field BreathingAdditive.", "context": "", "artifact": ""},
+          "filename": "C:\\Users\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
+          "lineNumber": 42,
+          "timestamp": "2026.12.12-00.00.00"
+        }
+      ],
+      "warnings": 0,
+      "errors": 3,
+      "artifacts": []
+    }
+  ]
+}
