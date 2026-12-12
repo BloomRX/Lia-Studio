@@ -564,6 +564,28 @@ tiny.prepare(project, lambda: False, progress=crash)
         self.assertFalse((self.source.engine / "unreal_worker").exists())
         self.assertEqual(list((self.project_dir / "unreal_worker").glob("*/inputs.json")), [])
 
+    def test_checks_space_for_inputs_and_pending_snapshot_before_copying(self):
+        def active():
+            return False
+
+        identity = self.source._identity(active, {})
+        _, _, copy_bytes = inputs._inventory(self.source._plan({}, identity), active)
+        snapshot_bytes = 123456
+        required = copy_bytes + snapshot_bytes + 10 * 1024**3
+        parent = self.project_dir / "unreal_worker"
+        with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(free=required - 1)) as usage:
+            with self.assertRaisesRegex(StorageError, rf"{required - 1} bytes, mínimo {required} bytes"):
+                self.source.prepare(self.project_dir, active, snapshot_bytes=snapshot_bytes)
+            usage.assert_called_once_with(parent)
+        self.assertEqual(list(parent.glob(".unreal-*")), [])
+        self.assertEqual(list(parent.glob("*/inputs.json")), [])
+
+        with patch.object(inputs.shutil, "disk_usage", return_value=SimpleNamespace(free=required)):
+            prepared = self.source.prepare(self.project_dir, active, snapshot_bytes=snapshot_bytes)
+        with patch.object(inputs.shutil, "disk_usage") as usage:
+            self.assertEqual(self.source.prepare(self.project_dir, active, snapshot_bytes=snapshot_bytes), prepared)
+            usage.assert_not_called()
+
     def test_rejects_hardlinks_and_path_like_module_names(self):
         header = self.source.msvc / "include/header.h"
         link = header.with_name("linked.h")

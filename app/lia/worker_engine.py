@@ -166,7 +166,7 @@ def _private_directory(path):
         raise StorageError("o diretório de snapshots da Unreal é inválido")
 
 
-def _check_snapshot_space(cwd, tree, destination, *, include_lfs):
+def _snapshot_size(cwd, tree, *, include_lfs):
     listing = snapshot_git.command(cwd, "ls-tree", "-r", "-l", "-z", tree, timeout=90)
     if listing.returncode:
         raise StorageError("não foi possível estimar o tamanho do snapshot Unreal")
@@ -180,9 +180,11 @@ def _check_snapshot_space(cwd, tree, destination, *, include_lfs):
                 size += int(length)
     if include_lfs:
         size += unreal_local_lfs.snapshot_payload_size(cwd, tree)
+    return size
 
-    # Budget one margin for Windows and one for build and Automation outputs.
-    required = size + 2 * unreal_worker_inputs._DISK_MARGIN
+
+def _check_snapshot_space(destination, size):
+    required = size + unreal_worker_inputs.WORKER_DISK_RESERVE_BYTES
     try:
         free = shutil.disk_usage(destination).free
     except OSError as exc:
@@ -442,7 +444,7 @@ class WorkerEngine:
                 sample["elapsed_ms"] = round((monotonic() - self._input_started) * 1000)
             return sample
 
-    def _prepare_inputs(self, is_cancelled, *, plugins=None):
+    def _prepare_inputs(self, is_cancelled, *, plugins=None, snapshot_bytes):
         started = monotonic()
         with self._input_lock:
             self._input_started = started
@@ -461,7 +463,8 @@ class WorkerEngine:
         state = "failed"
         try:
             root = self.prepared_inputs.prepare(
-                self.dir, is_cancelled, plugins=plugins, progress=progress, confirm_ready=confirm_ready)
+                self.dir, is_cancelled, plugins=plugins, progress=progress, confirm_ready=confirm_ready,
+                snapshot_bytes=snapshot_bytes)
             if root.parent != self.dir / "unreal_worker":
                 raise StorageError("a cópia Unreal preparada está fora do armazenamento do projeto")
             state = "ready"
@@ -487,16 +490,24 @@ class WorkerEngine:
         return {"ok": bool(install), "engine_version": install["version"] if install else None,
                 "targets": targets[:20], "actions": list(self.actions) if supported else [], "worker_code_supported": supported}
 
-    def _snapshot_commit(self):
-        policy = self.record["execution_policy"]
-        base = policy["base_commit"]
+    def _snapshot_base(self):
+        base = self.record["execution_policy"]["base_commit"]
         godot._local_path(self.dir)
         godot._local_path(self.cwd)
         if not runtime._matching_worktree(self.cwd, base, self.record["branch"]):
             raise StorageError("a branch ou revisão base da edição mudou")
-        tree = _tree(self.dir, self.cwd, base, policy["write_paths"])
+        return base
+
+    def _snapshot_tree(self, base):
+        tree = _tree(self.dir, self.cwd, base, self.record["execution_policy"]["write_paths"])
         if not unreal_adapter.GIT_COMMIT.fullmatch(tree):
             raise StorageError("a árvore Git do snapshot Unreal é inválida")
+        return tree
+
+    def _snapshot_commit(self, tree=None, *, snapshot_bytes=None):
+        base = self._snapshot_base()
+        if tree is None:
+            tree = self._snapshot_tree(base)
         if self._prepared_root is None:
             path = revision_dir = self.snapshot_root / tree
         else:
@@ -510,7 +521,9 @@ class WorkerEngine:
             _private_directory(folder)
         if os.path.lexists(revision_dir):
             raise StorageError("já existe um worktree não reconhecido para o snapshot Unreal")
-        _check_snapshot_space(self.cwd, tree, self.snapshot_root, include_lfs=self._prepared_root is not None)
+        if snapshot_bytes is None:
+            snapshot_bytes = _snapshot_size(self.cwd, tree, include_lfs=self._prepared_root is not None)
+        _check_snapshot_space(self.snapshot_root, snapshot_bytes)
         if self._prepared_root is not None:
             _private_directory(revision_dir)
         commit = runtime._git_out(self.cwd, "-c", "commit.gpgSign=false", "-c", "user.name=Lia Studio", "-c",
@@ -584,15 +597,20 @@ class WorkerEngine:
             raise StorageError("escolha um target Editor declarado no projeto")
         with self._snapshot_lock:
             self._check_active(is_cancelled)
+            tree = snapshot_bytes = None
             if self.prepared_inputs is not None:
                 project = unreal_worker_inputs.prepared_project(_descriptor(self.cwd))
                 plugins = unreal_worker_inputs.resolve_plugins(self.prepared_inputs.engine, project, is_cancelled)
                 if self._prepared_root is None or plugins != self._prepared_plugins:
-                    self._prepared_root = self._prepare_inputs(is_cancelled, plugins=plugins)
+                    # Budget the exact tree that will be checked out after preparing the inputs.
+                    tree = self._snapshot_tree(self._snapshot_base())
+                    snapshot_bytes = _snapshot_size(self.cwd, tree, include_lfs=True)
+                    self._prepared_root = self._prepare_inputs(
+                        is_cancelled, plugins=plugins, snapshot_bytes=snapshot_bytes)
                     self._prepared_plugins = plugins
                     self.snapshot_root = self._prepared_root / "work"
                     self._check_active(is_cancelled)
-            snapshot, commit = self._snapshot_commit()
+            snapshot, commit = self._snapshot_commit(tree, snapshot_bytes=snapshot_bytes)
             prepared_root = self._prepared_root
         descriptor = _descriptor(snapshot)
         prepared = {}
@@ -728,19 +746,19 @@ class _ReviewedBuild(WorkerEngine):
         # No provider turn is active to wait for resources.
         raise busy
 
-    def _snapshot_commit(self):
-        tree = runtime._git_out(self.cwd, "write-tree")
-        snapshot = unreal_adapter.worker_snapshot(self._prepared_root, self.record["id"], tree)
+    def _snapshot_commit(self, tree=None, *, snapshot_bytes=None):
+        staged_tree = runtime._git_out(self.cwd, "write-tree")
+        snapshot = unreal_adapter.worker_snapshot(self._prepared_root, self.record["id"], staged_tree)
         if os.path.lexists(snapshot):
             snapshot = godot._local_path(snapshot)
             descriptor = _descriptor(snapshot)
             commit = runtime._git_out(snapshot, "rev-parse", "HEAD")
-            if (runtime._git_out(snapshot, "rev-parse", "HEAD^{tree}") != tree or
+            if (runtime._git_out(snapshot, "rev-parse", "HEAD^{tree}") != staged_tree or
                     not any(_same_attempt(run, self.record, descriptor, commit)
                             for run in unreal_adapter.list_runs(self.storage, self.pid))):
                 raise StorageError("o snapshot existente não corresponde a uma operação registrada desta entrega")
             self._snapshots[snapshot] = commit
-        return super()._snapshot_commit()
+        return super()._snapshot_commit(tree, snapshot_bytes=snapshot_bytes)
 
 
 def build_reviewed_checkpoint(storage, pid, record, data, approval, authorize, is_cancelled):

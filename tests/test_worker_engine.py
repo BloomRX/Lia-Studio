@@ -222,7 +222,7 @@ class WorkerEngineTest(unittest.TestCase):
                   "Plugins": [{"Name": "EnhancedInput", "Enabled": True}]}
         live.write_text(json.dumps(config), encoding="utf-8")
 
-        def snapshot():
+        def snapshot(tree, *, snapshot_bytes):
             project = worker.snapshot_root / "revision/project"
             project.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(live, project / live.name)
@@ -233,6 +233,9 @@ class WorkerEngineTest(unittest.TestCase):
         with (patch.object(agent_runtime, "_process_for", return_value=object()),
               patch.object(agent_runtime, "_load_config", return_value={}),
               patch.object(resource_admission, "check"),
+              patch.object(worker, "_snapshot_base", return_value="b" * 40),
+              patch.object(worker, "_snapshot_tree", return_value="c" * 40),
+              patch.object(worker_engine, "_snapshot_size", return_value=123456) as estimate,
               patch.object(worker, "_snapshot_commit", side_effect=snapshot) as materialize,
               patch.object(worker, "_runs", return_value=prerequisites),
               patch.object(worker_engine, "_verified_run", return_value=True),
@@ -240,6 +243,9 @@ class WorkerEngineTest(unittest.TestCase):
             self.assertFalse(worker_engine.supervisor_supports_worker_code())
             worker._start("lia_unreal_build", {"target": "FixtureEditor"}, active)
             self.assertEqual(set(toolchain.prepare.call_args.kwargs["plugins"]), {plugin})
+            estimate.assert_called_once_with(worker.cwd, "c" * 40, include_lfs=True)
+            self.assertEqual(toolchain.prepare.call_args.kwargs["snapshot_bytes"], 123456)
+            materialize.assert_called_once_with("c" * 40, snapshot_bytes=123456)
             self.assertEqual(launch.call_args.kwargs["prepared_root"], first)
             self.assertEqual(launch.call_args.kwargs["prepared_build"], toolchain.build.return_value)
 
@@ -439,7 +445,7 @@ class WorkerEngineTest(unittest.TestCase):
         worker = self.fixture_worker()
         ready, cancel = Event(), Event()
 
-        def prepare(_folder, stopped, *, plugins, progress, confirm_ready):
+        def prepare(_folder, stopped, *, plugins, progress, confirm_ready, snapshot_bytes):
             progress("copying_inputs", 2, 5, 320, 800)
             ready.set()
             if not cancel.wait(5) or not stopped():
@@ -452,7 +458,7 @@ class WorkerEngineTest(unittest.TestCase):
                                           tool_handler=worker)
         self.assertIsNone(session.observation()["studio_engine_inputs"])
         with ThreadPoolExecutor(1) as executor:
-            pending = executor.submit(worker._prepare_inputs, cancel.is_set)
+            pending = executor.submit(worker._prepare_inputs, cancel.is_set, snapshot_bytes=0)
             try:
                 self.assertTrue(ready.wait(3))
                 sample = session.observation()["studio_engine_inputs"]
@@ -572,7 +578,7 @@ class WorkerEngineTest(unittest.TestCase):
         worker = self.fixture_worker()
         preparing, release, revoked = Event(), Event(), Event()
 
-        def snapshot():
+        def snapshot(tree, *, snapshot_bytes):
             preparing.set()
             if not release.wait(5):
                 raise TimeoutError("fixture de snapshot")
@@ -643,7 +649,7 @@ class WorkerEngineTest(unittest.TestCase):
         worker.snapshot_root.mkdir(parents=True)
         tree = fixture_git(repo, "rev-parse", "HEAD^{tree}")
         path = unreal_adapter.worker_snapshot(worker._prepared_root, worker.record["id"], tree)
-        required = checkout_bytes + 2 * 123456 + 2 * unreal_worker_inputs._DISK_MARGIN
+        required = checkout_bytes + 2 * 123456 + 10 * 1024**3
 
         with patch.object(worker_engine.shutil, "disk_usage", side_effect=OSError) as usage:
             with self.assertRaisesRegex(StorageError, "não foi possível consultar o espaço livre"):
@@ -657,7 +663,7 @@ class WorkerEngineTest(unittest.TestCase):
         self.assertEqual(fixture_git(repo, "worktree", "list", "--porcelain").count("worktree "), 1)
 
         with patch.object(worker_engine.shutil, "disk_usage", return_value=SimpleNamespace(free=required)):
-            snapshot, commit = worker._snapshot_commit()
+            snapshot, commit = worker._snapshot_commit(tree, snapshot_bytes=checkout_bytes + 2 * 123456)
         self.assertEqual(snapshot, path)
         self.assertEqual((snapshot / "Asset1.uasset").read_bytes(), pointer)
         with patch.object(worker_engine.shutil, "disk_usage") as usage:
