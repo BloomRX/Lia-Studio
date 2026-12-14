@@ -105,11 +105,14 @@ def _receipt_asset(envelope, request, report):
         result = envelope["result"]
         origin, content, compat = (result[key] for key in ("origin", "content", "compat"))
         original_sha = content["sha256"]
+        acquisition = request.get("acquisition")
         export_sha = compat.get("derivativeSha256", original_sha)
         if (type(result["v"]) is not int or result["v"] != 1 or result["schema"] != SCHEMA
                 or origin["ref"] != request["ref"] or origin["provider"] != request["ref"].split(":", 1)[0]
                 or original_sha != request["expected_sha256"] or content["format"] != "glb"
                 or type(content["bytes"]) is not int or not 0 < content["bytes"] < 2**53
+                or (acquisition is not None and (acquisition["sha256"] != original_sha
+                                                  or acquisition["bytes"] != content["bytes"]))
                 or result["license"]["id"] != "CC0-1.0" or result["validation"]["state"] not in ("validated", "promoted")
                 or compat["profile"] != PROFILE or export_sha != report["exportSha256"]):
             raise ValueError("asset incompatível")

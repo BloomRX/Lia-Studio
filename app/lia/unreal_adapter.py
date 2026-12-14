@@ -1577,7 +1577,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
 
 
 def cancel(storage, pid, rid, data) -> dict:
-    if data != {"confirm": True}:
+    if type(data) is not dict or set(data) != {"confirm"} or data["confirm"] is not True:
         raise StorageError("confirme o cancelamento")
     with storage.stage_lock:
         records = _load(storage, pid)
