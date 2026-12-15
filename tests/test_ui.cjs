@@ -822,14 +822,16 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
           members:[{model:'free',cost_class:'free_quota'}],judge:{model:'juiz',cost_class:'paid'},
           declared_potential_external_cost:true,declared_estimate_usd:'0.4'} : {combos:[]}};
   };
+  const submittedCombo = JSON.parse(comboField.value);
   await context.window.saveCombo();
   const comboCalls = configCalls.slice(requestsBeforeCombos);
   assert.equal(comboCalls[0].url,'/api/combos/preview');
   assert.equal(comboCalls[1].url,'/api/combos/declarations');
   assert.equal(comboCalls[1].options.method,'POST');
   assert.deepEqual(JSON.parse(comboCalls[1].options.body), {
-    declaration:JSON.parse(comboField.value),expected_revision:null,confirm:true,
+    declaration:submittedCombo,expected_revision:null,confirm:true,
     allow_potential_cost:true});
+  assert.equal(comboField.value, '');
   assert.match(comboResult.textContent,/foto/);
   assert.equal(comboSave.disabled,false);
   assert.doesNotMatch(view.innerHTML,/Agent Runtime conectado/);
@@ -839,7 +841,17 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   const hashBeforeEngines = context.location.hash;
   const engineControls = new Map();
   function engineControl(name) {
-    if (!engineControls.has(name)) engineControls.set(name, {value:'', focus(){}, querySelectorAll(){return [];}});
+    if (!engineControls.has(name)) {
+      const control = {value:'', focus(){}, querySelectorAll(){return [];}};
+      if (name === 'project') {
+        // Mesmo desabilitado, o select usa o texto da primeira opção se faltar value.
+        const option = view.innerHTML.match(/<select id="engines-project"[^>]*>\s*<option([^>]*)>([^<]*)<\/option>/);
+        assert.ok(option, 'Opção inicial do seletor de projetos de Engines');
+        control.value = option[1].match(/\bvalue="([^"]*)"/)?.[1] ?? option[2].trim();
+        control.disabled = true;
+      }
+      engineControls.set(name, control);
+    }
     return engineControls.get(name);
   }
   context.document.getElementById = id => id.startsWith('engines-') ? engineControl(id.slice(8)) : globalSettingsGet(id);
@@ -863,13 +875,14 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
     dependencies:[{id:'Core <editor>', state:'enabled', optional:false}]};
   let finishEnginePlan, deferEnginePlan = false, fixtureMayApply = false;
   const okEngine = data => ({ok:true, json:async () => data});
+  let inventoryResponse = okEngine(engineInventory);
   context.fetch = async (url, opts) => {
     engineCalls.push({url, method:opts.method, body:opts.body && JSON.parse(opts.body)});
     if (url === '/api/engines/unreal/installs') return okEngine({installs:[
       {root:'F:/UE_5.9',version:'5.9.0',verified:true}, {root:'G:/<candidato>',version:'5.8.1',verified:false},
     ]});
     if (url === '/api/projects') return okEngine({projects:[{id:'project-1',name:'Projeto <local>'},{id:'other',name:'Outro'}]});
-    if (url.endsWith('/project-1/unreal/plugins')) return okEngine(engineInventory);
+    if (url.endsWith('/project-1/unreal/plugins')) return inventoryResponse;
     if (url.endsWith('/other/unreal/plugins')) return okEngine({status:'unlinked',plugins:[]});
     if (url.endsWith('/unreal/plugins/plan')) {
       if (deferEnginePlan) return new Promise(resolve => { finishEnginePlan = resolve; });
@@ -904,6 +917,39 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   engineControl('filter').oninput();
   assert.equal(engineControl('page-status').textContent,'1 plugin');
   engineControl('plugin-list').onchange({target:{dataset:{enginePlugin:'ControlRig'},checked:true}});
+  const previousSettings = context.window.LiaV2Settings;
+  context.window.LiaV2Settings = {render() { engineControls.clear(); }};
+  context.location.hash = '#/config/v2/general';
+  await context.navigate();
+  // O projeto já está selecionado, mas os controles ainda não receberam o rascunho.
+  let finishInventory;
+  inventoryResponse = new Promise(resolve => { finishInventory = resolve; });
+  context.location.hash = '#/config/engines';
+  const loadingInventory = context.navigate();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(engineControl('project').disabled, false);
+  assert.equal(engineControl('project').value, 'project-1');
+  assert.equal(engineControl('filter').value, '');
+  assert.match(engineControl('inventory-status').textContent, /Carregando inventário/);
+  context.location.hash = '#/config/v2/general';
+  await context.navigate();
+  finishInventory(okEngine(engineInventory));
+  await loadingInventory;
+  inventoryResponse = okEngine(engineInventory);
+  context.window.LiaV2Settings = previousSettings;
+  context.location.hash = '#/config/engines';
+  await context.navigate();
+  assert.equal(engineControl('project').value, 'project-1');
+  assert.equal(engineControl('filter').value, 'core <editor>');
+  assert.match(engineControl('plugin-list').innerHTML, /data-engine-plugin="ControlRig" checked/);
+  inventoryResponse = okEngine({status:'unavailable'});
+  engineControls.clear();
+  await context.navigate();
+  assert.match(engineControl('inventory-status').textContent, /Inventário indisponível/);
+  inventoryResponse = okEngine(engineInventory);
+  await engineControl('reload-inventory').onclick();
+  assert.equal(engineControl('filter').value, 'core <editor>');
+  assert.match(engineControl('plugin-list').innerHTML, /data-engine-plugin="ControlRig" checked/);
   await engineControl('plan-selection').onclick();
   assert.deepEqual(engineCalls.at(-1), {url:'/api/projects/project-1/unreal/plugins/plan', method:'POST',
     body:{binding_revision:'link-a', inventory_revision:'snapshot-a', plugin_ids:['ControlRig']}});

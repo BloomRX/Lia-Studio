@@ -73,6 +73,10 @@ class Element extends EventTarget {
   prepend(node) { this.children.unshift(node); }
   setAttribute(key, value) { this.attrs[key] = value; }
   getAttribute(key) { return this.attrs[key]; }
+  querySelector(selector) {
+    assert.equal(selector, '[role="tab"][aria-selected="true"]');
+    return descendants(this).find(el => el.attrs.role === 'tab' && el.attrs['aria-selected'] === 'true');
+  }
   get control() { return this.children.find(node => ['input', 'select'].includes(node.tag)); }
   focus() { focused = this; }
   scrollIntoView(options) { this.scrolled = options.block; }
@@ -118,7 +122,7 @@ assert.equal(ui.icon(unsafe).textContent, '');
 assert.equal(ui.icon(unsafe).hidden, true);
 const paths = new Set();
 for (const name of ['add', 'close', 'check', 'search', 'sakura', 'back', 'next',
-  'home', 'project', 'library', 'settings', 'animation', 'data',
+  'home', 'project', 'library', 'settings', 'accounts', 'shield', 'animation', 'data',
   'game', 'app', 'cube', 'palette', 'idea', 'clock']) {
   const icon = ui.icon(name);
   assert.equal(icon.attrs['aria-hidden'], 'true');
@@ -131,7 +135,7 @@ for (const name of ['add', 'close', 'check', 'search', 'sakura', 'back', 'next',
   assert.match(path.attrs.d, /^M/);
   paths.add(path.attrs.d);
 }
-assert.equal(paths.size, 19);
+assert.equal(paths.size, 21);
 assert.deepEqual(ui.badge(unsafe, unsafe).classes, []);
 assert.deepEqual(ui.badge('OK', 'success').classes, ['v2-success']);
 assert.equal(ui.state(unsafe).attrs.role, 'status');
@@ -251,7 +255,7 @@ test('Filtros, fixação e restauração da demonstração', {timeout: 2000}, as
 
 // Executa a shell junto com o roteador real. Cada caso tem um documento novo.
 function studio(hash, compact = false) {
-  const files = ['v2-components.js', 'v2-composer.js', 'v2-project-dialog.js', 'v2-shell.js', 'app.js'];
+  const files = ['v2-components.js', 'v2-composer.js', 'v2-project-dialog.js', 'v2-settings.js', 'v2-shell.js', 'app.js'];
   assert.deepEqual([...index.matchAll(/src="\/static\/([^"]+)"/g)].slice(-files.length).map(m => m[1]), files);
   assert.match(index, /<nav id="v2-sidebar"[^>]* hidden>/);
   const nodes = {};
@@ -274,10 +278,11 @@ function studio(hash, compact = false) {
       for (const id of mounted) delete nodes[id];
       mounted.clear();
       for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
-        if (!/^(v2-home|v2-project-details|classic-|np-|newproj|doc-|lia-chat-prompt)/.test(id)) continue;
+        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|doc-|lia-chat-prompt|mode-sel|combo-json|gateway-)/.test(id)) continue;
         assert.ok(!mounted.has(id), 'id duplicado: ' + id);
         mounted.add(id);
         nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
+        if (id.startsWith('gateway-')) nodes[id].value = attrs.match(/value="([^"]*)"/)?.[1] ?? '';
         if (id === 'doc-sel') nodes[id].value = html.match(/id="doc-sel"><option>([^<]+)/)[1];
       }
     }
@@ -286,6 +291,14 @@ function studio(hash, compact = false) {
     node?.children?.map(child => find(child, id)).find(Boolean);
   const media = Object.assign(new EventTarget(), {matches: compact});
   const window = Object.assign(new EventTarget(), {matchMedia: () => media});
+  for (const store of ['localStorage', 'sessionStorage']) {
+    window[store] = {
+      getItem: () => null,
+      setItem: () => calls.push(['setItem', store]),
+      removeItem: () => calls.push(['removeItem', store]),
+      clear: () => calls.push(['clear', store]),
+    };
+  }
   const fixtures = {
     '/api/projects': {projects: [{id: 'a', name: unsafe}, {id: 'ab', name: 'Outro', archived: true}]},
     '/api/projects/ab': {entry: {name: 'Nome atual', archived: true}, stage_gate: {stage: 'preparation', blockers: []}},
@@ -294,12 +307,13 @@ function studio(hash, compact = false) {
     '/api/storage/health': {issues: []},
   };
   const context = vm.createContext({
-    window, location, clearTimeout, setTimeout: () => 1, confirm: () => false,
+    window, location, localStorage: window.localStorage, sessionStorage: window.sessionStorage,
+    clearTimeout, setTimeout: () => 1, confirm: () => false,
     document: {...document, body, getElementById: id => nodes[id] || find(nodes['v2-home'], id),
       addEventListener: (type, callback) => body.addEventListener(type, callback),
       get activeElement() { return focused; }, querySelectorAll: () => []},
-    fetch: async (url, options) => {
-      calls.push([options.method, url]);
+    fetch: async (url, options = {}) => {
+      calls.push([options.method || 'GET', url]);
       payloads.push(options.body && JSON.parse(options.body));
       const data = await fixtures[url];
       return {ok: !!data, json: async () => data || {error: 'Indisponível'}};
@@ -322,14 +336,14 @@ function descendants(node) {
 const visibleText = node => node.hidden ? '' : [node.textContent, ...node.children.map(visibleText)].join(' ');
 
 function pressEscape(dialog) {
-  assert.ok(dialog.open && dialog.contains(focused));
+  if (dialog) assert.ok(dialog.open && dialog.contains(focused));
   const event = Object.assign(new Event('keydown', {bubbles: true, cancelable: true}), {key: 'Escape'});
   // EventTarget do Node não propaga o evento pelos ancestrais do DOM mínimo.
   for (let node = focused; node; node = node.parent) {
     assert.ok(node.dispatchEvent(event), 'keydown não deve bloquear Escape');
     if (event.cancelBubble) break;
   }
-  if (dialog.open) dialog.requestClose();
+  if (dialog?.open) dialog.requestClose();
 }
 
 function inspectProject(body, trigger) {
@@ -497,7 +511,7 @@ test('V2 explícita preserva rota, rascunho, painéis e foco ao voltar', async (
   assert.equal(focused, button);
   const [toggle, start, heading, list, skills, animation, recovery, config] = sidebar.children;
   assert.deepEqual([start, skills, animation, recovery, config].map(a => a.href),
-    ['#/home', '#/skills', '/static/animation.html', '#/recovery', '#/config']);
+    ['#/home', '#/skills', '/static/animation.html', '#/recovery', '#/config/v2/general']);
   assert.equal(start.attrs['aria-current'], 'page');
   assert.equal(list.children[0].children[1].textContent, unsafe);
   assert.equal(list.children[1].href, '#/project/ab/stage');
@@ -540,13 +554,219 @@ test('V2 explícita preserva rota, rascunho, painéis e foco ao voltar', async (
   await go('#/recovery');
   assert.equal(recovery.attrs['aria-current'], 'page');
   assert.equal(skills.attrs['aria-current'], undefined);
-  await go('#/config');
+  await go(config.href);
   assert.equal(config.attrs['aria-current'], 'page');
   assert.equal(recovery.attrs['aria-current'], undefined);
   click(heading.children[1]);
   await go(location.hash);
   assert.equal(location.hash, '#/home');
   assert.equal(focused, nodes['np-name']);
+});
+
+const settingsTabs = [
+  ['general', 'Geral', ['#/config', '#/config/engines']],
+  ['accounts', 'Contas e agentes', ['#/config/accounts', '#/config']],
+  ['execution', 'Execução', []],
+  ['permissions', 'Permissões', ['#/home']],
+  ['storage', 'Armazenamento', ['#/recovery']],
+];
+
+function checkSettings(nodes, active) {
+  const root = nodes['v2-settings'];
+  assert.equal(root.hidden, false);
+  assert.equal(nodes['classic-settings'].hidden, true);
+  const elements = descendants(root);
+  const tabs = elements.filter(el => el.attrs.role === 'tab');
+  const panels = elements.filter(el => el.attrs.role === 'tabpanel');
+  assert.deepEqual(tabs.map(el => el.textContent), settingsTabs.map(([, label]) => label));
+  assert.equal(panels.length, 5);
+  tabs.forEach((tab, i) => {
+    assert.equal(tab.attrs['aria-selected'], String(i === active));
+    assert.equal(tab.tabIndex, i === active ? 0 : -1);
+    assert.equal(tab.attrs['aria-controls'], panels[i].id);
+    assert.equal(panels[i].attrs['aria-labelledby'], tab.id);
+    assert.equal(panels[i].hidden, i !== active);
+    assert.equal(getEventListeners(tab, 'click').length, 1);
+    assert.equal(getEventListeners(tab, 'keydown').length, 1);
+  });
+  assert.equal(getEventListeners(root, 'keydown').length, 1);
+  assert.equal(descendants(panels[active]).find(el => el.tag === 'h2').textContent, settingsTabs[active][1]);
+  assert.deepEqual(descendants(panels[active]).filter(el => ['input', 'textarea', 'select'].includes(el.tag)), [],
+    'Novo campo na aba requer cobertura de rascunho: ' + settingsTabs[active][1]);
+  const links = descendants(panels[active]).filter(el => el.tag === 'a');
+  assert.deepEqual(links.map(el => el.href), settingsTabs[active][2]);
+  return {tabs, panel: panels[active], links};
+}
+
+test('Links diretos de Configurações preservam a opção pela V2 e não iniciam diagnósticos', async () => {
+  for (const [i, [key, label]] of settingsTabs.entries()) {
+    const hash = '#/config/v2/' + key;
+    const {nodes, sidebar, button, body, location, calls} = studio(hash);
+    await settle();
+    assert.ok(sidebar.hidden && nodes['v2-settings'].hidden && !nodes['classic-settings'].hidden);
+    assert.equal(nodes['classic-settings-tab'].textContent, label);
+    for (const href of ['#/config', '#/config/accounts', '#/config/engines', '#/recovery']) {
+      assert.ok(nodes.view.innerHTML.includes('href="' + href + '"'));
+    }
+    assert.deepEqual(calls, []);
+    click(button);
+    await settle();
+    assert.equal(body.dataset.space, 'config');
+    assert.equal(sidebar.children.at(-1).attrs['aria-current'], 'page');
+    assert.equal(location.hash, hash);
+    checkSettings(nodes, i);
+    assert.deepEqual(calls, [['GET', '/api/projects']]);
+  }
+});
+
+test('Configurações mantém foco, Escape e um listener por ação entre abas e remontagens', async () => {
+  const {nodes, sidebar, button, window, body, calls, go, location} = studio('#/home');
+  await settle();
+  click(button);
+  for (let round = 0; round < 3; round++) {
+    await go(sidebar.children.at(-1).href);
+    const {tabs} = checkSettings(nodes, 0);
+    for (let i = 1; i < tabs.length; i++) {
+      const key = Object.assign(new Event('keydown', {cancelable: true}), {key: 'ArrowRight'});
+      assert.equal(tabs[i - 1].dispatchEvent(key), false);
+      assert.equal(location.hash, '#/config/v2/' + settingsTabs[i][0]);
+      await go(location.hash);
+      const {panel, links} = checkSettings(nodes, i);
+      assert.equal(focused, tabs[i]);
+      (links[0] || panel).focus();
+      pressEscape();
+      assert.equal(focused, tabs[i], 'Escape deve voltar à aba ativa');
+      assert.equal(location.hash, '#/config/v2/' + settingsTabs[i][0]);
+    }
+    click(tabs[1]);
+    assert.equal(location.hash, '#/config/v2/accounts');
+    await go(location.hash);
+    click(button);
+    assert.ok(nodes['v2-settings'].hidden && !nodes['classic-settings'].hidden);
+    assert.equal(nodes['classic-settings-tab'].textContent, 'Contas e agentes');
+    click(button);
+    assert.equal(checkSettings(nodes, 1).tabs[1], tabs[1]);
+    await go('#/config/v2/storage'); // histórico do navegador
+    checkSettings(nodes, 4);
+    await go('#/config/v2/unknown');
+    checkSettings(nodes, 0);
+    await go('#/recovery');
+    assert.equal(nodes['v2-settings'], undefined);
+  }
+  assert.equal(getEventListeners(window, 'hashchange').length, 1);
+  assert.equal(getEventListeners(button, 'click').length, 1);
+  assert.equal(getEventListeners(body, 'keydown').length, 0);
+  assert.equal(getEventListeners(window, 'keydown').length, 0);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ...Array(3).fill(['GET', '/api/storage/health'])]);
+});
+
+test('Provedores mantém rascunho e modo sem salvar ao alternar a interface', async () => {
+  const {nodes, button, calls, fixtures, go, location} = studio('#/config/v2/general');
+  click(button);
+  Object.assign(fixtures, {
+    '/api/providers/settings': {mode: 'offline'}, '/api/providers': {catalog: []},
+    '/api/combos/declarations': {combos: []}, '/api/gateway/connection': {},
+  });
+  await go(checkSettings(nodes, 0).links[0].href);
+  const draft = nodes['combo-json'];
+  draft.value = '{\n  "mode": "fallback"';
+  nodes['mode-sel'].value = 'local';
+  for (let i = 0; i < 4; i++) {
+    click(button);
+    await settle();
+    assert.equal(location.hash, '#/config');
+    assert.equal(nodes['combo-json'], draft);
+    assert.equal(nodes['combo-json'].value, '{\n  "mode": "fallback"');
+    assert.equal(nodes['mode-sel'].value, 'local');
+  }
+  assert.deepEqual(calls, ['/api/projects', '/api/providers/settings', '/api/providers',
+    '/api/combos/declarations', '/api/gateway/connection'].map(url => ['GET', url]));
+});
+
+test('Provedores recupera endereço, JSON incompleto e modo pelas cinco abas e lateral, sem chave', async () => {
+  const {nodes, sidebar, button, calls, fixtures, go, window} = studio('#/config/v2/general');
+  click(button);
+  Object.assign(fixtures, {
+    '/api/providers/settings': {mode: 'offline'}, '/api/providers': {catalog: []},
+    '/api/combos/declarations': {combos: []}, '/api/gateway/connection': {},
+  });
+  const saved = 'https://salvo.example';
+  fixtures['/api/gateway/connection'] = {address: saved};
+  const providers = checkSettings(nodes, 0).links[0].href;
+  await go(providers);
+  assert.equal(nodes['gateway-address'].value, saved);
+  assert.deepEqual([...nodes.view.innerHTML.matchAll(/<(?:input|textarea|select)\b[^>]*\bid="([^"]+)"/g)]
+    .map(match => match[1]), ['mode-sel', 'gateway-address', 'gateway-key', 'combo-json']);
+  const address = 'https://rascunho.example/v1';
+  nodes['gateway-address'].value = address;
+  Object.defineProperty(nodes['gateway-key'], 'value', {
+    get() { assert.fail('A captura não pode ler a chave'); },
+    set(value) { assert.equal(value, ''); },
+  });
+  const [, home, , projects, skills, animation, recovery, config] = sidebar.children;
+  const json = '{\n  "mode": "fallback"';
+  nodes['combo-json'].value = json;
+  nodes['mode-sel'].value = 'local';
+  await go(config.href);
+  let finishProviders;
+  fixtures['/api/providers/settings'] = new Promise(resolve => { finishProviders = resolve; });
+  await go(providers);
+  assert.equal(nodes['combo-json'], undefined);
+  await go(config.href);
+  finishProviders({mode: 'offline'});
+  await settle();
+  await go(checkSettings(nodes, 0).links[0].href);
+  assert.equal(nodes['gateway-address'].value, address);
+  assert.equal(nodes['gateway-key'].value, '');
+  assert.equal(nodes['combo-json'].value, json);
+  assert.equal(nodes['mode-sel'].value, 'local');
+  for (const route of [...settingsTabs.map(([key]) => '#/config/v2/' + key),
+    home.href, skills.href, recovery.href, projects.children[1].href]) {
+    await go(route);
+    assert.equal(nodes['combo-json'], undefined);
+    await go(providers);
+    assert.equal(nodes['combo-json'].value, json, route);
+    assert.equal(nodes['mode-sel'].value, 'local', route);
+    assert.equal(nodes['gateway-address'].value, address, route);
+  }
+  assert.ok(calls.every(([method]) => method === 'GET'));
+  assert.equal(animation.href, '/static/animation.html');
+  const leave = () => window.dispatchEvent(new Event('beforeunload', {cancelable: true}));
+  assert.equal(leave(), false);
+  nodes['combo-json'].value = '';
+  nodes['mode-sel'].value = 'offline';
+  nodes['gateway-address'].value = '';
+  await go(config.href);
+  assert.equal(leave(), false);
+  await go(providers);
+  assert.equal(nodes['gateway-address'].value, '');
+  nodes['gateway-address'].value = saved;
+  await go(config.href);
+  assert.equal(leave(), true);
+  await go(providers);
+  assert.equal(nodes['combo-json'].value, '');
+});
+
+test('Somente os links explícitos abrem o cadastro, engines e recuperação', async () => {
+  const {nodes, button, context, calls, go} = studio('#/home');
+  const opened = [];
+  context.renderAgentAccounts = () => opened.push('accounts');
+  context.renderEngineSettings = project => opened.push(['engines', project]);
+  await settle();
+  click(button);
+  await go('#/config/v2/general');
+  const engines = checkSettings(nodes, 0).links[1].href;
+  await go('#/config/v2/accounts');
+  assert.deepEqual(opened, []);
+  await go(checkSettings(nodes, 1).links[0].href);
+  await go(engines);
+  await go(engines + '/ab');
+  assert.deepEqual(opened, ['accounts', ['engines', undefined], ['engines', 'ab']]);
+  await go('#/config/v2/storage');
+  assert.deepEqual(calls, [['GET', '/api/projects']]);
+  await go(checkSettings(nodes, 4).links[0].href);
+  assert.match(nodes.view.innerHTML, /Integridade dos dados/);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/storage/health']]);
 });
 
 test('Link direto e janela estreita ignoram índice atrasado após retorno à Home', async () => {

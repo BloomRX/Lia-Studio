@@ -425,6 +425,57 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   .v2-project-dialog .v2-tabs { grid-template-columns: 7.25rem minmax(0, 1fr); gap: .5rem; }
   .v2-project-dialog [role="tab"] { padding: .25rem; }
 }
+/* Configurações globais. Os formulários clássicos mantêm seus próprios estilos. */
+.v2-settings { max-width: 76rem; margin-inline: auto; }
+.v2-settings header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding-bottom: 1.25rem;
+  margin-bottom: 1rem;
+  border-bottom: 1px solid var(--v2-line);
+  background: radial-gradient(ellipse at right, #ff4a8e12, transparent 55%);
+}
+.v2-settings header > .v2-icon:first-child {
+  width: 3.25rem;
+  height: 3.25rem;
+  padding: .75rem;
+  border: 1px solid var(--v2-edge);
+  border-radius: var(--v2-radius);
+  background: linear-gradient(135deg, var(--v2-active), var(--v2-panel));
+}
+.v2-settings header .v2-sakura {
+  margin-inline-start: auto;
+  width: 2.5rem;
+  height: 2.5rem;
+  transform: rotate(18deg);
+}
+.v2-settings :is(h1, h2, p) { margin: 0; color: inherit; }
+.v2-settings h1 { font-size: clamp(1.625rem, 3vw, 2rem); line-height: 1.2; }
+.v2-settings h2 { font-size: 1.375rem; }
+.v2-settings p { color: var(--v2-muted); margin-top: .25rem; }
+.v2-settings .v2-tablist { gap: .375rem; }
+.v2-settings .v2-button[role="tab"] { padding-inline: .75rem; }
+.v2-settings .v2-button[aria-selected="false"] { background: transparent; border-color: transparent; }
+.v2-settings .v2-button[aria-selected="false"]:hover { background: var(--v2-hover); }
+.v2-settings .v2-panel { padding: 1.5rem .25rem; }
+.v2-settings-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+  margin-top: 1.25rem;
+}
+.v2-settings-grid .v2-card { display: flex; flex-direction: column; align-items: start; }
+.v2-settings-grid .v2-description { flex: 1; }
+.v2-settings-grid a { text-decoration: none; margin-top: 1rem; color: var(--v2-focus); }
+.v2-settings-grid a:hover { background: var(--v2-hover); text-decoration: underline; }
+@container (max-width: 48rem) {
+  .v2-settings-grid { grid-template-columns: minmax(0, 1fr); }
+  .v2-settings .v2-button[role="tab"] { flex: 1 1 10rem; }
+  .v2-settings .v2-panel { padding-block: 1rem; }
+  .v2-settings header .v2-sakura { display: none; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .v2, .v2::before, .v2-project-tile { transition: none; }
   html:has(.shell-v2) { scroll-behavior: auto; }

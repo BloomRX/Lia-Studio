@@ -58,10 +58,29 @@ function beginRender() {
   return () => version === renderVersion && location.hash === hash;
 }
 
+// Só o painel ativo pode capturar o rascunho, depois de restaurar seus campos.
+// Cada montagem tem seu próprio estado para isolar respostas tardias.
+let settingsDraft;
+function trackSettingsDraft(capture) {
+  const panel = {capture, restored: false};
+  settingsDraft = panel;
+  return panel;
+}
+function captureSettingsDraft(expectedCapture) {
+  if (!settingsDraft?.restored) return;
+  if (expectedCapture && settingsDraft.capture !== expectedCapture) return;
+  settingsDraft.capture();
+}
+
 function navigate(event) {
+  captureSettingsDraft();
+  settingsDraft = null;
   window.LiaV2ProjectDialog?.dismiss();
   const hash = location.hash.replace(/^#\//, "");
   const parts = hash.split("/").filter(Boolean);
+  if (parts[0] === "config" && parts[1] === "v2" && window.LiaV2Settings) {
+    return window.LiaV2Settings.render(parts[2], !!event);
+  }
   view.innerHTML = `<div class="loading" role="status">Carregando…</div>`;
   if (event) view.focus();
   if (parts.length === 0) return renderHome();
@@ -2785,6 +2804,7 @@ function enginePluginPlan(plan) {
   </div>`;
 }
 
+let engineDraft;
 async function renderEngineSettings(initialProject) {
   const current = beginRender();
   view.innerHTML = `<div class="engines-view">
@@ -2802,7 +2822,7 @@ async function renderEngineSettings(initialProject) {
     <section class="card" aria-labelledby="engines-plugins-heading">
       <h2 id="engines-plugins-heading">Plugins Unreal por projeto</h2>
       <label for="engines-project">Projeto no Studio</label>
-      <select id="engines-project" disabled><option>Carregando projetos…</option></select>
+      <select id="engines-project" disabled><option value="">Carregando projetos…</option></select>
       <div class="actions"><button id="engines-reload-projects" type="button" class="ghost" hidden>Atualizar projetos</button></div>
       <div id="engines-project-links" class="actions"></div>
       <p id="engines-inventory-status" role="status" class="muted"></p>
@@ -2846,6 +2866,10 @@ async function renderEngineSettings(initialProject) {
   const maxSelection = 20;
   let inventory, page = 0, inventoryVersion = 0, planVersion = 0, projectVersion = 0;
   let applyingPlan = false;
+  const panel = trackSettingsDraft(() => {
+    engineDraft = {project: project.value, filter: filter.value, plugins: [...selection],
+      binding: inventory?.binding_revision, revision: inventory?.inventory_revision};
+  });
   const inventoryEndpoint = pid => `/api/projects/${encodeURIComponent(pid)}/unreal/plugins`;
 
   async function loadInstalls() {
@@ -2916,10 +2940,11 @@ async function renderEngineSettings(initialProject) {
     next.disabled = page + 1 >= pages;
   }
 
-  async function loadInventory() {
+  async function loadInventory(restore = false) {
     if (applyingPlan) return;
     const version = ++inventoryVersion, pid = project.value;
     const stillCurrent = () => current() && version === inventoryVersion && pid === project.value;
+    panel.restored = false;
     inventory = null;
     inventoryPanel.hidden = true;
     selection.clear();
@@ -2931,23 +2956,33 @@ async function renderEngineSettings(initialProject) {
       <button id="engines-reload-inventory" type="button" class="ghost">Atualizar inventário</button>` : "";
     if (!pid) {
       inventoryStatus.textContent = "Selecione um projeto para consultar o inventário.";
+      panel.restored = true;
       return;
     }
     const retry = get("reload-inventory");
     retry.disabled = true;
-    retry.onclick = loadInventory;
+    retry.onclick = () => loadInventory();
     inventoryStatus.textContent = "Carregando inventário Unreal…";
     try {
       const data = await api("GET", inventoryEndpoint(pid));
       if (!stillCurrent()) return;
       if (data.status === "unlinked") {
         inventoryStatus.textContent = "Este projeto ainda não tem vínculo Unreal. Configure o vínculo para consultar os plugins.";
+        panel.restored = true;
         return;
       }
       if (data.schema_version !== 1 || data.status !== "available" || !Array.isArray(data.plugins)) {
         throw new Error("Contrato do inventário indisponível.");
       }
       inventory = data;
+      if (restore === true && engineDraft?.project === pid) {
+        filter.value = engineDraft.filter;
+        if (hasPlanRevision() && engineDraft.binding === data.binding_revision &&
+            engineDraft.revision === data.inventory_revision) {
+          const available = new Set(data.plugins.map(plugin => plugin.id));
+          for (const id of engineDraft.plugins) if (available.has(id)) selection.add(id);
+        }
+      }
       const projectName = data.project?.name || "Projeto Unreal";
       const installation = data.installation?.verified ? `Unreal ${data.installation.version}` : "Instalação com verificação incompleta";
       const mode = data.project?.mode === "r0" ? "R0 · somente leitura" : data.project?.mode === "fixture" ? "Fixture descartável" : "";
@@ -2962,8 +2997,11 @@ async function renderEngineSettings(initialProject) {
       updatePlanControls();
       renderPage();
       inventoryPanel.hidden = false;
+      panel.restored = true;
     } catch (e) {
-      if (stillCurrent()) inventoryStatus.textContent = `Inventário indisponível. ${e.message}`;
+      if (!stillCurrent()) return;
+      inventoryStatus.textContent = `Inventário indisponível. ${e.message}`;
+      if (restore) retry.onclick = () => loadInventory(true);
     } finally { if (stillCurrent()) retry.disabled = false; }
   }
 
@@ -2974,13 +3012,14 @@ async function renderEngineSettings(initialProject) {
     try {
       const { projects } = await api("GET", "/api/projects");
       if (!current() || version !== projectVersion) return;
-      const selected = projects.find(entry => entry.id === project.value || encodeURIComponent(entry.id) === initialProject);
+      const selected = projects.find(entry => initialProject
+        ? encodeURIComponent(entry.id) === initialProject : entry.id === (project.value || engineDraft?.project));
       project.innerHTML = '<option value="">Selecione um projeto</option>' + projects.map(entry =>
         `<option value="${esc(entry.id)}">${esc(entry.name)}${entry.archived ? " · arquivado" : ""}</option>`).join("");
       project.disabled = !projects.length;
       project.value = selected?.id || "";
       reload.hidden = Boolean(projects.length);
-      if (projects.length) await loadInventory();
+      if (projects.length) await loadInventory(true);
       else inventoryStatus.textContent = "Nenhum projeto cadastrado no Studio.";
     } catch (e) {
       if (!current() || version !== projectVersion) return;
@@ -3041,7 +3080,7 @@ async function renderEngineSettings(initialProject) {
 
   get("reload-installs").onclick = loadInstalls;
   get("reload-projects").onclick = loadProjects;
-  project.onchange = loadInventory;
+  project.onchange = () => loadInventory();
   filter.oninput = () => { page = 0; renderPage(); };
   previous.onclick = () => { if (!previous.disabled) { page--; renderPage(); if (previous.disabled) next.focus(); } };
   next.onclick = () => { if (!next.disabled) { page++; renderPage(); if (next.disabled) previous.focus(); } };
@@ -3062,6 +3101,27 @@ async function renderEngineSettings(initialProject) {
 }
 
 /* ----- global config ----- */
+// Somente neste documento. Nunca copie o formulário inteiro ou a chave do cofre.
+let comboDraft = "";
+let modeDraft = null;
+let savedMode;
+let addressDraft = null;
+let savedAddress = "";
+
+function captureProviderDraft() {
+  const field = document.getElementById("combo-json");
+  const mode = document.getElementById("mode-sel");
+  const address = document.getElementById("gateway-address");
+  if (address) addressDraft = address.value === savedAddress ? null : address.value;
+  if (field) comboDraft = field.value;
+  if (mode) modeDraft = mode.value === savedMode ? null : mode.value;
+}
+
+window.addEventListener("beforeunload", event => {
+  captureSettingsDraft(captureProviderDraft);
+  if (comboDraft || modeDraft || addressDraft !== null) event.preventDefault();
+});
+
 async function renderGlobalConfig() {
   const current = beginRender();
   let settings, catalog, comboDeclarations, gateway;
@@ -3070,8 +3130,17 @@ async function renderGlobalConfig() {
     catalog = (await api("GET", "/api/providers")).catalog;
     comboDeclarations = await api("GET", "/api/combos/declarations");
     gateway = await api("GET", "/api/gateway/connection");
-  } catch (e) { if (!current()) return; view.innerHTML = `${settingsNavigation("providers")}<div class="banner danger">Erro: ${esc(e.message)}</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`; return; }
+  } catch (e) {
+    if (!current()) return;
+    captureSettingsDraft(captureProviderDraft);
+    settingsDraft = null;
+    view.innerHTML = `${settingsNavigation("providers")}<div class="banner danger">Erro: ${esc(e.message)}</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`;
+    return;
+  }
   if (!current()) return;
+  // Uma atualização pode terminar enquanto o usuário continua editando.
+  captureSettingsDraft(captureProviderDraft);
+  const panel = trackSettingsDraft(captureProviderDraft);
   const cat = catalog.map(c => `<div class="card">
     <h3>${esc(c.name)} ${pill(c.kind)}</h3>
     <p class="muted">Status: ${esc(c.status)} · simulado: ${c.simulated?"sim":"não"}</p>
@@ -3101,7 +3170,7 @@ async function renderGlobalConfig() {
       Apenas HTTPS ou HTTP em loopback. Em preview remoto, não use uma chave pessoal: o servidor não é o seu PC.
       Trocar endereço exige uma nova chave. Nenhuma consulta automática, fallback ou custo autorizado.</p>
       <label for="gateway-address">Endereço base</label>
-      <input id="gateway-address" type="url" autocomplete="off" value="${esc(gateway.address)}" placeholder="https://servidor.example" />
+      <input id="gateway-address" type="url" autocomplete="off" value="${esc(addressDraft ?? gateway.address ?? "")}" placeholder="https://servidor.example" />
       <label for="gateway-key">Chave (nunca exibida após salvar)</label>
       <input id="gateway-key" type="password" autocomplete="new-password" value="" />
       <div class="actions"><button type="button" onclick="saveGateway()">Salvar no cofre</button>
@@ -3112,6 +3181,13 @@ async function renderGlobalConfig() {
     ${comboDeclarationPanel(comboDeclarations)}
     <h2>Catálogo (não conectado)</h2>
     <div class="grid">${cat}</div>`;
+  savedMode = settings.mode;
+  savedAddress = gateway.address ?? "";
+  const modeSelect = document.getElementById("mode-sel");
+  const comboField = document.getElementById("combo-json");
+  if (modeSelect) modeSelect.value = modeDraft ?? savedMode;
+  if (comboField) comboField.value = comboDraft;
+  panel.restored = true;
   window.saveGateway = async function () {
     const address = document.getElementById("gateway-address").value.trim();
     const keyField = document.getElementById("gateway-key");
@@ -3120,6 +3196,8 @@ async function renderGlobalConfig() {
     if (!confirm(`Salvar conexão com ${address}? O endereço ficará neste computador e a chave no cofre do Windows. Esta ação não executa modelo.`)) return;
     try {
       gateway = await api("PUT", "/api/gateway/connection", {address, key:keyField.value, confirm:true});
+      savedAddress = gateway.address ?? address;
+      if (addressDraft === address) addressDraft = null;
       keyField.value = "";
       output.textContent = "Conexão salva; nenhuma inferência ativada.";
     } catch (e) { output.textContent = e.message; }
@@ -3130,6 +3208,9 @@ async function renderGlobalConfig() {
     if (!confirm("Revogar a conexão? A chave será excluída do cofre e o endereço apagado. Declarações locais não serão apagadas.")) return;
     try {
       gateway = await api("DELETE", "/api/gateway/connection", {confirm:true});
+      savedAddress = "";
+      addressDraft = null;
+      if (!current()) return;
       document.getElementById("gateway-address").value = "";
       document.getElementById("gateway-key").value = "";
       output.textContent = "Conexão revogada. Nenhuma consulta disponível.";
@@ -3167,6 +3248,7 @@ async function renderGlobalConfig() {
     if (!c || !confirm(`Consultar metadados de ${c.gateway_alias} no endereço configurado? Confirme que o serviço é confiável: receberá sua chave do cofre. Não executa modelo.`)) return;
     try {
       const result = await api("POST", "/api/combos/check", {tier_id:c.gateway_alias, confirm:true});
+      if (!current()) return;
       await renderGlobalConfig();
       const output = document.getElementById("combo-result");
       if (output) output.textContent = result.status === "stale" ?
@@ -3186,7 +3268,8 @@ async function renderGlobalConfig() {
     if (!field || !button || !output) return;
     button.disabled = true;
     try {
-      const declaration = JSON.parse(field.value);
+      const submitted = field.value;
+      const declaration = JSON.parse(submitted);
       const summary = await api("POST", "/api/combos/preview", {declaration});
       const targets = summary.members.map(m => `${m.model} (${m.cost_class})`).join(", ");
       const judge = summary.judge ? `; juiz adicional: ${summary.judge.model} (${summary.judge.cost_class})` : "";
@@ -3199,6 +3282,12 @@ async function renderGlobalConfig() {
         declaration, expected_revision:old ? old.canary_revision : null,
         confirm:true, allow_potential_cost:cost,
       });
+      captureSettingsDraft(captureProviderDraft);
+      if (comboDraft === submitted) {
+        comboDraft = "";
+        field.value = "";
+      }
+      if (!current()) return;
       await renderGlobalConfig();
       const updated = document.getElementById("combo-result");
       if (updated) updated.textContent = "Declaração salva com fotografia de metadados; Agent Runtime permanece desligado.";
@@ -3226,6 +3315,8 @@ async function renderGlobalConfig() {
     const mode = document.getElementById("mode-sel").value;
     try {
       await api("PUT", "/api/providers/settings", { mode });
+      savedMode = mode;
+      if (modeDraft === mode) modeDraft = null;
       toast("Preferência salva; nenhum provedor foi conectado.");
     } catch (e) { toast("Não foi possível salvar a preferência: " + e.message); }
   };

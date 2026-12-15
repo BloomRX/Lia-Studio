@@ -26,8 +26,8 @@ window.LiaV2Shell = (() => {
     return item;
   }
 
-  function area(key, label, symbol) {
-    const item = link(label, "#/" + key, symbol);
+  function area(key, label, symbol, href = "#/" + key) {
+    const item = link(label, href, symbol);
     links.set(key, item);
     return item;
   }
@@ -45,7 +45,7 @@ window.LiaV2Shell = (() => {
     area("skills", "Biblioteca de Skills", "library"),
     link("Animações", "/static/animation.html", "animation"),
     area("recovery", "Dados locais", "data"),
-    area("config", "Configurações", "settings"));
+    area("config", "Configurações", "settings", "#/config/v2/general"));
 
   function expand(expanded) {
     sidebar.dataset.expanded = String(expanded);
@@ -291,6 +291,7 @@ window.LiaV2Shell = (() => {
     document.body.classList.toggle("shell-v2", !sidebar.hidden);
     switcher.textContent = sidebar.hidden ? "Experimentar V2" : "Voltar à interface anterior";
     displayHome();
+    if (space === "config") window.LiaV2Settings?.display();
     switcher.focus({preventScroll: true});
     update();
     loadIndex();

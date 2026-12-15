@@ -345,6 +345,7 @@ function loadHygieneSection(current) {
   return button.onclick();
 }
 
+let accountDraft;
 async function renderAgentAccounts() {
   const current = beginRender();
   view.innerHTML = `<h1>Configurações — Contas e agentes</h1>${settingsNavigation("accounts")}
@@ -385,9 +386,7 @@ async function renderAgentAccounts() {
     (control && !control.disabled ? control : agentSelect).focus();
   }
 
-  async function load(keepFocus, savedId, message) {
-    const response = await api("GET", agentAccountsPath);
-    if (!current()) return;
+  function editedAccounts(savedId) {
     const drafts = new Map();
     for (const editor of list.querySelectorAll("form[data-account-id]")) {
       const id = editor.dataset.accountId;
@@ -397,12 +396,32 @@ async function renderAgentAccounts() {
       const changed = Object.entries(values).filter(([key, value]) => value !== saved?.[key]);
       if (changed.length) drafts.set(id, Object.fromEntries(changed));
     }
+    return drafts;
+  }
+
+  const panel = trackSettingsDraft(() => {
+    accountDraft = {
+      agent: agentSelect.value, name: form.elements.namedItem("name").value,
+      edits: editedAccounts(),
+    };
+  });
+
+  async function load(keepFocus, savedId, message) {
+    const response = await api("GET", agentAccountsPath);
+    if (!current()) return;
+    const drafts = accountDraft?.edits ?? editedAccounts(savedId);
     data = response;
     if (!agentSelect.options.length) {
       agentSelect.innerHTML = data.agents.map(agent => `<option value="${esc(agent.id)}">${esc(agent.label)}</option>`).join("");
       form.querySelector("fieldset").disabled = !data.agents.length;
     }
+    if (accountDraft) {
+      if (data.agents.some(agent => agent.id === accountDraft.agent)) agentSelect.value = accountDraft.agent;
+      form.elements.namedItem("name").value = accountDraft.name;
+    }
     list.innerHTML = agentAccountsGroups(data, drafts);
+    panel.restored = data.agents.length > 0;
+    if (panel.restored) accountDraft = null;
     status.textContent = message || (data.accounts.length ? "" : "Nenhuma conta cadastrada.");
     retry.hidden = true;
     focusAccountControl(keepFocus);

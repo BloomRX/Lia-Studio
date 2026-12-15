@@ -28,6 +28,8 @@ const LiaV2 = (() => {
     ["project", "M3 6a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"],
     ["library", "M2 7l10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5"],
     ["settings", "M3 7h3m6 0h9M3 17h9m6 0h3M6 7a3 3 0 1 0 6 0 3 3 0 1 0-6 0Zm6 10a3 3 0 1 0 6 0 3 3 0 1 0-6 0Z"],
+    ["accounts", "M10 3a4 4 0 1 0 0 8 4 4 0 1 0 0-8ZM2 21v-2a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v2M17 4a4 4 0 0 1 0 7m2 3q3 1 3 6"],
+    ["shield", "M12 2Q8 5 3 6v5q0 7 9 11 9-4 9-11V6q-5-1-9-4ZM8 12l3 3 5-6"],
     ["animation", "M9 7v10l8-5ZM22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0Z"],
     ["data", "M3 6a9 3 0 1 0 18 0 9 3 0 1 0-18 0Zm0 0v12a9 3 0 0 0 18 0V6M3 12a9 3 0 0 0 18 0"],
     ["sakura", "M9 8Q8 4 10 2l2 1 2-1q2 2 1 6 4-2 7 0l-.5 2 .5 2q-2 2-6 2 4 3 2 7l-2-.5-2 1Q12 20 12 17q0 3-2 4.5l-2-1-2 .5q-2-4 2-7-4 0-6-2l.5-2L2 8q3-2 7 0ZM14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0Z"],
@@ -127,9 +129,9 @@ const LiaV2 = (() => {
     if (vertical) list.setAttribute("aria-orientation", "vertical");
     list.setAttribute("aria-label", label);
     group.append(list);
-    const entries = items.map(({label, content, disabled, onActivate}) => {
+    const entries = items.map(({label, content, disabled, symbol, onActivate}) => {
       const id = "lia-v2-" + ++sequence;
-      const tab = button(label, {disabled});
+      const tab = button(label, {disabled, symbol});
       tab.id = id;
       tab.setAttribute("role", "tab");
       tab.setAttribute("aria-controls", id + "-panel");

@@ -6,6 +6,7 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(path.join(__dirname, "../app/static/agent-accounts.js"), "utf8");
+const app = fs.readFileSync(path.join(__dirname, "../app/static/app.js"), "utf8").replace(/navigate\(\);\s*$/, "");
 const providers = [
   {id: "codex", provider: "openai", label: "Codex", available: true,
     cli: {version: "0.164.0", path: "C:/CLI <antigo>/codex.exe", minimum_version: "0.166.0", outdated: true}},
@@ -37,7 +38,6 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   const hygieneCalls = [];
   const confirmations = [];
   let confirmed = true;
-  let current = true;
   function element(overrides = {}) {
     return {disabled: false, hidden: false, textContent: "", focus() { this.focused = true; }, ...overrides};
   }
@@ -59,6 +59,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   const list = {editors: [], querySelectorAll() { return this.editors; },
     set innerHTML(value) { this.html = value; this.editors = accounts.map(makeEditor); }};
   const controls = {
+    view: element(),
     "account-add": addForm, "account-list": list, "account-list-status": status,
     "account-list-retry": retry, "account-add-submit": element(), "account-add-name": element(),
     "hygiene-refresh": element(), "hygiene-status": element(), "hygiene-details": element(),
@@ -70,24 +71,29 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     return controls[id];
   }
   const context = {
-    view: element(), document: {getElementById: id => controls[id]},
-    esc: value => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
-    settingsNavigation: section => `<nav>${section}</nav>`,
-    beginRender: () => () => current,
+    document: {getElementById: id => controls[id]},
+    window: {addEventListener() {}, LiaV2Settings: {render() { context.beginRender(); }}},
+    location: {hash: "#/config/accounts"},
     confirm: message => { confirmations.push(message); return confirmed; },
-    api: async (method, url, body) => {
-      if (url === "/api/supervision/hygiene") {
-        hygieneCalls.push([method, url, body]);
-        return serveHygiene();
-      }
-      calls.push([method, url, body]);
-      return serve(method, url, body, {accounts, agents});
-    },
   };
   vm.runInNewContext(source, context);
+  vm.runInNewContext(app, context);
+  context.api = async (method, url, body) => {
+    if (url === "/api/supervision/hygiene") {
+      hygieneCalls.push([method, url, body]);
+      return serveHygiene();
+    }
+    calls.push([method, url, body]);
+    return serve(method, url, body, {accounts, agents});
+  };
+  function go(hash) {
+    context.location.hash = hash;
+    return context.navigate();
+  }
   const event = target => ({target, preventDefault() { this.prevented = true; }});
   return {context, calls, hygieneCalls, confirmations, status, retry, addForm, list, controls, event, button,
-    leave: () => { current = false; }, decline: () => { confirmed = false; }};
+    leave: () => go("#/config/v2/general"), enter: () => go("#/config/accounts"),
+    decline: () => { confirmed = false; }};
 }
 
 (async () => {
@@ -101,9 +107,37 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     if (url.endsWith("/status")) return {id: "two", state: "connected"};
     return {id: "new"};
   };
+  let finishAccounts;
+  const drafts = fixture((method, url, body, data) => drafts.calls.length === 2
+    ? new Promise(resolve => { finishAccounts = () => resolve(data); }) : data);
+  await drafts.enter();
+  drafts.addForm.fields.agent.value = "claude";
+  drafts.addForm.fields.name.value = "Nova conta";
+  const edited = drafts.list.editors[1].fields;
+  edited.name.value = "Nome <editado>";
+  edited.enabled.checked = true;
+  edited.default.checked = true;
+  edited.subscription_only.checked = true;
+  await drafts.leave();
+  drafts.addForm.fields.agent.value = "codex";
+  drafts.addForm.fields.name.value = "";
+  drafts.list.editors = [];
+  const pendingAccounts = drafts.enter();
+  await drafts.leave();
+  finishAccounts();
+  await pendingAccounts;
+  await drafts.enter();
+  assert.equal(drafts.addForm.fields.agent.value, "claude");
+  assert.equal(drafts.addForm.fields.name.value, "Nova conta");
+  const editorHtml = drafts.list.html.split('data-account-id="two"')[1].split("</form>")[0];
+  assert.match(editorHtml, /value="Nome &lt;editado&gt;"/);
+  assert.match(editorHtml, /name="enabled" checked/);
+  assert.match(editorHtml, /name="default" checked/);
+  assert.match(editorHtml, /name="subscription_only"[^>]* checked/);
+  assert.ok(drafts.calls.every(([method]) => method === "GET"));
   const f = fixture(response);
   await f.context.renderAgentAccounts();
-  assert.match(f.context.view.innerHTML, /<nav>accounts<\/nav>/);
+  assert.match(f.controls.view.innerHTML, /href="#\/config\/accounts" aria-current="page"/);
   assert.equal(f.addForm.fieldset.disabled, false);
   assert.match(f.addForm.fields.agent.innerHTML, /<option value="future">Agente futuro<\/option>/);
   assert.equal((f.list.html.match(/data-account-id=/g) || []).length, 3);
@@ -256,7 +290,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   });
   assert.equal(supervision.hygieneCalls.length, 0);
   await supervision.context.renderAgentAccounts();
-  assert.match(supervision.context.view.innerHTML, /Supervisão — Higiene operacional/);
+  assert.match(supervision.controls.view.innerHTML, /Supervisão — Higiene operacional/);
   const { "hygiene-refresh": refresh, "hygiene-status": hygieneStatus,
     "hygiene-details": hygieneDetails } = supervision.controls;
   assert.equal(hygieneStatus.textContent, "OK");
