@@ -1,5 +1,6 @@
 // Regression checks for the vanilla JS flow; no browser dependencies required.
 const assert = require('node:assert/strict');
+const { test } = require('node:test');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
@@ -10,6 +11,7 @@ const exportDest = { value: '' };
 const stageNote = { value: '' };
 const toast = { hidden: true, textContent: '' };
 const view = { innerHTML: '' };
+let onHashChange;
 const desktopReload = {hidden:true};
 let reloads = 0;
 const requests = [];
@@ -17,7 +19,7 @@ const context = {
   document: { getElementById: id => ({ view, toast, 'exec-task': pre, 'approve-task': approval,
     'export-result': exportResult, 'export-dest': exportDest, 'stage-note': stageNote,
     'desktop-reload': desktopReload })[id] },
-  window: { addEventListener: () => {} },
+  window: { addEventListener(name, fn) { if (name === 'hashchange') onHashChange = fn; } },
   location: { hash: '#/home', reload: () => { reloads++; } },
   fetch: async (url, options) => {
     requests.push({ url, options });
@@ -40,9 +42,55 @@ context.confirm = () => true;
 context.reloadDesktop();
 assert.equal(reloads, 1);
 
-(async () => {
-
+test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   const originalFetch = context.fetch;
+  // Navegação real da SPA, com respostas locais e sem inicializar serviços.
+  const calls = [];
+  let focused = 0;
+  view.focus = () => focused++;
+  context.document.body = {dataset: {}};
+  context.document.querySelectorAll = () => [];
+  context.fetch = async (url, options) => {
+    calls.push([options.method, url, options.body]);
+    const result = {
+      '/api/projects': {projects: []},
+      '/api/skills': {skills: []},
+      '/api/storage/health': {issues: []},
+      '/api/providers/settings': {},
+      '/api/providers': {catalog: []},
+      '/api/combos/declarations': {},
+    }[url];
+    return {ok: !!result, json: async () => result || {error: '<erro>'}};
+  };
+  for (const [hash, space, content, paths] of [
+    ['', 'home', /Ainda não há projetos/, ['/api/projects']],
+    ['#/skills/new', 'skills', /Salvar Skill/, ['/api/skills']],
+    ['#/recovery', 'recovery', /Nenhum problema de integridade/, ['/api/storage/health']],
+    ['#/config', 'config', /Erro: &lt;erro&gt;/, ['/api/providers/settings', '/api/providers',
+      '/api/combos/declarations', '/api/gateway/connection']],
+    ['#/project/p/stage', 'project', /Erro ao abrir projeto: &lt;erro&gt;/, ['/api/projects/p']],
+    ['#/unknown', 'home', /Ainda não há projetos/, ['/api/projects']],
+  ]) {
+    context.location.hash = hash;
+    const pending = onHashChange({type: 'hashchange'});
+    assert.match(view.innerHTML, /role="status">Carregando/);
+    await pending;
+    assert.equal(context.document.body.dataset.space, space);
+    assert.match(view.innerHTML, content);
+    assert.deepEqual(calls.splice(0), paths.map(path => ['GET', path, undefined]));
+  }
+  assert.equal(focused, 6);
+  context.location.hash = '#/home';
+  let finish;
+  context.fetch = () => new Promise(resolve => { finish = resolve; });
+  const stale = context.navigate();
+  context.fetch = async () => ({ok: true, json: async () => ({projects: [{id: 'p', name: '<P>'}]})});
+  await context.navigate();
+  finish({ok: true, json: async () => ({projects: []})});
+  await stale;
+  assert.match(view.innerHTML, /&lt;P&gt;/);
+  assert.match(view.innerHTML, /href="#\/project\/p\/stage"/);
+  context.fetch = originalFetch;
   const originalHome = context.renderHome;
   context.renderHome = async () => {};
   const button = {};
@@ -1422,4 +1470,4 @@ assert.equal(reloads, 1);
   context.document.getElementById = originalGet;
   context.fetch = originalFetch;
   console.log('UI regression: OK');
-})().catch(error => { console.error(error); process.exitCode = 1; });
+});

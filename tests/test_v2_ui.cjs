@@ -1,0 +1,223 @@
+﻿// Contratos offline dos componentes. O DOM mínimo não mede layout nem simula WebView2.
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const read = file => fs.readFileSync(path.join(__dirname, '../app/static', file), 'utf8');
+const index = read('index.html');
+const css = read('v2.css');
+const source = read('v2-components.js');
+assert.match(index, /href="\/static\/v2\.css"/);
+assert.match(index, /src="\/static\/v2-components\.js"/);
+assert.doesNotMatch(css, /@import|url\s*\(/i);
+assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|fetch\(|XMLHttpRequest/);
+assert.match(css, /\.v2:focus-visible\s*\{\s*outline: 3px solid var\(--v2-focus\)/);
+assert.match(css, /prefers-reduced-motion: reduce/);
+assert.match(css, /\.v2\[hidden\]\s*\{\s*display: none/);
+
+const colors = Object.fromEntries([...css.matchAll(/--v2-(\w+): #([\da-f]{6});/g)]
+  .map(([, key, hex]) => [key, hex]));
+function luminance(name) {
+  const [r, g, b] = colors[name].match(/../g).map(pair => {
+    const v = parseInt(pair, 16) / 255;
+    return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
+  });
+  return .2126 * r + .7152 * g + .0722 * b;
+}
+function contrast(fg, bg, min) {
+  const ratio = (luminance(fg) + .05) / (luminance(bg) + .05);
+  assert.ok(ratio >= min, [fg, bg, ratio].join(' '));
+}
+contrast('sakura', 'action', 4.5);
+contrast('sakura', 'active', 3);
+for (const bg of ['bg', 'panel', 'field', 'hover', 'active']) {
+  contrast('ink', bg, 4.5);
+  contrast('focus', bg, 3);
+  if (bg !== 'active') {
+    contrast('edge', bg, 3);
+    for (const fg of ['sakura', 'muted', 'error', 'warning', 'success']) contrast(fg, bg, 4.5);
+  }
+}
+
+let focused;
+class Element extends EventTarget {
+  constructor(tag) {
+    super();
+    this.tag = tag;
+    this.children = [];
+    this.attrs = {};
+    this.classes = [];
+    this.classList = {add: name => this.classes.push(name)};
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  prepend(node) { this.children.unshift(node); }
+  setAttribute(key, value) { this.attrs[key] = value; }
+  getAttribute(key) { return this.attrs[key]; }
+  get control() { return this.children.find(node => ['input', 'select'].includes(node.tag)); }
+  focus() { focused = this; }
+  // Modelo do comportamento nativo de <dialog> no DOM mínimo.
+  showModal() {
+    this.opener = focused;
+    this.open = true;
+    this.children.find(child => child.autofocus)?.focus();
+  }
+  requestClose() {
+    if (this.dispatchEvent(new Event('cancel', {cancelable: true}))) this.close();
+  }
+  close(value) {
+    this.open = false;
+    this.returnValue = value;
+    this.opener?.focus();
+    queueMicrotask(() => this.dispatchEvent(new Event('close')));
+  }
+  remove() { this.removed = true; }
+}
+const document = {
+  createElement: tag => new Element(tag),
+  createElementNS(ns, tag) {
+    assert.equal(ns, 'http://www.w3.org/2000/svg');
+    return new Element(tag);
+  },
+  body: new Element('body'),
+};
+const ui = vm.runInNewContext(source + '\nLiaV2', {document});
+assert.equal(document.body.children.length, 0);
+const unsafe = '<img src=x onerror="alert(1)"> & \'';
+const btn = ui.button(unsafe, {symbol: 'add', disabled: true, pressed: false});
+assert.equal(btn.type, 'button');
+assert.equal(btn.disabled, true);
+assert.equal(btn.attrs['aria-pressed'], 'false');
+assert.equal(btn.children[0].attrs['aria-hidden'], 'true');
+assert.equal(ui.icon(unsafe).textContent, '');
+assert.equal(ui.icon(unsafe).hidden, true);
+const paths = new Set();
+for (const name of ['add', 'close', 'check', 'search', 'sakura', 'back', 'next']) {
+  const icon = ui.icon(name);
+  assert.equal(icon.attrs['aria-hidden'], 'true');
+  const [svg] = icon.children;
+  assert.equal(svg.tag, 'svg');
+  assert.equal(svg.attrs.viewBox, '0 0 24 24');
+  assert.equal(svg.attrs.focusable, 'false');
+  const [path] = svg.children;
+  assert.equal(path.tag, 'path');
+  assert.match(path.attrs.d, /^M/);
+  paths.add(path.attrs.d);
+}
+assert.equal(paths.size, 7);
+assert.deepEqual(ui.badge(unsafe, unsafe).classes, []);
+assert.deepEqual(ui.badge('OK', 'success').classes, ['v2-success']);
+assert.equal(ui.state(unsafe).attrs.role, 'status');
+assert.equal(ui.state(unsafe, 'error').attrs.role, 'alert');
+const search = ui.filter(unsafe, unsafe);
+assert.equal(search.children[0].type, 'search');
+assert.equal(search.children[0].value, unsafe);
+assert.equal(search.children[1].attrs['aria-hidden'], 'true');
+const choices = [{value: 'a', label: unsafe, disabled: true}, {value: 'b', label: 'B'}];
+const select = ui.select(unsafe, choices, 'b').children[0];
+assert.equal(select.selectedIndex, 1);
+assert.equal(select.children[0].disabled, true);
+assert.equal(ui.select('Escolha', choices, 'missing').children[0].selectedIndex, -1);
+const toggle = ui.toggle(unsafe, true, true);
+const [input] = toggle.children;
+assert.equal(toggle.tag, 'label');
+assert.equal(input.type, 'checkbox');
+assert.equal(input.attrs.role, 'switch');
+assert.ok(input.checked && input.disabled);
+for (const el of [btn, search, toggle, select.children[0], ...ui.card(unsafe, unsafe).children,
+  ui.state(unsafe, 'error'), ui.badge(unsafe)]) assert.equal(el.textContent, unsafe);
+
+const items = [{label: unsafe, content: unsafe}, {label: 'B', disabled: true}, {label: 'C', content: 'C'}];
+const [list, ...panels] = ui.tabs(unsafe, items, 1).children;
+assert.equal(list.attrs.role, 'tablist');
+assert.equal(list.attrs['aria-label'], unsafe);
+assert.equal(list.children[0].textContent, unsafe);
+assert.equal(panels[0].children[0], unsafe);
+assert.notEqual(ui.tabs('Outra', items).children[1].id, panels[0].id);
+function selected(index) {
+  list.children.forEach((tab, i) => {
+    assert.equal(tab.attrs.role, 'tab');
+    assert.equal(tab.attrs['aria-controls'], panels[i].id);
+    assert.equal(panels[i].attrs['aria-labelledby'], tab.id);
+    assert.equal(tab.tabIndex, i === index ? 0 : -1);
+    assert.equal(tab.attrs['aria-selected'], String(i === index));
+    assert.equal(panels[i].hidden, i !== index);
+  });
+}
+selected(0);
+for (const [from, key, to] of [[0, 'ArrowRight', 2], [2, 'ArrowRight', 0],
+  [0, 'ArrowLeft', 2], [2, 'Home', 0], [0, 'End', 2]]) {
+  const event = Object.assign(new Event('keydown', {cancelable: true}), {key});
+  assert.equal(list.children[from].dispatchEvent(event), false);
+  selected(to);
+  assert.equal(focused, list.children[to]);
+}
+for (const props of [{key: 'Tab'}, {key: 'ArrowLeft', altKey: true}]) {
+  const event = Object.assign(new Event('keydown', {cancelable: true}), props);
+  assert.equal(list.children[2].dispatchEvent(event), true);
+}
+selected(2);
+list.children[0].dispatchEvent(new Event('click'));
+selected(0);
+
+test('Confirmação, cancelamento e retorno de foco', {timeout: 2000}, async () => {
+  const opener = ui.button('Restaurar');
+  for (const action of ['cancel', 'escape', 'accept']) {
+    opener.focus();
+    const result = ui.confirm(unsafe);
+    const dialog = document.body.children.at(-1);
+    const [title, cancel, accept] = dialog.children;
+    assert.equal(dialog.tag, 'dialog');
+    assert.equal(dialog.attrs['aria-labelledby'], title.id);
+    assert.equal(title.textContent, unsafe);
+    assert.ok(dialog.open && cancel.autofocus);
+    assert.equal(focused, cancel);
+    const events = [];
+    for (const type of ['cancel', 'close']) dialog.addEventListener(type, () => events.push(type));
+    // Escape solicita o fechamento nativo, que dispara cancel antes de close.
+    if (action === 'escape') dialog.requestClose();
+    else (action === 'accept' ? accept : cancel).dispatchEvent(new Event('click'));
+    assert.equal(await result, action === 'accept');
+    assert.deepEqual(events, action === 'escape' ? ['cancel', 'close'] : ['close']);
+    assert.ok(!dialog.open && dialog.removed);
+    assert.equal(focused, opener);
+  }
+});
+
+test('Filtros, fixação e restauração da demonstração', {timeout: 2000}, async () => {
+  // Monta a página de captura com a mesma biblioteca, sem carregar a shell.
+  const demo = fs.readFileSync(path.join(__dirname, 'v2-demo.html'), 'utf8');
+  const mounts = new Map(['header', '.brand', '#preview'].map(key => [key, new Element('div')]));
+  const page = {...document, querySelector: key => mounts.get(key)};
+  const script = demo.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const view = vm.runInNewContext(script + '\n({search, statusFilter, pinned, entries, filters, empty, reset})',
+    {LiaV2: ui, document: page});
+  assert.equal(mounts.get('#preview').children.length, 1);
+  function checkPins(expected) {
+    view.entries.forEach(({pin}, i) => {
+      assert.equal(pin.getAttribute('aria-pressed'), String(expected[i]));
+      assert.equal(pin.children[0].hidden, !expected[i]);
+    });
+  }
+  checkPins([true, false, false]);
+  view.entries[1].pin.onclick();
+  checkPins([true, true, false]);
+  view.statusFilter.control.value = '';
+  view.search.control.value = 'ATLAS';
+  view.filters.oninput();
+  assert.equal(view.entries.filter(entry => !entry.card.hidden).length, 1);
+  view.pinned.control.checked = true;
+  view.filters.oninput();
+  assert.equal(view.empty.hidden, false);
+  const restore = view.reset.onclick();
+  document.body.children.at(-1).children[2].dispatchEvent(new Event('click'));
+  await restore;
+  checkPins([true, false, false]);
+  assert.ok(view.empty.hidden && view.entries.every(entry => !entry.card.hidden));
+  view.pinned.control.checked = true;
+  view.filters.oninput();
+  view.entries[0].pin.onclick();
+  checkPins([false, false, false]);
+  assert.equal(focused, view.pinned.control);
+  assert.equal(view.empty.hidden, false);
+});

@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
+<title>Lia Studio · Demonstração V2</title>
+<link rel="stylesheet" href="../app/static/v2.css">
+<style>
+  body.v2 {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(ellipse at 85% 0, #ff4a8e14, transparent 52%), var(--v2-bg);
+  }
+  main { width: min(68rem, 92%); margin: auto; padding-block: clamp(1rem, 5vh, 4rem); }
+  header, .row { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; }
+  header { justify-content: space-between; margin-bottom: 1.5rem; }
+  .brand { display: flex; align-items: center; gap: .5rem; font-weight: 600; }
+  .brand .v2-icon { width: 1.75rem; height: 1.75rem; }
+  h1 { margin: .5rem 0 0; font-size: clamp(1.5rem, 4vw, 2.25rem); line-height: 1.2; }
+  p { margin: .5rem 0; color: var(--v2-muted); font-size: .875rem; }
+  .filters, .cards { display: grid; gap: 1rem; margin-bottom: 1rem; }
+  .filters { grid-template-columns: 2fr 1fr auto; align-items: end; }
+  .filters label:has(select) { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .cards { grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); }
+  article { display: flex; flex-direction: column; align-items: start; }
+  article .v2-badge { margin-bottom: 1rem; }
+  article .v2-description { flex: 1; }
+  article button.v2 { margin-top: 1.5rem; width: 100%; }
+  .stack { display: grid; gap: 1rem; }
+  @media (max-width: 46rem) {
+    .filters { grid-template-columns: minmax(0, 1fr); gap: .5rem; }
+    header { margin-bottom: 1rem; }
+  }
+</style>
+<body class="v2">
+<main>
+  <header>
+    <div>
+      <div class="brand">Lia Studio</div>
+      <h1>Biblioteca de projetos</h1>
+      <p>Demonstração V2 · Dados fictícios · Alterações apenas nesta página</p>
+    </div>
+  </header>
+  <div id="preview"></div>
+  <p>Use Tab para navegar, as setas para trocar de aba e Esc para fechar a confirmação.</p>
+</main>
+<script src="../app/static/v2-components.js"></script>
+<script>
+  const ui = LiaV2;
+  document.querySelector('.brand').prepend(ui.icon('sakura'));
+  const header = document.querySelector('header');
+  const reset = ui.button('Restaurar exemplos', {symbol: 'back', primary: true});
+  header.append(reset);
+
+  function block(name) {
+    const div = document.createElement('div');
+    div.className = name;
+    return div;
+  }
+  const library = block('library');
+  const filters = block('filters');
+  const search = ui.filter('Buscar projeto');
+  const choices = [
+    {label: 'Todos', value: ''}, {label: 'Pronto', value: 'success'},
+    {label: 'Em revisão', value: 'warning'}, {label: 'Com erro', value: 'error'}
+  ];
+  const statusFilter = ui.select('Estado', choices, '');
+  const pinned = ui.toggle('Só fixados', false);
+  filters.append(search, statusFilter, pinned);
+  const cards = block('cards');
+  const empty = ui.state('Nenhum projeto encontrado. Tente outro nome ou remova um filtro.');
+  library.append(filters, cards, empty);
+  const examples = [
+    ['Jardim de luz', 'Estudo de iluminação ao entardecer.', true],
+    ['Linha do horizonte', 'Sequência de abertura em revisão.', false],
+    ['Atlas das estações', 'Arquivo de referência indisponível.', false]
+  ];
+  const entries = examples.map(([title, description, initial], index) => {
+    const {label, value} = choices[index + 1];
+    const card = ui.card(title, description);
+    const pin = ui.button('Fixar', {pressed: initial});
+    const check = ui.icon('check');
+    pin.prepend(check);
+    pin.setAttribute('aria-label', 'Fixar ' + title);
+    card.prepend(ui.badge(label, value));
+    card.append(pin);
+    cards.append(card);
+    pin.onclick = () => {
+      pin.setAttribute('aria-pressed', String(pin.getAttribute('aria-pressed') !== 'true'));
+      update();
+      if (card.hidden) pinned.control.focus();
+    };
+    return {card, title, value, pin, check, initial};
+  });
+  function update() {
+    const term = search.control.value.trim().toLocaleLowerCase('pt-BR');
+    const state = statusFilter.control.value;
+    for (const {card, title, value, pin, check} of entries) {
+      const fixed = pin.getAttribute('aria-pressed') === 'true';
+      check.hidden = !fixed;
+      card.hidden = !title.toLocaleLowerCase('pt-BR').includes(term) ||
+        (state !== '' && state !== value) ||
+        (pinned.control.checked && !fixed);
+    }
+    empty.hidden = entries.some(entry => !entry.card.hidden);
+  }
+  filters.oninput = update;
+  reset.onclick = async () => {
+    if (!await ui.confirm('Restaurar os filtros e projetos fixados da demonstração?', 'Restaurar')) return;
+    search.control.value = statusFilter.control.value = '';
+    pinned.control.checked = false;
+    for (const {pin, initial} of entries) pin.setAttribute('aria-pressed', String(initial));
+    update();
+  };
+  const states = block('stack');
+  const icons = block('row');
+  for (const name of ['sakura', 'search', 'add', 'close', 'check', 'back', 'next']) icons.append(ui.icon(name));
+  states.append(icons, ui.state('A biblioteca está vazia.'),
+    ui.state('Não foi possível abrir a referência local.', 'error'),
+    ui.toggle('Sincronização indisponível', false, true),
+    ui.button('Adicionar projeto', {symbol: 'add', disabled: true}));
+  document.querySelector('#preview').append(ui.tabs('Demonstração', [
+    {label: 'Projetos', content: library}, {label: 'Ícones e estados', content: states}
+  ]));
+  update();
+</script>
+</body>
+</html>

@@ -124,6 +124,7 @@ CHECKS = {
     "compile": ("Compilação sintática", [sys.executable, "-m", "compileall", "-q", "app", "desktop.py"]),
     "unreal_ui": ("Painel de build e Automation da Unreal", ["node", "tests/test_unreal_ui.cjs"]),
     "ui": ("Regressão da UI", ["node", "tests/test_ui.cjs"]),
+    "v2_ui": ("Componentes compartilhados da UI V2", ["node", "tests/test_v2_ui.cjs"]),
     "agent_accounts_ui": ("Contas e agentes nas configurações", ["node", "tests/test_agent_accounts_ui.cjs"]),
     "agent_account_selection": ("Seleção de conta, conversa e coordenação", ["node", "tests/test_agent_account_selection.cjs"]),
     "conversation_ui": ("Conversa por projeto", ["node", "tests/test_conversation_ui.cjs"]),
@@ -140,7 +141,7 @@ PARTS = (
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "unreal_plugins", "godot", "engine_process", "process_cleanup", "windows_appcontainer", "windows_msvc_containment")),
 ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_toolchain_containment", "unreal_build_containment", "unreal_build_execution", "unreal_worker_inputs", "headless", "headless_recovery", "development_policy_cli", "headless_request_cli", "worker_engine", "resource_admission", "admission_queue", "windows_graphics_pressure", "resource_archives", "studio_knowledge", "knowledge_regression", "unreal_development_resources", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "codex_transport", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
-    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "asset_requests", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "hygiene_report", "desktop", "dependency_layers", "parts", "compile", "ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "unreal_ui", "js")),
+    ("Integração, desktop falso, compilação e UI", ("integration", "assets", "asset_requests", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "hygiene_report", "desktop", "dependency_layers", "parts", "compile", "ui", "v2_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "unreal_ui", "js")),
 )
 
 
@@ -177,7 +178,7 @@ def run_check(key: str) -> bool:
         index = int(key.split("-")[1]) - 1
         return check(PARTS[index][0], [sys.executable, "tests/test_core.py", "-q", *CORE_PARTS[index]])
     label, command = CHECKS[key]
-    if key in ("ui", "js", "start_routes_ui", "animation_ui", "unreal_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui"):
+    if key in ("ui", "v2_ui", "js", "start_routes_ui", "animation_ui", "unreal_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui"):
         node = shutil.which("node")
         if not node:
             print(f"\n== {label}: NÃO EXECUTADO (Node.js indisponível) ==", flush=True)
