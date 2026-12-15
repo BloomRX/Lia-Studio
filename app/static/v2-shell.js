@@ -128,10 +128,12 @@ window.LiaV2Shell = (() => {
     if (manage) {
       const archive = LiaV2.button(archived ? "Reabrir" : "Arquivar");
       const remove = LiaV2.button("Excluir");
+      remove.classList.add("v2-delete-project");
       archive.addEventListener("click", () => archiveProject(id, archived, archive));
       remove.addEventListener("click", () => deleteProject(id));
       tile.append(archive, remove);
     }
+    tile.append(window.LiaV2ProjectDialog.trigger(project));
     return tile;
   }
 
@@ -284,6 +286,7 @@ window.LiaV2Shell = (() => {
   }
 
   switcher.addEventListener("click", () => {
+    window.LiaV2ProjectDialog.dismiss();
     sidebar.hidden = !sidebar.hidden;
     document.body.classList.toggle("shell-v2", !sidebar.hidden);
     switcher.textContent = sidebar.hidden ? "Experimentar V2" : "Voltar à interface anterior";

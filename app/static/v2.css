@@ -272,11 +272,11 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 }
 .v2-recent-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .v2-recent-grid .v2-state { grid-column: 1 / -1; color: var(--v2-muted); }
-.v2-project-tile { transition: border-color var(--v2-motion); }
+.v2-project-tile { position: relative; transition: border-color var(--v2-motion); }
 .v2-project-tile a {
   text-decoration: none;
   height: 100%;
-  padding: .875rem;
+  padding: .875rem 3.25rem .875rem .875rem;
   color: var(--v2-ink);
   border-radius: inherit;
 }
@@ -287,7 +287,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-manage a { height: auto; }
 .v2-manage strong { white-space: normal; }
 .v2-manage button { margin: 0 0 .625rem .625rem; padding: .375rem .625rem; }
-.v2-manage button:last-child { background: transparent; color: var(--v2-error); border-color: transparent; }
+.v2-manage .v2-delete-project { background: transparent; color: var(--v2-error); border-color: transparent; }
 .v2-home-links { flex-wrap: wrap; justify-content: center; gap: .25rem 1rem; }
 .v2-home-links a:hover { background: var(--v2-hover); }
 .v2-composer {
@@ -347,6 +347,83 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 @media (max-width: 48rem) {
   .v2 { --v2-pad: .75rem; }
   .v2-button[role="tab"] { flex-basis: 9rem; }
+}
+
+/* Consulta do projeto, sem sair do formulário ou da fase em uso. */
+#v2-project-details { display: none; }
+.shell-v2 #v2-project-details { display: flex; margin-top: .5rem; }
+.v2-project-tile [aria-haspopup="dialog"] {
+  position: absolute;
+  top: .375rem;
+  right: .375rem;
+  width: 2.75rem;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  color: var(--v2-muted);
+  border-color: transparent;
+}
+.v2-project-tile button .v2-icon { width: 1.25rem; height: 1.25rem; }
+.v2-project-dialog[open] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: var(--v2-pad);
+  width: min(55rem, 94vw);
+  height: min(34rem, 90dvh);
+  padding: 0;
+  border-color: var(--v2-edge);
+}
+.v2-project-dialog header {
+  display: flex;
+  align-items: center;
+  gap: .75rem;
+  padding: var(--v2-pad);
+  background: linear-gradient(110deg, var(--v2-action), var(--v2-panel));
+  border-bottom: 1px solid var(--v2-line);
+}
+.v2-project-dialog header .v2-icon { color: var(--v2-focus); width: 1.75rem; height: 1.75rem; }
+.v2-project-dialog h2 {
+  margin: 0 auto 0 0;
+  font-size: 1.25rem;
+  line-height: 1.4;
+  max-height: 2.8em;
+  overflow: auto;
+}
+.v2-project-dialog .v2-badge { flex: none; color: var(--v2-focus); }
+.v2-project-dialog > .v2-button { justify-self: end; margin: 0 var(--v2-pad) var(--v2-pad); }
+.v2-project-dialog .v2-tabs {
+  display: grid;
+  grid-template-columns: clamp(9rem, 22vw, 13rem) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--v2-pad);
+  margin-inline: var(--v2-pad);
+  min-height: 0;
+}
+.v2-project-dialog .v2-tablist {
+  display: grid;
+  align-content: start;
+  overflow: auto;
+}
+.v2-project-dialog [role="tab"] { justify-content: start; }
+.v2-project-dialog [aria-selected="false"] { background: transparent; border-color: transparent; }
+.v2-project-dialog .v2-panel { overflow: auto; padding: 0 .5rem 0 0; overscroll-behavior: contain; }
+.v2-project-dialog dl, .v2-project-dialog ul { margin: 0; padding: 0; }
+.v2-project-dialog dt, .v2-project-dialog p { color: var(--v2-muted); font-size: .875rem; }
+.v2-project-dialog p { margin: 0 0 1rem; }
+.v2-project-dialog dd {
+  margin: .25rem 0 .75rem;
+  padding: .5rem .75rem;
+  background: var(--v2-field);
+  border-radius: .5rem;
+  font-weight: 600;
+}
+.v2-project-dialog li { list-style: none; margin-bottom: .5rem; }
+@media (max-width: 30rem) {
+  .v2-project-dialog header { flex-wrap: wrap; }
+  .v2-project-dialog h2 { flex: 1 1 60%; }
+  .v2-project-dialog .v2-tabs { grid-template-columns: 7.25rem minmax(0, 1fr); gap: .5rem; }
+  .v2-project-dialog [role="tab"] { padding: .25rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   .v2, .v2::before, .v2-project-tile { transition: none; }

@@ -120,13 +120,14 @@ const LiaV2 = (() => {
   }
 
   // Cada item fornece um rótulo e um nó de conteúdo já construído.
-  function tabs(label, items, initial = 0) {
+  function tabs(label, items, initial = 0, {vertical = false} = {}) {
     const group = node("div", "tabs");
     const list = node("div", "tablist");
     list.setAttribute("role", "tablist");
+    if (vertical) list.setAttribute("aria-orientation", "vertical");
     list.setAttribute("aria-label", label);
     group.append(list);
-    const entries = items.map(({label, content, disabled}) => {
+    const entries = items.map(({label, content, disabled, onActivate}) => {
       const id = "lia-v2-" + ++sequence;
       const tab = button(label, {disabled});
       tab.id = id;
@@ -140,7 +141,7 @@ const LiaV2 = (() => {
       panel.append(content);
       list.append(tab);
       group.append(panel);
-      return {tab, panel};
+      return {tab, panel, onActivate};
     });
     const enabled = entries.filter(entry => !entry.tab.disabled);
     function activate(current) {
@@ -150,12 +151,15 @@ const LiaV2 = (() => {
         entry.tab.setAttribute("aria-selected", String(active));
         entry.panel.hidden = !active;
       }
+      current?.onActivate?.();
     }
     enabled.forEach((entry, i) => {
       entry.tab.addEventListener("click", () => activate(entry));
       entry.tab.addEventListener("keydown", event => {
         const n = enabled.length;
-        const index = {Home: 0, End: n - 1, ArrowLeft: (i + n - 1) % n, ArrowRight: (i + 1) % n}[event.key];
+        const index = {Home: 0, End: n - 1,
+          [vertical ? "ArrowUp" : "ArrowLeft"]: (i + n - 1) % n,
+          [vertical ? "ArrowDown" : "ArrowRight"]: (i + 1) % n}[event.key];
         if (!Number.isInteger(index) || event.altKey || event.ctrlKey || event.metaKey) return;
         event.preventDefault();
         activate(enabled[index]);

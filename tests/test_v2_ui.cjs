@@ -80,7 +80,9 @@ class Element extends EventTarget {
   showModal() {
     this.opener = focused;
     this.open = true;
-    this.children.find(child => child.autofocus)?.focus();
+    const firstTab = node => node.attrs?.role === 'tab' && node.tabIndex === 0 ? node :
+      node.children?.map(firstTab).find(Boolean);
+    (this.children.find(child => child.autofocus) || firstTab(this))?.focus();
   }
   requestClose() {
     if (this.dispatchEvent(new Event('cancel', {cancelable: true}))) this.close();
@@ -91,7 +93,10 @@ class Element extends EventTarget {
     this.opener?.focus();
     queueMicrotask(() => this.dispatchEvent(new Event('close')));
   }
-  remove() { this.removed = true; }
+  remove() {
+    this.removed = true;
+    if (this.parent) this.parent.children = this.parent.children.filter(child => child !== this);
+  }
 }
 const document = {
   createElement: tag => new Element(tag),
@@ -246,7 +251,7 @@ test('Filtros, fixação e restauração da demonstração', {timeout: 2000}, as
 
 // Executa a shell junto com o roteador real. Cada caso tem um documento novo.
 function studio(hash, compact = false) {
-  const files = ['v2-components.js', 'v2-composer.js', 'v2-shell.js', 'app.js'];
+  const files = ['v2-components.js', 'v2-composer.js', 'v2-project-dialog.js', 'v2-shell.js', 'app.js'];
   assert.deepEqual([...index.matchAll(/src="\/static\/([^"]+)"/g)].slice(-files.length).map(m => m[1]), files);
   assert.match(index, /<nav id="v2-sidebar"[^>]* hidden>/);
   const nodes = {};
@@ -269,10 +274,11 @@ function studio(hash, compact = false) {
       for (const id of mounted) delete nodes[id];
       mounted.clear();
       for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
-        if (!/^(v2-home|classic-|np-|newproj)/.test(id)) continue;
+        if (!/^(v2-home|v2-project-details|classic-|np-|newproj|doc-|lia-chat-prompt)/.test(id)) continue;
         assert.ok(!mounted.has(id), 'id duplicado: ' + id);
         mounted.add(id);
         nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
+        if (id === 'doc-sel') nodes[id].value = html.match(/id="doc-sel"><option>([^<]+)/)[1];
       }
     }
   });
@@ -309,6 +315,173 @@ function studio(hash, compact = false) {
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const click = el => el.dispatchEvent(new Event('click'));
+
+function descendants(node) {
+  return [node, ...node.children.flatMap(descendants)];
+}
+const visibleText = node => node.hidden ? '' : [node.textContent, ...node.children.map(visibleText)].join(' ');
+
+function pressEscape(dialog) {
+  assert.ok(dialog.open && dialog.contains(focused));
+  const event = Object.assign(new Event('keydown', {bubbles: true, cancelable: true}), {key: 'Escape'});
+  // EventTarget do Node não propaga o evento pelos ancestrais do DOM mínimo.
+  for (let node = focused; node; node = node.parent) {
+    assert.ok(node.dispatchEvent(event), 'keydown não deve bloquear Escape');
+    if (event.cancelBubble) break;
+  }
+  if (dialog.open) dialog.requestClose();
+}
+
+function inspectProject(body, trigger) {
+  assert.equal(trigger.attrs['aria-haspopup'], 'dialog');
+  assert.equal(getEventListeners(trigger, 'click').length, 1, 'o disparador deve ter um único listener de clique');
+  click(trigger);
+  const dialogs = body.children.filter(el => el.tag === 'dialog' && el.open);
+  assert.equal(dialogs.length, 1);
+  const [dialog] = dialogs;
+  const all = descendants(dialog);
+  const tabs = all.filter(el => el.attrs.role === 'tab');
+  const panels = all.filter(el => el.attrs.role === 'tabpanel');
+  const close = all.find(el => el.tag === 'button' && el.textContent === 'Fechar');
+  assert.equal(all.find(el => el.attrs.role === 'tablist').attrs['aria-orientation'], 'vertical');
+  assert.deepEqual(tabs.map(el => el.textContent), ['Geral', 'Agentes', 'Recursos', 'Permissões']);
+  assert.equal(focused, tabs[0]);
+  function check(active) {
+    assert.deepEqual(panels.filter(p => !p.hidden).map(p => p.id), [tabs[active].attrs['aria-controls']]);
+    assert.deepEqual(tabs.map(tab => tab.attrs['aria-selected']), tabs.map((_, i) => String(i === active)));
+    assert.deepEqual(descendants(dialog).filter(el => ['button', 'input', 'textarea', 'select', 'a'].includes(el.tag)),
+      [...tabs, close]);
+  }
+  check(0);
+  return {dialog, tabs, close, check};
+}
+
+test('Consulta na Home mantém o formulário e o composer ao trocar de projeto com leitura pendente', async () => {
+  const {nodes, button, body, fixtures, location, calls, context} = studio('#/home');
+  await settle();
+  click(button);
+  click(context.document.getElementById('v2-game'));
+  const drafts = {'np-name': 'Ilhas', 'np-loc': 'projetos/ilhas', 'np-intent': 'Ideia\nsem salvar'};
+  const before = {...nodes};
+  for (const [id, value] of Object.entries(drafts)) nodes[id].value = value;
+  nodes['np-intent'].selectionStart = 3;
+  const [bar, grid, list] = nodes['v2-home'].children[2].children;
+  let finish;
+  fixtures['/api/projects/a/engines'] = {profile: {name: 'Genérico'}};
+  fixtures['/api/projects/a/assets/resource-catalog'] = new Promise(resolve => { finish = resolve; });
+  const first = grid.children[0].children.at(-1);
+  const a = inspectProject(body, first);
+  assert.ok(visibleText(a.dialog).includes(unsafe));
+  click(a.tabs[1]);
+  a.check(1);
+  assert.match(visibleText(a.dialog), /Abra o projeto/);
+  assert.deepEqual(calls, [['GET', '/api/projects']]);
+  click(a.tabs[2]);
+  await settle();
+  assert.match(visibleText(a.dialog), /Genérico.*Carregando/);
+  pressEscape(a.dialog);
+  await settle();
+  assert.ok(a.dialog.removed && !a.dialog.open);
+  assert.equal(focused, first);
+
+  click(bar.children[1]);
+  const second = list.children[1].children.at(-1);
+  fixtures['/api/projects/ab/assets/resource-catalog'] = {links: []};
+  const b = inspectProject(body, second);
+  assert.match(visibleText(b.dialog), /Outro.*Arquivado/);
+  click(b.tabs[2]);
+  finish({links: [{resource: {name: 'Resposta antiga'}}]});
+  await settle();
+  assert.doesNotMatch(visibleText(b.dialog), /Resposta antiga|Genérico/);
+  assert.match(visibleText(b.dialog), /Não foi possível.*Nenhum recurso/);
+  click(b.tabs[3]);
+  await settle();
+  assert.match(visibleText(b.dialog), /Não foi possível/);
+  click(b.close);
+  await settle();
+  assert.equal(focused, second);
+  assert.equal(body.children.length, 0);
+  assert.equal(location.hash, '#/home');
+  assert.equal(list.hidden, false);
+  assert.equal(nodes.newproj.hidden, false);
+  for (const [id, value] of Object.entries(drafts)) {
+    assert.equal(nodes[id], before[id]);
+    assert.equal(nodes[id].value, value);
+  }
+  assert.equal(nodes['np-intent'].selectionStart, 3);
+  assert.deepEqual(calls, ['','/a/engines','/a/assets/resource-catalog','/ab/engines',
+    '/ab/assets/resource-catalog','/ab/runtime-policy'].map(suffix => ['GET', '/api/projects' + suffix]));
+});
+
+test('Consulta no projeto usa dados locais e preserva documentos, mensagem, fase e foco', async () => {
+  const {nodes, button, body, fixtures, location, calls, go} = studio('#/home');
+  await settle();
+  const route = '#/project/ab/docs/production';
+  const project = fixtures['/api/projects/ab'];
+  project.docs = ['GDD.md'];
+  project.entry.archived = false;
+  project.engine = {name: 'Perfil salvo'};
+  project.runtime_policy = {project: {deny: ['a'], allow: ['a', 'b']},
+    capabilities: {a: 'Ler', b: 'Escrever', c: 'Analisar'}};
+  fixtures['/api/projects/ab/docs/GDD.md'] = {content: 'Original'};
+  fixtures['/api/projects/ab/agent-runtime'] = {enabled: false, agents: {codex: {model: 'Modelo salvo'}}};
+  fixtures['/api/projects/ab/assets/resource-catalog'] = {links: [{resource: {name: unsafe}, target_ref: 'M1'}]};
+  await go(route);
+  const trigger = nodes['v2-project-details'].children[0];
+  click(trigger);
+  assert.equal(body.children.length, 0, 'a interface clássica não abre o modal');
+  const editor = nodes['doc-content'];
+  assert.equal(editor.value, 'Original');
+  editor.value = 'Texto ainda não salvo';
+  editor.oninput();
+  nodes['lia-chat-prompt'].value = 'Mensagem em edição';
+  click(button);
+  const baseline = calls.length;
+  const {dialog, tabs, check} = inspectProject(body, trigger);
+  assert.match(visibleText(dialog), /Nome atual.*Preparação/);
+  for (const [i, key, label] of [[1, 'ArrowDown', /Desligada.*Modelo salvo/],
+    [2, 'ArrowDown', /Perfil salvo/], [3, 'End', /Ler *Negada.*Escrever *Permitida.*Analisar *Sem autorização/],
+    [2, 'ArrowUp', /M1/]]) {
+    const event = Object.assign(new Event('keydown', {cancelable: true}), {key});
+    assert.equal(focused.dispatchEvent(event), false);
+    await settle();
+    check(i);
+    assert.equal(focused, tabs[i]);
+    assert.match(visibleText(dialog), label);
+  }
+  assert.ok(visibleText(dialog).includes(unsafe));
+  pressEscape(dialog);
+  await settle();
+  assert.ok(dialog.removed && !dialog.open);
+  assert.equal(focused, trigger);
+  assert.equal(nodes['doc-content'], editor);
+  assert.equal(editor.value, 'Texto ainda não salvo');
+  assert.equal(nodes['doc-status'].textContent, 'Rascunho não salvo.');
+  assert.equal(nodes['doc-save'].disabled, false);
+  assert.equal(nodes['lia-chat-prompt'].value, 'Mensagem em edição');
+  assert.equal(location.hash, route);
+  assert.deepEqual(calls.slice(baseline), [['GET', '/api/projects/ab/assets/resource-catalog']]);
+
+  const beforeSwitch = calls.length;
+  const old = inspectProject(body, trigger);
+  fixtures['/api/projects/a'] = {entry: {name: 'Projeto seguinte'}, stage_gate: project.stage_gate, docs: project.docs};
+  fixtures['/api/projects/a/docs/GDD.md'] = {content: 'Outro documento'};
+  await go('#/project/a/docs/mvp');
+  assert.ok(old.dialog.removed && !old.dialog.open);
+  assert.equal(focused, nodes.view);
+  assert.equal(nodes['doc-content'].value, 'Outro documento');
+  const beforeNext = calls.length;
+  const next = inspectProject(body, nodes['v2-project-details'].children[0]);
+  assert.match(visibleText(next.dialog), /Projeto seguinte/);
+  click(next.tabs[1]);
+  await settle();
+  assert.doesNotMatch(visibleText(next.dialog), /Modelo salvo|Nome atual/);
+  assert.deepEqual(calls.slice(beforeNext), [], 'Geral e Agentes usam apenas dados locais no segundo projeto');
+  await go(route);
+  assert.deepEqual(calls.slice(beforeSwitch).filter(([method]) => method !== 'GET'), [],
+    'a troca de projeto com o diálogo aberto não deve escrever');
+  assert.equal(nodes['doc-content'].value, 'Texto ainda não salvo');
+});
 
 test('V2 explícita preserva rota, rascunho, painéis e foco ao voltar', async () => {
   const {nodes, sidebar, button, body, calls, location, go} = studio('#/home');

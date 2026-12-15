@@ -59,6 +59,7 @@ function beginRender() {
 }
 
 function navigate(event) {
+  window.LiaV2ProjectDialog?.dismiss();
   const hash = location.hash.replace(/^#\//, "");
   const parts = hash.split("/").filter(Boolean);
   view.innerHTML = `<div class="loading" role="status">Carregando…</div>`;
@@ -404,18 +405,19 @@ function togglePanel(which) {
 
 async function projectAgentStatus(pid) {
   const base = `/api/projects/${encodeURIComponent(pid)}`;
-  let enabled;
-  try { ({enabled} = await api("GET", `${base}/agent-runtime`)); }
-  catch (_) { return "Não foi possível consultar o runtime de agente."; }
-  if (enabled === false) return null;
-  if (enabled !== true) return "Não foi possível consultar o runtime de agente.";
+  const config = await api("GET", `${base}/agent-runtime`).catch(() => null);
+  if (typeof config?.enabled !== "boolean") return {status: "Não foi possível consultar o runtime de agente."};
+  // Reaproveitar só os modelos declarados. Outra chamada ao runtime faria descoberta de CLIs.
+  const agents = {enabled: config.enabled, models: Object.entries(config.agents || {})
+    .map(([name, agent]) => [name, agent.model])};
+  if (!config.enabled) return {agents, status: null};
   try {
     const {runs} = await api("GET", `${base}/agent-runs`);
     const count = runs.length;
     const active = runs.some(run => ["running", "cancellation_pending"].includes(run.status));
-    return `${count} ${count === 1 ? "execução de agente" : "execuções de agente"}. ${active ? "Há execução ativa." : "Nenhuma execução ativa."}`;
+    return {agents, status: `${count} ${count === 1 ? "execução de agente" : "execuções de agente"}. ${active ? "Há execução ativa." : "Nenhuma execução ativa."}`};
   } catch (_) {
-    return "Runtime de agente habilitado. Histórico de execuções indisponível.";
+    return {agents, status: "Runtime de agente habilitado. Histórico de execuções indisponível."};
   }
 }
 
@@ -435,7 +437,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   }
   const selectedStage = STAGE_ORDER.includes(visualStage) ? visualStage : gate.stage;
   if (section !== "stage" && !SECTIONS.some(([name]) => name === section)) section = "stage";
-  const agentStatus = await projectAgentStatus(pid);
+  const {status: agentStatus, agents} = await projectAgentStatus(pid);
   if (!current()) return;
   const agentsLink = `#/project/${esc(pid)}/agents/${selectedStage}`;
   const activeSections = ({preparation: ["bootstrap", "docs", "decisions", "gameplay-loop", "plan"],
@@ -512,11 +514,16 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
     </div></aside>`;
   view.innerHTML = `<div class="project-shell" data-left-collapsed="${PANEL_PREFS.left}" data-right-collapsed="${PANEL_PREFS.right}">
     <div class="project-heading"><div><a href="#/home" class="back-link">← Launcher</a><span class="eyebrow">PROJECT WORKSPACE</span><h1>${esc(entry.name)}</h1><p>${esc(entry.next_step || "Trabalhe na sua fase atual.")}</p></div>
-      <div class="project-status"><span class="live-dot"></span> ${esc(STAGE_LABELS[gate.stage])} · ${esc(stateLabel(data.health))}</div></div>
+      <div><div class="project-status"><span class="live-dot"></span> ${esc(STAGE_LABELS[gate.stage])} · ${esc(stateLabel(data.health))}</div><div id="v2-project-details"></div></div></div>
     ${renderStagePipeline(gate, pid, selectedStage)}
     <p class="mobile-stage-hint">Deslize para ver todas as fases →</p>
     <div class="workbench">${left}<section class="workspace-canvas" aria-label="Área de trabalho da fase">${section !== "stage" ? `<div class="canvas-breadcrumb"><a href="#/project/${esc(pid)}/stage/${selectedStage}">${esc(STAGE_LABELS[selectedStage])}</a><span> / ${esc(SECTIONS.find(([s]) => s === section)?.[1] || "Área")}</span></div>` : ""}${content}</section>${right}</div>
   </div>`;
+  if (window.LiaV2ProjectDialog) {
+    const project = {...entry, id: pid, stage: gate.stage};
+    const snapshot = {agents, engine: data.engine, policy: data.runtime_policy};
+    document.getElementById("v2-project-details").append(window.LiaV2ProjectDialog.trigger(project, snapshot));
+  }
   if (section === "docs") wireDocs(pid);
   if (section === "decisions") wireDecisions(pid, data);
   if (section === "plan") wirePlan(pid, data.modules);
