@@ -59,7 +59,12 @@ class Element extends EventTarget {
       },
     };
   }
-  replaceChildren(...nodes) { this.children = nodes; this.accountNodes = null; }
+  replaceChildren(...nodes) {
+    for (const child of this.children) if (child instanceof Element) child.parent = null;
+    this.children = [];
+    this.accountNodes = null;
+    this.append(...nodes);
+  }
   hasChildNodes() { return this.children.length > 0 || !!this.accountNodes; }
   set innerHTML(html) {
     this.html = html;
@@ -77,7 +82,10 @@ class Element extends EventTarget {
       this.children.push(node);
     }
   }
-  prepend(node) { this.children.unshift(node); }
+  prepend(node) {
+    this.append(node);
+    this.children.unshift(this.children.pop());
+  }
   setAttribute(key, value) { this.attrs[key] = value; }
   getAttribute(key) { return this.attrs[key]; }
   querySelector(selector) {
@@ -262,7 +270,7 @@ test('Filtros, fixação e restauração da demonstração', {timeout: 2000}, as
 
 // Executa a shell junto com o roteador real. Cada caso tem um documento novo.
 function studio(hash, compact = false) {
-  const files = ['v2-components.js', 'v2-composer.js', 'v2-project-dialog.js', 'v2-settings.js', 'v2-shell.js', 'app.js'];
+  const files = ['v2-components.js', 'v2-composer.js', 'v2-project-dialog.js', 'v2-settings.js', 'v2-library.js', 'v2-shell.js', 'app.js'];
   assert.deepEqual([...index.matchAll(/src="\/static\/([^"]+)"/g)].slice(-files.length).map(m => m[1]), files);
   assert.match(index, /<nav id="v2-sidebar"[^>]* hidden>/);
   const nodes = {};
@@ -281,14 +289,16 @@ function studio(hash, compact = false) {
   Object.defineProperty(nodes.view, 'innerHTML', {
     get() { return this.html; },
     set(html) {
+      this.replaceChildren();
       this.html = html;
       for (const id of mounted) delete nodes[id];
       mounted.clear();
       for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
-        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|doc-|lia-chat-prompt|mode-sel|combo-json|gateway-)/.test(id)) continue;
+        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|doc-|lia-chat-prompt|mode-sel|combo-json|gateway-|skill-)/.test(id)) continue;
         assert.ok(!mounted.has(id), 'id duplicado: ' + id);
         mounted.add(id);
         nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
+        if (id === 'skill-content') nodes[id].value = html.match(/id="skill-content"[^>]*>([^<]*)<\/textarea>/)[1];
         if (id.startsWith('gateway-')) nodes[id].value = attrs.match(/value="([^"]*)"/)?.[1] ?? '';
         if (id === 'doc-sel') nodes[id].value = html.match(/id="doc-sel"><option>([^<]+)/)[1];
       }
@@ -343,6 +353,221 @@ function descendants(node) {
   return [node, ...node.children.flatMap(descendants)];
 }
 const visibleText = node => node.hidden ? '' : [node.textContent, ...node.children.map(visibleText)].join(' ');
+
+async function library() {
+  const app = studio('#/home');
+  await settle();
+  const mine = {id: 'lia-user-123456abcdef', title: 'Revisão', origin: 'user',
+    content: '# Revisão\nOriginal', revision: 'a'.repeat(64)};
+  const hub = {id: 'lia-exemplo', title: unsafe, description: 'Análise de cenas', origin: 'hub',
+    content: '---\ndescription: Análise de cenas\n---\n# ' + unsafe, revision: 'b'.repeat(64)};
+  const list = {skills: [hub, mine].map(({content, revision, ...meta}) => meta)};
+  const api = '/api/skills';
+  const path = api + '/' + mine.id;
+  const edit = '#/skills/' + mine.id + '/edit';
+  Object.assign(app.fixtures, {[api]: list, [path]: mine, [api + '/' + hub.id]: hub});
+  click(app.button);
+  const all = () => descendants(app.nodes.view);
+  const get = (tag, name) => {
+    const matches = all().filter(el => el.tag === tag && (!name || el.textContent === name));
+    assert.equal(matches.length, 1, tag + ' ' + (name || ''));
+    return matches[0];
+  };
+  const search = () => all().find(el => el.type === 'search');
+  const writes = () => app.calls.filter(([method]) => method !== 'GET');
+  return {...app, list, mine, hub, api, path, edit, all, get, search, writes};
+}
+function typeSkill(input, value) {
+  assert.ok(!input.disabled && !input.readOnly);
+  assert.equal(getEventListeners(input, 'input').length, 1);
+  input.value = value;
+  input.dispatchEvent(new Event('input', {bubbles: true}));
+}
+
+test('Biblioteca V2 filtra metadados sem ler corpos e protege até o link /edit do Hub', async () => {
+  const {calls, go, get, all, search, hub, api, fixtures, location, payloads, writes} = await library();
+  await go('#/skills');
+  const cards = () => all().filter(el => el.className?.split(' ').includes('v2-skill') && !el.hidden);
+  assert.equal(cards().length, 2);
+  typeSkill(search(), 'analise');
+  assert.deepEqual(cards().map(el => el.href), ['#/skills/' + hub.id]);
+  click(get('button', 'Minhas Skills · 1'));
+  assert.equal(cards().length, 0);
+  assert.equal(get('div', 'Nenhuma Skill corresponde à busca e à origem escolhida.').hidden, false);
+  typeSkill(search(), 'REVISAO');
+  assert.equal(cards().length, 1);
+  click(get('button', 'Todas · 2'));
+  typeSkill(search(), hub.id);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', api]]);
+  await go(cards()[0].href + '/edit');
+  assert.deepEqual(calls.slice(2), [['GET', api], ['GET', api + '/' + hub.id]]);
+  assert.equal(search().value, hub.id);
+  assert.equal(get('pre').textContent, hub.content);
+  assert.ok(!all().some(el => ['img', 'textarea'].includes(el.tag) || el.href?.endsWith('/edit')));
+  assert.equal(cards()[0].attrs['aria-current'], 'page');
+  assert.deepEqual(writes(), []);
+  fixtures[api] = {id: 'lia-user-000000000001'};
+  const copy = get('button', 'Duplicar para editar');
+  assert.equal(getEventListeners(copy, 'click').length, 1);
+  copy.focus();
+  click(copy);
+  click(copy);
+  await settle();
+  assert.deepEqual(writes(), [['POST', api]]);
+  assert.deepEqual(payloads.at(-1), {content: hub.content});
+  assert.equal(location.hash, '#/skills/lia-user-000000000001/edit');
+});
+
+test('Biblioteca distingue vazio, ausência no índice e detalhe incompatível sem liberar ações', async () => {
+  const {go, api, path, edit, fixtures, list, mine, hub, all, get, calls, writes} = await library();
+  fixtures[api] = {skills: []};
+  await go('#/skills');
+  assert.ok(!get('div', 'Nenhuma Skill local ou verificada do Hub. Crie uma Skill para começar.').hidden);
+  await go(edit);
+  assert.ok(all().some(el => el.attrs.role === 'alert'));
+  assert.ok(!calls.some(([, url]) => url === path));
+  fixtures[api] = list;
+  for (const data of [null, hub, {...mine, revision: ''}, {...mine, origin: 'hub'}]) {
+    fixtures[path] = data;
+    await go(edit);
+    assert.ok(all().some(el => el.attrs.role === 'alert'));
+    assert.ok(!all().some(el => ['textarea', 'pre'].includes(el.tag) || el.textContent === 'Duplicar para editar'));
+    assert.equal(get('a', 'Fechar').href, '#/skills');
+  }
+  assert.deepEqual(writes(), []);
+});
+
+test('Rascunhos independentes sobrevivem à troca de shell, saída durante carga e resposta fora de ordem', async () => {
+  const {go, fixtures, nodes, button, path, edit, api, list, mine, search, get, all, writes, window, context} = await library();
+  await go('#/skills/new');
+  const title = () => all().find(el => el.tag === 'input' && el.type !== 'search');
+  typeSkill(title(), 'Título');
+  typeSkill(get('textarea'), 'Instruções');
+  click(button);
+  await settle();
+  assert.equal(nodes['skill-title'].value, 'Título');
+  assert.equal(nodes['skill-content'].value, 'Instruções');
+  typeSkill(nodes['skill-content'], 'Alterado na clássica');
+  click(button);
+  await settle();
+  assert.equal(get('textarea').value, 'Alterado na clássica');
+  await go(edit);
+  typeSkill(get('textarea'), '# Rascunho local');
+  await go('#/home');
+  let resolveList;
+  fixtures[api] = new Promise(resolve => { resolveList = resolve; });
+  await go('#/skills/new');
+  assert.ok(!all().some(el => el.tag === 'textarea'));
+  await go('#/home');
+  resolveList(list);
+  await settle();
+  assert.ok(nodes['v2-home']);
+  await go('#/skills/new');
+  assert.equal(title().value, 'Título');
+  assert.equal(get('textarea').value, 'Alterado na clássica');
+  let resolveOld;
+  fixtures[path] = new Promise(resolve => { resolveOld = resolve; });
+  await go(edit);
+  const oldPanel = get('div', 'Carregando Skill…').parent;
+  await go('#/skills');
+  assert.ok(!nodes.view.contains(oldPanel));
+  let resolveNew;
+  fixtures[path] = new Promise(resolve => { resolveNew = resolve; });
+  await go(edit);
+  const input = search();
+  input.focus();
+  typeSkill(input, 'busca durante carga');
+  resolveNew(mine);
+  await settle();
+  assert.equal(focused, input);
+  assert.equal(search(), input);
+  const field = get('textarea');
+  assert.equal(field.value, '# Rascunho local');
+  field.focus();
+  typeSkill(field, '# Última edição');
+  resolveOld({...mine, revision: 'c'.repeat(64)});
+  await settle();
+  assert.ok(!descendants(oldPanel).some(el => el.tag === 'textarea'), 'resposta obsoleta não monta editor');
+  assert.equal(get('textarea'), field);
+  assert.equal(focused, field);
+  assert.equal(field.value, '# Última edição');
+  assert.equal(getEventListeners(get('button', 'Salvar alterações'), 'click').length, 1);
+  assert.equal(getEventListeners(button, 'click').length, 1);
+  assert.equal(getEventListeners(window, 'hashchange').length, 1);
+  fixtures[path] = {...mine, revision: 'c'.repeat(64)};
+  await go('#/skills');
+  await go(edit);
+  assert.equal(get('textarea').value, '# Última edição');
+  assert.ok(get('button', 'Salvar alterações').disabled);
+  click(get('button', 'Salvar alterações')); // Nem o evento sintético pode ignorar a revisão.
+  click(get('button', 'Descartar rascunho')); // Cancelar preserva o rascunho.
+  await go(edit);
+  assert.equal(get('textarea').value, '# Última edição');
+  context.confirm = () => true;
+  click(get('button', 'Descartar rascunho'));
+  await go(edit);
+  assert.equal(get('textarea').value, mine.content);
+  assert.deepEqual(writes(), []);
+});
+
+test('PUT exige clique, conserva o texto em erro e não navega nem rouba foco após a resposta', async () => {
+  const {go, edit, path, mine, fixtures, get, writes, payloads, search, location, window} = await library();
+  const leave = () => window.dispatchEvent(new Event('beforeunload', {cancelable: true}));
+  await go(edit);
+  const save = get('button', 'Salvar alterações');
+  const field = get('textarea');
+  typeSkill(field, '# Novo texto');
+  assert.equal(leave(), false);
+  assert.deepEqual(writes(), []);
+  fixtures[path] = null;
+  save.focus();
+  click(save);
+  await settle();
+  assert.equal(field.value, '# Novo texto');
+  assert.equal(field.readOnly, false);
+  assert.equal(location.hash, edit);
+  let finish;
+  fixtures[path] = new Promise(resolve => { finish = resolve; });
+  click(save);
+  click(save);
+  assert.deepEqual(writes(), [['PUT', path], ['PUT', path]]);
+  assert.deepEqual(payloads.at(-1), {revision: mine.revision, content: '# Novo texto'});
+  search().focus();
+  finish({...mine, content: '# Novo texto', revision: 'd'.repeat(64)});
+  await settle();
+  assert.equal(focused, search());
+  assert.equal(location.hash, edit);
+  assert.equal(get('a', 'Ver Skill salva').href, '#/skills/' + mine.id);
+  assert.equal(leave(), true);
+  await go('#/skills');
+  await go(edit);
+  assert.equal(get('textarea').value, '# Novo texto');
+  assert.ok(!get('button', 'Salvar alterações').disabled);
+});
+
+test('Criação explícita enviada uma vez mesmo ao navegar e voltar durante o POST', async () => {
+  const {go, api, list, get, fixtures, all, payloads, writes, location} = await library();
+  await go('#/skills/new');
+  typeSkill(all().find(el => el.tag === 'input' && el.type !== 'search'), 'Nome');
+  typeSkill(get('textarea'), 'Texto');
+  const save = get('button', 'Salvar Skill');
+  assert.deepEqual(writes(), []);
+  let finish;
+  fixtures[api] = new Promise(resolve => { finish = resolve; });
+  save.focus();
+  click(save);
+  click(save);
+  assert.deepEqual(payloads.at(-1), {content: '# Nome\n\nTexto\n'});
+  await go('#/home');
+  await go('#/skills/new');
+  assert.ok(!all().some(el => el.tag === 'textarea'));
+  fixtures[api] = list;
+  finish({id: 'lia-user-aaaaaaaaaaaa'});
+  await settle();
+  assert.equal(location.hash, '#/skills/new');
+  assert.equal(get('textarea').value, '');
+  assert.deepEqual(writes(), [['POST', api]]);
+});
 
 function pressEscape(dialog) {
   if (dialog) assert.ok(dialog.open && dialog.contains(focused));

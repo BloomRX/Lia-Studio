@@ -2048,6 +2048,39 @@ class TestHttpApi(Base):
 
 
 class TestUserSkills(Base):
+    def test_create_and_edit_preserve_utf8_bytes_with_many_line_feeds(self):
+        from app.lia import skills
+        for size in (65_010, skills.MAX_CONTENT_BYTES):
+            with self.subTest(size=size):
+                prefix = "# Revisão\n" + "á\n" * 1000
+                content = prefix + "x" * (size - len(prefix.encode("utf-8")))
+                created = skills.create_skill(self.store, content)
+                path = self.store.projects_dir / "_skills" / created["id"] / "SKILL.md"
+                self.assertEqual(path.read_bytes(), content.encode("utf-8"))
+                self.assertEqual(skills.get_skill(created["id"], self.store)["content"], content)
+
+                edited = content[:-1] + "y"
+                saved = skills.save_skill(self.store, created["id"], edited, created["revision"])
+                self.assertEqual(path.read_bytes(), edited.encode("utf-8"))
+                self.assertEqual(saved["content"], edited)
+                self.assertEqual(skills.get_skill(created["id"], self.store), saved)
+
+    def test_one_byte_over_limit_is_rejected_before_writing(self):
+        from app.lia import skills
+        created = skills.create_skill(self.store, "# Original\n")
+        path = self.store.projects_dir / "_skills" / created["id"] / "SKILL.md"
+        original = path.read_bytes()
+        oversized = "# Nova\n".ljust(skills.MAX_CONTENT_BYTES - 1, "\n") + "á"
+        self.assertEqual(len(oversized.encode("utf-8")), skills.MAX_CONTENT_BYTES + 1)
+        with patch.object(self.store, "_atomic_write", wraps=self.store._atomic_write) as write:
+            with self.assertRaisesRegex(storage.StorageError, "excede"):
+                skills.create_skill(self.store, oversized)
+            with self.assertRaisesRegex(storage.StorageError, "excede"):
+                skills.save_skill(self.store, created["id"], oversized, created["revision"])
+            write.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(skills.get_skill(created["id"], self.store), created)
+
     def test_create_edit_reopen_and_isolate_from_projects(self):
         from app.lia import skills
         # Fixture sintética com recibo local; nunca payload nem aceite do Hub.

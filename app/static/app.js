@@ -91,7 +91,7 @@ function navigate(event) {
     if (rest[0] === "accounts") return renderAgentAccounts();
     return rest[0] === "engines" ? renderEngineSettings(rest[1]) : renderGlobalConfig();
   }
-  if (first === "skills") { setShellSpace("skills", "Workspace de Skills"); return renderSkills(rest[0], rest[1]); }
+  if (first === "skills") return renderSkills(rest[0], rest[1]);
   if (first === "recovery") { setShellSpace("recovery", "Dados locais"); return renderRecovery(); }
   if (first === "project" && rest[0]) {
     setShellSpace("project", "Workspace de projeto");
@@ -265,11 +265,104 @@ async function deleteProject(id) {
 }
 
 /* ----------------------- SKILLS (workspace global, independente do projeto) ----------------------- */
+// As duas interfaces compartilham o texto e a revisão de origem só neste documento.
+const skillDrafts = new Map();
+const skillWrites = new Map();
+
+function skillEditor(item, title, content, current) {
+  const key = item?.id || "new";
+  const draft = skillDrafts.get(key);
+  const revision = draft?.revision ?? item?.revision;
+  if (draft) {
+    if (title) title.value = draft.title;
+    content.value = draft.content;
+  }
+  function remember() {
+    if (!current()) return;
+    const unchanged = item ? content.value === item.content && revision === item.revision : !title.value && !content.value;
+    if (unchanged) {
+      skillDrafts.delete(key);
+    } else {
+      skillDrafts.set(key, {title: title?.value, content: content.value, revision});
+    }
+  }
+  title?.addEventListener("input", remember);
+  content.addEventListener("input", remember);
+  return {
+    conflict: !!item && revision !== item.revision,
+    discard() {
+      if (!current() || skillWrites.has(key)) return;
+      if (skillDrafts.has(key) && !confirm("Descartar as alterações não salvas desta Skill?")) return;
+      skillDrafts.delete(key);
+      location.hash = item ? "#/skills/" + key : "#/skills";
+    },
+    save(button, status) {
+      if (item && (item.origin !== "user" || revision !== item.revision)) return;
+      const name = title?.value.trim();
+      if (!content.value.trim() || (!item && (!name || /[\r\n]/.test(name)))) {
+        return toast("Informe o nome e as instruções da Skill.");
+      }
+      const body = item ? {content: content.value, revision} :
+        {content: `# ${name}\n\n${content.value.trim()}\n`};
+      return writeSkill({current, key, body, button, status, fields: [content, title].filter(Boolean)});
+    },
+  };
+}
+
+async function writeSkill({current, key, body, button, status, copy = false, fields = []}) {
+  if (!current() || button?.disabled || skillWrites.has(key)) return;
+  const update = !copy && key !== "new";
+  const request = update ? api("PUT", "/api/skills/" + encodeURIComponent(key), body)
+    : api("POST", "/api/skills", body);
+  skillWrites.set(key, request);
+  for (const field of fields) field.readOnly = true;
+  button?.setAttribute("aria-disabled", "true");
+  if (status) status.textContent = "Salvando…";
+  try {
+    const result = await request;
+    if (update ? result?.id !== key : !/^lia-user-[0-9a-f]{12}$/.test(result?.id)) {
+      throw new Error("O Studio não confirmou a Skill salva. Confira a biblioteca antes de tentar de novo.");
+    }
+    if (!copy) skillDrafts.delete(key);
+    if (!current()) return;
+    const href = "#/skills/" + (update ? key : result.id) + (copy ? "/edit" : "");
+    const message = copy ? "Cópia editável criada. A original foi preservada." : "Skill salva na biblioteca do Studio.";
+    if (status && document.activeElement !== button) {
+      // O usuário já foi para outro controle. Deixe a navegação a seu critério.
+      const link = document.createElement("a");
+      link.href = href;
+      link.textContent = copy ? "Editar cópia" : "Ver Skill salva";
+      status.textContent = message + " ";
+      status.append(link);
+      button.disabled = true;
+    } else {
+      toast(message);
+      location.hash = href;
+    }
+  } catch (error) {
+    if (!current()) return;
+    for (const field of fields) field.readOnly = false;
+    button?.removeAttribute("aria-disabled");
+    const message = "Não foi possível salvar. " + error.message;
+    if (status) status.textContent = message;
+    else toast(message);
+  } finally {
+    skillWrites.delete(key);
+  }
+}
+
 async function renderSkills(selected, mode) {
   const current = beginRender();
   setShellSpace("skills", "Workspace de Skills");
   try {
+    // Uma remontagem não deve oferecer outra gravação enquanto a anterior termina.
+    if (skillWrites.has(selected)) await skillWrites.get(selected).catch(() => {});
+    if (!current()) return;
     const { skills } = await api("GET", "/api/skills");
+    if (!current()) return;
+    if (window.LiaV2Library && !document.getElementById("v2-sidebar").hidden) {
+      return await window.LiaV2Library.render(skills, selected, mode, current);
+    }
     const userSkills = skills.filter(skill => skill.origin === "user");
     const creating = selected === "new";
     const onlyMine = selected === "mine";
@@ -282,15 +375,15 @@ async function renderSkills(selected, mode) {
       detail = `<div class="workspace-heading"><span class="eyebrow">MINHA BIBLIOTECA</span><h1>Criar Skill</h1><p>Uma instrução reutilizável, independente de qualquer projeto. Salvar não executa Agent.</p></div>
         <div class="card skill-editor"><label for="skill-title">Nome da Skill</label><input id="skill-title" type="text" maxlength="120" placeholder="Ex.: Revisão de mecânicas" />
         <label for="skill-content">Instruções em Markdown</label><textarea id="skill-content" maxlength="64000" placeholder="Quando usar, entradas, passos, limites e resultado esperado..."></textarea>
-        <div class="actions"><button onclick="createUserSkill()">Salvar Skill</button><a class="btn ghost" href="#/skills">Cancelar</a></div></div>`;
+        <div class="actions"><button onclick="createUserSkill(this)">Salvar Skill</button><button class="ghost" onclick="discardSkillDraft()">Descartar rascunho</button></div></div>`;
     } else if (item) {
       const editing = mode === "edit" && item.origin === "user";
       detail = `<div class="workspace-heading"><span class="eyebrow">${item.origin === "user" ? "MINHA SKILL" : "BIBLIOTECA DO HUB"}</span><h1>${esc(item.title)}</h1>
         <p>${esc(item.id)} · ${item.origin === "user" ? "salva neste Studio" : "materialização local do Hub · somente leitura; confirme a preparação e o lock"}</p>${item.description ? `<p>${esc(item.description)}</p>` : ""}</div>
         <div class="skill-actions">${item.origin === "user" ? `<a class="btn ${editing ? "ghost" : ""}" href="#/skills/${esc(item.id)}${editing ? "" : "/edit"}">${editing ? "Ver Skill" : "Editar Skill"}</a>` : ""}
-          <button class="ghost" onclick="copySelectedSkill()">Duplicar para editar</button></div>
+          <button class="ghost" onclick="copySelectedSkill(this)">Duplicar para editar</button></div>
         ${editing ? `<div class="card skill-editor"><label for="skill-content">Markdown da Skill (inclua # Título; metadados podem vir antes)</label><textarea id="skill-content" maxlength="64000">${esc(item.content)}</textarea>
-          <div class="actions"><button onclick="saveUserSkill()">Salvar alterações</button><a class="btn ghost" href="#/skills/${esc(item.id)}">Cancelar</a></div><p class="muted">Uma edição feita em outra janela exige revisão antes de substituir.</p></div>`
+          <div class="actions"><button onclick="saveUserSkill(this)">Salvar alterações</button><button class="ghost" onclick="discardSkillDraft()">Descartar rascunho</button></div><p class="muted">Uma edição feita em outra janela exige revisão antes de substituir.</p></div>`
         : `<pre class="skill-content">${esc(item.content)}</pre>`}`;
     } else {
       detail = `<div class="empty">${onlyMine ? "Você ainda não criou Skills. Crie uma para começar." : "Nenhuma Skill do Hub preparada nesta máquina. A Etapa 0 documental funciona sem ela; prepare o bundle fixado apenas após revisão local."}</div>`;
@@ -302,7 +395,7 @@ async function renderSkills(selected, mode) {
         <a href="#/skills/mine" class="${onlyMine ? "active" : ""}">Minhas Skills <span>${userSkills.length}</span></a>
         <label for="skill-filter">Buscar na biblioteca</label><input id="skill-filter" type="text" oninput="filterSkillList()" placeholder="Filtrar por nome ou finalidade" />
         <div class="skill-list">${nav || "<p class='muted'>Nenhuma Skill materializada pelo Hub nesta máquina.</p>"}</div>
-      </nav><section class="skills-detail">${detail}</section>
+      </nav><section class="skills-detail">${detail}<p id="skill-status" role="status"></p></section>
       <aside class="skills-help"><span class="lia-monogram">L</span><span class="eyebrow">LIA · CONHECIMENTO</span><h3>Um método que você pode reutilizar.</h3>
         <p>Descreva quando usar, entradas necessárias, passos e como revisar o resultado. Uma Skill não conecta runtimes, tools ou MCP.</p>
         <a href="#/home">Voltar ao launcher →</a></aside></div></div>`;
@@ -312,33 +405,17 @@ async function renderSkills(selected, mode) {
         link.hidden = !(link.dataset.search || link.textContent).toLocaleLowerCase().includes(term);
       });
     };
-    window.createUserSkill = async () => {
-      const title = document.getElementById("skill-title").value.trim();
-      const content = document.getElementById("skill-content").value.trim();
-      if (!title || /[\r\n]/.test(title) || !content) return toast("Informe o nome e as instruções da Skill.");
-      try {
-        const created = await api("POST", "/api/skills", { content: `# ${title}\n\n${content}\n` });
-        toast("Skill salva na biblioteca do Studio.");
-        location.hash = `#/skills/${created.id}`;
-      } catch (e) { toast("Não foi possível criar a Skill: " + e.message); }
-    };
-    window.saveUserSkill = async () => {
-      if (!item || item.origin !== "user") return;
-      const content = document.getElementById("skill-content").value;
-      try {
-        await api("PUT", `/api/skills/${encodeURIComponent(item.id)}`, { content, revision: item.revision });
-        toast("Skill atualizada.");
-        location.hash = `#/skills/${item.id}`;
-      } catch (e) { toast("Não foi possível salvar: " + e.message); }
-    };
-    window.copySelectedSkill = async () => {
-      if (!item) return;
-      try {
-        const copy = await api("POST", "/api/skills", { content: item.content });
-        toast("Cópia editável criada; a Skill original foi preservada.");
-        location.hash = `#/skills/${copy.id}/edit`;
-      } catch (e) { toast("Não foi possível duplicar: " + e.message); }
-    };
+    const editor = creating || (mode === "edit" && item?.origin === "user")
+      ? skillEditor(item, creating ? document.getElementById("skill-title") : null,
+        document.getElementById("skill-content"), current) : null;
+    const status = document.getElementById("skill-status");
+    if (editor?.conflict) status.textContent = "A Skill mudou. Copie seu rascunho antes de descartá-lo para reabrir a versão salva.";
+    window.createUserSkill = button => creating && editor.save(button, status);
+    window.saveUserSkill = button => item && editor?.save(button, status);
+    window.discardSkillDraft = () => editor?.discard();
+    window.copySelectedSkill = button => item && writeSkill({
+      current, key: item.id, body: {content: item.content}, button, status, copy: true,
+    });
   } catch (e) { if (!current()) return; view.innerHTML = `<div class="banner danger">Erro ao carregar Skills: ${esc(e.message)}</div><a href="#/home">Voltar à Home</a>`; }
 }
 
@@ -3119,7 +3196,7 @@ function captureProviderDraft() {
 
 window.addEventListener("beforeunload", event => {
   captureSettingsDraft(captureProviderDraft);
-  if (comboDraft || modeDraft || addressDraft !== null) event.preventDefault();
+  if (skillDrafts.size || comboDraft || modeDraft || addressDraft !== null) event.preventDefault();
 });
 
 async function renderGlobalConfig() {

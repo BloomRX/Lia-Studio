@@ -16,6 +16,52 @@ from app.lia import skills, storage, hub_skills
 
 
 class TestProgressiveSkills(unittest.TestCase):
+    def test_hub_uses_verified_bytes_for_catalog_and_detail(self):
+        with tempfile.TemporaryDirectory() as root, installed(Path(root)) as hub:
+            skill_id = "lia-game-qa-plan"
+            path = hub / skill_id / "SKILL.md"
+            original = path.read_bytes()
+            read_file = Path.open
+            for detail in (False, True):
+                reads = []
+
+                def open_once(file, *args, **kwargs):
+                    if file == path:
+                        reads.append(file)
+                        self.assertEqual(len(reads), 1, "não reabrir o arquivo após verificar a árvore")
+                    return read_file(file, *args, **kwargs)
+
+                with patch.object(Path, "open", open_once):
+                    if detail:
+                        self.assertEqual(skills.get_skill(skill_id)["content"], original.decode())
+                    else:
+                        meta = next(x for x in skills.list_skills() if x["id"] == skill_id)
+                        self.assertEqual(meta["title"], skill_id)
+                        self.assertNotIn("content", meta)
+                self.assertEqual(reads, [path])
+
+    def test_user_library_rejects_redirects_before_read_or_write(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = storage.Storage(Path(root))
+            item = skills.create_skill(store, "# Minha Skill\n")
+            path = store.projects_dir / "_skills" / item["id"] / "SKILL.md"
+            local_lstat = Path.lstat
+            for redirected in (path.parent.parent, path.parent, path):
+                def inspect(file):
+                    info = local_lstat(file)
+                    if file == redirected:
+                        return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)
+                    return info
+
+                with patch.object(Path, "lstat", inspect), patch.object(store, "_atomic_write") as write:
+                    with self.assertRaises(storage.StorageError):
+                        skills.list_skills(store)
+                    with self.assertRaises(storage.StorageError):
+                        skills.get_skill(item["id"], store)
+                    with self.assertRaises(storage.StorageError):
+                        skills.save_skill(store, item["id"], "# Outra", item["revision"])
+                    write.assert_not_called()
+
     def test_list_is_metadata_only_and_get_loads_content_on_demand(self):
         with tempfile.TemporaryDirectory(prefix="lia_skills_") as temp:
             store = storage.Storage(Path(temp))

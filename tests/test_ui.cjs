@@ -10,7 +10,19 @@ const exportResult = { textContent: '' };
 const exportDest = { value: '' };
 const stageNote = { value: '' };
 const toast = { hidden: true, textContent: '' };
-const view = { innerHTML: '' };
+// O editor clássico ganha novos controles a cada substituição do HTML.
+let skillFields = {};
+const view = {
+  get innerHTML() { return this.html || ''; },
+  set innerHTML(html) {
+    this.html = html;
+    skillFields = {};
+    for (const [, id] of html.matchAll(/<(?:input|textarea) id="(skill-title|skill-content)"/g)) {
+      const value = id === 'skill-content' ? html.match(/id="skill-content"[^>]*>([^<]*)<\/textarea>/)[1] : '';
+      skillFields[id] = Object.assign(new EventTarget(), {value});
+    }
+  },
+};
 let onHashChange;
 const desktopReload = {hidden:true};
 let reloads = 0;
@@ -49,6 +61,8 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   let focused = 0;
   view.focus = () => focused++;
   context.document.body = {dataset: {}};
+  const getById = context.document.getElementById;
+  context.document.getElementById = id => skillFields[id] || getById(id);
   context.document.querySelectorAll = () => [];
   context.fetch = async (url, options) => {
     calls.push([options.method, url, options.body]);
@@ -1015,13 +1029,10 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   const shell = {dataset: {}};
   const leftToggle = {attributes: {}, setAttribute(k,v) {this.attributes[k]=v;}};
   const rightToggle = {attributes: {}, setAttribute(k,v) {this.attributes[k]=v;}};
-  const skillTitle = {value: 'Loop de gameplay'};
-  const skillContent = {value: 'Quando usar: revisar o core loop.'};
   context.document.body = {dataset: {}};
   context.document.querySelector = () => shell;
   context.document.getElementById = id => ({view, toast, 'shell-context': shellContext,
-    'toggle-left': leftToggle, 'toggle-right': rightToggle,
-    'skill-title': skillTitle, 'skill-content': skillContent})[id];
+    'toggle-left': leftToggle, 'toggle-right': rightToggle})[id] || skillFields[id];
   const pageCalls = [];
   let agentRuntimeEnabled = false;
   let agentRuns = [];
@@ -1116,13 +1127,20 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   assert.match(view.innerHTML, /Criar Skill/);
   assert.doesNotMatch(view.innerHTML, /PROJECT WORKSPACE/);
   assert.equal(context.document.body.dataset.space, 'skills');
+  skillFields['skill-title'].value = 'Loop de gameplay';
+  skillFields['skill-content'].value = 'Quando usar: revisar o core loop.';
   await context.window.createUserSkill();
   assert.equal(pageCalls.at(-1).url, '/api/skills');
   assert.equal(pageCalls.at(-1).options.method, 'POST');
   assert.match(JSON.parse(pageCalls.at(-1).options.body).content, /^# Loop de gameplay/);
   assert.equal(context.location.hash, '#/skills/lia-user-abcdef123456');
   await context.renderSkills('lia-user-abcdef123456', 'edit');
+  const skillContent = skillFields['skill-content'];
   skillContent.value = '# Minha Skill\n\nRevisada.';
+  skillContent.dispatchEvent(new Event('input'));
+  await context.renderSkills('lia-user-abcdef123456', 'edit');
+  assert.notEqual(skillFields['skill-content'], skillContent);
+  assert.equal(skillFields['skill-content'].value, '# Minha Skill\n\nRevisada.');
   await context.window.saveUserSkill();
   assert.equal(pageCalls.at(-1).options.method, 'PUT');
   assert.equal(JSON.parse(pageCalls.at(-1).options.body).revision, 'a'.repeat(64));
@@ -1132,6 +1150,9 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   assert.match(view.innerHTML, /Revisar &lt;img/);
   assert.doesNotMatch(view.innerHTML, /<img src=x onerror=alert/);
   assert.doesNotMatch(view.innerHTML, /onclick="saveUserSkill/);
+  const beforeHub = pageCalls.length;
+  await context.window.saveUserSkill();
+  assert.equal(pageCalls.length, beforeHub);
   await context.window.copySelectedSkill();
   assert.equal(pageCalls.at(-1).options.method, 'POST');
   assert.equal(context.location.hash, '#/skills/lia-user-abcdef123456/edit');

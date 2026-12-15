@@ -29,7 +29,7 @@ def _lock():
                     for name, item in zip(ids, lock["locks"]))):
             return None
         return lock, {name: item["treeSha256"] for name, item in zip(ids, lock["locks"])}
-    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         return None
 
 
@@ -41,7 +41,7 @@ def _tree_sha256(files: dict[str, str]) -> str:
     return digest.hexdigest()
 
 
-def _local_stat(path: Path):
+def local_stat(path: Path):
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         raise OSError("redirecionamento na instalação de Skill")
@@ -53,7 +53,7 @@ def _payload_paths(folder: Path) -> dict[str, Path]:
     files = {}
     while pending:
         for path in pending.pop().iterdir():
-            info = _local_stat(path)
+            info = local_stat(path)
             if stat.S_ISDIR(info.st_mode):
                 pending.append(path)
             elif stat.S_ISREG(info.st_mode) and info.st_size <= MAX_FILE:
@@ -65,40 +65,60 @@ def _payload_paths(folder: Path) -> dict[str, Path]:
 
 def verified_paths(skill_id: str) -> dict[str, Path]:
     """Only exact, unchanged files of an allowlisted Hub installation are visible."""
+    return _verified(skill_id, _lock())[0]
+
+
+def verified_markdown(skill_id: str) -> bytes | None:
+    """Return the same bytes checked against the pin, without reopening the path."""
+    return _verified(skill_id, _lock())[1]
+
+
+def verified_catalog():
     locked = _lock()
+    if locked:
+        for skill_id in locked[1]:
+            _, markdown = _verified(skill_id, locked)
+            if markdown is not None:
+                yield skill_id, markdown
+
+
+def _verified(skill_id, locked):
     if not locked or not isinstance(skill_id, str) or skill_id not in locked[1]:
-        return {}
+        return {}, None
     lock, pins = locked
     try:
         folder = SKILLS_DIR / skill_id
-        if any(not stat.S_ISDIR(_local_stat(path).st_mode) for path in (SKILLS_DIR.parent, SKILLS_DIR, folder)):
-            return {}
-        info = _local_stat(RECEIPT)
+        if any(not stat.S_ISDIR(local_stat(path).st_mode) for path in (SKILLS_DIR.parent, SKILLS_DIR, folder)):
+            return {}, None
+        info = local_stat(RECEIPT)
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE:
-            return {}
+            return {}, None
         with RECEIPT.open("rb") as stream:
             raw = stream.read(MAX_FILE + 1)
         if len(raw) > MAX_FILE:
-            return {}
+            return {}, None
         receipt = json.loads(raw.decode("utf-8"))
         if (receipt["schemaVersion"] != 1 or
                 receipt["sourceCommit"] != lock["sourceCommit"] or
                 receipt["manifestSha256"] != lock["manifestSha256"] or
                 set(receipt["skills"]) != pins.keys()):
-            return {}
+            return {}, None
         files = receipt["skills"][skill_id]
         if (not isinstance(files, dict) or "SKILL.md" not in files or
                 any(not HASH.fullmatch(expected) for expected in files.values()) or
                 _tree_sha256(files) != pins[skill_id]):
-            return {}
+            return {}, None
         found = _payload_paths(folder)
         if found.keys() != files.keys():
-            return {}
+            return {}, None
+        markdown = None
         for rel, path in found.items():
             with path.open("rb") as stream:
                 data = stream.read(MAX_FILE + 1)
             if len(data) > MAX_FILE or hashlib.sha256(data).hexdigest() != files[rel]:
-                return {}
-        return found
+                return {}, None
+            if rel == "SKILL.md":
+                markdown = data
+        return found, markdown
     except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
-        return {}
+        return {}, None

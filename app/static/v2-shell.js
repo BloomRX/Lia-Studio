@@ -292,6 +292,7 @@ window.LiaV2Shell = (() => {
     switcher.textContent = sidebar.hidden ? "Experimentar V2" : "Voltar à interface anterior";
     displayHome();
     if (space === "config") window.LiaV2Settings?.display();
+    if (space === "skills") navigate();
     switcher.focus({preventScroll: true});
     update();
     loadIndex();
