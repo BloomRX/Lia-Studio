@@ -8,6 +8,8 @@ const vm = require('node:vm');
 const elements = {
   view: {innerHTML: '', focus() {}},
   toast: {textContent: '', hidden: true},
+  newproj: {hidden: false},
+  'np-type': {value: 'game'},
   'np-name': {value: 'Ilhas'},
   'np-loc': {value: ''},
   'np-intent': {value: 'preciso de um prompt para executor'},
@@ -75,14 +77,14 @@ vm.runInNewContext(source.replace(/navigate\(\);\s*$/, ''),context);
   context.fetch = fetch;
   radios[0].checked=false; radios[1].checked=true; // escolha consciente do Dev
   await context.createProject();
-  assert.deepEqual(JSON.parse(calls.at(-1)[1].body), {name:'Ilhas',start_route:'brief'});
+  assert.deepEqual(JSON.parse(calls.at(-1)[1].body), {name:'Ilhas',start_route:'brief',project_type:'game'});
   assert.equal(context.location.hash,'#/project/project-1/bootstrap');
   // Manual selection remains possible even after a suggestion.
   radios[1].checked=false;radios[0].checked=true;
   elements['np-loc'].value = '  pasta-do-jogo  ';
   await context.createProject();
   assert.deepEqual(JSON.parse(calls.at(-1)[1].body),
-    {name:'Ilhas',location:'pasta-do-jogo',start_route:'guided'});
+    {name:'Ilhas',location:'pasta-do-jogo',start_route:'guided',project_type:'game'});
   const inputs={
     'b-idea':'Explorar ilhas','b-origin':'','b-exp':'Curiosidade','b-aud':'','b-plat':'',
     'b-pillars':'','b-rest':'','b-ref':'','b-vs':'','b-eng':'','b-delivery':'Protótipo',

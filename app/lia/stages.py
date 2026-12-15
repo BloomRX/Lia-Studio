@@ -1,4 +1,4 @@
-"""Estágios do jogo e gates explícitos; nenhuma transição por inferência de tarefas.
+"""Estágios do projeto e gates explícitos; nenhuma transição por inferência de tarefas.
 
 O estágio pertence ao índice de projetos. `phase` é apenas a atividade da alpha
 (bootstrap/plan/execute/qa/release), não um estágio do jogo.
@@ -16,6 +16,8 @@ LABELS = {
     "production": "Produção", "delivery": "Entrega",
 }
 REQUIRED_DOCS = ("PROJECT_BRIEF.md", "GDD.md", "SCOPE.md", "DECISIONS.md")
+GENERIC_DOCS = ("PROJECT_BRIEF.md", "SCOPE.md", "DECISIONS.md")
+GENERIC_LABELS = {**LABELS, "mvp": "Primeira versão"}
 NEXT_STEPS = {
     "mvp": "Planejar e validar uma primeira versão jogável com evidência real.",
     "production": "Planejar módulos de produção e QA contínuo.",
@@ -42,6 +44,8 @@ def evaluate(storage: Storage, project_id: str) -> Dict[str, Any]:
     if entry is None:
         raise StorageError("projeto não encontrado")
     stage = entry.get("stage", "preparation")
+    game = entry["project_type"] == "game"
+    labels = LABELS if game else GENERIC_LABELS
     if stage not in STAGES:
         raise StorageError("estágio do projeto inválido")
     next_stage = STAGES[STAGES.index(stage) + 1] if stage != "delivery" else None
@@ -65,7 +69,7 @@ def evaluate(storage: Storage, project_id: str) -> Dict[str, Any]:
 
     if stage == "preparation":
         docs = storage.list_docs(project_id)
-        for name in REQUIRED_DOCS:
+        for name in (REQUIRED_DOCS if game else GENERIC_DOCS):
             _require(blockers, name in docs and bool(storage.read_doc(project_id, name).strip()),
                      "DOCUMENT_MISSING", f"Prepare o documento {name}.")
         _require(blockers, _idea_present(storage.read_doc(project_id, "PROJECT_BRIEF.md")),
@@ -76,7 +80,7 @@ def evaluate(storage: Storage, project_id: str) -> Dict[str, Any]:
                  "ACCEPTANCE_MISSING", "Defina tarefas e critérios de aceite em cada módulo.")
         tasks = [t for m in modules for t in m.get("tasks", [])]
         _require(blockers, bool(tasks) and all(t.get("execution_status") == "succeeded" for t in tasks),
-                 "EXECUTION_NOT_VERIFIED", "É necessária execução real; simulação não implementa o jogo.")
+                 "EXECUTION_NOT_VERIFIED", "É necessária execução real; simulação não implementa o projeto.")
         _require(blockers, bool(tasks) and all(t.get("validation_status") == "passed" for t in tasks),
                  "VALIDATION_MISSING", "Valide as tarefas com evidências reais.")
         checks = qa.get_verifications(storage, project_id)
@@ -88,9 +92,9 @@ def evaluate(storage: Storage, project_id: str) -> Dict[str, Any]:
                  "MODULES_INCOMPLETE", "Revise o aceite de todos os módulos planejados.")
 
     return {
-        "stage": stage, "stage_label": LABELS[stage],
+        "stage": stage, "stage_label": labels[stage],
         "next_stage": next_stage,
-        "next_stage_label": LABELS.get(next_stage),
+        "next_stage_label": labels.get(next_stage),
         "status": "complete" if next_stage is None else ("blocked" if blockers else "ready"),
         "requires_approval": next_stage is not None,
         "blockers": blockers,
@@ -137,5 +141,8 @@ def advance(storage: Storage, project_id: str, target: str, approved: bool, note
             raise StorageError("transição de estágio fora da ordem ou já aplicada")
         if gate["blockers"]:
             raise StorageError("gate bloqueado: " + "; ".join(b["message"] for b in gate["blockers"]))
-        storage.record_stage_transition(project_id, gate["stage"], target, note.strip(), NEXT_STEPS[target])
+        step = NEXT_STEPS[target]
+        if target == "mvp" and storage.get_entry(project_id)["project_type"] != "game":
+            step = "Planejar e validar uma primeira versão com evidência real."
+        storage.record_stage_transition(project_id, gate["stage"], target, note.strip(), step)
         return evaluate(storage, project_id)

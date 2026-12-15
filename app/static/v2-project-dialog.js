@@ -25,8 +25,9 @@ window.LiaV2ProjectDialog = (() => {
   function general(entry) {
     return details([
       ["Nome do projeto", entry.name],
+      ["Tipo de projeto", projectType(entry).name],
       ["Situação", entry.archived ? "Arquivado" : stateLabel(entry.status)],
-      ["Fase atual", STAGE_LABELS[entry.stage]],
+      ["Fase atual", stageLabels(entry)[entry.stage]],
       ["Pasta local", entry.location],
       ["Próximo passo", entry.next_step],
     ]);
@@ -103,8 +104,10 @@ window.LiaV2ProjectDialog = (() => {
       {label: "Agentes", content: agents(snapshot)},
       {label: "Recursos", content: linked, onActivate() {
         if (links.children.length) return;
-        if (snapshot?.engine) engine.append(profile(snapshot.engine));
-        else load(engine, "/engines", data => profile(data.profile));
+        if (isGame(entry)) {
+          if (snapshot?.engine) engine.append(profile(snapshot.engine));
+          else load(engine, "/engines", data => profile(data.profile));
+        }
         load(links, "/assets/resource-catalog", resources);
       }},
       {label: "Permissões", content: policy, onActivate() {

@@ -188,7 +188,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         return {"projects": storage.list_projects()}
 
     if method == "POST" and pid is None:
-        if set(body) - {"name", "location", "start_route"}:
+        if set(body) - {"name", "location", "start_route", "project_type"}:
             raise StorageError("campos inválidos ao criar projeto")
         name = body.get("name")
         if not isinstance(name, str) or not name.strip():
@@ -196,7 +196,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         location = body.get("location")
         if location is not None and not isinstance(location, str):
             raise StorageError("local do projeto deve ser um caminho textual")
-        entry = storage.create_project(name.strip(), location, body.get("start_route", "guided"))
+        entry = storage.create_project(name.strip(), location, body.get("start_route", "guided"),
+                                       project_type=body.get("project_type", "game"))
         return entry, 201
 
     if pid is None:
@@ -210,6 +211,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         modules = planning.get_modules(storage, pid)
         conflicts_list = conflicts.detect_conflicts(decisions)
         gate = stages.evaluate(storage, pid)
+        game = entry["project_type"] == "game"
         return {
             "entry": entry,
             "stage_gate": gate,
@@ -229,8 +231,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             "qa": qa.get_verifications(storage, pid),
             "release": release.get_release(storage, pid),
             "resume": planning.build_resume(storage, pid),
-            "engine": engines.get_profile(storage, pid),
-            "engine_catalog": engines.get_catalog(),
+            "engine": engines.get_profile(storage, pid) if game else None,
+            "engine_catalog": engines.get_catalog() if game else [],
             "providers": providers.describe_runtime(storage),
         }
 

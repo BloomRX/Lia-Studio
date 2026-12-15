@@ -331,6 +331,56 @@ class TestStorage(Base):
 
 
 class TestPersistence(Base):
+    def test_untyped_indexes_are_read_only_game_views_with_exact_backups(self):
+        pid = self.store.create_project("Legado")["id"]
+        path = self.store.projects_dir / storage.INDEX_FILE
+        backup = path.with_suffix(".json.bak")
+        entry = self.store.get_entry(pid)
+        del entry["project_type"], entry["start_route"]
+        entry["extension"] = {"keep": True}
+        for version in (1, 2):
+            raw = {"version": version, "projects": [entry]}
+            original = ("\r\n" + json.dumps(raw, indent=1) + "\r").encode()
+            path.write_bytes(original)
+            previous_backup = backup.read_bytes()
+            reopened = storage.Storage(self.store.projects_dir)
+            with patch.object(reopened, "_atomic_write", side_effect=AssertionError("escrita ao abrir")):
+                self.assertEqual(reopened.get_entry(pid)["project_type"], "game")
+                self.assertEqual(reopened.list_projects()[0]["project_type"], "game")
+                self.assertIn("GDD.md", str(stages.evaluate(reopened, pid)["blockers"]))
+            self.assertEqual((path.read_bytes(), backup.read_bytes()), (original, previous_backup))
+            reopened.create_project("Estudo", project_type="research")
+            self.assertEqual(backup.read_bytes(), original)
+            self.assertEqual(json.loads(path.read_bytes())["projects"][0], entry)
+        bootstrap.run_bootstrap(self.store, pid, {"idea": "Ilhas"})
+        self.assertIn("GDD.md", self.store.list_docs(pid))
+
+    def test_project_type_validation_and_divergent_bytes_precede_replacement(self):
+        self.store.create_project("Primeiro")
+        root = self.store.projects_dir
+        path = root / storage.INDEX_FILE
+        original = path.read_bytes()
+        for invalid in (None, False, 1, [], {}, "", "Game", " game", "unknown"):
+            with self.assertRaises(storage.StorageError):
+                self.store.create_project("Inválido", str(root / "extra"), project_type=invalid)
+        self.assertFalse((root / "extra").exists())
+        self.assertEqual(path.read_bytes(), original)
+        read = Path.read_bytes
+        def diverge(file):
+            content = read(file)
+            return content + b" " if file.suffix == ".tmp" and b'"sdk"' in content else content
+        before = set(root.iterdir())
+        with patch.object(Path, "read_bytes", diverge), self.assertRaises(storage.StorageError):
+            self.store.create_project("Kit", project_type="sdk")
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(set(root.iterdir()), before)
+        broken = original.replace(b'"game"', b'"unknown"')
+        path.write_bytes(broken)
+        with self.assertRaises(storage.StorageError):
+            self.store.create_project("Outro")
+        self.assertEqual(path.read_bytes(), broken)
+        self.assertEqual(set(root.iterdir()), before)
+
     def test_single_source_of_truth_and_versioned_files(self):
         e = self.store.create_project("Jogo")
         pid = e["id"]

@@ -9,7 +9,7 @@ function homeComposer() {
   box.className = "v2-composer";
   const label = document.createElement("label");
   label.htmlFor = input.id;
-  label.append(LiaV2.icon("idea"), "Descreva sua ideia de jogo");
+  label.append(LiaV2.icon("idea"), "Descreva sua ideia");
   const action = LiaV2.button("Sugerir rota", {primary: true, symbol: "next"});
   action.setAttribute("aria-controls", "np-suggestion newproj");
   action.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");

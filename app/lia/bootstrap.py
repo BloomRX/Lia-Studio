@@ -1,4 +1,4 @@
-"""Etapa 0 — preparação do jogo (documental, sem gameplay).
+"""Etapa 0 — preparação documental de projetos.
 
 Recebe as respostas do Dev (conversa guiada) e gera os documentos iniciais do
 projeto a partir do método da skill lia-game-project-bootstrap. Não escreve código
@@ -51,7 +51,8 @@ def _label_tag(label: str) -> str:
     return f"[{label}]"
 
 
-def build_decisions(answers: Dict[str, Any], include_brief: bool = False) -> List[Dict[str, str]]:
+def build_decisions(answers: Dict[str, Any], include_brief: bool = False, *,
+                    game: bool = True) -> List[Dict[str, str]]:
     """Constrói decisões estruturadas: o que o Dev informou vira 'confirmado';
     lacunas viram 'em aberto'. Nunca se inventa 'confirmado'."""
     decs: List[Dict[str, str]] = []
@@ -67,17 +68,20 @@ def build_decisions(answers: Dict[str, Any], include_brief: bool = False) -> Lis
     if audience:
         add("Público", "confirmado", audience)
     else:
-        add("Público", "em aberto", "Não informado na Etapa 0", "Quem joga? faixa etária/perfil?")
+        add("Público", "em aberto", "Não informado na Etapa 0",
+            "Quem joga? faixa etária/perfil?" if game else "A quem se destina o projeto?")
 
     if platform:
         add("Plataforma", "confirmado", platform)
     else:
-        add("Plataforma", "em aberto", "Não informada", "PC, mobile, console, web?")
+        add("Plataforma", "em aberto", "Não informada",
+            "PC, mobile, console, web?" if game else "Onde o resultado será usado?")
 
-    if engine:
-        add("Engine/perfil", "proposto", engine, "Núcleo é agnóstico; definir depois se quiser.")
-    else:
-        add("Engine/perfil", "em aberto", "Nenhuma escolhida", "Opcional nesta etapa; núcleo agnóstico a engine.")
+    if game:
+        if engine:
+            add("Engine/perfil", "proposto", engine, "Núcleo é agnóstico; definir depois se quiser.")
+        else:
+            add("Engine/perfil", "em aberto", "Nenhuma escolhida", "Opcional nesta etapa; núcleo agnóstico a engine.")
 
     if restrictions:
         add("Restrições", "confirmado", restrictions)
@@ -148,33 +152,17 @@ def run_bootstrap(storage: Storage, project_id: str, answers: Dict[str, Any]) ->
         route = start_routes.validate_route(entry.get("start_route", "guided"))
         if route == "brief":
             start_routes.validate_brief_answers(answers)
-        return _run_bootstrap(storage, project_id, answers)
+        return _run_bootstrap(storage, project_id, answers, entry, route)
 
 
-def _run_bootstrap(storage: Storage, project_id: str, answers: Dict[str, Any]) -> Dict[str, Any]:
-    # Evita sobrescrever parte do wizard quando um documento/journal é um link.
+def _run_bootstrap(storage: Storage, project_id: str, answers: Dict[str, Any],
+                   entry: Dict[str, Any], route: str) -> Dict[str, Any]:
     folder = storage.project_path(project_id)
-    entry = storage.get_entry(project_id)
-    route = start_routes.validate_route(entry.get("start_route", "guided"))
-    route_docs = ("EXECUTION_BRIEF.md",) if route == "brief" else ()
-    for doc in ("PROJECT_BRIEF.md", "GDD.md", "SCOPE.md", "REFERENCIAS.md",
-                "DECISIONS.md", "JOURNAL.md", *route_docs):
-        path = folder / doc
-        if path.is_symlink() or (path.exists() and not path.is_file()):
-            raise StorageError(f"documento inválido para Etapa 0: {doc}")
-    # decisions.json participa do mesmo fluxo: detectar corrupção/backup inválido
-    # antes de regravar qualquer documento. Não é transação entre processos.
-    storage.preflight_structured_write(project_id, "decisions.json")
-    if not entry or entry.get("archived"):
+    game = entry["project_type"] == "game"
+    if entry.get("archived"):
         raise StorageError("reabra o projeto antes de iniciar a Etapa 0")
     if entry.get("stage", "preparation") != "preparation":
         raise StorageError("Etapa 0 só pode ser iniciada na Preparação")
-    # O gerador é de uso único. A UI oculta o wizard após a geração, mas a API
-    # também deve proteger documentos editados e decisões registradas pelo Dev.
-    # Em caso de falha parcial, preservar o conteúdo para revisão manual.
-    generated = ("PROJECT_BRIEF.md", "GDD.md", "SCOPE.md", "REFERENCIAS.md", "DECISIONS.md", *route_docs)
-    if any((folder / doc).exists() for doc in generated) or (folder / "decisions.json").exists():
-        raise StorageError("Etapa 0 já iniciada; revise e edite documentos/decisões sem regenerá-los")
     proj_name = entry["name"]
     idea = (answers.get("idea") or "").strip() or "_(ideia ainda não descrita — [em aberto])_"
     experience = (answers.get("experience") or "").strip() or "_(a definir — [em aberto])_"
@@ -184,16 +172,17 @@ def _run_bootstrap(storage: Storage, project_id: str, answers: Dict[str, Any]) -
     pillars = _fmt_list(answers.get("pillars"))
     restrictions = (answers.get("restrictions") or "").strip() or "_(nenhuma declarada — [em aberto])_"
     references = answers.get("references") or []
-    vertical = (answers.get("vertical_slice") or "").strip() or (
+    default_slice = (
         "Primeira fatia sugerida: validar os pilares centrais em uma demo jogável mínima. "
         "Isto NÃO é o limite do jogo — é só o primeiro teste de validação. [proposto]"
-    )
+    ) if game else "_(a definir — [em aberto])_"
+    vertical = (answers.get("vertical_slice") or "").strip() or default_slice
     t = _today()
 
     # PROJECT_BRIEF.md
     brief = f"""# Brief do Projeto — {proj_name}
 
-> Status: rascunho (Etapa 0). Não implementa o jogo. Atualizado em {t}.
+> Status: rascunho (Etapa 0). {"Não implementa o jogo." if game else "Sem execução."} Atualizado em {t}.
 
 ## Ideia em uma frase
 {idea}
@@ -205,10 +194,10 @@ def _run_bootstrap(storage: Storage, project_id: str, answers: Dict[str, Any]) -
 {origin}
 
 ## Público
-- Faixa etária / perfil: {audience or '_(a definir — [em aberto])_'} — estado: {"confirmado" if audience else "em aberto"}
+- {"Faixa etária / perfil" if game else "Destinatários"}: {audience or '_(a definir — [em aberto])_'} — estado: {"confirmado" if audience else "em aberto"}
 - Plataforma alvo: {platform or '_(a definir — [em aberto])_'} — estado: {"confirmado" if platform else "em aberto"}
 
-## Pilares (o que define o jogo)
+## Pilares (o que define o {"jogo" if game else "projeto"})
 {pillars}
 
 ## Referências de direção (inspiração, não cópia)
@@ -217,7 +206,7 @@ def _run_bootstrap(storage: Storage, project_id: str, answers: Dict[str, Any]) -
 ## Restrições conhecidas
 {restrictions}
 
-## Vertical slice sugerida (primeiro teste, NÃO o limite)
+## {"Vertical slice sugerida (primeiro teste, NÃO o limite)" if game else "Primeiro recorte sugerido"}
 {vertical}
 
 ---
@@ -230,7 +219,8 @@ Rótulos usados: `confirmado` · `proposto` · `suposição` · `em aberto`
                   "O projeto continua nesta mesma pipeline.\n")
 
     # GDD.md (derivado, marcado como proposto onde incerto)
-    gdd = f"""# GDD (Game Design Document) — {proj_name}
+    if game:
+        gdd = f"""# GDD (Game Design Document) — {proj_name}
 
 > Status: rascunho (Etapa 0). Não implementa o jogo. Atualizado em {t}.
 
@@ -266,8 +256,8 @@ _（a definir — [em aberto]）_
 _（a definir — [em aberto]）_
 """
 
-    # SCOPE.md
-    scope = f"""# Escopo — {proj_name}
+        # SCOPE.md
+        scope = f"""# Escopo — {proj_name}
 
 > Status: rascunho (Etapa 0). Atualizado em {t}.
 
@@ -290,6 +280,23 @@ _（a definir — [em aberto]）_
 | REFERENCIAS | {"concluído" if references else "pendente"} | |
 | Perfil de engine | {"confirmado" if answers.get("engine") else "em aberto"} | |
 """
+    else:
+        scope = f"""# Escopo — {proj_name}
+
+> Rascunho da Etapa 0. Atualizado em {t}.
+
+## Objetivo
+{idea}
+
+## Primeiro recorte
+{vertical}
+
+## Restrições conhecidas
+{restrictions}
+
+## Fora do escopo e critérios de aceite
+_(a definir — [em aberto])_
+"""
 
     # REFERENCIAS.md
     referencias = f"""# Referências e política de assets — {proj_name}
@@ -310,34 +317,50 @@ _（a definir — [em aberto]）_
   e não está licenciada pela MIT para apropriação ou representação como produto oficial.
 """
 
-    decs = build_decisions(answers, include_brief=(route == "brief"))
+    decs = build_decisions(answers, include_brief=(route == "brief"), game=game)
     decisions_md = render_decisions_md(decs)
 
-    execution_brief = start_routes.render_brief(proj_name, answers) if route == "brief" else None
+    documents = {"PROJECT_BRIEF.md": brief}
+    if game:
+        documents["GDD.md"] = gdd
+    documents.update({"SCOPE.md": scope, "DECISIONS.md": decisions_md, "REFERENCIAS.md": referencias})
+    if route == "brief":
+        documents["EXECUTION_BRIEF.md"] = start_routes.render_brief(proj_name, answers, game=game)
+
+    # Verificar os mesmos destinos que serão escritos. O gerador é de uso único.
+    for doc in documents:
+        path = folder / doc
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise StorageError(f"documento inválido para Etapa 0: {doc}")
+    storage.preflight_structured_write(project_id, "decisions.json")
+    if any((folder / doc).exists() for doc in documents) or (folder / "decisions.json").exists():
+        raise StorageError("Etapa 0 já iniciada; revise e edite documentos/decisões sem regenerá-los")
+    # O journal pode ser anterior à preparação. Falhar antes do primeiro documento.
+    storage.read_doc(project_id, "JOURNAL.md")
+    try:
+        for text in documents.values():
+            text.encode("utf-8")
+    except UnicodeError as exc:
+        raise StorageError("texto inválido na Etapa 0") from exc
 
     # A mesma fonte documental e os mesmos gates para as duas rotas. Em falha
     # parcial, não regenerar por cima: o conteúdo fica para revisão manual.
-    storage.write_doc(project_id, "PROJECT_BRIEF.md", brief)
-    storage.write_doc(project_id, "GDD.md", gdd)
-    storage.write_doc(project_id, "SCOPE.md", scope)
-    storage.write_doc(project_id, "REFERENCIAS.md", referencias)
-    storage.write_doc(project_id, "DECISIONS.md", decisions_md)
+    for doc, content in documents.items():
+        storage.write_doc(project_id, doc, content)
     storage.write_structured(project_id, "decisions.json", decs)
-    if execution_brief is not None:
-        storage.write_doc(project_id, "EXECUTION_BRIEF.md", execution_brief)
 
     # journal
+    names = ", ".join(doc.removesuffix(".md") for doc in documents)
     _append_journal(storage, project_id,
-                    "Etapa 0 (preparação) concluída. Docs iniciais gerados: "
-                    "PROJECT_BRIEF, GDD, SCOPE, DECISIONS, REFERENCIAS" +
-                    (", EXECUTION_BRIEF (rascunho, não enviado)." if route == "brief" else "."))
+                    f"Etapa 0 (preparação) concluída. Docs iniciais gerados: {names}" +
+                    (" (rascunho, não enviado)." if route == "brief" else "."))
 
     # avança fase
     storage.update_entry(project_id, phase="plan",
                          next_step="Revisar os documentos e criar o primeiro plano de módulos/tarefas.")
 
     return {
-        "docs": ["PROJECT_BRIEF.md", "GDD.md", "SCOPE.md", "DECISIONS.md", "REFERENCIAS.md"] + list(route_docs),
+        "docs": list(documents),
         "decisions": decs,
         "phase": "plan",
         "start_route": route,

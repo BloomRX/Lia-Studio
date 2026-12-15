@@ -20,7 +20,13 @@ INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
 SCHEMA_VERSION = 2
 PREFERENCES_FILE = "preferences.json"
-_PREFERENCES_FILES = {PREFERENCES_FILE, PREFERENCES_FILE + ".bak"}
+PROJECT_TYPES = ("game", "app", "sdk", "research", "art", "other")
+_EXACT_JSON_FILES = {name + suffix for name in (PREFERENCES_FILE, INDEX_FILE, "decisions.json")
+                     for suffix in ("", ".bak")}
+_EXACT_FILES = _EXACT_JSON_FILES | {
+    "PROJECT_BRIEF.md", "EXECUTION_BRIEF.md", "GDD.md", "SCOPE.md", "DECISIONS.md",
+    "REFERENCIAS.md", "JOURNAL.md",
+}
 GLOBAL_FILES = {"lia_settings.json", "runtime_policy.json", "combo_declarations.json", "gateway_connection.json",
                 "agent_accounts.json", PREFERENCES_FILE}
 
@@ -100,6 +106,12 @@ class FieldError(StorageError):
             "field": field, "reason": reason, "expected": expected, "action": action}}
 
 
+def validate_project_type(value: Any) -> str:
+    if type(value) is not str or value not in PROJECT_TYPES:
+        raise StorageError("tipo de projeto inválido")
+    return value
+
+
 def _decode_json(text: str, name: str) -> Any:
     """Lê v1 sem envelope e v2 com envelope, sem regravar ao ler."""
     try:
@@ -114,6 +126,8 @@ def _decode_json(text: str, name: str) -> Any:
             or not isinstance(p.get("folder"), str) for p in raw["projects"]
         ):
             raise StorageError(f"índice de projetos inválido em {name}")
+        for entry in raw["projects"]:
+            validate_project_type(entry.get("project_type", "game"))
         return raw
     if isinstance(raw, dict) and "schema_version" in raw:
         if name == PREFERENCES_FILE and raw["schema_version"] == SCHEMA_VERSION and set(raw) != {"schema_version", "data"}:
@@ -160,14 +174,15 @@ class Storage:
     def list_projects(self) -> List[Dict[str, Any]]:
         idx = self._read_index()
         # preserva ordem por atualização desc
-        items = [p for p in idx["projects"]]
+        # Projeção de leitura para v1 e v2 anteriores aos tipos. Não migrar o índice.
+        items = [{"project_type": "game", **p} for p in idx["projects"]]
         items.sort(key=lambda p: p.get("updated", ""), reverse=True)
         return items
 
     def get_entry(self, project_id: str) -> Optional[Dict[str, Any]]:
         for p in self._read_index()["projects"]:
             if p["id"] == project_id:
-                return p
+                return {"project_type": "game", **p}
         return None
 
     def _project_folder(self, entry: Dict[str, Any]) -> Path:
@@ -193,8 +208,10 @@ class Storage:
 
     # ---- criação / atualização / exclusão ----
     def create_project(self, name: str, location: Optional[str] = None,
-                       start_route: str = "guided", *, source: dict | None = None) -> Dict[str, Any]:
+                       start_route: str = "guided", *, project_type: str = "game",
+                       source: dict | None = None) -> Dict[str, Any]:
         from .start_routes import validate_route
+        validate_project_type(project_type)
         validate_route(start_route)  # antes de criar diretório ou alterar índice
         if not isinstance(name, str) or not name.strip():
             raise StorageError("nome do projeto é obrigatório")
@@ -210,14 +227,15 @@ class Storage:
                 proj_dir = base_dir / folder
             proj_dir.mkdir(parents=True)
             entry = {
-                "id": pid, "name": name.strip(),
+                "id": pid, "name": name.strip(), "project_type": project_type,
                 "folder": folder if base_dir == self.projects_dir else str(proj_dir),
                 "location": str(proj_dir), "status": "ativo", "archived": False,
                 "created": _now(), "updated": _now(),
                 "phase": "bootstrap",  # atividade da alpha; não é o estágio do jogo
                 "start_route": start_route,  # rota inicial, não é um segundo estágio
                 "stage": "preparation", "stage_history": [],
-                "next_step": "Completar a Etapa 0 (preparação do jogo).",
+                "next_step": ("Completar a Etapa 0 (preparação do jogo)." if project_type == "game"
+                              else "Definir o objetivo e o escopo na Etapa 0."),
             }
             if source is not None:
                 entry["source"] = source
@@ -328,7 +346,8 @@ class Storage:
             if not path.is_file():
                 raise StorageError(f"documento inválido: {doc} não é um arquivo")
             try:
-                return path.read_text(encoding="utf-8")
+                with path.open(encoding="utf-8", newline="" if doc == "JOURNAL.md" else None) as stream:
+                    return stream.read()
             except (OSError, UnicodeError) as exc:
                 raise StorageError(f"não foi possível ler {doc}; revise o arquivo") from exc
 
@@ -432,7 +451,7 @@ class Storage:
         if path.is_symlink():
             raise StorageError(f"link simbólico não permitido em {path.name}")
         try:
-            exact = path.name in _PREFERENCES_FILES
+            exact = path.name in _EXACT_JSON_FILES
             with path.open(encoding="utf-8", newline="" if exact else None) as stream:
                 return stream.read()
         except (OSError, UnicodeError) as exc:
@@ -443,17 +462,13 @@ class Storage:
         name = path.name[:-4] if path.name.endswith(".bak") else path.name
         return _decode_json(Storage._json_text(path), name)
 
-    def _write_json_text(self, path: Path, text: str) -> None:
-        if path.name in _PREFERENCES_FILES:
-            self._atomic_write(path, text, newline="")
-        else:
-            self._atomic_write(path, text)
-
     def _write_json(self, path: Path, data: Any) -> None:
         name = path.name
         payload = data if name == INDEX_FILE else {"schema_version": SCHEMA_VERSION, "data": data}
         try:
             content = json.dumps(payload, ensure_ascii=False, indent=2)
+            if name in _EXACT_JSON_FILES:
+                content.encode("utf-8")  # validar também antes de substituir o backup
         except (TypeError, ValueError) as exc:
             raise StorageError(f"dados não serializáveis em {name}") from exc
         _decode_json(content, name)  # tipo e versão antes de modificar o disco
@@ -464,12 +479,12 @@ class Storage:
             if path.exists():
                 previous = self._json_text(path)
                 _decode_json(previous, name)  # jamais encobrir corrupção ou versão futura
-                self._write_json_text(backup, previous)
+                self._atomic_write(backup, previous)
             elif backup.exists():
                 raise StorageError(f"{name} ausente mas possui backup; recupere antes de gravar")
-            self._write_json_text(path, content)
+            self._atomic_write(path, content)
             if not backup.exists():
-                self._write_json_text(backup, content)  # primeira versão também é recuperável
+                self._atomic_write(backup, content)  # primeira versão também é recuperável
 
     @staticmethod
     def _validate_project_file(path: Path, data: Any, project_id: Optional[str] = None) -> None:
@@ -647,9 +662,9 @@ class Storage:
                 shutil.copy2(path, saved)
             else:
                 saved = None
-            self._write_json_text(path, content)
+            self._atomic_write(path, content)
             if name == PREFERENCES_FILE and not backup.exists():
-                self._write_json_text(backup, content)
+                self._atomic_write(backup, content)
             return {"restored": name, "preserved": saved.name if saved else ""}
 
     def export_project(self, project_id: str, dest_dir: str) -> str:
@@ -704,11 +719,12 @@ class Storage:
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline=newline) as f:
+            exact = path.name in _EXACT_FILES
+            with os.fdopen(fd, "w", encoding="utf-8", newline="" if exact else newline) as f:
                 f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
-            if path.name in _PREFERENCES_FILES and Path(tmp).read_bytes() != encoded:
+            if exact and Path(tmp).read_bytes() != encoded:
                 raise StorageError("o arquivo temporário diverge do conteúdo validado")
             os.replace(tmp, path)
         finally:

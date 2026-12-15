@@ -29,6 +29,11 @@ supervisionáveis, sem substituir a direção criativa do Dev.
   gameplay ou sobrescrita na segunda chamada. A rota breve acrescenta
   `EXECUTION_BRIEF.md` como snapshot não enviado; o Plano e os gates permanecem.
   As Skills são consultáveis; o gerador não interpreta seus templates diretamente.
+- **Abertura de projetos antigos.** Entradas sem `project_type` usam o tipo
+  `game` por compatibilidade. Nesse tipo, se o runtime estiver habilitado,
+  abrir o projeto consulta `GET /api/projects/{id}/agent-runs`. A listagem
+  reconcilia as execuções e pode gravar mudanças de estado mesmo sem iniciar
+  uma nova execução. Os demais tipos não consultam essa lista na abertura.
 - Edição de documentos Markdown e rótulos `confirmado/proposto/suposição/em aberto`.
 - Detecção de **conflitos** entre decisão confirmada e suposição/em-aberto; aba
   Decisões para registro e revisão humana, com proteção contra edição obsoleta e

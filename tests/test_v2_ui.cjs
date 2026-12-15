@@ -69,6 +69,7 @@ class Element extends EventTarget {
     };
   }
   replaceChildren(...nodes) {
+    if (focused !== this && this.contains(focused)) focused = null;
     for (const child of this.children) if (child instanceof Element) child.parent = null;
     this.children = [];
     this.accountNodes = null;
@@ -81,7 +82,7 @@ class Element extends EventTarget {
   }
   get innerHTML() { return this.html; }
   removeAttribute(key) { delete this.attrs[key]; }
-  contains(node) { return node === this || this.children.some(child => child.contains?.(node)); }
+  contains(node) { return node === this || this.children.some(child => child?.contains?.(node)); }
   append(...nodes) {
     for (const node of nodes) {
       if (node instanceof Element) {
@@ -109,16 +110,19 @@ class Element extends EventTarget {
     if (this.tag === 'select') this.selectedIndex = this.children.findIndex(o => o.value === String(value));
     else this._value = String(value);
   }
-  focus() { focused = this; }
+  focus() {
+    for (let el = this; el; el = el.parent) if (el.hidden || el.disabled) return;
+    focused = this;
+  }
   get disabled() { return this._disabled; }
   set disabled(value) {
     this._disabled = value;
-    if (value && focused === this) focused = null;
+    if (value && this.contains(focused)) focused = null;
   }
   get hidden() { return this._hidden; }
   set hidden(value) {
     this._hidden = value;
-    if (value && focused === this) focused = null;
+    if (value && this.contains(focused)) focused = null;
   }
   scrollIntoView(options) { this.scrolled = options.block; }
   // Modelo do comportamento nativo de <dialog> no DOM mínimo.
@@ -312,6 +316,7 @@ function studio(hash, compact = false) {
   const location = {hash};
   // A troca de innerHTML invalida os controles antigos, como no navegador.
   const mounted = new Set();
+  let radios = [];
   Object.defineProperty(nodes.view, 'innerHTML', {
     get() { return this.html; },
     set(html) {
@@ -320,20 +325,32 @@ function studio(hash, compact = false) {
       for (const id of mounted) delete nodes[id];
       mounted.clear();
       for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
-        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|doc-|lia-chat-prompt|mode-sel|combo-json|gateway-|skill-)/.test(id)) continue;
+        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|bootstrap-fields|b-|doc-|lia-chat-prompt|mode-sel|combo-json|gateway-|skill-)/.test(id)) continue;
         assert.ok(!mounted.has(id), 'id duplicado: ' + id);
         mounted.add(id);
         nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
+        const parent = id.startsWith('np-') ? nodes.newproj :
+          id.startsWith('b-') ? nodes['bootstrap-fields'] : null;
+        (parent || this).append(nodes[id]);
         if (id === 'skill-content') nodes[id].value = html.match(/id="skill-content"[^>]*>([^<]*)<\/textarea>/)[1];
         if (id.startsWith('gateway-')) nodes[id].value = attrs.match(/value="([^"]*)"/)?.[1] ?? '';
         if (tag === 'select') {
           const options = html.split('id="' + id + '"')[1].split('</select>')[0];
           for (const [, attrs, text] of options.matchAll(/<option([^>]*)>([^<]*)<\/option>/g)) {
-            nodes[id].append(Object.assign(new Element('option'), {value: text}));
-            if (nodes[id].children.length === 1 || attrs.includes('selected')) nodes[id].value = text;
+            const value = attrs.match(/value="([^"]*)"/)?.[1] ?? text;
+            nodes[id].append(Object.assign(new Element('option'), {value, textContent: text}));
+            if (nodes[id].children.length === 1 || attrs.includes('selected')) nodes[id].value = value;
           }
         }
       }
+      radios = [...html.matchAll(/name="np-route" value="(\w+)"([^>]*)>/g)].map(([, value, attrs]) => {
+        const radio = Object.assign(new Element('input'), {value, checked: /\bchecked\b/.test(attrs)});
+        radio.addEventListener('click', () => {
+          for (const other of radios) other.checked = other === radio;
+        });
+        nodes.newproj.append(radio);
+        return radio;
+      });
     }
   });
   const find = (node, id) => node?.id === id ? node :
@@ -368,7 +385,18 @@ function studio(hash, compact = false) {
     document: {...document, body, getElementById: id => nodes[id] || find(nodes['v2-home'], id) ||
       find(nodes['v2-settings'], id) || find(nodes['v2-settings'], 'v2-accounts')?.accountNodes?.[id],
       addEventListener: (type, callback) => body.addEventListener(type, callback),
-      get activeElement() { return focused; }, querySelectorAll: () => []},
+      get activeElement() { return focused; },
+      querySelector(selector) {
+        if (selector === 'input[name="np-route"]:checked') return radios.find(r => r.checked) || null;
+        if (selector === 'input[name="np-route"]') return radios[0] || null;
+        return null;
+      },
+      querySelectorAll(selector) {
+        if (selector === 'input[name="np-route"]') return radios;
+        if (selector === '#bootstrap-fields input, #bootstrap-fields textarea')
+          return nodes['bootstrap-fields']?.children.filter(el => ['input','textarea'].includes(el.tag)) || [];
+        return [];
+      }},
     fetch: async (url, options = {}) => {
       calls.push([options.method || 'GET', url]);
       payloads.push(options.body && JSON.parse(options.body));
@@ -1389,7 +1417,7 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   const [, categories, recent, links] = root.children;
   assert.deepEqual(categories.children.map(item => item.children[1].children[0].textContent),
     ['Projeto de jogo', 'Aplicativo', 'SDK / Ferramenta', 'Pesquisa e investigação', 'Arte e design', 'Outro projeto']);
-  assert.deepEqual(categories.children.map(item => item.disabled), [false, true, true, true, true, true]);
+  assert.deepEqual(categories.children.map(item => item.disabled), Array(6).fill(false));
   const [heading, grid, full] = recent.children;
   const all = heading.children[1];
   const iconPath = item => item.children[0].children[0].children[0].attrs.d;
@@ -1557,6 +1585,219 @@ test('Home V2 distingue vazio, arquivados, erro, nova tentativa e recuperação'
   assert.ok(calls.every(([method]) => method === 'GET'));
 });
 
+test('Cada categoria escolhe um tipo sem escrever nem alterar a rota, inclusive após remontagem', async () => {
+  const types = ['game', 'app', 'sdk', 'research', 'art', 'other'];
+  for (const [index, kind] of types.entries()) {
+    const {nodes, button, fixtures, calls, payloads, context, go, location} = studio('#/home');
+    await settle();
+    click(button);
+    const category = nodes['v2-home'].children[1].children[index];
+    const fields = {'np-name': 'Atlas', 'np-loc': 'local', 'np-intent': 'Um\nrascunho'};
+    const radios = () => context.document.querySelectorAll('input[name="np-route"]');
+    click(category);
+    assert.equal(nodes['np-type'].value, kind);
+    assert.equal(focused, nodes['np-name']);
+    nodes['np-type'].focus();
+    context.hideNewProject();
+    assert.equal(focused, category);
+    assert.ok(nodes.newproj.hidden);
+    click(category);
+    for (const [id, value] of Object.entries(fields)) nodes[id].value = value;
+    click(radios()[1]);
+    click(nodes['v2-home'].children[1].children[(index + 1) % types.length]);
+    assert.equal(radios()[1].checked, true);
+    nodes['np-type'].value = kind;
+    nodes['np-type'].dispatchEvent(new Event('change'));
+    const old = nodes['np-type'];
+    await go('#/recovery');
+    assert.ok(!nodes['np-type']);
+    await go('#/home');
+    assert.notEqual(old, nodes['np-type']);
+    assert.equal(focused, nodes.view);
+    assert.equal(nodes.newproj.hidden, false);
+    assert.equal(nodes['np-type'].value, kind);
+    assert.deepEqual(radios().map(r => r.checked), [false, true]);
+    for (const [id, value] of Object.entries(fields)) assert.equal(nodes[id].value, value);
+    click(button);
+    assert.equal(focused, button);
+    assert.equal(nodes['np-type'].value, kind);
+    assert.ok(calls.every(([method]) => method === 'GET'));
+    fixtures['/api/projects'] = {id: 'novo'};
+    const submit = nodes.view.innerHTML.match(/onclick="([^"]+)">Criar e abrir/)[1];
+    await vm.runInContext(submit, context);
+    assert.deepEqual(calls.filter(([m]) => m === 'POST'), [['POST','/api/projects']]);
+    assert.deepEqual(payloads.at(-1), {name:'Atlas', location:'local', start_route:'brief', project_type:kind});
+    assert.equal(location.hash, '#/project/novo/bootstrap');
+    await go(location.hash);
+    fixtures['/api/projects'] = {projects: []};
+    await go('#/home');
+    assert.equal(nodes['np-name'].value, '');
+    assert.ok(nodes.newproj.hidden);
+  }
+});
+
+test('Tipo salvo aparece nos recentes e em Geral sem consulta de engine para projeto genérico', async () => {
+  const {nodes, button, fixtures, calls, body, go} = studio('#/recovery');
+  await settle();
+  fixtures['/api/projects'] = {projects: [{id: 'a', name: 'Atlas', project_type: 'sdk', stage: 'mvp'}]};
+  fixtures['/api/projects/a/assets/resource-catalog'] = {links: []};
+  await go('#/home');
+  click(button);
+  const tile = nodes['v2-home'].children[2].children[1].children[0];
+  assert.match(tile.children[0].attrs['aria-label'], /SDK \/ Ferramenta.*Primeira versão/);
+  const project = inspectProject(body, tile.children.at(-1));
+  assert.match(visibleText(project.dialog), /Tipo de projeto.*SDK \/ Ferramenta.*Primeira versão/);
+  click(project.tabs[2]);
+  await settle();
+  assert.ok(calls.every(([method, url]) => method === 'GET' && !url.endsWith('/engines')));
+});
+
+test('Abertura atrasada pela lateral respeita a nova posição do foco', async () => {
+  const {nodes, button, sidebar, fixtures, go, location, calls} = studio('#/recovery');
+  await settle();
+  click(button);
+  await settle();
+  let finish;
+  fixtures['/api/projects'] = new Promise(resolve => { finish = resolve; });
+  const add = sidebar.children[2].children[1];
+  add.focus();
+  click(add);
+  await go(location.hash);
+  assert.equal(focused, nodes.view);
+  sidebar.children[0].focus();
+  finish({projects: []});
+  await settle();
+  assert.ok(!nodes.newproj.hidden);
+  assert.equal(focused, sidebar.children[0]);
+  assert.ok(calls.every(([method]) => method === 'GET'));
+});
+
+test('Resposta de criação atrasada não navega, duplica POST nem toma o foco do novo rascunho', async () => {
+  const {nodes, button, fixtures, calls, context, go, location} = studio('#/home');
+  await settle();
+  click(button);
+  click(context.document.getElementById('v2-research'));
+  nodes['np-name'].value = 'Atlas';
+  click(context.document.querySelector('input[name="np-route"]'));
+  let finish;
+  fixtures['/api/projects'] = new Promise(resolve => { finish = resolve; });
+  const creating = context.createProject();
+  await go('#/recovery');
+  fixtures['/api/projects'] = {projects: []};
+  await go('#/home');
+  nodes['np-name'].value = 'Outro';
+  nodes['np-name'].focus();
+  await context.createProject();
+  finish({id: 'primeiro'});
+  await creating;
+  assert.equal(location.hash, '#/home');
+  assert.equal(focused, nodes['np-name']);
+  assert.equal(nodes['np-name'].value, 'Outro');
+  assert.equal(nodes['np-type'].value, 'research');
+  assert.deepEqual(calls.filter(([m]) => m === 'POST'), [['POST','/api/projects']]);
+});
+
+test('Criar projeto e carregar exemplo mantêm a edição feita durante o envio na Home', async () => {
+  for (const action of ['createProject', 'loadExample']) {
+    const {nodes, button, fixtures, context, location} = studio('#/home');
+    await settle();
+    click(button);
+    click(context.document.getElementById('v2-research'));
+    nodes['np-name'].value = 'Atlas';
+    click(context.document.querySelector('input[name="np-route"]'));
+    let finish;
+    fixtures[action === 'createProject' ? '/api/projects' : '/api/example'] =
+      new Promise(resolve => { finish = resolve; });
+    const pending = context[action]();
+    nodes['np-name'].value = 'Outro';
+    finish({id:'atlas'});
+    await pending;
+    assert.equal(location.hash, '#/home');
+    assert.equal(nodes['np-name'].value, 'Outro');
+    assert.match(nodes.toast.textContent, /rascunho/i);
+  }
+});
+
+test('Etapa 0 preserva edições durante o POST, inclusive ao voltar após a geração', async () => {
+  for (const route of ['guided', 'brief']) {
+    const {nodes, fixtures, context, go, location, payloads, calls} = studio('#/home');
+    await settle();
+    const base = '/api/projects/a';
+    const hash = '#/project/a/bootstrap';
+    fixtures[base] = {entry: {id:'a', name:'Atlas', project_type:'art', start_route:route},
+      stage_gate: {stage:'preparation', blockers:[], history:[]}, docs:[], modules:[]};
+    fixtures[base + '/agent-runtime'] = {enabled:false};
+    await go(hash);
+    nodes['b-idea'].value = 'A';
+    if (route === 'brief') nodes['b-delivery'].value = 'Catálogo';
+    let finish;
+    fixtures[base + '/bootstrap'] = new Promise(resolve => { finish = resolve; });
+    const pending = context.runBootstrap('a', route);
+    const field = route === 'guided' ? 'b-idea' : 'b-req';
+    const edited = route === 'guided' ? 'B' : 'Digital\n';
+    nodes[field].value = edited;
+    nodes[field].focus();
+    await context.runBootstrap('a', route);
+    assert.equal(calls.filter(([m]) => m === 'POST').length, 1);
+    assert.equal(payloads.at(-1).answers.idea, 'A');
+    if (route === 'brief') await go('#/home');
+    fixtures[base].docs.push('PROJECT_BRIEF.md');
+    finish({});
+    await pending;
+    if (route === 'guided') {
+      assert.equal(location.hash, hash);
+      assert.equal(focused, nodes[field]);
+      assert.match(nodes.toast.textContent, /rascunho/i);
+      await go('#/home');
+    }
+    assert.equal(location.hash, '#/home');
+    await go(hash);
+    assert.equal(nodes[field].value, edited);
+    assert.match(nodes.view.innerHTML, /rascunho/i);
+    assert.doesNotMatch(nodes.view.innerHTML, /onclick="runBootstrap/);
+  }
+});
+
+test('Projeto genérico mantém Etapa 0 por projeto e não consulta engine, loop ou fatia jogável', async () => {
+  const {nodes, fixtures, calls, payloads, context, go, location, button} = studio('#/home');
+  await settle();
+  const gate = {stage: 'preparation', next_stage: 'mvp', status: 'ready', blockers: [], history: []};
+  for (const id of ['a', 'b']) {
+    fixtures['/api/projects/' + id] = {entry: {id, name: 'Atlas', project_type: 'art', start_route:'brief'},
+      stage_gate: gate, docs: [], modules: []};
+    fixtures['/api/projects/' + id + '/agent-runtime'] = {enabled: true};
+  }
+  const generic = () => {
+    assert.match(nodes.view.innerHTML, /Arte e design/);
+    assert.match(nodes.view.innerHTML, /Primeira versão/);
+    assert.doesNotMatch(nodes.view.innerHTML, /GDD|engine|gameplay|Godot|jogador|jogo|jogável|playtest/i);
+  };
+  await go('#/project/a/bootstrap');
+  generic();
+  const fields = {'b-idea': 'Exposição', 'b-delivery': 'Catálogo', 'b-req': 'Digital\nImpresso'};
+  for (const [id, value] of Object.entries(fields)) nodes[id].value = value;
+  click(button);
+  await go('#/project/b/bootstrap');
+  for (const id of Object.keys(fields)) assert.equal(nodes[id].value, '');
+  nodes['b-idea'].value = 'Outro';
+  for (const section of ['stage', 'stage/mvp', 'stage/production', 'stage/delivery', 'overview', 'config', 'qa']) {
+    await go('#/project/a/' + section);
+    generic();
+  }
+  await go('#/project/a/bootstrap');
+  assert.equal(focused, nodes.view);
+  for (const [id, value] of Object.entries(fields)) assert.equal(nodes[id].value, value);
+  assert.ok(calls.every(([method, url]) => method === 'GET' && !/engine|vertical-slice|gameplay|agent-runs/.test(url)));
+  fixtures['/api/projects/a/bootstrap'] = {};
+  const submit = nodes.view.innerHTML.match(/onclick="(runBootstrap[^"]+)"/)[1];
+  await vm.runInContext(submit, context);
+  assert.deepEqual(calls.filter(([m]) => m === 'POST'), [['POST','/api/projects/a/bootstrap']]);
+  assert.equal(location.hash, '#/project/a/docs');
+  assert.equal(payloads.at(-1).answers.idea, 'Exposição');
+  assert.deepEqual(payloads.at(-1).answers.requirements, ['Digital', 'Impresso']);
+  assert.ok(!Object.hasOwn(payloads.at(-1).answers, 'engine'));
+});
+
 test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async () => {
   for (const route of ['brief', 'guided']) {
     const {nodes, button, fixtures, calls, payloads, location, context} = studio('#/home');
@@ -1567,11 +1808,8 @@ test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async ()
     assert.ok(!nodes.newproj.hidden && focused === nodes['np-name']);
     const html = nodes.view.innerHTML;
     const submit = html.match(/onclick="([^"]+)">Criar e abrir/)[1];
-    const radios = [...html.matchAll(/name="np-route" value="(\w+)"([^>]*)>/g)]
-      .map(([, value, attrs]) => Object.assign(new Element('input'), {value, checked: /checked/.test(attrs)}));
+    const radios = context.document.querySelectorAll('input[name="np-route"]');
     assert.deepEqual(radios.map(r => r.value), ['guided', 'brief']);
-    context.document.querySelector = selector => selector.endsWith(':checked')
-      ? radios.find(r => r.checked) : radios[0];
     nodes['np-name'].value = 'Ilhas';
     nodes['np-intent'].value = 'Ideia ainda em revisão';
     await vm.runInContext(submit, context);
@@ -1581,7 +1819,7 @@ test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async ()
     fixtures['/api/projects'] = {id: 'criado'};
     await vm.runInContext(submit, context);
     assert.deepEqual(calls.slice(2), [['POST', '/api/projects']]);
-    assert.deepEqual(payloads.at(-1), {name: 'Ilhas', start_route: route});
+    assert.deepEqual(payloads.at(-1), {name: 'Ilhas', start_route: route, project_type: 'game'});
     assert.equal(location.hash, '#/project/criado/bootstrap');
   }
 });

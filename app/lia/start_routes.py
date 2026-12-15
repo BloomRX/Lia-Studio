@@ -35,7 +35,7 @@ def recommend(intent: Any) -> Dict[str, Any]:
         r"\bbrief(?:ing)?\b", r"\bprompt\b", r"\bpassar (?:a|para) (?:uma? )?ia\b",
         r"\binstru(?:cao|coes) para (?:a |uma? )?ia\b", r"\bexecutor\b"))
     guided = any(re.search(p, words) for p in (
-        r"\borganizar (?:minha |a )?ideia\b", r"\bplanejar (?:meu |o )?jogo\b",
+        r"\borganizar (?:minha |a )?ideia\b", r"\bplanejar (?:meu |o )?(?:jogo|projeto|aplicativo|sdk)\b",
         r"\bcriar (?:um |o )?gdd\b", r"\bdocumentar (?:meu |o )?jogo\b",
         r"\bcomecar do zero\b"))
     route = "brief" if brief and not guided else "guided" if guided and not brief else None
@@ -83,7 +83,7 @@ def _items(items: List[str], marker: str) -> str:
     return "\n".join(f"- [{marker}] {item.strip()}" for item in items) or "- _não informado; confirme antes de enviar_"
 
 
-def render_brief(name: str, answers: Dict[str, Any]) -> str:
+def render_brief(name: str, answers: Dict[str, Any], *, game: bool = True) -> str:
     """Snapshot textual do projeto; documentos/decisões do Studio seguem canônicos."""
     validate_brief_answers(answers)
     refs = answers.get("references") or []
@@ -92,12 +92,15 @@ def render_brief(name: str, answers: Dict[str, Any]) -> str:
         f"orienta: {(r.get('use') or 'a definir').strip()}"
         for r in refs if r.get("name", "").strip()
     ) or "- _nenhuma informada; referências não são licença para copiar_"
+    documents = "PROJECT_BRIEF, GDD, SCOPE" if game else "PROJECT_BRIEF, SCOPE"
+    engine = (f"- Engine sugerida: {(answers.get('engine') or 'nenhuma definida').strip()} "
+              "(não constitui instalação ou aprovação).\n") if game else ""
     sections = [
         f"# Brief de execução — {name}",
-        ("> RASCUNHO PARA REVISÃO DO DEV. Não executa o jogo, não abre gates nem "
+        ("> RASCUNHO PARA REVISÃO DO DEV. Não executa o projeto, não abre gates nem "
          "autoriza instalação, custos, rede ou uso de material protegido. "
-         "Atualize este snapshot se PROJECT_BRIEF, GDD, SCOPE ou DECISIONS mudarem."),
-        "## Visão do jogador\n" + answers["idea"].strip(),
+         f"Atualize este snapshot se {documents} ou DECISIONS mudarem."),
+        ("## Visão do jogador\n" if game else "## Objetivo do projeto\n") + answers["idea"].strip(),
         "## Experiência procurada\n" + (answers.get("experience") or "_a confirmar_").strip(),
     ]
     if (answers.get("origin") or "").strip():
@@ -114,9 +117,7 @@ def render_brief(name: str, answers: Dict[str, Any]) -> str:
         "## Ideias que não são exigências\n" + _items(answers.get("examples") or [], "EXEMPLO"),
         "## Escolhas explicitamente delegadas\n" + _items(answers.get("delegated") or [], "DELEGADO"),
         "## Restrições declaradas\n" + (answers.get("restrictions") or "_não informadas; não inventar permissões_").strip(),
-        ("## Ferramentas, público e plataformas\n"
-         f"- Engine sugerida: {(answers.get('engine') or 'nenhuma definida').strip()} "
-         "(não constitui instalação ou aprovação).\n"
+        (f"## Público e plataformas\n{engine}"
          f"- Plataforma: {(answers.get('platform') or 'não informada').strip()}.\n"
          f"- Público: {(answers.get('audience') or 'não informado').strip()}."),
         ("## Referências de direção\n" + ref_text + "\n\n"
@@ -127,6 +128,6 @@ def render_brief(name: str, answers: Dict[str, Any]) -> str:
          "Trate exemplos como opções e lacunas como pendências, não como delegação. "
          "Peça aprovação do Dev quando houver conflito, ação externa, custo ou "
          "alteração irreversível. Apresente plano e verificação antes de alegar "
-         "jogo jogável; evidência real e aprovação permanecem necessárias."),
+         "conclusão da entrega; evidência real e aprovação permanecem necessárias."),
     ])
     return "\n\n".join(sections) + "\n"
