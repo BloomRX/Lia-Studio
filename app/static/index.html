@@ -23,11 +23,13 @@
       <a href="#/recovery" data-nav="recovery">Dados</a>
       <a href="#/config" data-nav="config">Configuração</a>
     </nav>
+    <button id="switch-shell" type="button" class="ghost small" hidden>Experimentar V2</button>
     <button id="desktop-reload" type="button" class="desktop-reload ghost" hidden
             title="Recarregar a interface (rascunhos não salvos podem ser perdidos)"
             onclick="reloadDesktop()">↻ Recarregar</button>
   </header>
 
+  <nav id="v2-sidebar" class="v2 v2-sidebar" aria-label="Navegação do Studio" hidden></nav>
   <main id="view" class="view" tabindex="-1">
     <div class="loading" role="status">Carregando…</div>
   </main>
@@ -39,6 +41,7 @@
   <script src="/static/unreal.js"></script>
   <script src="/static/conversation.js"></script>
   <script src="/static/v2-components.js"></script>
+  <script src="/static/v2-shell.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>

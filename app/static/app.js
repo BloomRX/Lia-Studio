@@ -45,10 +45,11 @@ const routes = {
   project: renderProject,
 };
 
-function setShellSpace(space, label) {
+function setShellSpace(space, label, project) {
   if (document.body) document.body.dataset.space = space;
   const context = document.getElementById("shell-context");
   if (context) context.textContent = label;
+  window.LiaV2Shell?.setSpace(space, project);
 }
 let renderVersion = 0;
 function beginRender() {
@@ -86,7 +87,12 @@ async function renderHome() {
   setShellSpace("home", "Launcher");
   let projects = [];
   try { projects = (await api("GET", "/api/projects")).projects; }
-  catch (e) { if (!current()) return; view.innerHTML = `<div class="banner danger">Erro ao carregar projetos: ${esc(e.message)}. Os dados não foram recriados.</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`; return; }
+  catch (e) {
+    if (!current()) return;
+    window.LiaV2Shell?.homeReady(null);
+    view.innerHTML = `<div class="banner danger">Erro ao carregar projetos: ${esc(e.message)}. Os dados não foram recriados.</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`;
+    return;
+  }
 
   if (!current()) return;
   const cards = projects.length
@@ -125,6 +131,7 @@ async function renderHome() {
         ${cards}</section>
       <div class="home-note"><span class="lia-monogram">L</span><p><b>Um espaço para criar no seu ritmo.</b> O Studio organiza o trabalho; decisões criativas e aprovação continuam suas.</p><a href="#/skills/new">Criar Skill →</a></div>
     </div>`;
+  window.LiaV2Shell?.homeReady(projects);
 }
 
 function projectCard(p) {
@@ -380,7 +387,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (!current()) return;
   const entry = data.entry;
   const gate = data.stage_gate;
-  setShellSpace("project", entry.name);
+  setShellSpace("project", entry.name, {id: pid, name: entry.name, archived: entry.archived});
   // Salvar numa seção não descarta a fase visual que está no hash atual.
   const currentParts = location.hash.replace(/^#\//, "").split("/");
   if (!visualStage && currentParts[0] === "project" && currentParts[1] === pid && STAGE_ORDER.includes(currentParts[3])) {

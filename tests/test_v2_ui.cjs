@@ -48,8 +48,18 @@ class Element extends EventTarget {
     this.children = [];
     this.attrs = {};
     this.classes = [];
-    this.classList = {add: name => this.classes.push(name)};
+    this.dataset = {};
+    this.classList = {
+      add: name => this.classes.push(name),
+      toggle: (name, on) => {
+        this.classes = this.classes.filter(value => value !== name);
+        if (on) this.classes.push(name);
+      },
+    };
   }
+  replaceChildren(...nodes) { this.children = nodes; }
+  removeAttribute(key) { delete this.attrs[key]; }
+  contains(node) { return node === this || this.children.some(child => child.contains?.(node)); }
   append(...nodes) { this.children.push(...nodes); }
   prepend(node) { this.children.unshift(node); }
   setAttribute(key, value) { this.attrs[key] = value; }
@@ -92,7 +102,8 @@ assert.equal(btn.children[0].attrs['aria-hidden'], 'true');
 assert.equal(ui.icon(unsafe).textContent, '');
 assert.equal(ui.icon(unsafe).hidden, true);
 const paths = new Set();
-for (const name of ['add', 'close', 'check', 'search', 'sakura', 'back', 'next']) {
+for (const name of ['add', 'close', 'check', 'search', 'sakura', 'back', 'next',
+  'home', 'project', 'library', 'settings', 'animation', 'data']) {
   const icon = ui.icon(name);
   assert.equal(icon.attrs['aria-hidden'], 'true');
   const [svg] = icon.children;
@@ -104,7 +115,7 @@ for (const name of ['add', 'close', 'check', 'search', 'sakura', 'back', 'next']
   assert.match(path.attrs.d, /^M/);
   paths.add(path.attrs.d);
 }
-assert.equal(paths.size, 7);
+assert.equal(paths.size, 13);
 assert.deepEqual(ui.badge(unsafe, unsafe).classes, []);
 assert.deepEqual(ui.badge('OK', 'success').classes, ['v2-success']);
 assert.equal(ui.state(unsafe).attrs.role, 'status');
@@ -220,4 +231,142 @@ test('Filtros, fixação e restauração da demonstração', {timeout: 2000}, as
   checkPins([false, false, false]);
   assert.equal(focused, view.pinned.control);
   assert.equal(view.empty.hidden, false);
+});
+
+// Executa a shell junto com o roteador real. Cada caso tem um documento novo.
+function studio(hash, compact = false) {
+  const files = ['v2-components.js', 'v2-shell.js', 'app.js'];
+  assert.deepEqual([...index.matchAll(/src="\/static\/([^"]+)"/g)].slice(-3).map(m => m[1]), files);
+  assert.match(index, /<nav id="v2-sidebar"[^>]* hidden>/);
+  const nodes = {};
+  for (const id of ['view', 'toast', 'shell-context', 'switch-shell', 'v2-sidebar']) {
+    nodes[id] = Object.assign(new Element('div'), {id});
+  }
+  const sidebar = nodes['v2-sidebar'];
+  const button = nodes['switch-shell'];
+  sidebar.hidden = button.hidden = true;
+  const body = new Element('body');
+  const calls = [];
+  const location = {hash};
+  let navigate;
+  const media = Object.assign(new EventTarget(), {matches: compact});
+  const window = {
+    matchMedia: () => media,
+    addEventListener(type, callback) { if (type === 'hashchange') navigate = callback; },
+  };
+  const fixtures = {
+    '/api/projects': {projects: [{id: 'a', name: unsafe}, {id: 'ab', name: 'Outro', archived: true}]},
+    '/api/projects/ab': {entry: {name: 'Nome atual', archived: true}, stage_gate: {stage: 'preparation', blockers: []}},
+    '/api/projects/ab/agent-runtime': {enabled: false},
+    '/api/skills': {skills: []},
+    '/api/storage/health': {issues: []},
+  };
+  const context = vm.createContext({
+    window, location, document: {...document, body, getElementById: id => nodes[id],
+      addEventListener: (type, callback) => body.addEventListener(type, callback),
+      get activeElement() { return focused; }, querySelectorAll: () => []},
+    fetch: async (url, options) => {
+      calls.push([options.method, url]);
+      const data = await fixtures[url];
+      return {ok: !!data, json: async () => data || {error: 'Indisponível'}};
+    },
+  });
+  for (const file of files) vm.runInContext(read(file), context, {filename: file});
+  return {nodes, sidebar, button, body, calls, fixtures, location,
+    go(next) { location.hash = next; return navigate({type: 'hashchange'}); }};
+}
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const click = el => el.dispatchEvent(new Event('click'));
+
+test('V2 explícita preserva rota, rascunho, painéis e foco ao voltar', async () => {
+  const {nodes, sidebar, button, body, calls, location, go} = studio('#/home');
+  await settle();
+  assert.ok(sidebar.hidden && !button.hidden);
+  assert.deepEqual(body.classes, []);
+  assert.deepEqual(calls, [['GET', '/api/projects']]);
+  nodes.newproj = new Element('div');
+  nodes['np-name'] = new Element('input');
+  nodes['np-name'].value = 'Rascunho';
+  const home = nodes.view.innerHTML;
+  click(button);
+  assert.ok(!sidebar.hidden && body.classes.includes('shell-v2'));
+  assert.equal(focused, button);
+  const [toggle, start, heading, list, skills, animation, recovery, config] = sidebar.children;
+  assert.deepEqual([start, skills, animation, recovery, config].map(a => a.href),
+    ['#/home', '#/skills', '/static/animation.html', '#/recovery', '#/config']);
+  assert.equal(start.attrs['aria-current'], 'page');
+  assert.equal(list.children[0].children[1].textContent, unsafe);
+  assert.equal(list.children[1].href, '#/project/ab/stage');
+  assert.equal(toggle.attrs['aria-expanded'], 'true');
+  click(toggle);
+  assert.equal(toggle.attrs['aria-expanded'], 'false');
+  click(toggle);
+  start.focus();
+  sidebar.dispatchEvent(Object.assign(new Event('keydown'), {key: 'Escape'}));
+  assert.equal(focused, toggle);
+  assert.equal(sidebar.dataset.expanded, 'false');
+  click(heading.children[1]);
+  assert.equal(focused, nodes['np-name']);
+  click(button);
+  assert.equal(focused, button);
+  assert.equal(location.hash, '#/home');
+  assert.equal(nodes.view.innerHTML, home);
+  assert.equal(nodes['np-name'].value, 'Rascunho');
+  assert.deepEqual(body.classes, []);
+  assert.equal(calls.length, 1);
+  click(button);
+  await go('#/project/ab/conversa/production');
+  assert.equal(focused, nodes.view);
+  assert.equal(start.attrs['aria-current'], undefined);
+  assert.equal(list.children[0].attrs['aria-current'], undefined);
+  assert.equal(list.children[1].attrs['aria-current'], 'location');
+  assert.equal(list.children[1].title, 'Nome atual (arquivado)');
+  assert.match(nodes.view.innerHTML, /conversation-panel/);
+  const workspace = nodes.view.innerHTML;
+  click(button);
+  assert.equal(location.hash, '#/project/ab/conversa/production');
+  assert.equal(nodes.view.innerHTML, workspace);
+  assert.ok(sidebar.hidden);
+  assert.deepEqual(calls.slice(1), [['GET', '/api/projects/ab'], ['GET', '/api/projects/ab/agent-runtime']]);
+  click(button);
+  await go('#/project/missing/stage');
+  assert.ok(!list.children.some(item => item.attrs['aria-current']));
+  await go('#/skills/new');
+  assert.equal(skills.attrs['aria-current'], 'page');
+  await go('#/recovery');
+  assert.equal(recovery.attrs['aria-current'], 'page');
+  assert.equal(skills.attrs['aria-current'], undefined);
+  await go('#/config');
+  assert.equal(config.attrs['aria-current'], 'page');
+  assert.equal(recovery.attrs['aria-current'], undefined);
+  click(heading.children[1]);
+  await go(location.hash);
+  assert.equal(location.hash, '#/home');
+  assert.equal(focused, nodes['np-name']);
+});
+
+test('Link direto e janela estreita ignoram índice atrasado após retorno à Home', async () => {
+  const {sidebar, button, calls, fixtures, go, nodes} = studio('#/project/ab/conversa', true);
+  await settle();
+  assert.ok(!calls.some(([, url]) => url === '/api/projects'));
+  let resolve;
+  fixtures['/api/projects'] = new Promise(done => { resolve = done; });
+  click(button);
+  const [toggle, , , list] = sidebar.children;
+  assert.equal(toggle.attrs['aria-expanded'], 'false');
+  assert.equal(list.children[0].attrs['aria-current'], 'location');
+  click(toggle);
+  sidebar.dispatchEvent(Object.assign(new Event('focusout'), {relatedTarget: nodes.view}));
+  assert.equal(toggle.attrs['aria-expanded'], 'false');
+  fixtures['/api/projects'] = {projects: []};
+  await go('#/home');
+  resolve({projects: [{id: 'antigo', name: 'Ignorar'}]});
+  await settle();
+  assert.equal(list.children[0].textContent, 'Nenhum projeto');
+  fixtures['/api/projects'] = null;
+  await go('#/home');
+  assert.equal(list.children[0].textContent, 'Lista indisponível');
+  assert.match(nodes.view.innerHTML, /#\/recovery/);
+  click(button);
+  assert.ok(sidebar.hidden);
 });

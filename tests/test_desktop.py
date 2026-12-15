@@ -37,6 +37,8 @@ class FakeWebView:
             self.headless = json.load(response)
         with urlopen(url, timeout=2) as response:
             self.index = response.read().decode("utf-8")
+        with urlopen(url + "static/v2-shell.js", timeout=2) as response:
+            self.shell_script = response.read().decode("utf-8")
         if self.fail:
             raise RuntimeError("GUI não abriu")
 
@@ -62,6 +64,9 @@ class TestDesktopShell(unittest.TestCase):
         self.assertIn('"offline": true', view.health)
         self.assertEqual(view.headless["owner_channel"], "unconfigured")
         self.assertIn("Lia Studio", view.index)
+        self.assertIn('src="/static/v2-shell.js"', view.index)
+        self.assertRegex(view.index, r'<nav id="v2-sidebar"[^>]* hidden>')
+        self.assertIn("window.LiaV2Shell", view.shell_script)
         self.assertFalse(view.settings["ALLOW_FILE_URLS"])
         self.assertFalse(view.settings["ALLOW_DOWNLOADS"])
         with socket.socket() as sock:
