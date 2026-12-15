@@ -367,7 +367,22 @@ def _public(storage, account_id, row):
             **({"client_open": True} if activity == "inspect" else {})}
 
 
-def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=True, include_execution=False):
+def _agents(clis, inspect_versions):
+    return [
+        {"id": agent, "provider": info["provider"], "label": info["label"],
+         "available": clis[agent] is not None, "cli": cli_info(agent, clis[agent], inspect_version=inspect_versions),
+         "native": agent == "claude"}
+        for agent, info in AGENTS.items()]
+
+
+def verify_versions(candidates, body):
+    if not isinstance(body, dict) or set(body) != {"confirm"} or body["confirm"] is not True:
+        raise StorageError("confirme a verificação das versões dos CLIs locais")
+    clis = {agent: find_executable(agent, candidates) for agent in AGENTS}
+    return {"agents": _agents(clis, inspect_versions=True)}
+
+
+def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=False, include_execution=False):
     clis = {agent: find_executable(agent, candidates) for agent in AGENTS}
     stamps = {agent: _executable_stamp(exe) for agent, exe in clis.items()}
     with _LOCK:
@@ -400,11 +415,7 @@ def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=Tr
             if live:
                 account["quota_windows"] = _quota_windows(statuses[account["id"]], account["last_verification"] or {},
                                                           live, datetime.now(timezone.utc))
-    return {"accounts": accounts, "agents": [
-        {"id": agent, "provider": info["provider"], "label": info["label"],
-         "available": clis[agent] is not None, "cli": cli_info(agent, clis[agent], inspect_version=inspect_cli_versions),
-         "native": agent == "claude"}
-        for agent, info in AGENTS.items()]}
+    return {"accounts": accounts, "agents": _agents(clis, inspect_cli_versions)}
 
 
 def create(storage, body):

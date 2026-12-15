@@ -776,6 +776,8 @@ class Handler(BaseHTTPRequestHandler):
                                                         include_execution=True), 200
                 if len(parts) == 2 and method == "POST":
                     return agent_accounts.create(storage, body), 201
+                if parts[2:] == ["versions"] and method == "POST":
+                    return agent_accounts.verify_versions(agent_runtime.discover_clis(), body), 200
                 if len(parts) == 3 and method == "PUT":
                     return agent_accounts.update(storage, parts[2], body), 200
                 if len(parts) == 4 and method == "POST":

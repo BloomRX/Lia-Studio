@@ -38,41 +38,21 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   const hygieneCalls = [];
   const confirmations = [];
   let confirmed = true;
-  function element(overrides = {}) {
-    return {disabled: false, hidden: false, textContent: "", focus() { this.focused = true; }, ...overrides};
-  }
-  function form(fields, overrides = {}) {
-    const fieldset = element();
-    const progress = element();
-    return element({fields, fieldset, progress, elements: {namedItem: key => fields[key]},
-      querySelector: selector => selector === "fieldset" ? fieldset : progress, ...overrides});
-  }
-  function makeEditor(profile) {
-    return form({name: {value: profile.name}, enabled: {checked: profile.enabled}, default: {checked: profile.default},
-      subscription_only: {checked: profile.subscription_only}}, {dataset: {accountId: profile.id}});
-  }
-  const addForm = form({name: {value: ""}, agent: element({value: "codex", options: []})}, {
-    reset() { this.fields.name.value = ""; }, querySelector(selector) { return selector === "fieldset" ? this.fieldset : null; },
-  });
-  const status = element();
-  const retry = element({hidden: true});
-  const list = {editors: [], querySelectorAll() { return this.editors; },
-    set innerHTML(value) { this.html = value; this.editors = accounts.map(makeEditor); }};
-  const controls = {
-    view: element(),
-    "account-add": addForm, "account-list": list, "account-list-status": status,
-    "account-list-retry": retry, "account-add-submit": element(), "account-add-name": element(),
-    "hygiene-refresh": element(), "hygiene-status": element(), "hygiene-details": element(),
+  const accountControls = require("./agent_accounts_dom.cjs");
+  let controls = {};
+  const view = {
+    set innerHTML(markup) {
+      this.html = markup;
+      controls = markup.includes('id="account-add"') ? accountControls(markup) : {};
+    },
+    get innerHTML() { return this.html; },
   };
   function button(action, editor) {
-    const id = `account-${action}-${editor.dataset.accountId}`;
-    controls[id] = element({id, dataset: {accountAction: action},
-      closest: selector => selector === "[data-account-action]" ? controls[id] : editor});
-    return controls[id];
+    return controls[`account-${action}-${editor.dataset.accountId}`];
   }
   const context = {
-    document: {getElementById: id => controls[id]},
-    window: {addEventListener() {}, LiaV2Settings: {render() { context.beginRender(); }}},
+    document: {getElementById: id => id === "view" ? view : controls[id]},
+    window: {addEventListener() {}, LiaV2Settings: {render() { context.beginRender(); view.innerHTML = ""; }}},
     location: {hash: "#/config/accounts"},
     confirm: message => { confirmations.push(message); return confirmed; },
   };
@@ -84,20 +64,26 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
       return serveHygiene();
     }
     calls.push([method, url, body]);
-    return serve(method, url, body, {accounts, agents});
+    if (url.endsWith("/versions")) return serve(method, url, body, {agents});
+    return serve(method, url, body, {accounts, agents: agents.map(agent => ({...agent,
+      cli: agent.cli && {...agent.cli, version: null, outdated: null}}))});
   };
   function go(hash) {
     context.location.hash = hash;
     return context.navigate();
   }
   const event = target => ({target, preventDefault() { this.prevented = true; }});
-  return {context, calls, hygieneCalls, confirmations, status, retry, addForm, list, controls, event, button,
+  return {context, calls, hygieneCalls, confirmations, event, button,
+    get status() { return controls["account-list-status"]; }, get retry() { return controls["account-list-retry"]; },
+    get addForm() { return controls["account-add"]; }, get list() { return controls["account-list"]; },
+    get controls() { return {view, ...controls}; },
     leave: () => go("#/config/v2/general"), enter: () => go("#/config/accounts"),
     decline: () => { confirmed = false; }};
 }
 
 (async () => {
   const response = (method, url, body, data) => {
+    if (url.endsWith("/versions")) return data;
     if (method === "GET") return data;
     if (method === "PUT") throw Error("Conta alterada em outra janela.");
     if (url.endsWith("/logout")) throw Error("CLI indisponível.");
@@ -107,6 +93,25 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     if (url.endsWith("/status")) return {id: "two", state: "connected"};
     return {id: "new"};
   };
+  for (const moved of [true, false]) {
+    let finishLogin;
+    const delayed = fixture((method, url, body, data) => url.endsWith("/login")
+      ? new Promise(resolve => { finishLogin = () => resolve({id: "two"}); }) : data);
+    await delayed.enter();
+    const login = delayed.button("login", delayed.list.editors[1]);
+    const doc = delayed.context.document;
+    doc.activeElement = login;
+    const pending = delayed.list.onclick(delayed.event(login));
+    if (moved) {
+      doc.activeElement = delayed.addForm.fields.name;
+      doc.activeElement.value = "Conta em edição";
+    }
+    finishLogin();
+    await pending;
+    assert.equal(Boolean(delayed.controls["account-status-two"].focused), !moved);
+    if (moved) assert.equal(delayed.addForm.fields.name.value, "Conta em edição");
+  }
+
   let finishAccounts;
   const drafts = fixture((method, url, body, data) => drafts.calls.length === 2
     ? new Promise(resolve => { finishAccounts = () => resolve(data); }) : data);
@@ -119,22 +124,23 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   edited.default.checked = true;
   edited.subscription_only.checked = true;
   await drafts.leave();
-  drafts.addForm.fields.agent.value = "codex";
-  drafts.addForm.fields.name.value = "";
-  drafts.list.editors = [];
   const pendingAccounts = drafts.enter();
+  assert.equal(drafts.addForm.fields.agent.value, "");
+  assert.equal(drafts.addForm.fieldset.disabled, true);
   await drafts.leave();
   finishAccounts();
   await pendingAccounts;
   await drafts.enter();
   assert.equal(drafts.addForm.fields.agent.value, "claude");
   assert.equal(drafts.addForm.fields.name.value, "Nova conta");
+  assert.equal(drafts.list.editors[1].fields.name.value, "Nome <editado>");
   const editorHtml = drafts.list.html.split('data-account-id="two"')[1].split("</form>")[0];
   assert.match(editorHtml, /value="Nome &lt;editado&gt;"/);
   assert.match(editorHtml, /name="enabled" checked/);
   assert.match(editorHtml, /name="default" checked/);
   assert.match(editorHtml, /name="subscription_only"[^>]* checked/);
-  assert.ok(drafts.calls.every(([method]) => method === "GET"));
+  assert.deepEqual(drafts.calls, Array.from({length: 3}, () => ["GET", "/api/agent-accounts", undefined]));
+  assert.deepEqual(drafts.hygieneCalls, []);
   const f = fixture(response);
   await f.context.renderAgentAccounts();
   assert.match(f.controls.view.innerHTML, /href="#\/config\/accounts" aria-current="page"/);
@@ -143,26 +149,42 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.equal((f.list.html.match(/data-account-id=/g) || []).length, 3);
   assert.match(f.list.html, /<h2>OpenAI<\/h2>[\s\S]*Principal &lt;dev&gt;[\s\S]*Codex QA[\s\S]*<h2>Anthropic<\/h2>[\s\S]*Claude Design/);
   assert.match(f.list.html, /Modelo &lt;controlado&gt;/);
-  assert.match(f.list.html, /Versão do CLI<\/dt><dd>0\.164\.0/);
-  assert.match(f.list.html, /C:\/CLI &lt;antigo&gt;\/codex\.exe/);
-  assert.match(f.list.html, /Codex CLI desatualizado.*0\.166\.0/);
+  const executors = f.controls["executor-list"];
+  assert.doesNotMatch(f.list.html, /Versão do CLI|Executável/);
+  assert.match(executors.innerHTML, /Versão do CLI<\/dt><dd>Não verificada/);
+  assert.match(executors.innerHTML, /Agente futuro.*CLI indisponível/);
+  assert.match(executors.innerHTML, /C:\/CLI &lt;antigo&gt;\/codex\.exe/);
+  const verify = f.controls["executor-verify"];
+  assert.equal(f.calls.length, 1);
+  await Promise.all([verify.onclick(), verify.onclick()]);
+  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.slice(1))), [["POST", "/api/agent-accounts/versions", {confirm: true}]]);
+  assert.match(executors.innerHTML, /Versão do CLI<\/dt><dd>0\.164\.0/);
+  assert.match(executors.innerHTML, /Codex CLI desatualizado.*0\.166\.0/);
   assert.match(f.list.html, /O executável do CLI mudou/);
   assert.match(f.list.html, /Última consulta nesta execução/);
   assert.ok(f.list.html.includes(`5 horas · ATUAL · 100% restante · há 12 min · Renovação em ${new Date(renewal * 1000).toLocaleString("pt-BR")}`));
   assert.match(f.list.html, /semanal · INDISPONÍVEL/);
   assert.match(f.list.html, /5 horas · INDISPONÍVEL/);
+  for (const window of [unavailable("weekly"), {...fiveHour, used_percent: null}, {...fiveHour, used_percent: -1},
+    {...fiveHour, source: "unavailable"}, {...fiveHour, renewed_since_sample: true}]) {
+    const quota = f.context.agentAccountQuota([window], true);
+    assert.match(quota, /Consumo desconhecido/);
+    assert.doesNotMatch(quota, /% restante|<meter/);
+  }
+  assert.match(f.context.agentAccountQuota([fiveHour], true), /100% restante.*<meter[^>]+value="100"/);
+  assert.match(f.context.agentAccountQuota([{...fiveHour, used_percent: 100}], true), /0% restante.*<meter[^>]+value="0"/);
   assert.match(f.list.html, /Tokens da última execução<\/dt><dd>Entrada sem cache 21 · Cache 0 · Saída 7 · Raciocínio indisponível/);
   assert.match(f.list.html, /Tokens da última execução<\/dt><dd>Indisponível/);
   assert.match(f.list.html, /Última missão<\/dt><dd>Missão &lt;ativa&gt;/);
   assert.match(f.list.html, /Última sessão registrada<\/dt><dd>thread-previous · Missão anterior/);
   assert.match(f.list.html, /Sessão ativa<\/dt><dd>thread-live · Missão &lt;ativa&gt;/);
-  assert.match(f.list.html, /Sessão ativa<\/dt><dd>Sem sessão ativa/);
+  assert.match(f.list.html, /Sessão ativa<\/dt><dd>Indisponível/);
   assert.match(f.list.html, /Desabilitada no Studio/);
   assert.match(f.list.html, /Autenticação expirada/);
   assert.match(f.list.html, /Sessões associadas<\/dt><dd>3/);
   assert.match(f.list.html, /Atividade<\/dt><dd>Em uso pelo Studio/);
   assert.match(f.list.html, /Atividade<\/dt><dd>Indisponível/);
-  assert.match(f.list.html, /Versão do CLI<\/dt><dd>2\.1\.325/);
+  assert.match(executors.innerHTML, /Versão do CLI<\/dt><dd>2\.1\.325/);
   assert.match(f.list.html, /Consulte \/model no Claude Code/);
   assert.match(f.list.html, /Consulte \/usage no Claude Code/);
   assert.match(f.list.html, /janelas de cinco horas e semanal/);
@@ -185,7 +207,9 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.match(reopened.list.html, /<dt>Modelos<\/dt><dd>2 modelos informados/);
   assert.match(reopened.list.html, /Histórico de/);
   assert.doesNotMatch(reopened.list.html, /Última consulta nesta execução/);
-  assert.match(reopened.list.html, /5 horas · HISTÓRICA · 30% restante · há 3 h.*O horário de renovação informado na amostra já passou/);
+  assert.match(reopened.list.html, /Última verificação salva/);
+  assert.match(reopened.list.html, /5 horas · HISTÓRICA · Consumo desconhecido · há 3 h.*O horário de renovação informado na amostra já passou/);
+  assert.doesNotMatch(reopened.list.html, /30% restante/);
   assert.match(reopened.list.html, /semanal · HISTÓRICA · 85% restante · há 3 h · Renovação indisponível/);
   assert.match(reopened.list.html, /modelo-extra · HISTÓRICA/);
   assert.doesNotMatch(reopened.list.html, /Autenticação ainda não verificada|test-model|<details>/);
@@ -261,10 +285,24 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   let complete;
   const racing = fixture((...[, , , data]) => new Promise(resolve => { complete = () => resolve(data); }));
   const loading = racing.context.renderAgentAccounts();
+  const inactive = racing.list;
   racing.leave();
   complete();
   await loading;
-  assert.equal(racing.list.html, undefined);
+  assert.equal(inactive.html, undefined);
+
+  let finishVersions;
+  const stale = fixture((method, url, body, data) => url.endsWith("/versions")
+    ? new Promise(resolve => { finishVersions = () => resolve(data); }) : response(method, url, body, data));
+  await stale.enter();
+  const checkVersions = stale.controls["executor-verify"];
+  const pendingVersions = checkVersions.onclick();
+  await stale.list.onclick(stale.event(stale.button("status", stale.list.editors[0])));
+  assert.ok(checkVersions.disabled);
+  finishVersions();
+  await pendingVersions;
+  assert.equal(checkVersions.disabled, false);
+  assert.doesNotMatch(stale.controls["executor-list"].innerHTML, /0\.164\.0/);
 
   const hygieneResponses = [
     {status: "ok", generated_at: sampleAt, host_ok: true, contagens: {processos: 30, candidatos_limpeza: 0},
@@ -293,6 +331,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.match(supervision.controls.view.innerHTML, /Supervisão — Higiene operacional/);
   const { "hygiene-refresh": refresh, "hygiene-status": hygieneStatus,
     "hygiene-details": hygieneDetails } = supervision.controls;
+  assert.deepEqual(supervision.hygieneCalls, []);
+  await Promise.all([refresh.onclick(), refresh.onclick()]);
   assert.equal(hygieneStatus.textContent, "OK");
   assert.match(hygieneDetails.innerHTML, /Candidatos à limpeza<\/dt><dd>0/);
   assert.ok(hygieneDetails.innerHTML.includes(new Date(sampleAt).toLocaleString("pt-BR")));

@@ -5,6 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const {getEventListeners} = require('node:events');
+const accountControls = require('./agent_accounts_dom.cjs');
 const read = file => fs.readFileSync(path.join(__dirname, '../app/static', file), 'utf8');
 const index = read('index.html');
 const css = read('v2.css');
@@ -58,7 +59,13 @@ class Element extends EventTarget {
       },
     };
   }
-  replaceChildren(...nodes) { this.children = nodes; }
+  replaceChildren(...nodes) { this.children = nodes; this.accountNodes = null; }
+  hasChildNodes() { return this.children.length > 0 || !!this.accountNodes; }
+  set innerHTML(html) {
+    this.html = html;
+    if (this.id === 'v2-accounts') this.accountNodes = accountControls(html);
+  }
+  get innerHTML() { return this.html; }
   removeAttribute(key) { delete this.attrs[key]; }
   contains(node) { return node === this || this.children.some(child => child.contains?.(node)); }
   append(...nodes) {
@@ -300,6 +307,7 @@ function studio(hash, compact = false) {
     };
   }
   const fixtures = {
+    '/api/agent-accounts': {accounts: [], agents: []},
     '/api/projects': {projects: [{id: 'a', name: unsafe}, {id: 'ab', name: 'Outro', archived: true}]},
     '/api/projects/ab': {entry: {name: 'Nome atual', archived: true}, stage_gate: {stage: 'preparation', blockers: []}},
     '/api/projects/ab/agent-runtime': {enabled: false},
@@ -309,7 +317,8 @@ function studio(hash, compact = false) {
   const context = vm.createContext({
     window, location, localStorage: window.localStorage, sessionStorage: window.sessionStorage,
     clearTimeout, setTimeout: () => 1, confirm: () => false,
-    document: {...document, body, getElementById: id => nodes[id] || find(nodes['v2-home'], id),
+    document: {...document, body, getElementById: id => nodes[id] || find(nodes['v2-home'], id) ||
+      find(nodes['v2-settings'], id) || find(nodes['v2-settings'], 'v2-accounts')?.accountNodes?.[id],
       addEventListener: (type, callback) => body.addEventListener(type, callback),
       get activeElement() { return focused; }, querySelectorAll: () => []},
     fetch: async (url, options = {}) => {
@@ -319,7 +328,7 @@ function studio(hash, compact = false) {
       return {ok: !!data, json: async () => data || {error: 'Indisponível'}};
     },
   });
-  for (const file of files) vm.runInContext(read(file), context, {filename: file});
+  for (const file of ['agent-accounts.js', ...files]) vm.runInContext(read(file), context, {filename: file});
   return {nodes, sidebar, button, body, calls, payloads, fixtures, location, window, media, context,
     async go(next) {
       location.hash = next;
@@ -593,6 +602,15 @@ function checkSettings(nodes, active) {
   assert.equal(descendants(panels[active]).find(el => el.tag === 'h2').textContent, settingsTabs[active][1]);
   assert.deepEqual(descendants(panels[active]).filter(el => ['input', 'textarea', 'select'].includes(el.tag)), [],
     'Novo campo na aba requer cobertura de rascunho: ' + settingsTabs[active][1]);
+  const accountPanel = elements.find(el => el.id === 'v2-accounts');
+  assert.equal(accountPanel.hasChildNodes(), settingsTabs[active][0] === 'accounts');
+  if (accountPanel.hasChildNodes()) {
+    const controls = accountPanel.accountNodes;
+    assert.deepEqual(Object.keys(controls['account-add'].fields), ['agent', 'name']);
+    for (const editor of controls['account-list'].editors) {
+      assert.deepEqual(Object.keys(editor.fields), ['name', 'enabled', 'default', 'subscription_only']);
+    }
+  }
   const links = descendants(panels[active]).filter(el => el.tag === 'a');
   assert.deepEqual(links.map(el => el.href), settingsTabs[active][2]);
   return {tabs, panel: panels[active], links};
@@ -615,7 +633,8 @@ test('Links diretos de Configurações preservam a opção pela V2 e não inicia
     assert.equal(sidebar.children.at(-1).attrs['aria-current'], 'page');
     assert.equal(location.hash, hash);
     checkSettings(nodes, i);
-    assert.deepEqual(calls, [['GET', '/api/projects']]);
+    assert.deepEqual(calls, key === 'accounts' ? [['GET', '/api/agent-accounts'], ['GET', '/api/projects']] :
+      [['GET', '/api/projects']]);
   }
 });
 
@@ -657,7 +676,92 @@ test('Configurações mantém foco, Escape e um listener por ação entre abas e
   assert.equal(getEventListeners(button, 'click').length, 1);
   assert.equal(getEventListeners(body, 'keydown').length, 0);
   assert.equal(getEventListeners(window, 'keydown').length, 0);
-  assert.deepEqual(calls, [['GET', '/api/projects'], ...Array(3).fill(['GET', '/api/storage/health'])]);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ...Array(3).fill([
+    ['GET', '/api/agent-accounts'], ['GET', '/api/agent-accounts'], ['GET', '/api/storage/health']]).flat()]);
+});
+
+test('Contas preserva os dois formulários entre abas, lateral, erro e resposta tardia', async () => {
+  const {nodes, button, sidebar, context, calls, payloads, go, fixtures, location} = studio('#/config/v2/general');
+  const path = '/api/agent-accounts';
+  const route = '#/config/v2/accounts';
+  const data = {
+    agents: [{id: 'codex', label: 'Codex', provider: 'openai', available: true},
+      {id: 'claude', label: 'Claude Code', provider: 'anthropic', available: false}],
+    accounts: [{id: 'a', agent: 'codex', name: 'Original', state: 'unchecked',
+      enabled: false, default: false, subscription_only: false}],
+  };
+  fixtures[path] = data;
+  const get = id => context.document.getElementById(id);
+  const fields = () => get('account-list').editors[0].fields;
+  click(button);
+  click(checkSettings(nodes, 0).tabs[1]);
+  await go(location.hash);
+  const add = get('account-add');
+  assert.equal(add.closest('details').open, false);
+  add.closest('details').open = true;
+  add.fields.agent.value = 'claude';
+  add.fields.name.value = ' Nova ';
+  fields().name.value = unsafe;
+  fields().enabled.checked = fields().default.checked = fields().subscription_only.checked = true;
+  const check = () => {
+    assert.ok(get('account-add').closest('details').open);
+    assert.equal(get('account-agent').value, 'claude');
+    assert.equal(get('account-add-name').value, ' Nova ');
+    assert.equal(fields().name.value, unsafe);
+    for (const key of ['enabled', 'default', 'subscription_only']) assert.equal(fields()[key].checked, true);
+    assert.match(get('account-list').innerHTML, /<details open><summary>Gerenciar conta/);
+    assert.doesNotMatch(get('account-list').innerHTML, /<img/);
+  };
+  click(button);
+  click(button);
+  assert.equal(get('account-add'), add);
+  click(checkSettings(nodes, 1).tabs[2]);
+  await go(location.hash);
+  assert.equal(get('account-add'), undefined);
+  click(checkSettings(nodes, 2).tabs[1]);
+  await go(location.hash);
+  assert.notEqual(get('account-add'), add);
+  check();
+  const [, home, , projects, skills, , recovery, config] = sidebar.children;
+  for (const link of [config, skills, recovery, projects.children[1], home]) {
+    await go(link.href);
+    assert.equal(get('account-add'), undefined);
+    let release;
+    fixtures[path] = new Promise(resolve => { release = resolve; });
+    await go(route);
+    const pending = get('account-add');
+    assert.ok(pending.fieldset.disabled);
+    assert.equal(pending.fields.agent.value, '');
+    await go(link.href);
+    fixtures[path] = null;
+    await go(route);
+    assert.equal(get('account-list-retry').hidden, false);
+    fixtures[path] = data;
+    await get('account-list-retry').onclick();
+    check();
+    release({accounts: [], agents: data.agents});
+    await settle();
+    assert.ok(pending.fieldset.disabled, 'A resposta tardia não pode habilitar a montagem anterior');
+    assert.equal(pending.fields.agent.options.length, 0);
+    assert.equal(pending.fields.name.value, '');
+    check();
+  }
+  assert.ok(calls.every(([method, url]) => method === 'GET' && !url.includes('hygiene')));
+  for (const [id, type] of [['executor-verify', 'click'], ['hygiene-refresh', 'click'], ['account-list', 'click'],
+    ['account-list', 'submit'], ['account-list', 'change'], ['account-add', 'submit'], ['account-list-retry', 'click']]) {
+    const control = get(id);
+    assert.equal(getEventListeners(control, type).length + Number(typeof control['on' + type] === 'function'), 1, id);
+  }
+  const before = calls.length;
+  fixtures[path + '/versions'] = {agents: data.agents};
+  await get('executor-verify').onclick();
+  check();
+  const list = get('account-list');
+  fixtures[path + '/a/status'] = {state: 'unchecked'};
+  await list.onclick({target: get('account-status-a')});
+  check();
+  assert.deepEqual(calls.slice(before), [['POST', path + '/versions'], ['POST', path + '/a/status'], ['GET', path]]);
+  assert.deepEqual(payloads.slice(before), [{confirm: true}, {confirm: true}, undefined]);
 });
 
 test('Provedores mantém rascunho e modo sem salvar ao alternar a interface', async () => {
@@ -750,7 +854,8 @@ test('Provedores recupera endereço, JSON incompleto e modo pelas cinco abas e l
 test('Somente os links explícitos abrem o cadastro, engines e recuperação', async () => {
   const {nodes, button, context, calls, go} = studio('#/home');
   const opened = [];
-  context.renderAgentAccounts = () => opened.push('accounts');
+  const renderAccounts = context.renderAgentAccounts;
+  context.renderAgentAccounts = panel => panel ? renderAccounts(panel) : opened.push('accounts');
   context.renderEngineSettings = project => opened.push(['engines', project]);
   await settle();
   click(button);
@@ -763,10 +868,10 @@ test('Somente os links explícitos abrem o cadastro, engines e recuperação', a
   await go(engines + '/ab');
   assert.deepEqual(opened, ['accounts', ['engines', undefined], ['engines', 'ab']]);
   await go('#/config/v2/storage');
-  assert.deepEqual(calls, [['GET', '/api/projects']]);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/agent-accounts']]);
   await go(checkSettings(nodes, 4).links[0].href);
   assert.match(nodes.view.innerHTML, /Integridade dos dados/);
-  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/storage/health']]);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/agent-accounts'], ['GET', '/api/storage/health']]);
 });
 
 test('Link direto e janela estreita ignoram índice atrasado após retorno à Home', async () => {

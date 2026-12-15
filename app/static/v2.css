@@ -469,6 +469,50 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-settings-grid .v2-description { flex: 1; }
 .v2-settings-grid a { text-decoration: none; margin-top: 1rem; color: var(--v2-focus); }
 .v2-settings-grid a:hover { background: var(--v2-hover); text-decoration: underline; }
+#v2-accounts {
+  --panel: var(--v2-panel);
+  --panel-2: var(--v2-field);
+  --line: var(--v2-line);
+  --muted: var(--v2-muted);
+  --ink: var(--v2-ink);
+  --accent: var(--v2-active);
+  margin-block: 1.25rem;
+}
+#v2-accounts :is(.account-layout, #executor-list, #account-list) {
+  display: grid;
+  gap: 1rem;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
+}
+#v2-accounts .account-layout { margin-bottom: 1.5rem; }
+#v2-accounts #account-list {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 21rem), 1fr));
+  margin-block: .75rem;
+}
+#v2-accounts .card { margin: 0; background: linear-gradient(130deg, var(--v2-panel), var(--v2-bg)); }
+#v2-accounts .card:focus-within { border-color: var(--v2-sakura); }
+#v2-accounts .history-fields { display: block; font-size: .9rem; }
+#v2-accounts dt { margin-top: .5rem; }
+#v2-accounts summary { cursor: pointer; color: var(--v2-focus); padding-block: .6rem; }
+#v2-accounts .account-create > summary {
+  width: fit-content;
+  background: var(--v2-active);
+  color: var(--v2-ink);
+  border: 1px solid var(--v2-edge);
+  border-radius: .5rem;
+  padding-inline: 1rem;
+  font-weight: 600;
+}
+#v2-accounts #account-billing-note { font-size: .875rem; margin-block: .75rem; }
+#v2-accounts meter { display: block; width: 100%; margin-block: .375rem; }
+#v2-accounts meter::-webkit-meter-optimum-value { background: var(--v2-sakura); }
+#v2-accounts :is(button, input, select, summary):focus-visible { outline: 3px solid var(--v2-focus); outline-offset: 2px; }
+#v2-accounts :is(button, select, input[type=text]) { border: 1px solid var(--v2-edge); min-height: 2.75rem; }
+#v2-accounts input[type=checkbox] { accent-color: var(--v2-sakura); }
+#v2-accounts #executor-verify { margin-block: .75rem; }
+@container (min-width: 49rem) {
+  #v2-accounts .account-layout { grid-template-columns: minmax(0, 1fr) minmax(17rem, 30%); }
+}
 @container (max-width: 48rem) {
   .v2-settings-grid { grid-template-columns: minmax(0, 1fr); }
   .v2-settings .v2-button[role="tab"] { flex: 1 1 10rem; }

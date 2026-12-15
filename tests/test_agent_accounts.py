@@ -84,6 +84,64 @@ class TestAgentAccounts(unittest.TestCase):
     def action(self, account_id, action):
         return accounts.operate(self.store, account_id, action, {"confirm": True}, {})
 
+    def test_inventory_is_passive_and_version_checks_require_explicit_local_post(self):
+        with patch.dict(os.environ, {"LIA_PROJECTS_DIR": str(self.store.projects_dir)}):
+            from app import server
+
+        self.add("codex", "Local")
+        binary = self.root / "codex.exe"
+        binary.write_bytes(b"fixture")
+        binary.chmod(0o700)
+        candidates = {"codex": str(binary)}
+        handler = Mock(client_address=("127.0.0.1", 0))
+        handler.server.server_address = ("127.0.0.1", 0)
+
+        def request(method="GET", suffix="", body=None):
+            handler.path = "/api/agent-accounts" + suffix
+            handler.command = method
+            handler._body = body
+            return server.Handler._dispatch_api(handler)
+
+        self.enterContext(patch.object(server, "storage", self.store))
+        self.enterContext(patch.object(agent_runtime, "discover_clis", return_value=candidates))
+        self.enterContext(patch.object(accounts.shutil, "which", return_value=None))
+        version = subprocess.CompletedProcess([], 0, b"codex-cli 0.164.0")
+        capture = self.enterContext(patch.object(accounts, "_capture", return_value=version))
+        forbidden = [self.enterContext(patch.object(module, name, side_effect=AssertionError(name)))
+                     for module, name in ((accounts, "probe"), (accounts, "profile_path"),
+                                          (agent_runtime, "reconcile"), (server.hygiene_report, "get_report"),
+                                          (self.store, "_write_json"))]
+        data, code = request()
+        self.assertEqual(code, 200)
+        self.assertEqual(data, accounts.list_accounts(self.store, candidates, include_execution=True))
+        cli = data["agents"][0]["cli"]
+        self.assertTrue(cli["available"])
+        self.assertIsNone(cli["version"])
+        self.assertIsNone(cli["outdated"])
+        self.assertEqual(data["accounts"][0]["state"], "unchecked")
+        for window in data["accounts"][0]["quota_windows"]:
+            self.assertEqual(window["source"], "unavailable")
+            self.assertIsNone(window["used_percent"])
+        self.assertIsNone(data["accounts"][0]["tokens"])
+        self.assertEqual(request("GET", "/versions")[1], 400)
+        for body in (None, {}, {"confirm": 1}, {"confirm": False}, {"confirm": True, "path": "other"}):
+            self.assertEqual(request("POST", "/versions", body)[1], 400)
+        handler.client_address = ("192.0.2.1", 0)
+        self.assertEqual(request("POST", "/versions", {"confirm": True})[1], 403)
+        self.assertEqual(request()[1], 403)
+        capture.assert_not_called()
+        handler.client_address = ("127.0.0.1", 0)
+        result, code = request("POST", "/versions", {"confirm": True})
+        self.assertEqual(code, 200)
+        self.assertEqual(set(result), {"agents"})
+        self.assertEqual(result["agents"][0]["cli"]["version"], "0.164.0")
+        self.assertTrue(result["agents"][0]["cli"]["outdated"])
+        capture.assert_called_once()
+        self.assertEqual(capture.call_args.args[0], [str(binary), "--version"])
+        self.assertIsNone(request()[0]["agents"][0]["cli"]["version"])
+        for operation in forbidden:
+            operation.assert_not_called()
+
     def test_quota_sources_age_renewal_and_failed_probe(self):
         aid = self.add("codex", "Codex")
         now = datetime.now(timezone.utc).replace(microsecond=0)

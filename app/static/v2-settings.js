@@ -1,6 +1,6 @@
 "use strict";
 
-// As rotas antigas continuam responsáveis pelos formulários e diagnósticos.
+// O cadastro é compartilhado com a rota clássica. As demais abas apontam para os painéis existentes.
 window.LiaV2Settings = (() => {
   const sections = [
     {
@@ -15,11 +15,7 @@ window.LiaV2Settings = (() => {
     },
     {
       key: "accounts", label: "Contas e agentes", symbol: "accounts",
-      description: "Gerencie as contas e os agentes usados nos projetos.",
-      cards: [
-        ["Contas e agentes locais", "Ao abrir o cadastro, o Studio pode verificar versões de executáveis e consultar o relatório de supervisão.", "Abrir cadastro", "#/config/accounts"],
-        ["Provedores de IA", "Consulte o catálogo e configure a conexão de IA.", "Configurar provedores", "#/config"],
-      ],
+      description: "O inventário usa dados locais. Verifique a conta para atualizar a autenticação e os dados do plano.",
     },
     {
       key: "execution", label: "Execução", symbol: "animation",
@@ -55,6 +51,20 @@ window.LiaV2Settings = (() => {
 
   function content(section) {
     const panel = node("section");
+    panel.append(node("h2", section.label), node("p", section.description));
+    if (section.key === "accounts") {
+      const accounts = node("div");
+      accounts.id = "v2-accounts";
+      const links = node("nav");
+      links.className = "settings-nav";
+      for (const [text, href] of [["Cadastro clássico", "#/config/accounts"], ["Configurar provedores", "#/config"]]) {
+        const link = node("a", text);
+        link.href = href;
+        links.append(link);
+      }
+      panel.append(accounts, links);
+      return panel;
+    }
     const grid = node("div");
     grid.className = "v2-settings-grid";
     for (const [title, description, action, href] of section.cards) {
@@ -68,7 +78,7 @@ window.LiaV2Settings = (() => {
       }
       grid.append(card);
     }
-    panel.append(node("h2", section.label), node("p", section.description), grid);
+    panel.append(grid);
     return panel;
   }
 
@@ -77,13 +87,21 @@ window.LiaV2Settings = (() => {
     if (!root) return;
     root.hidden = document.getElementById("v2-sidebar").hidden;
     document.getElementById("classic-settings").hidden = !root.hidden;
+    const accounts = document.getElementById("v2-accounts");
+    if (!root.hidden && root.dataset.tab === "accounts" && !accounts.hasChildNodes()) {
+      return renderAgentAccounts(accounts);
+    }
   }
 
   function render(key, focus) {
     const initial = sections.find(section => section.key === key) || sections[0];
-    // A troca pela própria aba já atualizou o painel e o foco antes de hashchange.
-    if (document.getElementById("v2-settings")?.dataset.tab === initial.key) return;
     beginRender();
+    // A troca pela própria aba já atualizou o painel e o foco antes de hashchange.
+    if (document.getElementById("v2-settings")?.dataset.tab === initial.key) {
+      // navigate já capturou os campos. Desmonte apenas o conteúdo, preservando o foco nas abas.
+      document.getElementById("v2-accounts").replaceChildren();
+      return display();
+    }
     setShellSpace("config", "Preferências globais");
     view.innerHTML = `<div id="classic-settings">
       <h1>Configurações</h1>
@@ -110,8 +128,8 @@ window.LiaV2Settings = (() => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       root.querySelector('[role="tab"][aria-selected="true"]').focus();
     });
-    display();
     if (focus) view.focus();
+    return display();
   }
 
   return {render, display};
