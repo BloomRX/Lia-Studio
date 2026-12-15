@@ -18,7 +18,7 @@ from typing import List, Optional
 
 ROOT = Path(__file__).resolve().parent
 
-# Partição explícita de todas as classes Test* e dos 21 métodos HTTP do core.
+# Partição explícita de todas as classes Test* e dos métodos HTTP do core.
 # Testes criam projetos temporários independentes e não compartilham estado.
 CORE_PARTS = (
     ("TestDefaultProjectsDir", "TestStorage", "TestPersistence", "TestBootstrap"),
@@ -32,6 +32,7 @@ CORE_PARTS = (
      "TestHttpApi.test_unknown_module_returns_client_error_not_server_error",
      "TestHttpApi.test_malformed_json_and_unsupported_project_method_are_client_errors",
      "TestHttpApi.test_invalid_persisted_decision_is_a_client_error_not_500",
+     "TestHttpApi.test_general_api_is_passive_and_rejects_stale_or_extra_fields",
      "TestHttpApi.test_decisions_api_validates_and_guards_stale_edits"),
     ("TestHttpApi.test_evidence_api_returns_metadata_without_file_body_or_gate_promotion",
      "TestHttpApi.test_alpha_offline_journey_persists_without_promoting_simulation",

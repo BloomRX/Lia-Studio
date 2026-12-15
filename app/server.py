@@ -185,7 +185,7 @@ def _inspect_forge_source(handler) -> None:
 
 def api_projects(handler, pid: Optional[str], sub: list, method: str, body, query) -> Any:
     if method == "GET" and pid is None:
-        return {"projects": storage.list_projects()}
+        return {"projects": [project_source.project_details(p) for p in storage.list_projects()]}
 
     if method == "POST" and pid is None:
         if set(body) - {"name", "location", "start_route", "project_type"}:
@@ -213,7 +213,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         gate = stages.evaluate(storage, pid)
         game = entry["project_type"] == "game"
         return {
-            "entry": entry,
+            "entry": project_source.project_details(entry),
             "stage_gate": gate,
             "health": stages.health(storage, pid, gate),
             "docs": storage.list_docs(pid),
@@ -235,6 +235,17 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             "engine_catalog": engines.get_catalog() if game else [],
             "providers": providers.describe_runtime(storage),
         }
+
+    if method == "PUT" and sub == ["general"]:
+        if set(body) != {"name", "description", "revision"}:
+            raise StorageError("informe apenas nome, descrição e revisão do projeto")
+        try:
+            return project_source.project_details(storage.save_general(pid, **body))
+        except FieldError as exc:
+            current = storage.get_entry(pid)
+            if exc.status == 409 and current:
+                exc.payload["current"] = project_source.project_details(current)
+            raise
 
     if method == "PUT" and not sub:
         if set(body) != {"name"}:

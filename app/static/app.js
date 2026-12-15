@@ -26,13 +26,27 @@ function toast(msg) {
   clearTimeout(toastEl._t);
   toastEl._t = setTimeout(() => (toastEl.hidden = true), 2600);
 }
+let pendingSubmissions = 0;
 async function api(method, path, body, headers = {}) {
+  const submitting = method !== "GET";
+  if (submitting) pendingSubmissions++;
+  try {
+    return await requestJson(method, path, body, headers);
+  } finally {
+    if (submitting) pendingSubmissions--;
+  }
+}
+async function requestJson(method, path, body, headers) {
   const opts = { method, headers: { "Content-Type": "application/json", ...headers } };
   if (body !== undefined) opts.body = JSON.stringify(body);
   const res = await fetch(path, opts);
   let data = null;
   try { data = await res.json(); } catch (e) { /* no json */ }
-  if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
+  if (!res.ok) {
+    const error = new Error((data && data.error) || `HTTP ${res.status}`);
+    if (res.status === 409) error.current = data?.current;
+    throw error;
+  }
   return data;
 }
 
@@ -237,7 +251,7 @@ async function renderHome({projectsOnly = false} = {}) {
 
 function projectCard(p) {
   return `<article class="project-tile">
-    <div class="project-tile-symbol" aria-hidden="true">◇</div><div class="project-tile-info"><h3>${esc(p.name)}</h3>
+    <div class="project-tile-symbol" aria-hidden="true">◇</div><div class="project-tile-info"><h3 data-project-name="${esc(p.id)}">${esc(p.name)}</h3>
     <p>${esc(projectType(p).name)} · ${esc(stageLabels(p)[p.stage] || "Preparação")} · ${esc(p.next_step || "Retomar projeto")}</p></div>
     <div class="project-tile-actions">${pill(p.status)}
       <a class="btn small" href="#/project/${esc(p.id)}/stage">Abrir →</a>
@@ -624,7 +638,8 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   const sections = game ? SECTIONS : SECTIONS
     .filter(([name]) => !["gameplay-loop", "godot"].includes(name))
     .map(([name, label]) => [name, name === "qa" ? "QA" : label]);
-  setShellSpace("project", entry.name, {id: pid, name: entry.name, archived: entry.archived});
+  const project = {...entry, id: pid, stage: gate.stage};
+  setShellSpace("project", entry.name, project);
   // Salvar numa seção não descarta a fase visual que está no hash atual.
   const currentParts = location.hash.replace(/^#\//, "").split("/");
   if (!visualStage && currentParts[0] === "project" && currentParts[1] === pid && STAGE_ORDER.includes(currentParts[3])) {
@@ -641,7 +656,7 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
     delivery: ["qa", "evidence", "release", "handoff"]})[selectedStage].filter(name => sections.some(([id]) => id === name));
   const left = `<aside class="context-panel" aria-label="Contexto do projeto">
     <div class="panel-top"><span class="panel-mini">CONTEXTO</span><button id="toggle-left" class="icon-button" aria-expanded="${!PANEL_PREFS.left}" aria-label="${PANEL_PREFS.left ? "Expandir" : "Recolher"} painel de contexto" title="Recolher / expandir contexto" onclick="togglePanel('left')">≡</button></div>
-    <div class="panel-body"><div class="context-project">${esc(entry.name)}</div><p class="muted">${pill(entry.status)} · ${esc(labels[gate.stage])}</p>
+    <div class="panel-body"><div class="context-project" data-project-name="${esc(pid)}">${esc(entry.name)}</div><p class="muted">${pill(entry.status)} · ${esc(labels[gate.stage])}</p>
       <span class="nav-group-title">NESTA FASE</span>
       ${activeSections.map(name => {
         const label = sections.find(([s]) => s === name)[1];
@@ -710,14 +725,13 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
       </div>
     </div></aside>`;
   view.innerHTML = `<div class="project-shell" data-left-collapsed="${PANEL_PREFS.left}" data-right-collapsed="${PANEL_PREFS.right}">
-    <div class="project-heading"><div><a href="#/home" class="back-link">← Launcher</a><span class="eyebrow">${esc(projectType(entry).name)}</span><h1>${esc(entry.name)}</h1><p>${esc(entry.next_step || "Trabalhe na sua fase atual.")}</p></div>
+    <div class="project-heading"><div><a href="#/home" class="back-link">← Launcher</a><span class="eyebrow">${esc(projectType(entry).name)}</span><h1 data-project-name="${esc(pid)}">${esc(entry.name)}</h1><p>${esc(entry.next_step || "Trabalhe na sua fase atual.")}</p></div>
       <div><div class="project-status"><span class="live-dot"></span> ${esc(labels[gate.stage])} · ${esc(stateLabel(data.health))}</div><div id="v2-project-details"></div></div></div>
     ${renderStagePipeline(gate, pid, selectedStage, labels)}
     <p class="mobile-stage-hint">Deslize para ver todas as fases →</p>
     <div class="workbench">${left}<section class="workspace-canvas" aria-label="Área de trabalho da fase">${section !== "stage" ? `<div class="canvas-breadcrumb"><a href="#/project/${esc(pid)}/stage/${selectedStage}">${esc(labels[selectedStage])}</a><span> / ${esc(sections.find(([s]) => s === section)?.[1] || "Área")}</span></div>` : ""}${content}</section>${right}</div>
   </div>`;
   if (window.LiaV2ProjectDialog) {
-    const project = {...entry, id: pid, stage: gate.stage};
     const snapshot = {agents, engine: data.engine, policy: data.runtime_policy};
     document.getElementById("v2-project-details").append(window.LiaV2ProjectDialog.trigger(project, snapshot));
   }
@@ -890,7 +904,7 @@ function projectOverview(pid, data) {
     ? `<div class="banner danger"><b>Conflito detectado:</b> há decisão confirmada em desacordo com suposição/em-aberto. O produto NÃO escolheu silenciosamente — revise na aba <a href="#/project/${esc(pid)}/decisions">Decisões</a>.</div>`
     : "";
   return `
-    <h1>${esc(data.entry.name)}</h1>
+    <h1 data-project-name="${esc(pid)}">${esc(data.entry.name)}</h1>
     <div class="card"><h2>Gate: ${esc(labels[gate.stage])} → ${esc(labels[gate.next_stage] || "fim")}</h2>
       <p>Estado: ${pill(gate.status)} · saúde: ${esc(stateLabel(data.health))}. O avanço precisa de aprovação explícita do Dev.</p>
       ${blockers}${approval}${history}</div>
@@ -3356,9 +3370,28 @@ function captureProviderDraft() {
   if (mode) modeDraft = mode.value === savedMode ? null : mode.value;
 }
 
-window.addEventListener("beforeunload", event => {
+function hasUnsavedChanges() {
   captureSettingsDraft(captureProviderDraft);
-  if (skillDrafts.size || comboDraft || modeDraft || addressDraft !== null) event.preventDefault();
+  if (pendingSubmissions || skillDrafts.size || documentDrafts.size ||
+      comboDraft || modeDraft || addressDraft !== null ||
+      settingsDraft?.hasDrafts?.() || (typeof accountDraft !== "undefined" && accountDraft?.dirty) ||
+      window.LiaV2ProjectDialog?.hasDrafts() || window.LiaV2Settings?.hasDrafts()) return true;
+
+  // O formulário montado pode ter sido limpo desde a última troca de rota.
+  const form = document.getElementById("newproj");
+  const draft = form && form !== submittedForm ? creationFields() : creationDraft;
+  if (draft && (draft.name || draft.location || draft.intent || draft.route ||
+      draft.type !== PROJECT_TYPES.keys().next().value)) return true;
+  const filled = fields => fields.some(([, value]) => value !== "");
+  if (bootstrapProject && filled(bootstrapFields())) return true;
+  for (const [id, fields] of bootstrapDrafts) {
+    if (id !== bootstrapProject && filled(fields)) return true;
+  }
+  return false;
+}
+
+window.addEventListener("beforeunload", event => {
+  if (hasUnsavedChanges()) event.preventDefault();
 });
 
 async function renderGlobalConfig() {

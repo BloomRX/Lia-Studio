@@ -454,13 +454,19 @@ async function renderAgentAccounts(container = view) {
     return drafts;
   }
 
+  function hasEdits(edits) {
+    return !!(edits.size || form.elements.namedItem("name").value ||
+      (agentSelect.value && agentSelect.value !== data.agents[0]?.id));
+  }
   const panel = trackSettingsDraft(() => {
+    const edits = editedAccounts();
     accountDraft = {
       agent: agentSelect.value, name: form.elements.namedItem("name").value,
       adding: form.closest("details")?.open,
-      edits: editedAccounts(),
+      edits, dirty: hasEdits(edits),
     };
   });
+  panel.hasDrafts = () => panel.restored && hasEdits(editedAccounts());
 
   async function load(keepFocus, savedId, message) {
     const initialFocus = document.activeElement;

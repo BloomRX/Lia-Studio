@@ -9,7 +9,7 @@ from pathlib import Path
 import stat
 
 from . import agent_runtime, development_resources, editor_runs, engine_inspection, godot, knowledge, unreal_adapter
-from .storage import StorageError
+from .storage import StorageError, project_revision
 
 DOCUMENTS = (
     "PROJECT_INDEX.md", "README.md", "GDD.md", "docs/GDD.md",
@@ -49,6 +49,15 @@ def _descriptor(value):
 
 def _root(descriptor, kind):
     return descriptor.parent.parent if kind == "unity" else descriptor.parent
+
+
+def project_details(entry):
+    """Projeção passiva do índice. A origem pode estar offline."""
+    source = entry.get("source")
+    descriptor = source.get("descriptor") if isinstance(source, dict) else None
+    return {**entry, "description": entry.get("description", ""),
+            "revision": project_revision(entry),
+            "origin": descriptor if isinstance(descriptor, str) else None}
 
 
 def inspect_link(storage, path):

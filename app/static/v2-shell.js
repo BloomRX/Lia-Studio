@@ -99,21 +99,13 @@ window.LiaV2Shell = (() => {
   }
 
   function projectTile(project, manage) {
-    const {name, id, archived, updated} = project;
+    const {id, archived} = project;
     const tile = homeNode("article", "v2-project-tile");
     const open = document.createElement("a");
     open.href = `#/project/${encodeURIComponent(id)}/stage`;
-    open.title = name;
     const copy = homeNode("span", "v2-project-copy");
-    copy.append(homeNode("strong", "", name));
-    const date = new Date(updated);
-    const info = archived ? "Arquivado" : updated && !Number.isNaN(date.getTime())
-      ? "Atualizado em " + date.toLocaleDateString("pt-BR")
-      : stageLabels(project)[project.stage] || project.status;
-    if (info) copy.append(homeNode("small", "", info));
     const type = projectType(project);
     open.append(LiaV2.icon(type.symbol), copy);
-    open.setAttribute("aria-label", "Abrir " + name + ", " + type.name + (info ? ", " + info : ""));
     tile.append(open);
     if (manage) {
       const archive = LiaV2.button(archived ? "Reabrir" : "Arquivar");
@@ -123,11 +115,29 @@ window.LiaV2Shell = (() => {
       remove.addEventListener("click", () => deleteProject(id));
       tile.append(archive, remove);
     }
-    tile.append(window.LiaV2ProjectDialog.trigger(project));
+    const trigger = window.LiaV2ProjectDialog.trigger(project);
+    tile.append(trigger);
+    function refresh(changed) {
+      if (changed !== project) return;
+      const {name, updated} = project;
+      const date = new Date(updated);
+      const info = archived ? "Arquivado" : updated && !Number.isNaN(date.getTime())
+        ? "Atualizado em " + date.toLocaleDateString("pt-BR")
+        : stageLabels(project)[project.stage] || project.status;
+      copy.replaceChildren(homeNode("strong", "", name));
+      if (info) copy.append(homeNode("small", "", info));
+      open.title = name;
+      open.setAttribute("aria-label", "Abrir " + name + ", " + type.name + (info ? ", " + info : ""));
+      trigger.title = "Detalhes do projeto " + name;
+      trigger.setAttribute("aria-label", trigger.title);
+    }
+    refresh(project);
+    home.tiles.push(refresh);
     return tile;
   }
 
   function recentProjects(entries, section) {
+    home.tiles = [];
     const bar = homeNode("div", "v2-recent-heading");
     const title = homeNode("h2", "", "Continuar de onde parou");
     title.prepend(LiaV2.icon("clock"));
@@ -211,6 +221,7 @@ window.LiaV2Shell = (() => {
     for (const project of projects?.values() || (active ? [active] : [])) {
       const label = project.name + (project.archived ? " (arquivado)" : "");
       const item = link(label, `#/project/${encodeURIComponent(project.id)}/stage`, "project");
+      item.dataset.projectId = project.id;
       if (project.id === active?.id) item.setAttribute("aria-current", "location");
       rows.push(item);
     }
@@ -232,6 +243,35 @@ window.LiaV2Shell = (() => {
     // Uma criação ou renomeação pode ser mais recente que o índice da Home.
     if (active) projects?.set(active.id, active);
     update();
+  }
+
+  // Atualize os nomes sem remontar a tela, o disparador ou os editores abertos.
+  function projectChanged(entry) {
+    const row = projects?.get(entry.id);
+    if (row) row.name = entry.name;
+    if (active?.id === entry.id) {
+      Object.assign(active, entry);
+      document.getElementById("shell-context").textContent = entry.name;
+      const trigger = document.getElementById("v2-project-details")?.children[0];
+      if (trigger) {
+        trigger.title = "Detalhes do projeto " + entry.name;
+        trigger.setAttribute("aria-label", trigger.title);
+      }
+    }
+    const item = home?.entries.find(p => p.id === entry.id);
+    if (item) {
+      Object.assign(item, entry);
+      home.tiles?.forEach(refresh => refresh(item));
+    }
+    for (const label of document.querySelectorAll("[data-project-name]")) {
+      if (label.dataset.projectName === entry.id) label.textContent = entry.name;
+    }
+    for (const link of list.children) {
+      if (link.dataset.projectId !== entry.id) continue;
+      const label = entry.name + (entry.archived ? " (arquivado)" : "");
+      link.children[1].textContent = link.title = label;
+      link.setAttribute("aria-label", label);
+    }
   }
 
   // Em links diretos, carregue apenas o índice. A Home já faz essa consulta.
@@ -294,5 +334,5 @@ window.LiaV2Shell = (() => {
     window.LiaV2Settings?.appearance();
   });
   switcher.hidden = false;
-  return {setSpace, homeReady, formClosed};
+  return {setSpace, homeReady, formClosed, projectChanged};
 })();

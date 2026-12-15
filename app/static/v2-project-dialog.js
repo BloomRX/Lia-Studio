@@ -1,8 +1,9 @@
 "use strict";
 
-// Consulta sobre a tela atual. Cada abertura é dona dos seus nós e das suas leituras.
+// Cada abertura é dona dos seus nós. Rascunhos e envios pertencem ao projeto.
 window.LiaV2ProjectDialog = (() => {
   let current;
+  const drafts = new Map();
 
   function dismiss() {
     if (current?.open) current.close();
@@ -22,15 +23,150 @@ window.LiaV2ProjectDialog = (() => {
     return list;
   }
 
-  function general(entry) {
+  function metadata(entry) {
     return details([
-      ["Nome do projeto", entry.name],
       ["Tipo de projeto", projectType(entry).name],
       ["Situação", entry.archived ? "Arquivado" : stateLabel(entry.status)],
       ["Fase atual", stageLabels(entry)[entry.stage]],
-      ["Pasta local", entry.location],
+      ["Pasta local do Studio", entry.location],
+      ["Origem vinculada", entry.origin || (entry.source ? "Vínculo indisponível" : "Sem vínculo")],
       ["Próximo passo", entry.next_step],
     ]);
+  }
+
+  function general(entry, dialog, title, base) {
+    const {id} = entry;
+    const state = drafts.get(id) || {};
+    const block = node("div");
+    block.className = "v2-general";
+    const name = node("input");
+    name.type = "text";
+    name.required = true;
+    const description = node("textarea");
+    description.rows = 3;
+    function field(label, control) {
+      const row = node("label", label);
+      row.className = "v2 v2-field";
+      control.className = "v2 v2-control";
+      row.append(control);
+      return row;
+    }
+    const status = node("div");
+    status.setAttribute("role", "status");
+    const comparison = node("div");
+    comparison.className = "v2-general-conflict";
+    const actions = node("div");
+    actions.className = "v2-general-actions";
+    const cancel = LiaV2.button("Cancelar");
+    const save = LiaV2.button("Salvar alterações", {primary: true, symbol: "check"});
+    actions.append(cancel, save);
+    const info = node("div");
+    block.append(field("Nome do projeto", name), field("Descrição", description),
+      status, comparison, actions, info);
+
+    function restore() {
+      const values = state.draft || entry;
+      name.value = values.name;
+      description.value = values.description ?? "";
+    }
+    function refresh() {
+      title.textContent = entry.name;
+      dialog.setAttribute("aria-label", "Detalhes do projeto " + entry.name);
+      info.replaceChildren(metadata(entry));
+      if (conflict()) {
+        comparison.replaceChildren(details([["Nome salvo", entry.name],
+          ["Descrição salva", entry.description || "Sem descrição"]]));
+      }
+    }
+    function conflict() {
+      return state.draft && state.draft.revision !== entry.revision;
+    }
+    function report(message) {
+      // aria-disabled mantém o botão focado na ordem de tabulação durante a escrita.
+      save.setAttribute("aria-disabled", String(!!state.pending || !state.draft || !!conflict() || !entry.revision));
+      cancel.setAttribute("aria-disabled", String(!!state.pending || !state.draft));
+      comparison.hidden = state.pending || !conflict();
+      status.textContent = state.pending ? "Salvando…" : conflict()
+        ? "O projeto mudou. Seu rascunho foi mantido. Cancelar recupera a versão salva."
+        : !entry.revision ? "Revisão indisponível. Reabra o projeto para salvar."
+        : message || state.error || (state.draft ? "Rascunho não salvo." : "Somente o nome e a descrição podem ser alterados.");
+    }
+    function remember() {
+      if (!dialog.open) return;
+      const text = description.value;
+      // O textarea expõe LF mesmo quando o índice contém CRLF.
+      const original = entry.description ?? "";
+      const unchanged = text === original.replace(/\r\n?/g, "\n");
+      state.error = "";
+      if (!state.pending && !conflict() && name.value === entry.name && unchanged) {
+        state.draft = null;
+        drafts.delete(id);
+      } else {
+        state.draft = {name: name.value, description: unchanged ? original : text,
+          revision: state.draft?.revision ?? entry.revision};
+        drafts.set(id, state);
+      }
+      report();
+    }
+    for (const control of [name, description]) control.addEventListener("input", remember);
+    cancel.addEventListener("click", () => {
+      if (!dialog.open || state.pending || !state.draft) return;
+      drafts.delete(id);
+      state.draft = null;
+      state.error = "";
+      restore();
+      report("Rascunho descartado.");
+    });
+    save.addEventListener("click", async () => {
+      if (!dialog.open || state.pending || !state.draft || conflict() || !entry.revision) return;
+      const sent = state.draft;
+      if (!sent.name.trim() || [...sent.name.trim()].length > 120) {
+        return report("Informe um nome de até 120 caracteres.");
+      }
+      if ([...sent.description].length > 2000) return report("A descrição aceita até 2.000 caracteres.");
+      state.pending = true;
+      state.error = "";
+      report();
+      let result;
+      try {
+        result = await api("PUT", base + "/general", {...sent, name: sent.name.trim()});
+        if (result?.id !== id || !result.revision || result.name !== sent.name.trim() ||
+            result.description !== sent.description) throw new Error("O Studio não confirmou as alterações.");
+      } catch (error) {
+        result = error.current?.id === id && error.current.revision ? error.current : null;
+        state.error = error.message;
+      }
+      state.pending = false;
+      if (result) {
+        Object.assign(entry, result);
+        window.LiaV2Shell.projectChanged(result);
+        if (!state.error) {
+          // Cada input cria um novo objeto, inclusive se voltou ao texto anterior.
+          if (state.draft === sent) {
+            state.draft = null;
+            drafts.delete(id);
+          } else state.draft.revision = result.revision;
+        }
+      }
+      state.update?.(result);
+    });
+
+    // A resposta pode chegar depois de fechar, navegar e reabrir o mesmo projeto.
+    function update(result) {
+      if (!dialog.open) return;
+      if (result) Object.assign(entry, result);
+      refresh();
+      if (!state.draft) restore();
+      report(state.error || (state.draft ? "Alterações salvas. Há novas edições no rascunho." : "Alterações salvas."));
+    }
+    state.update = update;
+    dialog.addEventListener("close", () => {
+      if (state.update === update) delete state.update;
+    }, {once: true});
+    restore();
+    refresh();
+    report();
+    return block;
   }
 
   function agents(snapshot) {
@@ -78,9 +214,9 @@ window.LiaV2ProjectDialog = (() => {
     const dialog = node("dialog");
     current = dialog;
     dialog.className = "v2 v2-dialog v2-project-dialog";
-    dialog.setAttribute("aria-label", "Detalhes do projeto " + entry.name);
     const header = node("header");
-    header.append(LiaV2.icon("project"), node("h2", entry.name), LiaV2.badge("Somente consulta"));
+    const title = node("h2");
+    header.append(LiaV2.icon("project"), title);
 
     const base = "/api/projects/" + encodeURIComponent(entry.id);
     async function load(target, path, render) {
@@ -100,7 +236,7 @@ window.LiaV2ProjectDialog = (() => {
     linked.append(engine, node("h3", "Recursos vinculados"), links);
     const profile = data => details([["Perfil de engine", data.name]]);
     const tabs = LiaV2.tabs("Detalhes do projeto", [
-      {label: "Geral", content: general(entry)},
+      {label: "Geral", content: general(entry, dialog, title, base)},
       {label: "Agentes", content: agents(snapshot)},
       {label: "Recursos", content: linked, onActivate() {
         if (links.children.length) return;
@@ -139,5 +275,5 @@ window.LiaV2ProjectDialog = (() => {
     return button;
   }
 
-  return {trigger, dismiss};
+  return {trigger, dismiss, hasDrafts: () => drafts.size > 0};
 })();

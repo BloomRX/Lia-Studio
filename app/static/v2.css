@@ -370,7 +370,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   grid-template-rows: auto minmax(0, 1fr) auto;
   gap: var(--v2-pad);
   width: min(55rem, 94vw);
-  height: min(34rem, 90dvh);
+  height: min(41rem, 90dvh);
   padding: 0;
   border-color: var(--v2-edge);
 }
@@ -390,7 +390,23 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   max-height: 2.8em;
   overflow: auto;
 }
-.v2-project-dialog .v2-badge { flex: none; color: var(--v2-focus); }
+.v2-general { display: grid; grid-template-columns: minmax(0, 1fr); gap: .875rem; padding: .375rem; }
+.v2-general .v2-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: .375rem; }
+.v2-general .v2-control { width: 100%; margin: 0; }
+.v2-general textarea.v2-control { min-height: 5.5rem; resize: vertical; }
+.v2-general [role="status"] { font-size: .875rem; color: var(--v2-focus); }
+.v2-general-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; }
+.v2-general-conflict dd { white-space: pre-wrap; }
+.v2-general button.v2-button[aria-disabled="true"] {
+  background: var(--v2-panel);
+  border-color: var(--v2-edge);
+  color: var(--v2-muted);
+  cursor: not-allowed;
+}
+.v2-project-dialog .v2-general dl { border-top: 1px solid var(--v2-line); padding-top: 1rem; }
+@media (min-width: 46rem) {
+  .v2-general dl { display: grid; grid-template-columns: 9rem minmax(0, 1fr); align-items: baseline; }
+}
 .v2-project-dialog > .v2-button { justify-self: end; margin: 0 var(--v2-pad) var(--v2-pad); }
 .v2-project-dialog .v2-tabs {
   display: grid;

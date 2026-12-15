@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import uuid
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -21,6 +22,8 @@ INDEX_VERSION = 2
 SCHEMA_VERSION = 2
 PREFERENCES_FILE = "preferences.json"
 PROJECT_TYPES = ("game", "app", "sdk", "research", "art", "other")
+_STORE_LOCKS = weakref.WeakValueDictionary()
+_LOCK_GUARD = threading.Lock()
 _EXACT_JSON_FILES = {name + suffix for name in (PREFERENCES_FILE, INDEX_FILE, "decisions.json")
                      for suffix in ("", ".bak")}
 _EXACT_FILES = _EXACT_JSON_FILES | {
@@ -112,6 +115,24 @@ def validate_project_type(value: Any) -> str:
     return value
 
 
+def project_revision(entry: dict) -> str:
+    # Mesma projeção para índices antigos e para a lista. O relógio sozinho
+    # não distingue duas edições no mesmo segundo.
+    data = {"project_type": "game", "description": "", **entry}
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+
+
+def _project_conflict():
+    return FieldError("revision", "o projeto mudou", "revisão atual",
+                      "revise a versão salva antes de editar novamente", status=409)
+
+
+def _validate_description(value: str) -> None:
+    if (not isinstance(value, str) or len(value) > 2000 or
+            any((ord(c) < 32 and c not in "\t\r\n") or "\ud800" <= c <= "\udfff" for c in value)):
+        raise StorageError("informe uma descrição de até 2.000 caracteres")
+
+
 def _decode_json(text: str, name: str) -> Any:
     """Lê v1 sem envelope e v2 com envelope, sem regravar ao ler."""
     try:
@@ -128,6 +149,7 @@ def _decode_json(text: str, name: str) -> Any:
             raise StorageError(f"índice de projetos inválido em {name}")
         for entry in raw["projects"]:
             validate_project_type(entry.get("project_type", "game"))
+            _validate_description(entry.get("description", ""))
         return raw
     if isinstance(raw, dict) and "schema_version" in raw:
         if name == PREFERENCES_FILE and raw["schema_version"] == SCHEMA_VERSION and set(raw) != {"schema_version", "data"}:
@@ -149,7 +171,9 @@ class Storage:
         self.projects_dir = (projects_dir or default_projects_dir()).resolve()
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         self._index_path = self.projects_dir / INDEX_FILE
-        self.stage_lock = threading.RLock()
+        # Instâncias do mesmo armazenamento compartilham a seção crítica.
+        with _LOCK_GUARD:
+            self.stage_lock = _STORE_LOCKS.setdefault(self.projects_dir, threading.RLock())
 
     # ---- índice de projetos ----
     def _read_index(self) -> Dict[str, Any]:
@@ -266,6 +290,30 @@ class Storage:
                     self._write_index(idx)
                     return entry
             raise StorageError(f"projeto não encontrado: {project_id}")
+
+    def save_general(self, project_id: str, name: str, description: str, revision: str) -> dict:
+        if (not isinstance(name, str) or not 1 <= len(name.strip()) <= 120 or
+                any(ord(c) < 32 for c in name)):
+            raise StorageError("informe um nome de até 120 caracteres em uma linha")
+        _validate_description(description)
+        if (not isinstance(revision, str) or len(revision) != 64 or
+                any(c not in "0123456789abcdef" for c in revision)):
+            raise StorageError("revisão do projeto inválida")
+        with self.stage_lock:
+            original = self._json_text(self._index_path)
+            index = _decode_json(original, INDEX_FILE)
+            matches = [p for p in index["projects"] if p["id"] == project_id]
+            if len(matches) != 1:
+                raise StorageError("projeto ausente ou duplicado no índice")
+            entry = matches[0]
+            if revision != project_revision(entry):
+                raise _project_conflict()
+            if (entry.get("name"), entry.get("description", "")) != (name.strip(), description):
+                entry.update(name=name.strip(), description=description,
+                             updated=datetime.now(timezone.utc).isoformat())
+                index["version"] = INDEX_VERSION
+                self._write_json(self._index_path, index, expected=original)
+            return {"project_type": "game", **entry}
 
     def update_entry(self, project_id: str, **fields) -> Dict[str, Any]:
         with self.stage_lock:
@@ -462,7 +510,7 @@ class Storage:
         name = path.name[:-4] if path.name.endswith(".bak") else path.name
         return _decode_json(Storage._json_text(path), name)
 
-    def _write_json(self, path: Path, data: Any) -> None:
+    def _write_json(self, path: Path, data: Any, *, expected: str | None = None) -> None:
         name = path.name
         payload = data if name == INDEX_FILE else {"schema_version": SCHEMA_VERSION, "data": data}
         try:
@@ -478,11 +526,18 @@ class Storage:
                 raise StorageError(f"link simbólico não permitido em {name}")
             if path.exists():
                 previous = self._json_text(path)
+                if expected is not None and previous != expected:
+                    raise _project_conflict()
                 _decode_json(previous, name)  # jamais encobrir corrupção ou versão futura
                 self._atomic_write(backup, previous)
+            elif expected is not None:
+                raise _project_conflict()
             elif backup.exists():
                 raise StorageError(f"{name} ausente mas possui backup; recupere antes de gravar")
-            self._atomic_write(path, content)
+            if expected is None:
+                self._atomic_write(path, content)
+            else:
+                self._atomic_write(path, content, expected=expected)
             if not backup.exists():
                 self._atomic_write(backup, content)  # primeira versão também é recuperável
 
@@ -709,7 +764,8 @@ class Storage:
             raise StorageError(f"documento inválido: {doc}")
 
     @staticmethod
-    def _atomic_write(path: Path, content: str, *, newline: str | None = None) -> None:
+    def _atomic_write(path: Path, content: str, *, newline: str | None = None,
+                      expected: str | None = None) -> None:
         if not isinstance(content, str):
             raise StorageError("conteúdo deve ser texto")
         try:
@@ -726,6 +782,8 @@ class Storage:
                 os.fsync(f.fileno())
             if exact and Path(tmp).read_bytes() != encoded:
                 raise StorageError("o arquivo temporário diverge do conteúdo validado")
+            if expected is not None and Storage._json_text(path) != expected:
+                raise _project_conflict()
             os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):

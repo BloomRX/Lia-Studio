@@ -108,6 +108,8 @@ class Element extends EventTarget {
   }
   set value(value) {
     if (this.tag === 'select') this.selectedIndex = this.children.findIndex(o => o.value === String(value));
+    else if (this.tag === 'textarea') this._value = String(value).replace(/\r\n?/g, '\n');
+    else if (this.tag === 'input' && this.type === 'text') this._value = String(value).replace(/[\r\n]/g, '');
     else this._value = String(value);
   }
   focus() {
@@ -317,11 +319,19 @@ function studio(hash, compact = false) {
   // A troca de innerHTML invalida os controles antigos, como no navegador.
   const mounted = new Set();
   let radios = [];
+  let projectLabels = [];
   Object.defineProperty(nodes.view, 'innerHTML', {
     get() { return this.html; },
     set(html) {
       this.replaceChildren();
       this.html = html;
+      projectLabels = [...html.matchAll(/<(\w+)[^>]* data-project-name="([^"]+)">([^<]*)</g)]
+        .map(([, tag, id, text]) => {
+          const label = new Element(tag);
+          label.dataset.projectName = id;
+          label.textContent = text;
+          return label;
+        });
       for (const id of mounted) delete nodes[id];
       mounted.clear();
       for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
@@ -392,6 +402,7 @@ function studio(hash, compact = false) {
         return null;
       },
       querySelectorAll(selector) {
+        if (selector === '[data-project-name]') return projectLabels;
         if (selector === 'input[name="np-route"]') return radios;
         if (selector === '#bootstrap-fields input, #bootstrap-fields textarea')
           return nodes['bootstrap-fields']?.children.filter(el => ['input','textarea'].includes(el.tag)) || [];
@@ -401,11 +412,16 @@ function studio(hash, compact = false) {
       calls.push([options.method || 'GET', url]);
       payloads.push(options.body && JSON.parse(options.body));
       const data = await fixtures[url];
-      return {ok: !!data, json: async () => data || {error: 'Indisponível'}};
+      if (data instanceof Response) return data;
+      return {ok: !!data, json: async () => data ? structuredClone(data) : {error: 'Indisponível'}};
     },
   });
   for (const file of ['agent-accounts.js', ...files]) vm.runInContext(read(file), context, {filename: file});
   return {nodes, sidebar, button, body, calls, payloads, fixtures, location, window, media, light, context,
+    canLeave() {
+      assert.equal(getEventListeners(window, 'beforeunload').length, 1);
+      return window.dispatchEvent(new Event('beforeunload', {cancelable: true}));
+    },
     async go(next) {
       location.hash = next;
       window.dispatchEvent(new Event('hashchange'));
@@ -658,6 +674,14 @@ function inspectProject(body, trigger) {
   const tabs = all.filter(el => el.attrs.role === 'tab');
   const panels = all.filter(el => el.attrs.role === 'tabpanel');
   const close = all.find(el => el.tag === 'button' && el.textContent === 'Fechar');
+  const save = all.find(el => el.tag === 'button' && el.textContent === 'Salvar alterações');
+  const cancel = all.find(el => el.tag === 'button' && el.textContent === 'Cancelar');
+  const name = all.find(el => el.tag === 'input');
+  const description = all.find(el => el.tag === 'textarea');
+  const status = descendants(panels[0]).find(el => el.attrs.role === 'status');
+  assert.equal(name.parent.textContent, 'Nome do projeto');
+  assert.equal(description.parent.textContent, 'Descrição');
+  for (const control of [name, description, cancel, save, status]) assert.ok(panels[0].contains(control));
   assert.equal(all.find(el => el.attrs.role === 'tablist').attrs['aria-orientation'], 'vertical');
   assert.deepEqual(tabs.map(el => el.textContent), ['Geral', 'Agentes', 'Recursos', 'Permissões']);
   assert.equal(focused, tabs[0]);
@@ -665,11 +689,295 @@ function inspectProject(body, trigger) {
     assert.deepEqual(panels.filter(p => !p.hidden).map(p => p.id), [tabs[active].attrs['aria-controls']]);
     assert.deepEqual(tabs.map(tab => tab.attrs['aria-selected']), tabs.map((_, i) => String(i === active)));
     assert.deepEqual(descendants(dialog).filter(el => ['button', 'input', 'textarea', 'select', 'a'].includes(el.tag)),
-      [...tabs, close]);
+      [...tabs, name, description, cancel, save, close]);
   }
   check(0);
-  return {dialog, tabs, close, check};
+  return {dialog, tabs, close, check, name, description, cancel, save, status};
 }
+
+async function generalEditor() {
+  const app = studio('#/home');
+  await settle();
+  const {nodes, fixtures, button, body, calls} = app;
+  const original = {id: 'a', name: 'Inicial', revision: 'r1', description: 'Um\r\nDois',
+    location: 'pasta-do-studio', origin: 'origem/project.godot'};
+  fixtures['/api/projects'] = {projects: [{...original}, {id: 'b', name: 'Segundo', revision: 'b1'}]};
+  await app.go('#/home');
+  click(button);
+  const tile = (i = 0) => nodes['v2-home'].children[2].children[1].children[i];
+  const open = i => inspectProject(body, tile(i).children.at(-1));
+  const writes = () => calls.filter(([method]) => method !== 'GET');
+  return {...app, original, open, tile, writes, path: '/api/projects/a/general'};
+}
+
+// O clique do ponteiro foca antes do evento. Um controle oculto ou desabilitado
+// não recebe a ação. Um teclado também pode ativar botões com aria-disabled.
+function activateControl(el) {
+  el.focus();
+  assert.equal(focused, el);
+  assert.ok(!el.disabled);
+  click(el);
+}
+function editGeneral(el, value) {
+  el.focus();
+  assert.equal(focused, el);
+  assert.ok(!el.readOnly);
+  el.value = value;
+  el.dispatchEvent(new Event('input', {bubbles: true}));
+  assert.equal(focused, el);
+}
+
+test('Saída aguarda todos os envios, inclusive após erro, e ignora leituras', async () => {
+  const {context, fixtures, canLeave} = await generalEditor();
+  let finish, fail;
+  fixtures['/one'] = new Promise(resolve => { finish = resolve; });
+  fixtures['/two'] = new Promise(resolve => { fail = resolve; });
+  const read = context.api('GET', '/one');
+  assert.equal(canLeave(), true);
+  const first = context.api('PUT', '/one', {});
+  const second = context.api('POST', '/two', {});
+  fail(null);
+  await assert.rejects(second, /Indisponível/);
+  assert.equal(canLeave(), false);
+  finish({});
+  await Promise.all([read, first]);
+  assert.equal(canLeave(), true);
+});
+
+test('Saída protege Geral durante o PUT e a edição posterior mesmo fora do projeto', async () => {
+  const {open, original, fixtures, path, go, canLeave} = await generalEditor();
+  const a = open();
+  assert.equal(canLeave(), true);
+  let finish;
+  fixtures[path] = new Promise(resolve => { finish = resolve; });
+  editGeneral(a.name, 'Enviado');
+  activateControl(a.save);
+  editGeneral(a.name, original.name);
+  assert.equal(canLeave(), false);
+  await go('#/skills');
+  const saved = {...original, name: 'Enviado', revision: 'r2'};
+  finish(saved);
+  await settle();
+  assert.equal(canLeave(), false);
+  fixtures['/api/projects'] = {projects: [saved]};
+  await go('#/home');
+  const resumed = open();
+  assert.equal(resumed.name.value, original.name);
+  activateControl(resumed.cancel);
+  assert.equal(canLeave(), true);
+});
+
+test('Saída protege a ideia na Home e o rascunho guardado em outra rota', async () => {
+  const {nodes, canLeave, go} = await generalEditor();
+  nodes['np-intent'].value = 'Ideia';
+  assert.equal(canLeave(), false);
+  await go('#/skills');
+  assert.equal(canLeave(), false);
+  await go('#/home');
+  nodes['np-intent'].value = '';
+  assert.equal(canLeave(), true);
+});
+
+test('Geral separa a origem, mantém rascunhos por projeto e só descarta ao cancelar', async () => {
+  const {open, writes, go, button, tile} = await generalEditor();
+  const a = open();
+  assert.match(visibleText(a.dialog), /Pasta local do Studio.*pasta-do-studio.*Origem vinculada.*origem\/project.godot/);
+  assert.equal(a.description.value, 'Um\nDois');
+  activateControl(a.save);
+  editGeneral(a.name, '  ');
+  activateControl(a.save);
+  assert.match(a.status.textContent, /nome/);
+  editGeneral(a.name, 'Primeiro');
+  editGeneral(a.description, 'x'.repeat(2001));
+  activateControl(a.save);
+  assert.match(a.status.textContent, /2\.000/);
+  editGeneral(a.description, unsafe);
+  activateControl(a.tabs[1]);
+  a.check(1);
+  activateControl(a.tabs[0]);
+  assert.equal(a.description.value, unsafe);
+  pressEscape(a.dialog);
+  await settle();
+  assert.equal(focused, tile().children.at(-1));
+  const b = open(1);
+  assert.equal(b.name.value, 'Segundo');
+  assert.equal(b.description.value, '');
+  editGeneral(b.name, 'Segundo em edição');
+  await go('#/skills');
+  await go('#/home');
+  const resumed = open();
+  assert.equal(resumed.name.value, 'Primeiro');
+  assert.equal(resumed.description.value, unsafe);
+  activateControl(resumed.cancel);
+  assert.equal(focused, resumed.cancel);
+  assert.equal(resumed.name.value, 'Inicial');
+  assert.equal(resumed.description.value, 'Um\nDois');
+  activateControl(resumed.close);
+  await settle();
+  click(button);
+  click(button);
+  const other = open(1);
+  assert.equal(other.name.value, 'Segundo em edição');
+  activateControl(other.close);
+  await settle();
+  assert.equal(open().name.value, 'Inicial');
+  assert.deepEqual(writes(), []);
+});
+
+test('Geral salva só a versão enviada, sem perder foco, seleção ou edições durante o envio', async () => {
+  const {open, path, original, writes, fixtures, payloads, tile, sidebar, location} = await generalEditor();
+  let finish;
+  fixtures[path] = new Promise(resolve => { finish = resolve; });
+  const a = open();
+  editGeneral(a.name, '  Novo  ');
+  activateControl(a.save);
+  assert.equal(focused, a.save);
+  assert.equal(a.save.attrs['aria-disabled'], 'true');
+  assert.deepEqual(payloads.at(-1), {name: 'Novo', description: original.description, revision: 'r1'});
+  activateControl(a.save);
+  editGeneral(a.description, 'Durante\n🌸');
+  activateControl(a.cancel);
+  assert.equal(a.description.value, 'Durante\n🌸');
+  activateControl(a.close);
+  await settle();
+  const next = open();
+  assert.equal(next.description.value, 'Durante\n🌸');
+  activateControl(next.save);
+  assert.deepEqual(writes(), [['PUT', path]]);
+  editGeneral(next.name, unsafe);
+  next.name.selectionStart = 4;
+  finish({...original, name: 'Novo', revision: 'r2'});
+  await settle();
+  assert.equal(location.hash, '#/home');
+  assert.ok(next.dialog.open);
+  assert.equal(focused, next.name);
+  assert.equal(next.name.selectionStart, 4);
+  assert.equal(next.name.value, unsafe);
+  assert.equal(next.description.value, 'Durante\n🌸');
+  assert.match(next.status.textContent, /rascunho/);
+  assert.equal(tile().children[0].title, 'Novo');
+  assert.equal(sidebar.children[3].children[0].title, 'Novo');
+  fixtures[path] = {...original, name: unsafe, description: 'Durante\n🌸', revision: 'r3'};
+  activateControl(next.save);
+  await settle();
+  assert.deepEqual(payloads.at(-1), {name: unsafe, description: 'Durante\n🌸', revision: 'r2'});
+  assert.equal(focused, next.save);
+  assert.equal(next.save.attrs['aria-disabled'], 'true');
+  activateControl(next.save);
+  assert.deepEqual(writes(), [['PUT', path], ['PUT', path]]);
+  assert.equal(tile().children[0].children[1].children[0].textContent, unsafe);
+  activateControl(next.close);
+  await settle();
+  assert.equal(focused, tile().children.at(-1));
+  assert.equal(open().description.value, 'Durante\n🌸');
+});
+
+test('Geral conserva a edição que voltou ao valor inicial durante PUT e não interfere na nova rota', async () => {
+  const {open, path, original, go, fixtures, location, nodes, payloads, writes, sidebar} = await generalEditor();
+  let finish;
+  fixtures[path] = new Promise(resolve => { finish = resolve; });
+  const a = open();
+  editGeneral(a.name, 'Enviado');
+  activateControl(a.save);
+  editGeneral(a.name, original.name);
+  await go('#/skills');
+  sidebar.children[3].children[0].focus();
+  const before = focused;
+  const view = nodes.view.innerHTML;
+  const saved = {...original, name: 'Enviado', revision: 'r2'};
+  finish(saved);
+  await settle();
+  assert.equal(focused, before);
+  assert.equal(before.title, 'Enviado');
+  assert.equal(location.hash, '#/skills');
+  assert.equal(nodes.view.innerHTML, view);
+  fixtures['/api/projects'] = {projects: [saved]};
+  await go('#/home');
+  const resumed = open();
+  assert.equal(resumed.name.value, original.name);
+  fixtures[path] = null;
+  activateControl(resumed.save);
+  await settle();
+  assert.equal(payloads.at(-1).revision, 'r2');
+  assert.match(resumed.status.textContent, /Indisponível/);
+  assert.equal(resumed.name.value, original.name);
+  assert.equal(focused, resumed.save);
+  assert.deepEqual(writes(), [['PUT', path], ['PUT', path]]);
+});
+
+test('Geral no workspace atualiza os títulos sem remontar o editor e mantém a aba e o foco', async () => {
+  const {nodes, body, button, fixtures, go, location, context, calls, canLeave} = studio('#/home');
+  await settle();
+  const route = '#/project/ab/docs/production';
+  const project = fixtures['/api/projects/ab'];
+  const entry = {...project.entry, id: 'ab', revision: 'r1', description: '', archived: false};
+  project.entry = entry;
+  project.docs = ['GDD.md'];
+  fixtures['/api/projects/ab/docs/GDD.md'] = {content: 'Original'};
+  await go(route);
+  click(button);
+  const editor = nodes['doc-content'];
+  assert.equal(canLeave(), true);
+  editor.value = 'Rascunho no editor';
+  editor.oninput();
+  assert.equal(canLeave(), false);
+  const trigger = nodes['v2-project-details'].children[0];
+  const a = inspectProject(body, trigger);
+  const labels = context.document.querySelectorAll('[data-project-name]');
+  assert.equal(labels.length, 2);
+  const baseline = calls.length;
+  fixtures['/api/projects/ab/general'] = {...entry, name: unsafe, revision: 'r2'};
+  editGeneral(a.name, unsafe);
+  activateControl(a.save);
+  activateControl(a.tabs[1]);
+  await settle();
+  assert.equal(focused, a.tabs[1]);
+  a.check(1);
+  assert.equal(location.hash, route);
+  assert.equal(nodes['shell-context'].textContent, unsafe);
+  assert.deepEqual(labels.map(label => label.textContent), [unsafe, unsafe]);
+  assert.equal(trigger.attrs['aria-label'], 'Detalhes do projeto ' + unsafe);
+  pressEscape(a.dialog);
+  await settle();
+  assert.equal(focused, trigger);
+  assert.equal(nodes['doc-content'], editor);
+  assert.equal(editor.value, 'Rascunho no editor');
+  assert.deepEqual(calls.slice(baseline), [['PUT', '/api/projects/ab/general']]);
+});
+
+test('Geral rejeita conflito sem trocar a revisão do rascunho nem regravar', async () => {
+  const {open, original, path, fixtures, writes, payloads, go} = await generalEditor();
+  const current = {...original, name: 'Outra alteração', description: 'Externa', revision: 'r2'};
+  fixtures[path] = Response.json({error: 'Conflito', current}, {status: 409});
+  const a = open();
+  editGeneral(a.description, 'Minha versão');
+  activateControl(a.save);
+  editGeneral(a.name, 'Ainda editando');
+  await settle();
+  assert.equal(focused, a.name);
+  assert.equal(a.name.value, 'Ainda editando');
+  assert.equal(a.description.value, 'Minha versão');
+  assert.match(a.status.textContent, /projeto mudou/);
+  assert.match(visibleText(a.dialog), /Nome salvo.*Outra alteração.*Descrição salva.*Externa/);
+  activateControl(a.save);
+  fixtures['/api/projects'] = {projects: [current]};
+  await go('#/home');
+  const resumed = open();
+  assert.equal(resumed.description.value, 'Minha versão');
+  editGeneral(resumed.description, 'Mantida');
+  activateControl(resumed.save);
+  assert.deepEqual(writes(), [['PUT', path]]);
+  activateControl(resumed.cancel);
+  assert.equal(resumed.name.value, current.name);
+  assert.equal(resumed.description.value, current.description);
+  assert.doesNotMatch(visibleText(resumed.dialog), /Descrição salva/);
+  assert.deepEqual(writes(), [['PUT', path]]);
+  editGeneral(resumed.description, '');
+  fixtures[path] = {...current, description: '', revision: 'r3'};
+  activateControl(resumed.save);
+  await settle();
+  assert.deepEqual(payloads.at(-1), {name: current.name, description: '', revision: 'r2'});
+});
 
 test('Consulta na Home mantém o formulário e o composer ao trocar de projeto com leitura pendente', async () => {
   const {nodes, button, body, fixtures, location, calls, context} = studio('#/home');
@@ -1036,6 +1344,28 @@ for (const action of ['save', 'discard', 'retry', 'recover']) {
   });
 }
 
+test('Saída protege preferências em envio mesmo quando a prévia volta ao valor salvo', async () => {
+  const app = studio(general);
+  click(app.button);
+  await settle();
+  const form = generalControls(app);
+  assert.equal(app.canLeave(), true);
+  form.press('light');
+  assert.equal(app.canLeave(), false);
+  let finish;
+  app.fixtures['/api/preferences'] = new Promise(resolve => { finish = resolve; });
+  form.press('save');
+  form.press('dark');
+  await app.go('#/skills');
+  assert.equal(app.canLeave(), false);
+  finish({theme: 'light', scale: 100});
+  await settle();
+  assert.equal(app.canLeave(), false);
+  await app.go(general);
+  generalControls(app).press('discard');
+  assert.equal(app.canLeave(), true);
+});
+
 test('Geral conserva edições e foco durante gravação, erro e nova tentativa', async () => {
   const app = studio(general);
   click(app.button);
@@ -1181,7 +1511,7 @@ test('Configurações mantém foco, Escape e um listener por ação entre abas e
 });
 
 test('Contas preserva os dois formulários entre abas, lateral, erro e resposta tardia', async () => {
-  const {nodes, button, sidebar, context, calls, payloads, go, fixtures, location} = studio('#/config/v2/general');
+  const {nodes, button, sidebar, context, calls, payloads, go, fixtures, location, canLeave} = studio('#/config/v2/general');
   const path = '/api/agent-accounts';
   const route = '#/config/v2/accounts';
   const data = {
@@ -1198,9 +1528,11 @@ test('Contas preserva os dois formulários entre abas, lateral, erro e resposta 
   await go(location.hash);
   const add = get('account-add');
   assert.equal(add.closest('details').open, false);
+  assert.equal(canLeave(), true);
   add.closest('details').open = true;
   add.fields.agent.value = 'claude';
   add.fields.name.value = ' Nova ';
+  assert.equal(canLeave(), false);
   fields().name.value = unsafe;
   fields().enabled.checked = fields().default.checked = fields().subscription_only.checked = true;
   const check = () => {
@@ -1218,6 +1550,7 @@ test('Contas preserva os dois formulários entre abas, lateral, erro e resposta 
   click(checkSettings(nodes, 1).tabs[2]);
   await go(location.hash);
   assert.equal(get('account-add'), undefined);
+  assert.equal(canLeave(), false);
   click(checkSettings(nodes, 2).tabs[1]);
   await go(location.hash);
   assert.notEqual(get('account-add'), add);
@@ -1759,7 +2092,7 @@ test('Etapa 0 preserva edições durante o POST, inclusive ao voltar após a ger
 });
 
 test('Projeto genérico mantém Etapa 0 por projeto e não consulta engine, loop ou fatia jogável', async () => {
-  const {nodes, fixtures, calls, payloads, context, go, location, button} = studio('#/home');
+  const {nodes, fixtures, calls, payloads, context, go, location, button, canLeave} = studio('#/home');
   await settle();
   const gate = {stage: 'preparation', next_stage: 'mvp', status: 'ready', blockers: [], history: []};
   for (const id of ['a', 'b']) {
@@ -1774,10 +2107,13 @@ test('Projeto genérico mantém Etapa 0 por projeto e não consulta engine, loop
   };
   await go('#/project/a/bootstrap');
   generic();
+  assert.equal(canLeave(), true);
   const fields = {'b-idea': 'Exposição', 'b-delivery': 'Catálogo', 'b-req': 'Digital\nImpresso'};
   for (const [id, value] of Object.entries(fields)) nodes[id].value = value;
+  assert.equal(canLeave(), false);
   click(button);
   await go('#/project/b/bootstrap');
+  assert.equal(canLeave(), false);
   for (const id of Object.keys(fields)) assert.equal(nodes[id].value, '');
   nodes['b-idea'].value = 'Outro';
   for (const section of ['stage', 'stage/mvp', 'stage/production', 'stage/delivery', 'overview', 'config', 'qa']) {

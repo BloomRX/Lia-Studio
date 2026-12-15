@@ -331,6 +331,81 @@ class TestStorage(Base):
 
 
 class TestPersistence(Base):
+    def test_general_preserves_legacy_bytes_and_checks_before_replacing(self):
+        root = self.store.projects_dir
+        path = root / storage.INDEX_FILE
+        backup = path.with_suffix(".json.bak")
+        entry = self.store.create_project("Antigo", start_route="brief")
+        del entry["project_type"]
+        entry["extension"] = {"keep": True}
+        pid = entry["id"]
+        raw = {"version": 1, "projects": [entry]}
+        original = ("\r\n" + json.dumps(raw, indent=1) + "\r").encode()
+        path.write_bytes(original)
+        previous = backup.read_bytes()
+        revision = storage.project_revision(self.store.get_entry(pid))
+        save = self.store.save_general
+        with patch.object(storage.os, "replace", side_effect=AssertionError("gravação indevida")):
+            save(pid, "Antigo", "", revision)
+            for name, description in ((False, ""), ("  ", ""), ("a\nb", ""), ("a" * 121, ""), ("\ud800", ""),
+                                      ("A", []), ("A", "x" * 2001), ("A", "\0"), ("A", "\ud800")):
+                with self.subTest(name=name, description=description), self.assertRaises(storage.StorageError):
+                    save(pid, name, description, revision)
+        self.assertEqual((path.read_bytes(), backup.read_bytes()), (original, previous))
+        corrupt = json.dumps({**raw, "projects": [dict(entry, description="\ud800")]}).encode()
+        path.write_bytes(corrupt)
+        with self.assertRaises(storage.StorageError):
+            save(pid, "Novo", "", revision)
+        self.assertEqual((path.read_bytes(), backup.read_bytes()), (corrupt, previous))
+        path.write_bytes(original)
+        read = Path.read_bytes
+        def diverge(file):
+            content = read(file)
+            return content + b" " if file.suffix == ".tmp" and b'"Novo"' in content else content
+        with patch.object(Path, "read_bytes", diverge), self.assertRaises(storage.StorageError):
+            save(pid, "Novo", "", revision)
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse(list(root.glob("*.tmp")))
+        text = "  Descrição 🌸\r\nmais\ntexto  "
+        saved = save(pid, " Novo ", text, revision)
+        entry.update(name="Novo", description=text, updated=saved["updated"])
+        raw["version"] = storage.INDEX_VERSION
+        self.assertEqual(backup.read_bytes(), original)
+        self.assertEqual(path.read_bytes(), json.dumps(raw, ensure_ascii=False, indent=2).encode())
+        self.assertEqual(storage.Storage(root).get_entry(pid), {"project_type": "game", **entry})
+
+    def test_general_rejects_external_change_while_preparing_replacement(self):
+        entry = self.store.create_project("Inicial")
+        path = self.store.projects_dir / storage.INDEX_FILE
+        concurrent = path.read_bytes().replace(b'Inicial', b'Externo')
+        read = Path.read_bytes
+        def modify_index(file):
+            content = read(file)
+            if file.suffix == ".tmp" and b'"Novo"' in content:
+                path.write_bytes(concurrent)
+            return content
+        with patch.object(Path, "read_bytes", modify_index), self.assertRaises(storage.FieldError) as error:
+            self.store.save_general(entry["id"], "Novo", "", storage.project_revision(entry))
+        self.assertEqual(error.exception.status, 409)
+        self.assertEqual(path.read_bytes(), concurrent)
+
+    def test_general_only_one_concurrent_editor_can_replace_the_same_revision(self):
+        entry = self.store.create_project("Inicial")
+        revision = storage.project_revision(entry)
+        other = storage.Storage(self.store.projects_dir)
+        self.assertIs(self.store.stage_lock, other.stage_lock)
+        def save(store, name):
+            try:
+                return store.save_general(entry["id"], name, name, revision)["name"]
+            except storage.FieldError as error:
+                return error.status
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(save, (self.store, other), ("Um", "Dois")))
+        self.assertEqual(results.count(409), 1)
+        winner = self.store.get_entry(entry["id"])
+        self.assertIn(winner["name"], results)
+        self.assertEqual(winner["description"], winner["name"])
+
     def test_untyped_indexes_are_read_only_game_views_with_exact_backups(self):
         pid = self.store.create_project("Legado")["id"]
         path = self.store.projects_dir / storage.INDEX_FILE
@@ -1645,6 +1720,53 @@ class TestHttpApi(Base):
             urlopen(self.base + f"/api/projects/{pid}")
         self.assert_http_status(error.exception, 400)
         self.assertNotIn("erro interno", error.exception.read().decode())
+
+    def test_general_api_is_passive_and_rejects_stale_or_extra_fields(self):
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+        root = self.store.projects_dir
+        source = {"engine": "godot", "descriptor": str(root / "externo" / "project.godot")}
+        entry = self.store.create_project("Índice", project_type="app", source=source)
+        folder = Path(entry["location"])
+        (folder / "nota.txt").write_bytes(b"original\r\n")
+        url = self.base + "/api/projects"
+        project = url + "/" + entry["id"]
+        def put(data, suffix="/general"):
+            return Request(project + suffix, method="PUT", data=json.dumps(data).encode(),
+                           headers={"Content-Type": "application/json"})
+        with patch("app.lia.project_source._descriptor", side_effect=AssertionError("descoberta")), \
+             patch.object(self.store, "_atomic_write", side_effect=AssertionError("escrita em GET")):
+            with urlopen(url) as reply:
+                first = json.load(reply)["projects"][0]
+            with urlopen(project) as reply:
+                self.assertEqual(json.load(reply)["entry"], first)
+        self.assertEqual(first["description"], "")
+        self.assertEqual(first["origin"], source["descriptor"])
+        self.assertEqual(first["location"], str(folder))
+        body = {"name": " Alterado ", "description": "Olá\n🌸", "revision": first["revision"]}
+        with patch.object(self.store, "_atomic_write", side_effect=AssertionError("escrita inválida")):
+            for bad in ({"name": "X", "description": ""}, dict(body, revision=False),
+                        dict(body, name=" "), dict(body, description=None),
+                        *(dict(body, **{key: "x"}) for key in ("location", "folder", "source", "project_type", "id"))):
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(put(bad))
+                self.assert_http_status(error.exception, 400)
+        with urlopen(put(body)) as reply:
+            saved = json.load(reply)
+        self.assertNotEqual(saved["revision"], first["revision"])
+        self.assertEqual((saved["name"], saved["description"]), ("Alterado", body["description"]))
+        self.assertEqual((saved["source"], saved["location"]), (source, str(folder)))
+        self.assertEqual((folder / "nota.txt").read_bytes(), b"original\r\n")
+        self.assertFalse((root / "externo").exists())
+        with urlopen(put({"name": "Concorrente"}, "")):
+            pass
+        with patch.object(self.store, "_atomic_write", side_effect=AssertionError("sobrescrita")), \
+             self.assertRaises(HTTPError) as error:
+            urlopen(put(dict(body, revision=saved["revision"])))
+        self.assert_http_status(error.exception, 409)
+        current = json.load(error.exception)["current"]
+        self.assertEqual(current["name"], "Concorrente")
+        self.assertEqual(current["description"], body["description"])
 
     def test_decisions_api_validates_and_guards_stale_edits(self):
         from urllib.error import HTTPError

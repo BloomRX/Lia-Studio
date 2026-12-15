@@ -57,6 +57,7 @@ window.LiaV2Settings = (() => {
   let draft = {};
   const current = () => ({...(saved || defaults), ...draft});
   const same = (a, b) => a.theme === b.theme && a.scale === b.scale;
+  const hasDrafts = () => saved ? !same(current(), saved) : Object.keys(draft).length > 0;
 
   function preview() {
     const data = document.body.dataset;
@@ -76,7 +77,7 @@ window.LiaV2Settings = (() => {
     const get = id => document.getElementById("v2-pref-" + id);
     if (!get("scale")) return;
     const values = current();
-    const dirty = saved ? !same(values, saved) : Object.keys(draft).length > 0;
+    const dirty = hasDrafts();
     for (const theme of Object.keys(themes)) {
       get(theme).setAttribute("aria-pressed", String(values.theme === theme));
     }
@@ -265,5 +266,5 @@ window.LiaV2Settings = (() => {
     return display();
   }
 
-  return {render, display, appearance};
+  return {render, display, appearance, hasDrafts};
 })();
