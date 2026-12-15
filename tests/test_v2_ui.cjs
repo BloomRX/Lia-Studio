@@ -17,28 +17,37 @@ assert.doesNotMatch(source, /innerHTML|outerHTML|insertAdjacentHTML|fetch\(|XMLH
 assert.match(css, /\.v2:focus-visible\s*\{\s*outline: 3px solid var\(--v2-focus\)/);
 assert.match(css, /prefers-reduced-motion: reduce/);
 assert.match(css, /\.v2\[hidden\]\s*\{\s*display: none/);
+for (const percent of [90, 110, 125]) {
+  const selector = `:root:has(.shell-v2[data-v2-scale="${percent}"])`;
+  assert.ok(css.includes(`${selector} { font-size: ${percent}%; }`), selector);
+}
 
-const colors = Object.fromEntries([...css.matchAll(/--v2-(\w+): #([\da-f]{6});/g)]
-  .map(([, key, hex]) => [key, hex]));
-function luminance(name) {
+function palette(selector) {
+  const block = css.split(selector + ' {')[1].split('}')[0];
+  return Object.fromEntries([...block.matchAll(/--v2-(\w+): #([\da-f]{6});/g)]
+    .map(([, key, hex]) => [key, hex]));
+}
+function luminance(colors, name) {
   const [r, g, b] = colors[name].match(/../g).map(pair => {
     const v = parseInt(pair, 16) / 255;
     return v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4;
   });
   return .2126 * r + .7152 * g + .0722 * b;
 }
-function contrast(fg, bg, min) {
-  const ratio = (luminance(fg) + .05) / (luminance(bg) + .05);
-  assert.ok(ratio >= min, [fg, bg, ratio].join(' '));
-}
-contrast('sakura', 'action', 4.5);
-contrast('sakura', 'active', 3);
-for (const bg of ['bg', 'panel', 'field', 'hover', 'active']) {
-  contrast('ink', bg, 4.5);
-  contrast('focus', bg, 3);
-  if (bg !== 'active') {
-    contrast('edge', bg, 3);
-    for (const fg of ['sakura', 'muted', 'error', 'warning', 'success']) contrast(fg, bg, 4.5);
+for (const colors of [palette('.v2'), palette('.shell-v2[data-v2-theme="light"] .v2')]) {
+  function contrast(fg, bg, min) {
+    const ratio = (luminance(colors, fg) + .05) / (luminance(colors, bg) + .05);
+    assert.ok(Math.max(ratio, 1 / ratio) >= min, [fg, bg, ratio].join(' '));
+  }
+  contrast('sakura', 'action', 4.5);
+  contrast('sakura', 'active', 3);
+  for (const bg of ['bg', 'panel', 'field', 'hover', 'active']) {
+    contrast('ink', bg, 4.5);
+    contrast('focus', bg, 3);
+    if (bg !== 'active') {
+      contrast('edge', bg, 3);
+      for (const fg of ['sakura', 'muted', 'error', 'warning', 'success']) contrast(fg, bg, 4.5);
+    }
   }
 }
 
@@ -93,7 +102,24 @@ class Element extends EventTarget {
     return descendants(this).find(el => el.attrs.role === 'tab' && el.attrs['aria-selected'] === 'true');
   }
   get control() { return this.children.find(node => ['input', 'select'].includes(node.tag)); }
+  get value() {
+    return this.tag === 'select' ? this.children[this.selectedIndex]?.value ?? '' : this._value;
+  }
+  set value(value) {
+    if (this.tag === 'select') this.selectedIndex = this.children.findIndex(o => o.value === String(value));
+    else this._value = String(value);
+  }
   focus() { focused = this; }
+  get disabled() { return this._disabled; }
+  set disabled(value) {
+    this._disabled = value;
+    if (value && focused === this) focused = null;
+  }
+  get hidden() { return this._hidden; }
+  set hidden(value) {
+    this._hidden = value;
+    if (value && focused === this) focused = null;
+  }
   scrollIntoView(options) { this.scrolled = options.block; }
   // Modelo do comportamento nativo de <dialog> no DOM mínimo.
   showModal() {
@@ -300,14 +326,25 @@ function studio(hash, compact = false) {
         nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
         if (id === 'skill-content') nodes[id].value = html.match(/id="skill-content"[^>]*>([^<]*)<\/textarea>/)[1];
         if (id.startsWith('gateway-')) nodes[id].value = attrs.match(/value="([^"]*)"/)?.[1] ?? '';
-        if (id === 'doc-sel') nodes[id].value = html.match(/id="doc-sel"><option>([^<]+)/)[1];
+        if (tag === 'select') {
+          const options = html.split('id="' + id + '"')[1].split('</select>')[0];
+          for (const [, attrs, text] of options.matchAll(/<option([^>]*)>([^<]*)<\/option>/g)) {
+            nodes[id].append(Object.assign(new Element('option'), {value: text}));
+            if (nodes[id].children.length === 1 || attrs.includes('selected')) nodes[id].value = text;
+          }
+        }
       }
     }
   });
   const find = (node, id) => node?.id === id ? node :
     node?.children?.map(child => find(child, id)).find(Boolean);
   const media = Object.assign(new EventTarget(), {matches: compact});
-  const window = Object.assign(new EventTarget(), {matchMedia: () => media});
+  const light = Object.assign(new EventTarget(), {matches: false});
+  const window = Object.assign(new EventTarget(), {matchMedia: query => {
+    if (query === '(prefers-color-scheme: light)') return light;
+    assert.equal(query, '(max-width: 1100px)');
+    return media;
+  }});
   for (const store of ['localStorage', 'sessionStorage']) {
     window[store] = {
       getItem: () => null,
@@ -317,6 +354,7 @@ function studio(hash, compact = false) {
     };
   }
   const fixtures = {
+    '/api/preferences': {theme: 'dark', scale: 100},
     '/api/agent-accounts': {accounts: [], agents: []},
     '/api/projects': {projects: [{id: 'a', name: unsafe}, {id: 'ab', name: 'Outro', archived: true}]},
     '/api/projects/ab': {entry: {name: 'Nome atual', archived: true}, stage_gate: {stage: 'preparation', blockers: []}},
@@ -339,7 +377,7 @@ function studio(hash, compact = false) {
     },
   });
   for (const file of ['agent-accounts.js', ...files]) vm.runInContext(read(file), context, {filename: file});
-  return {nodes, sidebar, button, body, calls, payloads, fixtures, location, window, media, context,
+  return {nodes, sidebar, button, body, calls, payloads, fixtures, location, window, media, light, context,
     async go(next) {
       location.hash = next;
       window.dispatchEvent(new Event('hashchange'));
@@ -348,6 +386,7 @@ function studio(hash, compact = false) {
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const click = el => el.dispatchEvent(new Event('click'));
+const readPreferences = ['GET', '/api/preferences'];
 
 function descendants(node) {
   return [node, ...node.children.flatMap(descendants)];
@@ -398,9 +437,9 @@ test('Biblioteca V2 filtra metadados sem ler corpos e protege até o link /edit 
   assert.equal(cards().length, 1);
   click(get('button', 'Todas · 2'));
   typeSkill(search(), hub.id);
-  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', api]]);
+  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences, ['GET', api]]);
   await go(cards()[0].href + '/edit');
-  assert.deepEqual(calls.slice(2), [['GET', api], ['GET', api + '/' + hub.id]]);
+  assert.deepEqual(calls.slice(3), [['GET', api], ['GET', api + '/' + hub.id]]);
   assert.equal(search().value, hub.id);
   assert.equal(get('pre').textContent, hub.content);
   assert.ok(!all().some(el => ['img', 'textarea'].includes(el.tag) || el.href?.endsWith('/edit')));
@@ -623,7 +662,7 @@ test('Consulta na Home mantém o formulário e o composer ao trocar de projeto c
   click(a.tabs[1]);
   a.check(1);
   assert.match(visibleText(a.dialog), /Abra o projeto/);
-  assert.deepEqual(calls, [['GET', '/api/projects']]);
+  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences]);
   click(a.tabs[2]);
   await settle();
   assert.match(visibleText(a.dialog), /Genérico.*Carregando/);
@@ -657,8 +696,9 @@ test('Consulta na Home mantém o formulário e o composer ao trocar de projeto c
     assert.equal(nodes[id].value, value);
   }
   assert.equal(nodes['np-intent'].selectionStart, 3);
-  assert.deepEqual(calls, ['','/a/engines','/a/assets/resource-catalog','/ab/engines',
-    '/ab/assets/resource-catalog','/ab/runtime-policy'].map(suffix => ['GET', '/api/projects' + suffix]));
+  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences,
+    ...['/a/engines','/a/assets/resource-catalog','/ab/engines',
+    '/ab/assets/resource-catalog','/ab/runtime-policy'].map(suffix => ['GET', '/api/projects' + suffix])]);
 });
 
 test('Consulta no projeto usa dados locais e preserva documentos, mensagem, fase e foco', async () => {
@@ -765,7 +805,7 @@ test('V2 explícita preserva rota, rascunho, painéis e foco ao voltar', async (
   assert.equal(nodes.view.innerHTML, home);
   assert.equal(nodes['np-name'].value, 'Rascunho');
   assert.deepEqual(body.classes, []);
-  assert.equal(calls.length, 1);
+  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences]);
   click(button);
   await go('#/project/ab/conversa/production');
   assert.equal(focused, nodes.view);
@@ -779,7 +819,7 @@ test('V2 explícita preserva rota, rascunho, painéis e foco ao voltar', async (
   assert.equal(location.hash, '#/project/ab/conversa/production');
   assert.equal(nodes.view.innerHTML, workspace);
   assert.ok(sidebar.hidden);
-  assert.deepEqual(calls.slice(1), [['GET', '/api/projects/ab'], ['GET', '/api/projects/ab/agent-runtime']]);
+  assert.deepEqual(calls.slice(2), [['GET', '/api/projects/ab'], ['GET', '/api/projects/ab/agent-runtime']]);
   click(button);
   await go('#/project/missing/stage');
   assert.ok(!list.children.some(item => item.attrs['aria-current']));
@@ -805,7 +845,7 @@ const settingsTabs = [
   ['storage', 'Armazenamento', ['#/recovery']],
 ];
 
-function checkSettings(nodes, active) {
+function checkSettings(nodes, active, repair = false) {
   const root = nodes['v2-settings'];
   assert.equal(root.hidden, false);
   assert.equal(nodes['classic-settings'].hidden, true);
@@ -825,7 +865,8 @@ function checkSettings(nodes, active) {
   });
   assert.equal(getEventListeners(root, 'keydown').length, 1);
   assert.equal(descendants(panels[active]).find(el => el.tag === 'h2').textContent, settingsTabs[active][1]);
-  assert.deepEqual(descendants(panels[active]).filter(el => ['input', 'textarea', 'select'].includes(el.tag)), [],
+  assert.deepEqual(descendants(panels[active]).filter(el => ['input', 'textarea', 'select'].includes(el.tag))
+    .map(el => el.id), active === 0 ? ['v2-pref-scale'] : [],
     'Novo campo na aba requer cobertura de rascunho: ' + settingsTabs[active][1]);
   const accountPanel = elements.find(el => el.id === 'v2-accounts');
   assert.equal(accountPanel.hasChildNodes(), settingsTabs[active][0] === 'accounts');
@@ -836,10 +877,216 @@ function checkSettings(nodes, active) {
       assert.deepEqual(Object.keys(editor.fields), ['name', 'enabled', 'default', 'subscription_only']);
     }
   }
-  const links = descendants(panels[active]).filter(el => el.tag === 'a');
-  assert.deepEqual(links.map(el => el.href), settingsTabs[active][2]);
+  const links = descendants(panels[active]).filter(el => el.tag === 'a' && !el.hidden);
+  assert.deepEqual(links.map(el => el.href), [...(repair ? ['#/recovery'] : []), ...settingsTabs[active][2]]);
   return {tabs, panel: panels[active], links};
 }
+
+const general = '#/config/v2/general';
+function generalControls(app, repair = false) {
+  const panel = checkSettings(app.nodes, 0, repair).panel;
+  const elements = descendants(panel);
+  function control(id) {
+    const found = elements.filter(el => el.id === 'v2-pref-' + id);
+    assert.equal(found.length, 1, id);
+    const el = found[0];
+    assert.equal(el, app.context.document.getElementById(el.id));
+    if (el.tag === 'button') assert.equal(getEventListeners(el, 'click').length, 1, id);
+    return el;
+  }
+  const scale = control('scale');
+  assert.equal(scale.parent.control, scale);
+  assert.equal(scale.parent.tag, 'label');
+  assert.deepEqual(scale.children.map(o => o.value), ['90', '100', '110', '125']);
+  assert.equal(getEventListeners(scale, 'change').length, 1);
+  return {
+    control, scale,
+    press(id) {
+      const button = control(id);
+      assert.equal(button.tag, 'button');
+      assert.ok(!button.hidden && !button.disabled, id);
+      button.focus();
+      click(button);
+    },
+    choose(value) {
+      assert.ok(!scale.disabled);
+      scale.focus();
+      scale.value = value;
+      assert.notEqual(scale.selectedIndex, -1);
+      scale.dispatchEvent(new Event('change', {bubbles: true}));
+    },
+    check(theme, size, dirty) {
+      const buttons = ['light', 'dark', 'auto'].map(control);
+      assert.deepEqual(buttons.filter(b => b.attrs['aria-pressed'] === 'true').map(b => b.id),
+        ['v2-pref-' + theme]);
+      assert.equal(scale.value, String(size));
+      assert.equal(app.body.dataset.v2Scale, String(size));
+      assert.equal(app.body.dataset.v2Theme, theme === 'auto' ? (app.light.matches ? 'light' : 'dark') : theme);
+      assert.equal(control('save').disabled, !dirty);
+    },
+  };
+}
+
+test('Geral mescla a leitura tardia com edições de campo, mesmo saindo durante a carga', async () => {
+  for (const field of ['theme', 'scale']) {
+    const app = studio(general);
+    let finish;
+    app.fixtures['/api/preferences'] = new Promise(resolve => { finish = resolve; });
+    click(app.button);
+    const first = generalControls(app);
+    if (field === 'theme') first.press('dark'); // inclusive a escolha explícita do padrão
+    else first.choose('90');
+    assert.ok(first.control('save').disabled);
+    await app.go('#/home');
+    await app.go(general);
+    const next = generalControls(app);
+    assert.notEqual(next.scale, first.scale);
+    next.scale.focus();
+    finish({theme: 'light', scale: 125});
+    await settle();
+    assert.equal(focused, next.scale);
+    next.check(field === 'theme' ? 'dark' : 'light', field === 'scale' ? 90 : 125, true);
+    next.press('discard');
+    next.check('light', 125, false);
+    assert.deepEqual(app.calls, [['GET', '/api/projects'], readPreferences, ['GET', '/api/projects']]);
+  }
+});
+
+test('Geral inicia na Home, acompanha o sistema e restaura só a aba mediante Salvar', async () => {
+  const app = studio('#/home');
+  await settle();
+  app.fixtures['/api/preferences'] = {theme: 'auto', scale: 110};
+  click(app.button);
+  await settle();
+  assert.equal(app.body.dataset.v2Scale, '110');
+  assert.equal(app.body.dataset.v2Theme, 'dark');
+  app.light.matches = true;
+  app.light.dispatchEvent(new Event('change'));
+  assert.equal(app.body.dataset.v2Theme, 'light');
+  await app.go(general);
+  generalControls(app).check('auto', 110, false);
+  assert.match(visibleText(app.nodes['v2-settings']), /Português \(Brasil\)/);
+  generalControls(app).press('reset');
+  for (const [tab] of settingsTabs.slice(1)) {
+    await app.go('#/config/v2/' + tab);
+    await app.go(general);
+    click(app.button);
+    assert.equal(app.body.dataset.v2Theme, undefined);
+    assert.equal(app.body.dataset.v2Scale, undefined);
+    click(app.button);
+    generalControls(app).check('dark', 100, true);
+  }
+  assert.equal(getEventListeners(app.light, 'change').length, 1);
+  assert.ok(app.calls.every(([method]) => method === 'GET'));
+  app.fixtures['/api/preferences'] = {theme: 'dark', scale: 100};
+  const form = generalControls(app);
+  form.press('save');
+  await settle();
+  form.check('dark', 100, false);
+  assert.deepEqual(app.calls.filter(([method]) => method !== 'GET'), [['PUT', '/api/preferences']]);
+  assert.deepEqual(app.payloads.at(-1), {theme: 'dark', scale: 100});
+});
+
+for (const action of ['save', 'discard', 'retry', 'recover']) {
+  test('Geral preserva foco e Escape ao retirar a ação ' + action, async () => {
+    const app = studio(general);
+    const repair = action === 'retry' || action === 'recover';
+    if (repair) app.fixtures['/api/preferences'] = null;
+    click(app.button);
+    await settle();
+    const form = generalControls(app, repair);
+    const tab = checkSettings(app.nodes, 0, repair).tabs[0];
+    if (!repair) form.press('light');
+    app.context.confirm = () => true;
+    form.press(action);
+    assert.ok(form.control(action)[repair ? 'hidden' : 'disabled']);
+    assert.ok(app.context.document.activeElement === form.scale, 'Foco deve passar para a escala');
+    pressEscape();
+    assert.ok(app.context.document.activeElement === tab, 'Escape deve voltar à aba Geral');
+    await settle();
+    assert.ok(app.context.document.activeElement === tab);
+  });
+}
+
+test('Geral conserva edições e foco durante gravação, erro e nova tentativa', async () => {
+  const app = studio(general);
+  click(app.button);
+  await settle();
+  const form = generalControls(app);
+  form.check('dark', 100, false);
+  form.press('light');
+  form.choose('125');
+  form.check('light', 125, true);
+  assert.deepEqual(app.calls, [['GET', '/api/projects'], readPreferences]);
+  let finish;
+  app.fixtures['/api/preferences'] = new Promise(resolve => { finish = resolve; });
+  form.press('save');
+  assert.deepEqual(app.payloads.at(-1), {theme: 'light', scale: 125});
+  await app.go('#/skills');
+  await app.go(general);
+  const next = generalControls(app);
+  assert.ok(next.control('save').disabled);
+  next.choose('110');
+  finish({theme: 'light', scale: 125});
+  await settle();
+  assert.equal(focused, next.scale);
+  next.check('light', 110, true);
+  app.fixtures['/api/preferences'] = null;
+  next.press('save');
+  app.button.focus();
+  await settle();
+  assert.equal(focused, app.button);
+  assert.match(next.control('status').textContent, /rascunho/);
+  next.check('light', 110, true);
+  app.fixtures['/api/preferences'] = {theme: 'light', scale: 110};
+  next.press('save');
+  await settle();
+  next.check('light', 110, false);
+  assert.deepEqual(app.calls.filter(([method]) => method !== 'GET'), Array(3).fill(['PUT', '/api/preferences']));
+});
+
+test('Leitura inválida mantém Geral recuperável sem escrita nem reativação da V2', async () => {
+  const app = studio(general);
+  app.fixtures['/api/preferences'] = {theme: unsafe, scale: '100'};
+  click(app.button);
+  await settle();
+  const form = generalControls(app, true);
+  form.choose('125');
+  assert.ok(form.control('save').disabled);
+  assert.equal(form.control('repair').href, '#/recovery');
+  assert.equal(form.control('repair').hidden, false);
+  app.fixtures['/api/preferences'] = {theme: 'light', scale: 100};
+  form.press('retry');
+  click(app.button);
+  await settle();
+  assert.equal(focused, app.button);
+  assert.equal(app.body.dataset.v2Theme, undefined);
+  click(app.button);
+  form.check('light', 125, true);
+  assert.deepEqual(app.calls, [['GET', '/api/projects'], readPreferences, readPreferences]);
+});
+
+test('Recuperar Geral confirma antes do POST e conserva a prévia não salva', async () => {
+  const app = studio(general);
+  app.fixtures['/api/preferences'] = null;
+  click(app.button);
+  await settle();
+  const form = generalControls(app, true);
+  form.choose('110');
+  form.press('recover');
+  assert.deepEqual(app.calls, [['GET', '/api/projects'], readPreferences]);
+  app.context.confirm = () => true;
+  app.fixtures['/api/preferences/recover'] = {theme: 'light', scale: 125};
+  form.press('recover');
+  app.button.focus();
+  await settle();
+  assert.deepEqual(app.calls.slice(2), [['POST', '/api/preferences/recover']]);
+  assert.deepEqual(app.payloads.at(-1), {confirm: true});
+  assert.equal(focused, app.button);
+  form.check('light', 110, true);
+  form.press('discard');
+  form.check('light', 125, false);
+});
 
 test('Links diretos de Configurações preservam a opção pela V2 e não iniciam diagnósticos', async () => {
   for (const [i, [key, label]] of settingsTabs.entries()) {
@@ -858,8 +1105,8 @@ test('Links diretos de Configurações preservam a opção pela V2 e não inicia
     assert.equal(sidebar.children.at(-1).attrs['aria-current'], 'page');
     assert.equal(location.hash, hash);
     checkSettings(nodes, i);
-    assert.deepEqual(calls, key === 'accounts' ? [['GET', '/api/agent-accounts'], ['GET', '/api/projects']] :
-      [['GET', '/api/projects']]);
+    assert.deepEqual(calls, [...(key === 'accounts' ? [['GET', '/api/agent-accounts']] : []),
+      ['GET', '/api/projects'], readPreferences]);
   }
 });
 
@@ -901,7 +1148,7 @@ test('Configurações mantém foco, Escape e um listener por ação entre abas e
   assert.equal(getEventListeners(button, 'click').length, 1);
   assert.equal(getEventListeners(body, 'keydown').length, 0);
   assert.equal(getEventListeners(window, 'keydown').length, 0);
-  assert.deepEqual(calls, [['GET', '/api/projects'], ...Array(3).fill([
+  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences, ...Array(3).fill([
     ['GET', '/api/agent-accounts'], ['GET', '/api/agent-accounts'], ['GET', '/api/storage/health']]).flat()]);
 });
 
@@ -1008,7 +1255,7 @@ test('Provedores mantém rascunho e modo sem salvar ao alternar a interface', as
     assert.equal(nodes['combo-json'].value, '{\n  "mode": "fallback"');
     assert.equal(nodes['mode-sel'].value, 'local');
   }
-  assert.deepEqual(calls, ['/api/projects', '/api/providers/settings', '/api/providers',
+  assert.deepEqual(calls, ['/api/projects', '/api/preferences', '/api/providers/settings', '/api/providers',
     '/api/combos/declarations', '/api/gateway/connection'].map(url => ['GET', url]));
 });
 
@@ -1093,10 +1340,10 @@ test('Somente os links explícitos abrem o cadastro, engines e recuperação', a
   await go(engines + '/ab');
   assert.deepEqual(opened, ['accounts', ['engines', undefined], ['engines', 'ab']]);
   await go('#/config/v2/storage');
-  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/agent-accounts']]);
+  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences, ['GET', '/api/agent-accounts']]);
   await go(checkSettings(nodes, 4).links[0].href);
   assert.match(nodes.view.innerHTML, /Integridade dos dados/);
-  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/agent-accounts'], ['GET', '/api/storage/health']]);
+  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences, ['GET', '/api/agent-accounts'], ['GET', '/api/storage/health']]);
 });
 
 test('Link direto e janela estreita ignoram índice atrasado após retorno à Home', async () => {
@@ -1167,12 +1414,12 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   click(all);
   click(all);
   assert.equal(full.children.length, entries.length);
-  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/projects']]);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/projects'], readPreferences]);
   fixtures['/api/projects/old/reopen'] = {};
   entries[0].archived = false;
   click(reopen);
   await settle();
-  assert.deepEqual(calls.slice(2), [['POST', '/api/projects/old/reopen'], ['GET', '/api/projects']]);
+  assert.deepEqual(calls.slice(3), [['POST', '/api/projects/old/reopen'], ['GET', '/api/projects']]);
   assert.equal(nodes['v2-home'].children[2].children[1].children[0].children[0].href, open.href);
   context.confirm = () => true;
   fixtures['/api/projects/old?confirm=true'] = {};
@@ -1180,7 +1427,7 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   click(bar.children[1]);
   click(list.children[0].children[2]);
   await settle();
-  assert.deepEqual(calls.slice(4), [['DELETE', '/api/projects/old?confirm=true'], ['GET', '/api/projects']]);
+  assert.deepEqual(calls.slice(5), [['DELETE', '/api/projects/old?confirm=true'], ['GET', '/api/projects']]);
 });
 
 test('Arquivar em Ver todos preserva o formulário aberto e o rascunho', async () => {
@@ -1197,7 +1444,7 @@ test('Arquivar em Ver todos preserva o formulário aberto e o rascunho', async (
   fixtures['/api/projects'] = {projects: [{id: 'a', name: 'Outro', archived: true}]};
   click(list.children[0].children[1]);
   await settle();
-  assert.deepEqual(calls.slice(1), [['POST', '/api/projects/a/archive'], ['GET', '/api/projects']]);
+  assert.deepEqual(calls.slice(2), [['POST', '/api/projects/a/archive'], ['GET', '/api/projects']]);
   assert.equal(nodes.newproj.hidden, false);
   assert.equal(nodes['np-name'].value, 'Ilhas');
   assert.equal(nodes['np-loc'].value, 'projetos/ilhas');
@@ -1259,7 +1506,7 @@ test('Alternar e remontar a Home não acumula listeners nem duplica sugestões',
   assert.equal(key({}), true);
   assert.equal(key({ctrlKey: true, isComposing: true}), true);
   assert.equal(key({metaKey: true, repeat: true}), false);
-  assert.deepEqual(calls, [['GET', '/api/projects'], ...Array(3).fill([
+  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences, ...Array(3).fill([
     ['GET', '/api/skills'], ['GET', '/api/projects']]).flat()]);
   context.hideNewProject();
   assert.ok(nodes.newproj.hidden && focused === game);
@@ -1275,7 +1522,7 @@ test('Alternar e remontar a Home não acumula listeners nem duplica sugestões',
   assert.match(nodes['np-suggestion'].textContent, /regras locais/);
   click(suggest);
   await settle();
-  assert.deepEqual(calls.slice(7), Array(2).fill(['POST', '/api/start-routes/recommend']));
+  assert.deepEqual(calls.slice(8), Array(2).fill(['POST', '/api/start-routes/recommend']));
   assert.deepEqual(payloads.at(-1), {intent: 'Nova ideia'});
 });
 
@@ -1329,11 +1576,11 @@ test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async ()
     nodes['np-intent'].value = 'Ideia ainda em revisão';
     await vm.runInContext(submit, context);
     assert.ok(!nodes['np-route-error'].hidden && focused === radios[0]);
-    assert.deepEqual(calls, [['GET', '/api/projects']]);
+    assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences]);
     radios.find(r => r.value === route).checked = true;
     fixtures['/api/projects'] = {id: 'criado'};
     await vm.runInContext(submit, context);
-    assert.deepEqual(calls.slice(1), [['POST', '/api/projects']]);
+    assert.deepEqual(calls.slice(2), [['POST', '/api/projects']]);
     assert.deepEqual(payloads.at(-1), {name: 'Ilhas', start_route: route});
     assert.equal(location.hash, '#/project/criado/bootstrap');
   }

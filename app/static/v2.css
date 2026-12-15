@@ -425,6 +425,53 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   .v2-project-dialog .v2-tabs { grid-template-columns: 7.25rem minmax(0, 1fr); gap: .5rem; }
   .v2-project-dialog [role="tab"] { padding: .25rem; }
 }
+/* A escala acompanha as unidades rem da V2 e respeita a fonte padrão do navegador. */
+:root:has(.shell-v2[data-v2-scale="90"]) { font-size: 90%; }
+:root:has(.shell-v2[data-v2-scale="110"]) { font-size: 110%; }
+:root:has(.shell-v2[data-v2-scale="125"]) { font-size: 125%; }
+.shell-v2[data-v2-theme="light"] .v2 {
+  color-scheme: light;
+  --v2-bg: #fff7fa;
+  --v2-panel: #ffffff;
+  --v2-field: #fbeaf1;
+  --v2-line: #dbbdca;
+  --v2-edge: #965773;
+  --v2-ink: #351123;
+  --v2-muted: #704157;
+  --v2-sakura: #a70950;
+  --v2-active: #ffcbe0;
+  --v2-focus: #89003c;
+  --v2-action: #ffffff;
+  --v2-hover: #ffdfed;
+  --v2-error: #a31b31;
+  --v2-success: #106348;
+  --v2-warning: #784000;
+}
+/* A área de trabalho clássica ainda usa cartões escuros com cores próprias. */
+.shell-v2[data-v2-theme="light"]:has(.view :is(.v2-home, .v2-settings, .v2-library):not([hidden])) {
+  background: radial-gradient(ellipse at top right, #ffdeed, transparent 45rem), #fff7fa;
+}
+.shell-v2[data-v2-theme="light"] :is(.topbar, .foot) {
+  --ink: #351123;
+  --muted: #704157;
+  --panel-2: #fbeaf1;
+  --line: #dbbdca;
+  background: #fff;
+  border-color: var(--line);
+  color: var(--muted);
+}
+.shell-v2[data-v2-theme="light"] :is(.v2-categories button.v2-button, .v2-project-tile, .v2-composer) {
+  background: linear-gradient(115deg, var(--v2-panel), var(--v2-field));
+  border-color: var(--v2-line);
+}
+.shell-v2[data-v2-theme="light"] .v2-categories .v2-button:enabled {
+  border-color: var(--v2-sakura);
+  background: var(--v2-hover);
+}
+.shell-v2[data-v2-theme="light"] .v2-categories .v2-button .v2-icon:first-child { color: var(--v2-sakura); }
+.shell-v2[data-v2-theme="light"] .v2-composer textarea::placeholder { color: var(--v2-muted); }
+.shell-v2[data-v2-theme="light"] #v2-accounts { --accent: var(--v2-sakura); }
+
 /* Configurações globais. Os formulários clássicos mantêm seus próprios estilos. */
 .v2-settings { max-width: 76rem; margin-inline: auto; }
 .v2-settings header {
@@ -459,12 +506,50 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-settings .v2-button[aria-selected="false"] { background: transparent; border-color: transparent; }
 .v2-settings .v2-button[aria-selected="false"]:hover { background: var(--v2-hover); }
 .v2-settings .v2-panel { padding: 1.5rem .25rem; }
-.v2-settings-grid {
+.v2-preferences, .v2-settings-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 1rem;
   margin-top: 1.25rem;
 }
+.v2-preferences .v2-card { display: flex; flex-direction: column; }
+.v2-preferences .v2-description { flex: 1; margin-bottom: 1rem; }
+.v2-preferences .v2-appearance {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: center;
+  gap: .5rem;
+}
+.v2-preferences :is(.v2-title, .v2-field) { grid-column: 1 / -1; }
+.v2-preferences .v2-appearance .v2-description { margin: 0; }
+.v2-pref-language { font-size: .875rem; font-weight: 600; }
+.v2-theme-options, .v2-pref-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--v2-gap);
+  align-items: center;
+}
+.v2-theme-options button { flex: 1 1 auto; }
+.v2-theme-options button::before {
+  content: "";
+  flex: none;
+  width: .875rem;
+  height: .875rem;
+  border-radius: 50%;
+  border: 1px solid var(--v2-edge);
+  background: linear-gradient(90deg, #fff7fa 50%, #260b1a 50%);
+}
+#v2-pref-light::before { background: #fff7fa; }
+#v2-pref-dark::before { background: #260b1a; }
+.v2-pref-actions {
+  grid-column: 1 / -1;
+  padding-bottom: 1rem;
+  border-bottom: 1px solid var(--v2-line);
+}
+.v2-pref-actions p { flex: 1 1 16rem; font-size: .875rem; }
+.v2-pref-actions a { color: var(--v2-focus); }
+.v2-pref-actions a:focus-visible { outline: 3px solid var(--v2-focus); }
+.v2-pref-actions [hidden] { display: none; }
 .v2-settings-grid .v2-card { display: flex; flex-direction: column; align-items: start; }
 .v2-settings-grid .v2-description { flex: 1; }
 .v2-settings-grid a { text-decoration: none; margin-top: 1rem; color: var(--v2-focus); }
@@ -514,7 +599,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   #v2-accounts .account-layout { grid-template-columns: minmax(0, 1fr) minmax(17rem, 30%); }
 }
 @container (max-width: 48rem) {
-  .v2-settings-grid { grid-template-columns: minmax(0, 1fr); }
+  .v2-preferences, .v2-settings-grid { grid-template-columns: minmax(0, 1fr); }
   .v2-settings .v2-button[role="tab"] { flex: 1 1 10rem; }
   .v2-settings .v2-panel { padding-block: 1rem; }
   .v2-settings header .v2-sakura { display: none; }

@@ -19,8 +19,10 @@ from typing import Any, Dict, List, Optional
 INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
 SCHEMA_VERSION = 2
+PREFERENCES_FILE = "preferences.json"
+_PREFERENCES_FILES = {PREFERENCES_FILE, PREFERENCES_FILE + ".bak"}
 GLOBAL_FILES = {"lia_settings.json", "runtime_policy.json", "combo_declarations.json", "gateway_connection.json",
-                "agent_accounts.json"}
+                "agent_accounts.json", PREFERENCES_FILE}
 
 # Documentos em Markdown (editáveis pelo Dev) e dados estruturados (JSON).
 MARKDOWN_DOCS = [
@@ -102,7 +104,7 @@ def _decode_json(text: str, name: str) -> Any:
     """Lê v1 sem envelope e v2 com envelope, sem regravar ao ler."""
     try:
         raw = json.loads(text)
-    except (json.JSONDecodeError, UnicodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise StorageError(f"JSON inválido em {name}; restaure o backup após revisão") from exc
     if name == INDEX_FILE:
         if not isinstance(raw, dict) or type(raw.get("version", 1)) is not int or raw.get("version", 1) not in (1, INDEX_VERSION):
@@ -114,12 +116,17 @@ def _decode_json(text: str, name: str) -> Any:
             raise StorageError(f"índice de projetos inválido em {name}")
         return raw
     if isinstance(raw, dict) and "schema_version" in raw:
+        if name == PREFERENCES_FILE and raw["schema_version"] == SCHEMA_VERSION and set(raw) != {"schema_version", "data"}:
+            raise StorageError("estrutura inválida nas preferências gerais")
         if type(raw.get("schema_version")) is not int or raw["schema_version"] != SCHEMA_VERSION or "data" not in raw:
             raise StorageError(f"versão ou formato incompatível em {name}")
         raw = raw["data"]
     expected = list if name in {"decisions.json", "modules.json", "qa.json", "evidence.json", "sessions.json", "attempt_events.json", "validation_sessions.json", "code_changes.json", "draft_jobs.json", "assets.json", "run_history.json", "godot_runs.json", "editor_runs.json", "unreal_runs.json", "agent_runs.json", "agent_chains.json"} else dict
     if not isinstance(raw, expected):
         raise StorageError(f"estrutura inválida em {name} (esperado {expected.__name__})")
+    if name == PREFERENCES_FILE:
+        from . import preferences
+        preferences.validate(raw)
     return raw
 
 
@@ -421,15 +428,26 @@ class Storage:
         return path.with_name(path.name + ".bak")
 
     @staticmethod
-    def _read_json(path: Path) -> Any:
+    def _json_text(path: Path) -> str:
         if path.is_symlink():
             raise StorageError(f"link simbólico não permitido em {path.name}")
         try:
-            text = path.read_text(encoding="utf-8")
+            exact = path.name in _PREFERENCES_FILES
+            with path.open(encoding="utf-8", newline="" if exact else None) as stream:
+                return stream.read()
         except (OSError, UnicodeError) as exc:
             raise StorageError(f"não foi possível ler {path.name}; verifique o arquivo e o backup") from exc
+
+    @staticmethod
+    def _read_json(path: Path) -> Any:
         name = path.name[:-4] if path.name.endswith(".bak") else path.name
-        return _decode_json(text, name)
+        return _decode_json(Storage._json_text(path), name)
+
+    def _write_json_text(self, path: Path, text: str) -> None:
+        if path.name in _PREFERENCES_FILES:
+            self._atomic_write(path, text, newline="")
+        else:
+            self._atomic_write(path, text)
 
     def _write_json(self, path: Path, data: Any) -> None:
         name = path.name
@@ -444,14 +462,14 @@ class Storage:
             if path.is_symlink() or backup.is_symlink():
                 raise StorageError(f"link simbólico não permitido em {name}")
             if path.exists():
-                self._read_json(path)  # jamais encobrir corrupção ou versão futura
-                previous = path.read_text(encoding="utf-8")
-                self._atomic_write(backup, previous)
+                previous = self._json_text(path)
+                _decode_json(previous, name)  # jamais encobrir corrupção ou versão futura
+                self._write_json_text(backup, previous)
             elif backup.exists():
                 raise StorageError(f"{name} ausente mas possui backup; recupere antes de gravar")
-            self._atomic_write(path, content)
+            self._write_json_text(path, content)
             if not backup.exists():
-                self._atomic_write(backup, content)  # primeira versão também é recuperável
+                self._write_json_text(backup, content)  # primeira versão também é recuperável
 
     @staticmethod
     def _validate_project_file(path: Path, data: Any, project_id: Optional[str] = None) -> None:
@@ -592,8 +610,8 @@ class Storage:
         return issues
 
     def recover_json(self, name: str, project_id: Optional[str] = None,
-                     confirm: bool = False) -> Dict[str, str]:
-        """Preserva bytes corrompidos, depois restaura um backup válido sob confirmação."""
+                     confirm: bool = False, *, preferences_defaults: bool = False) -> Dict[str, str]:
+        """Preserva o original. Só Geral permite os padrões na ausência de backup, sob confirmação."""
         if confirm is not True:
             raise StorageError("recuperação exige confirmação explícita")
         if not isinstance(name, str) or (project_id is not None and not isinstance(project_id, str)):
@@ -608,10 +626,15 @@ class Storage:
             backup = self._backup_path(path)
             if path.is_symlink() or backup.is_symlink():
                 raise StorageError("recuperação por link simbólico não permitida")
-            if not backup.is_file():
+            if backup.is_file():
+                content = self._json_text(backup)
+            elif (name == PREFERENCES_FILE and preferences_defaults is True
+                  and path.is_file() and not backup.exists()):
+                from . import preferences
+                content = json.dumps({"schema_version": SCHEMA_VERSION, "data": preferences.DEFAULTS}, indent=2)
+            else:
                 raise StorageError(f"backup não disponível para {name}")
-            self._validate_project_file(backup, self._read_json(backup), project_id)
-            content = backup.read_text(encoding="utf-8")
+            self._validate_project_file(backup, _decode_json(content, name), project_id)
             if path.exists():
                 try:
                     self._validate_project_file(path, self._read_json(path), project_id)
@@ -624,7 +647,9 @@ class Storage:
                 shutil.copy2(path, saved)
             else:
                 saved = None
-            self._atomic_write(path, content)
+            self._write_json_text(path, content)
+            if name == PREFERENCES_FILE and not backup.exists():
+                self._write_json_text(backup, content)
             return {"restored": name, "preserved": saved.name if saved else ""}
 
     def export_project(self, project_id: str, dest_dir: str) -> str:
@@ -673,7 +698,7 @@ class Storage:
         if not isinstance(content, str):
             raise StorageError("conteúdo deve ser texto")
         try:
-            content.encode("utf-8")
+            encoded = content.encode("utf-8")
         except UnicodeError as exc:
             raise StorageError("texto contém caracteres Unicode inválidos") from exc
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -683,6 +708,8 @@ class Storage:
                 f.write(content)
                 f.flush()
                 os.fsync(f.fileno())
+            if path.name in _PREFERENCES_FILES and Path(tmp).read_bytes() != encoded:
+                raise StorageError("o arquivo temporário diverge do conteúdo validado")
             os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):

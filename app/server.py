@@ -21,8 +21,8 @@ from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
-from .lia import hygiene_report
-from .lia.storage import FieldError, Storage, StorageError, storage_id
+from .lia import hygiene_report, preferences
+from .lia.storage import FieldError, PREFERENCES_FILE, Storage, StorageError, storage_id
 from .lia import resource_admission
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -837,6 +837,8 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "storage", "health"] and method == "GET":
                 return {"issues": storage.inspect_storage_issues()}, 200
             if parts == ["api", "storage", "recover"] and method == "POST":
+                if body.get("name") == PREFERENCES_FILE and not _local_engine_access(self):
+                    return {"error": "recupere as preferências no Studio local"}, 403
                 return storage.recover_json(body.get("name"), body.get("project_id"),
                                             confirm=body.get("confirm")), 200
             if parts == ["api", "projects"]:
@@ -931,6 +933,15 @@ class Handler(BaseHTTPRequestHandler):
                 return result, 200
             if parts == ["api", "providers"]:
                 return {"catalog": providers.provider_catalog()}, 200
+            if parts == ["api", "preferences"] and method == "GET":
+                return preferences.read(storage), 200
+            if ((parts == ["api", "preferences"] and method == "PUT") or
+                    (parts == ["api", "preferences", "recover"] and method == "POST")):
+                if not _local_engine_access(self):
+                    return {"error": "altere as preferências no Studio local"}, 403
+                if method == "PUT":
+                    return preferences.save(storage, body), 200
+                return preferences.recover(storage, body), 200
             if parts == ["api", "providers", "settings"] and method == "GET":
                 return providers.get_settings(storage), 200
             if parts == ["api", "providers", "settings"] and method == "PUT":

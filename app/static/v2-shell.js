@@ -296,6 +296,7 @@ window.LiaV2Shell = (() => {
     switcher.focus({preventScroll: true});
     update();
     loadIndex();
+    window.LiaV2Settings?.appearance();
   });
   switcher.hidden = false;
   return {setSpace, homeReady, formClosed};

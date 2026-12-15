@@ -5,10 +5,8 @@ window.LiaV2Settings = (() => {
   const sections = [
     {
       key: "general", label: "Geral", symbol: "settings",
-      description: "Interface e comportamento do Studio.",
+      description: "Ajuste a aparência da V2. A prévia vale até você salvar ou descartar as alterações.",
       cards: [
-        ["Idioma", "A interface está em português do Brasil."],
-        ["Aparência", "A V2 usa o tema escuro. A troca de tema e o ajuste de escala ainda não estão disponíveis."],
         ["Provedores de IA", "Escolha o modo de IA e configure a conexão com o provedor.", "Configurar provedores", "#/config"],
         ["Engines", "Consulte instalações locais e os plugins de cada projeto.", "Ver engines", "#/config/engines"],
       ],
@@ -49,9 +47,143 @@ window.LiaV2Settings = (() => {
     return el;
   }
 
+  const path = "/api/preferences";
+  const defaults = {theme: "dark", scale: 100};
+  const themes = {light: "Claro", dark: "Escuro", auto: "Automático"};
+  const scales = [90, 100, 110, 125];
+  const systemLight = window.matchMedia("(prefers-color-scheme: light)");
+  // Apenas campos editados sobrepõem a leitura, mesmo se a aba for remontada.
+  let saved, pending, error, notice;
+  let draft = {};
+  const current = () => ({...(saved || defaults), ...draft});
+  const same = (a, b) => a.theme === b.theme && a.scale === b.scale;
+
+  function preview() {
+    const data = document.body.dataset;
+    if (document.getElementById("v2-sidebar").hidden) {
+      delete data.v2Theme;
+      delete data.v2Scale;
+      return;
+    }
+    const {theme, scale} = current();
+    data.v2Theme = theme === "auto" ? (systemLight.matches ? "light" : "dark") : theme;
+    data.v2Scale = String(scale);
+  }
+  systemLight.addEventListener("change", preview);
+
+  function sync() {
+    preview();
+    const get = id => document.getElementById("v2-pref-" + id);
+    if (!get("scale")) return;
+    const values = current();
+    const dirty = saved ? !same(values, saved) : Object.keys(draft).length > 0;
+    for (const theme of Object.keys(themes)) {
+      get(theme).setAttribute("aria-pressed", String(values.theme === theme));
+    }
+    if (get("scale").value !== String(values.scale)) get("scale").value = String(values.scale);
+    function updateAction(id, property, unavailable) {
+      const action = get(id);
+      // O navegador pode retirar o foco assim que disabled ou hidden mudar.
+      if (unavailable && document.activeElement === action) get("scale").focus();
+      action[property] = unavailable;
+    }
+    updateAction("save", "disabled", !!pending || !saved || !dirty);
+    updateAction("discard", "disabled", !!pending || !dirty);
+    for (const id of ["retry", "repair", "recover"]) updateAction(id, "hidden", !error);
+    get("status").textContent = error || pending ||
+      (dirty ? "Alterações não salvas." : notice || "Os padrões afetam somente a aba Geral.");
+  }
+
+  async function transfer(method = "GET") {
+    if (pending) return;
+    const saving = method === "PUT";
+    const recovery = method === "POST";
+    const values = saving ? current() : undefined;
+    pending = saving ? "Salvando preferências…" : "Carregando preferências…";
+    error = "";
+    sync();
+    try {
+      const result = recovery ? await api(method, path + "/recover", {confirm: true}) :
+        await api(method, path, values);
+      if (!Object.keys(themes).includes(result?.theme) || !scales.includes(result.scale) ||
+          (values && !same(values, result))) throw new Error();
+      saved = result;
+      notice = saving ? "Preferências salvas." : recovery ? "Preferências recuperadas." : "";
+      // A edição continua disponível durante a gravação.
+      if (same(current(), saved)) draft = {};
+    } catch {
+      error = recovery ? "Recuperação indisponível. Verifique a integridade dos dados locais." :
+        saving ? "Não foi possível salvar. Seu rascunho foi mantido." :
+        "Não foi possível ler as preferências. Verifique os dados locais e tente novamente.";
+    } finally {
+      pending = "";
+      sync();
+    }
+  }
+
+  function appearance() {
+    preview();
+    if (!document.getElementById("v2-sidebar").hidden && !saved && !error) return transfer();
+  }
+
+  function preferences() {
+    const box = node("div");
+    box.className = "v2-preferences";
+    function action(id, title, handler) {
+      const button = LiaV2.button(title, {primary: id === "save"});
+      button.id = "v2-pref-" + id;
+      button.addEventListener("click", handler);
+      return button;
+    }
+    function edit(changes) {
+      notice = "";
+      draft = changes;
+      sync();
+    }
+    const theme = LiaV2.card("Tema", "Automático acompanha o tema do sistema.");
+    const choices = node("div");
+    choices.className = "v2-theme-options";
+    choices.setAttribute("role", "group");
+    choices.setAttribute("aria-label", "Tema");
+    for (const [key, label] of Object.entries(themes)) {
+      choices.append(action(key, label, () => edit({...draft, theme: key})));
+    }
+    theme.append(choices);
+    const size = LiaV2.card("Aparência", "Idioma da interface");
+    size.classList.add("v2-appearance");
+    const language = node("span", "Português (Brasil)");
+    language.className = "v2-pref-language";
+    size.append(language);
+    const scale = LiaV2.select("Escala", scales.map(n => ({
+      value: String(n), label: n === 100 ? "Normal (100%)" : n + "%",
+    })), String(current().scale));
+    scale.control.id = "v2-pref-scale";
+    scale.control.addEventListener("change", () => edit({...draft, scale: Number(scale.control.value)}));
+    size.append(scale);
+    const bar = node("div");
+    bar.className = "v2-pref-actions";
+    const status = node("p");
+    status.id = "v2-pref-status";
+    status.setAttribute("role", "status");
+    const repair = node("a", "Verificar integridade");
+    repair.id = "v2-pref-repair";
+    repair.href = "#/recovery";
+    bar.append(status, repair, action("retry", "Reler preferências", () => transfer()),
+      action("recover", "Recuperar Geral", () => {
+        if (confirm("Restaurar o backup de Geral? Se não houver backup, serão usados os padrões. " +
+            "O arquivo danificado será preservado.")) transfer("POST");
+      }),
+      action("reset", "Restaurar padrões", () => edit({...defaults})),
+      action("discard", "Descartar", () => edit({})),
+      action("save", "Salvar alterações", () => transfer("PUT")));
+    box.append(theme, size, bar);
+    return box;
+  }
+
   function content(section) {
     const panel = node("section");
     panel.append(node("h2", section.label), node("p", section.description));
+    if (section.key === "general") panel.append(preferences());
     if (section.key === "accounts") {
       const accounts = node("div");
       accounts.id = "v2-accounts";
@@ -86,6 +218,7 @@ window.LiaV2Settings = (() => {
     const root = document.getElementById("v2-settings");
     if (!root) return;
     root.hidden = document.getElementById("v2-sidebar").hidden;
+    sync();
     document.getElementById("classic-settings").hidden = !root.hidden;
     const accounts = document.getElementById("v2-accounts");
     if (!root.hidden && root.dataset.tab === "accounts" && !accounts.hasChildNodes()) {
@@ -132,5 +265,5 @@ window.LiaV2Settings = (() => {
     return display();
   }
 
-  return {render, display};
+  return {render, display, appearance};
 })();
