@@ -13,6 +13,7 @@ window.LiaV2Shell = (() => {
   const links = new Map();
   let space, active, projects, pending;
   let openForm = false;
+  let home;
 
   function link(label, href, symbol) {
     const item = document.createElement("a");
@@ -74,6 +75,131 @@ window.LiaV2Shell = (() => {
     showNewProject();
     document.getElementById("np-name").focus();
   }
+
+  function homeNode(tag, className, text) {
+    const el = document.createElement(tag);
+    el.className = className;
+    if (text) el.textContent = text;
+    return el;
+  }
+
+  function categories() {
+    const grid = homeNode("div", "v2-categories");
+    const options = [
+      ["game", "Projeto de jogo", showForm],
+      ["app", "Aplicativo"],
+      ["cube", "SDK / Ferramenta"],
+      ["search", "Pesquisa e investigação"],
+      ["palette", "Arte e design"],
+      ["library", "Outro projeto"],
+    ];
+    for (const [symbol, name, action] of options) {
+      const item = LiaV2.button("", {symbol, disabled: !action});
+      const copy = homeNode("span", "v2-category-copy");
+      copy.append(homeNode("strong", "", name), homeNode("small", "", action ? "Escolher como começar" : "Indisponível"));
+      item.append(copy);
+      if (action) {
+        item.id = "v2-game";
+        item.setAttribute("aria-controls", "newproj");
+        item.append(LiaV2.icon("next"));
+        item.addEventListener("click", action);
+      }
+      grid.append(item);
+    }
+    return grid;
+  }
+
+  function projectTile(project, manage) {
+    const {name, id, archived, updated} = project;
+    const tile = homeNode("article", "v2-project-tile");
+    const open = document.createElement("a");
+    open.href = `#/project/${encodeURIComponent(id)}/stage`;
+    open.title = name;
+    const copy = homeNode("span", "v2-project-copy");
+    copy.append(homeNode("strong", "", name));
+    const date = new Date(updated);
+    const info = archived ? "Arquivado" : updated && !Number.isNaN(date.getTime())
+      ? "Atualizado em " + date.toLocaleDateString("pt-BR")
+      : STAGE_LABELS[project.stage] || project.status;
+    if (info) copy.append(homeNode("small", "", info));
+    open.append(LiaV2.icon("game"), copy);
+    open.setAttribute("aria-label", "Abrir " + name + (info ? ", " + info : ""));
+    tile.append(open);
+    if (manage) {
+      const archive = LiaV2.button(archived ? "Reabrir" : "Arquivar");
+      const remove = LiaV2.button("Excluir");
+      archive.addEventListener("click", () => archiveProject(id, archived, archive));
+      remove.addEventListener("click", () => deleteProject(id));
+      tile.append(archive, remove);
+    }
+    return tile;
+  }
+
+  function recentProjects(entries, section) {
+    const bar = homeNode("div", "v2-recent-heading");
+    const title = homeNode("h2", "", "Continuar de onde parou");
+    title.prepend(LiaV2.icon("clock"));
+    bar.append(title);
+    section.replaceChildren(bar);
+    // O índice já vem ordenado por atualização. Arquivados ficam em Ver todos.
+    const recent = entries.filter(p => !p.archived).slice(0, 4);
+    const grid = homeNode("div", "v2-recent-grid");
+    if (recent.length) grid.append(...recent.map(p => projectTile(p, false)));
+    else grid.append(LiaV2.state(entries.length
+      ? "Todos os projetos estão arquivados. Abra a lista para reabrir um deles."
+      : "Ainda não há projetos. Escolha Projeto de jogo para começar ou carregue o exemplo local."));
+    section.append(grid);
+    if (entries.length) {
+      const all = LiaV2.button("Ver todos (" + entries.length + ")");
+      const full = homeNode("div", "v2-recent-grid v2-manage");
+      full.id = "v2-all-projects";
+      full.hidden = true;
+      all.setAttribute("aria-controls", full.id);
+      all.setAttribute("aria-expanded", "false");
+      all.addEventListener("click", () => {
+        if (!full.children.length) full.append(...entries.map(p => projectTile(p, true)));
+        full.hidden = !full.hidden;
+        grid.hidden = !full.hidden;
+        all.setAttribute("aria-expanded", String(!full.hidden));
+        all.textContent = full.hidden ? "Ver todos (" + entries.length + ")" : "Ver recentes";
+      });
+      bar.append(all);
+      section.append(full);
+    }
+  }
+
+  function buildHome(entries) {
+    const root = document.getElementById("v2-home");
+    const hero = homeNode("header", "v2-welcome");
+    hero.append(LiaV2.icon("sakura"), homeNode("h1", "", "O que vamos criar hoje?"),
+      homeNode("p", "", "Comece um jogo, retome um projeto ou descreva uma ideia para escolher uma rota."));
+    const shortcuts = homeNode("div", "v2-home-links");
+    const example = LiaV2.button("Carregar exemplo local", {symbol: "project"});
+    example.addEventListener("click", loadExample);
+    shortcuts.append(example, link("Explorar Skills", "#/skills", "library"),
+      link("Criar Skill", "#/skills/new", "add"));
+    const composer = homeComposer();
+    home.recent = homeNode("section", "v2-recent");
+    recentProjects(entries, home.recent);
+    root.append(hero, categories(), home.recent, shortcuts, composer.box);
+    return enabled => {
+      root.hidden = !enabled;
+      document.getElementById("classic-start").hidden = enabled;
+      document.getElementById("classic-end").hidden = enabled;
+      composer.display(enabled);
+    };
+  }
+
+  function displayHome() {
+    if (!home) return;
+    if (!sidebar.hidden && !home.display) home.display = buildHome(home.entries);
+    home.display?.(!sidebar.hidden);
+  }
+
+  function formClosed() {
+    if (space === "home" && !sidebar.hidden) document.getElementById("v2-game").focus();
+  }
+
   add.addEventListener("click", () => {
     if (space === "home") return showForm();
     openForm = true;
@@ -127,6 +253,7 @@ window.LiaV2Shell = (() => {
 
   function setSpace(next, project) {
     space = next;
+    home = undefined;
     active = project;
     if (space !== "home") openForm = false;
     if (active) projects?.set(active.id, active);
@@ -136,6 +263,21 @@ window.LiaV2Shell = (() => {
 
   function homeReady(entries) {
     pending = undefined;
+    if (home && entries) {
+      home.entries = entries;
+      if (home.recent) recentProjects(entries, home.recent);
+      indexProjects(entries);
+      return;
+    }
+    home = entries && {entries};
+    if (home) {
+      const status = document.getElementById("np-suggestion");
+      document.getElementById("np-intent").addEventListener("input", () => {
+        suggestionVersion++;
+        status.textContent = START_ROUTE_HELP;
+      });
+    }
+    displayHome();
     indexProjects(entries);
     if (openForm && entries && !sidebar.hidden) showForm();
     openForm = false;
@@ -145,10 +287,11 @@ window.LiaV2Shell = (() => {
     sidebar.hidden = !sidebar.hidden;
     document.body.classList.toggle("shell-v2", !sidebar.hidden);
     switcher.textContent = sidebar.hidden ? "Experimentar V2" : "Voltar à interface anterior";
+    displayHome();
     switcher.focus({preventScroll: true});
     update();
     loadIndex();
   });
   switcher.hidden = false;
-  return {setSpace, homeReady};
+  return {setSpace, homeReady, formClosed};
 })();

@@ -82,15 +82,25 @@ function navigate(event) {
 window.addEventListener("hashchange", navigate);
 
 /* ----------------------- HOME ----------------------- */
-async function renderHome() {
+const START_ROUTE_HELP = "A sugestão usa regras locais. Você escolhe a rota antes de criar o projeto.";
+
+async function renderHome({projectsOnly = false} = {}) {
   const current = beginRender();
-  setShellSpace("home", "Launcher");
+  const list = projectsOnly && document.getElementById("classic-projects");
+  if (!list) setShellSpace("home", "Launcher");
   let projects = [];
-  try { projects = (await api("GET", "/api/projects")).projects; }
-  catch (e) {
+  try {
+    projects = (await api("GET", "/api/projects"))?.projects;
+    if (!Array.isArray(projects) || projects.some(p => typeof p?.id !== "string" || !p.id || typeof p.name !== "string")) {
+      throw new Error("Índice de projetos inválido");
+    }
+  } catch (e) {
     if (!current()) return;
+    if (list) return toast("Erro ao atualizar projetos: " + e.message);
+    view.innerHTML = `<div class="home-error"><div class="banner danger" role="alert">Erro ao carregar projetos: ${esc(e.message)}. Os dados não foram recriados.</div>
+      <button type="button" onclick="navigate(event)">Tentar novamente</button>
+      <a class="btn ghost" href="#/recovery">Verificar integridade dos dados</a></div>`;
     window.LiaV2Shell?.homeReady(null);
-    view.innerHTML = `<div class="banner danger">Erro ao carregar projetos: ${esc(e.message)}. Os dados não foram recriados.</div><a class="btn" href="#/recovery">Verificar integridade dos dados</a>`;
     return;
   }
 
@@ -98,8 +108,15 @@ async function renderHome() {
   const cards = projects.length
     ? `<div class="recent-list">${projects.map(p => projectCard(p)).join("")}</div>`
     : `<div class="empty">Ainda não há projetos aqui. Crie o primeiro para começar.</div>`;
+  if (list) {
+    list.innerHTML = cards;
+    window.LiaV2Shell?.homeReady(projects);
+    return;
+  }
   view.innerHTML = `
     <div class="home-shell">
+      <div id="v2-home" class="v2 v2-home" hidden></div>
+      <div id="classic-start">
       <div class="hero"><span class="eyebrow">SEU PONTO DE PARTIDA · LIA STUDIO</span>
         <h1>Grandes mundos começam <em>com uma ideia.</em></h1>
         <p>Escolha onde quer trabalhar. Seus projetos ficam no seu computador; Skills vivem em uma biblioteca separada.</p>
@@ -111,6 +128,7 @@ async function renderHome() {
         <a class="launch-tile" href="#/skills"><span class="tile-icon">✧</span><span class="tile-kicker">REUTILIZAR</span><strong>Skills</strong><small>Explore, crie e edite instruções</small><span class="tile-arrow">↗</span></a>
         <a class="launch-tile" href="/static/animation.html"><span class="tile-icon">◷</span><span class="tile-kicker">MOVIMENTO</span><strong>Animações</strong><small>Edite trilhas, poses e expressões</small><span class="tile-arrow">↗</span></a>
       </div>
+      </div>
       <div id="newproj" hidden class="new-project"><div class="card">
         <h2>Novo projeto</h2><p class="muted">Você poderá revisar cada decisão antes de avançar.</p>
         <label for="np-name">Nome do jogo</label><input id="np-name" type="text" maxlength="120" placeholder="Ex.: Minha aventura" />
@@ -121,15 +139,19 @@ async function renderHome() {
         </fieldset>
         <p id="np-route-error" class="field-error" role="alert" hidden>Escolha acima como você quer começar.</p>
         <p id="route-help" class="muted">As duas rotas seguem depois pelo mesmo Plano, Tasks e gates. Nenhum agente executa o jogo aqui.</p>
+        <div id="classic-assist">
         <label for="np-intent">Em dúvida? Descreva o que quer fazer (opcional)</label>
-        <textarea id="np-intent" maxlength="1000" class="short-text" placeholder="Ex.: quero um brief para passar a um agente"></textarea>
+        <div id="classic-intent"><textarea id="np-intent" rows="3" maxlength="1000" class="short-text" placeholder="Ex.: quero um brief para passar a um agente"></textarea></div>
         <button type="button" class="ghost small" onclick="suggestStartRoute()">Sugerir rota</button>
-        <p id="np-suggestion" role="status" aria-live="polite" class="muted">Sugestão local por regras; ela não troca sua seleção nem cria projeto.</p>
+        <div id="classic-suggestion"><p id="np-suggestion" role="status" aria-live="polite" class="muted">${START_ROUTE_HELP}</p></div>
+        </div>
         <div class="row" style="margin-top:14px"><button onclick="createProject()">Criar e abrir</button><button class="ghost" onclick="hideNewProject()">Cancelar</button></div>
       </div></div>
+      <div id="classic-end">
       <section id="recent" class="home-recent"><div class="section-heading"><div><span class="eyebrow">SEUS MUNDOS</span><h2>Projetos recentes</h2></div><button class="ghost small" onclick="loadExample()">Carregar exemplo local</button></div>
-        ${cards}</section>
+        <div id="classic-projects">${cards}</div></section>
       <div class="home-note"><span class="lia-monogram">L</span><p><b>Um espaço para criar no seu ritmo.</b> O Studio organiza o trabalho; decisões criativas e aprovação continuam suas.</p><a href="#/skills/new">Criar Skill →</a></div>
+      </div>
     </div>`;
   window.LiaV2Shell?.homeReady(projects);
 }
@@ -145,19 +167,32 @@ function projectCard(p) {
   </article>`;
 }
 function showNewProject() { document.getElementById("newproj").hidden = false; }
-function hideNewProject() { document.getElementById("newproj").hidden = true; }
+function hideNewProject() {
+  document.getElementById("newproj").hidden = true;
+  window.LiaV2Shell?.formClosed();
+}
+let suggestionVersion = 0;
 async function suggestStartRoute() {
-  const intent = document.getElementById("np-intent").value.trim();
-  if (!intent) return toast("Descreva primeiro o que quer fazer.");
+  const input = document.getElementById("np-intent");
+  const intent = input.value.trim();
+  if (!intent) {
+    input.focus();
+    return toast("Descreva primeiro o que quer fazer.");
+  }
   const status = document.getElementById("np-suggestion");
+  const version = ++suggestionVersion;
+  const current = () => version === suggestionVersion && input === document.getElementById("np-intent") &&
+    input.value.trim() === intent;
   try {
     const result = await api("POST", "/api/start-routes/recommend", { intent });
     // Nunca alterar a rota escolhida: o Dev pode selecionar outra enquanto a resposta chega.
-    if (document.getElementById("np-intent").value.trim() !== intent) return;
+    if (!current()) return;
     status.textContent = result.reason + (result.suggested
-      ? ` Sugestão: ${result.suggested === "brief" ? "brief para executor" : "preparação guiada"}. Se concordar, selecione essa opção acima.`
+      ? ` Sugestão: ${result.suggested === "brief" ? "brief para executor" : "preparação guiada"}. Se concordar, selecione essa opção no formulário.`
       : "");
-  } catch (e) { status.textContent = "Não foi possível sugerir a rota: " + e.message; }
+  } catch (e) {
+    if (current()) status.textContent = "Não foi possível sugerir a rota: " + e.message;
+  }
 }
 async function createProject() {
   const name = document.getElementById("np-name").value.trim();
@@ -191,7 +226,7 @@ async function archiveProject(id, archived, button) {
   try {
     await api("POST", `/api/projects/${id}/${action}`);
     toast(archived ? "Projeto reaberto." : "Projeto arquivado.");
-    if (location.hash === hash) await renderHome();
+    if (location.hash === hash) await renderHome({projectsOnly: true});
   } catch (e) {
     toast("Não foi possível " + (archived ? "reabrir" : "arquivar") + " o projeto: " + e.message);
   } finally {
@@ -200,7 +235,12 @@ async function archiveProject(id, archived, button) {
 }
 async function deleteProject(id) {
   if (!confirm("Excluir este projeto e todos os seus documentos? Esta ação é destrutiva e não pode ser desfeita.")) return;
-  try { await api("DELETE", `/api/projects/${id}?confirm=true`); toast("Projeto excluído."); renderHome(); }
+  const hash = location.hash;
+  try {
+    await api("DELETE", `/api/projects/${id}?confirm=true`);
+    toast("Projeto excluído.");
+    if (location.hash === hash) await renderHome({projectsOnly: true});
+  }
   catch (e) { toast(e.message); }
 }
 

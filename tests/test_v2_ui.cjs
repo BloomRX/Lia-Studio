@@ -4,6 +4,7 @@ const test = require('node:test');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const {getEventListeners} = require('node:events');
 const read = file => fs.readFileSync(path.join(__dirname, '../app/static', file), 'utf8');
 const index = read('index.html');
 const css = read('v2.css');
@@ -60,12 +61,21 @@ class Element extends EventTarget {
   replaceChildren(...nodes) { this.children = nodes; }
   removeAttribute(key) { delete this.attrs[key]; }
   contains(node) { return node === this || this.children.some(child => child.contains?.(node)); }
-  append(...nodes) { this.children.push(...nodes); }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (node instanceof Element) {
+        if (node.parent) node.parent.children = node.parent.children.filter(child => child !== node);
+        node.parent = this;
+      }
+      this.children.push(node);
+    }
+  }
   prepend(node) { this.children.unshift(node); }
   setAttribute(key, value) { this.attrs[key] = value; }
   getAttribute(key) { return this.attrs[key]; }
   get control() { return this.children.find(node => ['input', 'select'].includes(node.tag)); }
   focus() { focused = this; }
+  scrollIntoView(options) { this.scrolled = options.block; }
   // Modelo do comportamento nativo de <dialog> no DOM mínimo.
   showModal() {
     this.opener = focused;
@@ -103,7 +113,8 @@ assert.equal(ui.icon(unsafe).textContent, '');
 assert.equal(ui.icon(unsafe).hidden, true);
 const paths = new Set();
 for (const name of ['add', 'close', 'check', 'search', 'sakura', 'back', 'next',
-  'home', 'project', 'library', 'settings', 'animation', 'data']) {
+  'home', 'project', 'library', 'settings', 'animation', 'data',
+  'game', 'app', 'cube', 'palette', 'idea', 'clock']) {
   const icon = ui.icon(name);
   assert.equal(icon.attrs['aria-hidden'], 'true');
   const [svg] = icon.children;
@@ -115,7 +126,7 @@ for (const name of ['add', 'close', 'check', 'search', 'sakura', 'back', 'next',
   assert.match(path.attrs.d, /^M/);
   paths.add(path.attrs.d);
 }
-assert.equal(paths.size, 13);
+assert.equal(paths.size, 19);
 assert.deepEqual(ui.badge(unsafe, unsafe).classes, []);
 assert.deepEqual(ui.badge('OK', 'success').classes, ['v2-success']);
 assert.equal(ui.state(unsafe).attrs.role, 'status');
@@ -235,8 +246,8 @@ test('Filtros, fixação e restauração da demonstração', {timeout: 2000}, as
 
 // Executa a shell junto com o roteador real. Cada caso tem um documento novo.
 function studio(hash, compact = false) {
-  const files = ['v2-components.js', 'v2-shell.js', 'app.js'];
-  assert.deepEqual([...index.matchAll(/src="\/static\/([^"]+)"/g)].slice(-3).map(m => m[1]), files);
+  const files = ['v2-components.js', 'v2-composer.js', 'v2-shell.js', 'app.js'];
+  assert.deepEqual([...index.matchAll(/src="\/static\/([^"]+)"/g)].slice(-files.length).map(m => m[1]), files);
   assert.match(index, /<nav id="v2-sidebar"[^>]* hidden>/);
   const nodes = {};
   for (const id of ['view', 'toast', 'shell-context', 'switch-shell', 'v2-sidebar']) {
@@ -247,13 +258,28 @@ function studio(hash, compact = false) {
   sidebar.hidden = button.hidden = true;
   const body = new Element('body');
   const calls = [];
+  const payloads = [];
   const location = {hash};
-  let navigate;
+  // A troca de innerHTML invalida os controles antigos, como no navegador.
+  const mounted = new Set();
+  Object.defineProperty(nodes.view, 'innerHTML', {
+    get() { return this.html; },
+    set(html) {
+      this.html = html;
+      for (const id of mounted) delete nodes[id];
+      mounted.clear();
+      for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
+        if (!/^(v2-home|classic-|np-|newproj)/.test(id)) continue;
+        assert.ok(!mounted.has(id), 'id duplicado: ' + id);
+        mounted.add(id);
+        nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
+      }
+    }
+  });
+  const find = (node, id) => node?.id === id ? node :
+    node?.children?.map(child => find(child, id)).find(Boolean);
   const media = Object.assign(new EventTarget(), {matches: compact});
-  const window = {
-    matchMedia: () => media,
-    addEventListener(type, callback) { if (type === 'hashchange') navigate = callback; },
-  };
+  const window = Object.assign(new EventTarget(), {matchMedia: () => media});
   const fixtures = {
     '/api/projects': {projects: [{id: 'a', name: unsafe}, {id: 'ab', name: 'Outro', archived: true}]},
     '/api/projects/ab': {entry: {name: 'Nome atual', archived: true}, stage_gate: {stage: 'preparation', blockers: []}},
@@ -262,18 +288,24 @@ function studio(hash, compact = false) {
     '/api/storage/health': {issues: []},
   };
   const context = vm.createContext({
-    window, location, document: {...document, body, getElementById: id => nodes[id],
+    window, location, clearTimeout, setTimeout: () => 1, confirm: () => false,
+    document: {...document, body, getElementById: id => nodes[id] || find(nodes['v2-home'], id),
       addEventListener: (type, callback) => body.addEventListener(type, callback),
       get activeElement() { return focused; }, querySelectorAll: () => []},
     fetch: async (url, options) => {
       calls.push([options.method, url]);
+      payloads.push(options.body && JSON.parse(options.body));
       const data = await fixtures[url];
       return {ok: !!data, json: async () => data || {error: 'Indisponível'}};
     },
   });
   for (const file of files) vm.runInContext(read(file), context, {filename: file});
-  return {nodes, sidebar, button, body, calls, fixtures, location,
-    go(next) { location.hash = next; return navigate({type: 'hashchange'}); }};
+  return {nodes, sidebar, button, body, calls, payloads, fixtures, location, window, media, context,
+    async go(next) {
+      location.hash = next;
+      window.dispatchEvent(new Event('hashchange'));
+      await settle();
+    }};
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const click = el => el.dispatchEvent(new Event('click'));
@@ -284,8 +316,7 @@ test('V2 explícita preserva rota, rascunho, painéis e foco ao voltar', async (
   assert.ok(sidebar.hidden && !button.hidden);
   assert.deepEqual(body.classes, []);
   assert.deepEqual(calls, [['GET', '/api/projects']]);
-  nodes.newproj = new Element('div');
-  nodes['np-name'] = new Element('input');
+  assert.equal(nodes.newproj.hidden, true);
   nodes['np-name'].value = 'Rascunho';
   const home = nodes.view.innerHTML;
   click(button);
@@ -369,4 +400,218 @@ test('Link direto e janela estreita ignoram índice atrasado após retorno à Ho
   assert.match(nodes.view.innerHTML, /#\/recovery/);
   click(button);
   assert.ok(sidebar.hidden);
+});
+
+test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista completa', async () => {
+  const {nodes, button, fixtures, calls, go, context} = studio('#/home');
+  await settle();
+  const entries = [
+    {id: 'old', archived: true, name: 'Guardado'},
+    {id: 'first', name: unsafe, updated: '2026-12-12T12:00:00+00:00'},
+    {id: 'second', name: 'Outro', updated: 'sem data', stage: 'mvp'},
+    ...['a', 'b', 'c'].map(id => ({id, name: id})),
+  ];
+  fixtures['/api/projects'] = {projects: entries};
+  await go('#/home');
+  click(button);
+  const root = nodes['v2-home'];
+  assert.ok(!root.hidden && nodes['classic-start'].hidden && nodes['classic-end'].hidden);
+  const [, categories, recent, links] = root.children;
+  assert.deepEqual(categories.children.map(item => item.children[1].children[0].textContent),
+    ['Projeto de jogo', 'Aplicativo', 'SDK / Ferramenta', 'Pesquisa e investigação', 'Arte e design', 'Outro projeto']);
+  assert.deepEqual(categories.children.map(item => item.disabled), [false, true, true, true, true, true]);
+  const [heading, grid, full] = recent.children;
+  const all = heading.children[1];
+  const iconPath = item => item.children[0].children[0].children[0].attrs.d;
+  assert.equal(new Set(categories.children.map(iconPath)).size, 6);
+  assert.deepEqual(grid.children.map(tile => tile.children[0].href),
+    ['first', 'second', 'a', 'b'].map(id => '#/project/' + id + '/stage'));
+  const [first, second] = grid.children.map(tile => tile.children[0]);
+  assert.equal(iconPath(first), iconPath(categories.children[0]));
+  assert.equal(first.children[1].children[0].textContent, unsafe);
+  assert.match(first.children[1].children[1].textContent, /Atualizado em .*2026/);
+  assert.equal(second.children[1].children[1].textContent, 'MVP jogável');
+  assert.deepEqual(links.children.slice(1).map(a => a.href), ['#/skills', '#/skills/new']);
+  assert.ok(full.hidden);
+  click(all);
+  assert.ok(grid.hidden && !full.hidden);
+  assert.equal(all.attrs['aria-expanded'], 'true');
+  assert.equal(full.children.length, entries.length);
+  const [open, reopen, remove] = full.children[0].children;
+  assert.equal(open.href, '#/project/old/stage');
+  assert.equal(reopen.textContent, 'Reabrir');
+  click(remove); // confirmação negada
+  click(all);
+  click(all);
+  assert.equal(full.children.length, entries.length);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/projects']]);
+  fixtures['/api/projects/old/reopen'] = {};
+  entries[0].archived = false;
+  click(reopen);
+  await settle();
+  assert.deepEqual(calls.slice(2), [['POST', '/api/projects/old/reopen'], ['GET', '/api/projects']]);
+  assert.equal(nodes['v2-home'].children[2].children[1].children[0].children[0].href, open.href);
+  context.confirm = () => true;
+  fixtures['/api/projects/old?confirm=true'] = {};
+  const [bar, , list] = nodes['v2-home'].children[2].children;
+  click(bar.children[1]);
+  click(list.children[0].children[2]);
+  await settle();
+  assert.deepEqual(calls.slice(4), [['DELETE', '/api/projects/old?confirm=true'], ['GET', '/api/projects']]);
+});
+
+test('Arquivar em Ver todos preserva o formulário aberto e o rascunho', async () => {
+  const {nodes, button, fixtures, calls, context} = studio('#/home');
+  await settle();
+  click(button);
+  click(context.document.getElementById('v2-game'));
+  nodes['np-name'].value = 'Ilhas';
+  nodes['np-loc'].value = 'projetos/ilhas';
+  nodes['np-intent'].value = 'Explorar o mar';
+  const [bar, , list] = nodes['v2-home'].children[2].children;
+  click(bar.children[1]);
+  fixtures['/api/projects/a/archive'] = {};
+  fixtures['/api/projects'] = {projects: [{id: 'a', name: 'Outro', archived: true}]};
+  click(list.children[0].children[1]);
+  await settle();
+  assert.deepEqual(calls.slice(1), [['POST', '/api/projects/a/archive'], ['GET', '/api/projects']]);
+  assert.equal(nodes.newproj.hidden, false);
+  assert.equal(nodes['np-name'].value, 'Ilhas');
+  assert.equal(nodes['np-loc'].value, 'projetos/ilhas');
+  assert.equal(nodes['np-intent'].value, 'Explorar o mar');
+  assert.match(nodes['v2-home'].children[2].children[1].children[0].textContent, /arquivados/);
+});
+
+test('Editar a ideia na interface clássica invalida a sugestão antes de ativar a V2', async () => {
+  const {nodes, button, fixtures, context} = studio('#/home');
+  await settle();
+  context.showNewProject();
+  const input = nodes['np-intent'];
+  input.value = 'Quero um brief';
+  fixtures['/api/start-routes/recommend'] = {suggested: 'brief', reason: 'Pedido inicial'};
+  await context.suggestStartRoute();
+  assert.match(nodes['np-suggestion'].textContent, /Pedido inicial/);
+  input.value = 'Quero preparação guiada';
+  input.dispatchEvent(new Event('input'));
+  click(button);
+  assert.match(nodes['np-suggestion'].textContent, /regras locais/);
+});
+
+test('Alternar e remontar a Home não acumula listeners nem duplica sugestões', async () => {
+  const {nodes, body, button, sidebar, media, window, calls, payloads, fixtures, go, context} = studio('#/home');
+  await settle();
+  click(button);
+  for (let i = 0; i < 3; i++) {
+    await go('#/skills');
+    await go('#/home');
+    click(button);
+    click(button);
+  }
+  const input = nodes['np-intent'];
+  const [, categories, recent, , composer] = nodes['v2-home'].children;
+  const game = categories.children[0];
+  const suggest = composer.children.at(-1);
+  const key = props => input.dispatchEvent(Object.assign(new Event('keydown', {cancelable: true}),
+    {key: 'Enter'}, props));
+  click(game);
+  assert.ok(!nodes.newproj.hidden && focused === nodes['np-name']);
+  nodes['np-name'].value = 'Ilhas';
+  input.value = 'Brief\npara executor';
+  for (let i = 0; i < 4; i++) {
+    click(button);
+    assert.ok(nodes['v2-home'].hidden && !nodes['classic-assist'].hidden);
+    assert.ok(nodes['classic-intent'].contains(input) && !composer.contains(input));
+    assert.equal(key({ctrlKey: true}), true);
+    click(button);
+    assert.ok(composer.contains(input) && !nodes['classic-intent'].contains(input));
+  }
+  assert.equal(nodes['np-name'].value, 'Ilhas');
+  assert.equal(input.value, 'Brief\npara executor');
+  for (const [target, type] of [
+    [window, 'hashchange'], [window, 'pywebviewready'], [body, 'pointerdown'], [media, 'change'],
+    [sidebar, 'keydown'], [sidebar, 'focusout'], [sidebar.children[0], 'click'],
+    [sidebar.children[2].children[1], 'click'], [button, 'click'], [game, 'click'],
+    [input, 'keydown'], [input, 'input'], [suggest, 'click'], [recent.children[0].children[1], 'click'],
+  ]) assert.equal(getEventListeners(target, type).length, 1, type + ' deve ter um único listener');
+  assert.equal(key({}), true);
+  assert.equal(key({ctrlKey: true, isComposing: true}), true);
+  assert.equal(key({metaKey: true, repeat: true}), false);
+  assert.deepEqual(calls, [['GET', '/api/projects'], ...Array(3).fill([
+    ['GET', '/api/skills'], ['GET', '/api/projects']]).flat()]);
+  context.hideNewProject();
+  assert.ok(nodes.newproj.hidden && focused === game);
+  fixtures['/api/start-routes/recommend'] = {suggested: 'brief', reason: unsafe};
+  assert.equal(key({ctrlKey: true}), false);
+  await settle();
+  assert.equal(nodes.newproj.hidden, false);
+  assert.equal(composer.scrolled, 'start');
+  assert.ok(nodes['np-suggestion'].textContent.startsWith(unsafe));
+  assert.deepEqual(payloads.at(-1), {intent: input.value});
+  input.value = 'Nova ideia';
+  input.dispatchEvent(new Event('input'));
+  assert.match(nodes['np-suggestion'].textContent, /regras locais/);
+  click(suggest);
+  await settle();
+  assert.deepEqual(calls.slice(7), Array(2).fill(['POST', '/api/start-routes/recommend']));
+  assert.deepEqual(payloads.at(-1), {intent: 'Nova ideia'});
+});
+
+test('Home V2 distingue vazio, arquivados, erro, nova tentativa e recuperação', async () => {
+  const {nodes, button, sidebar, fixtures, go, context, calls} = studio('#/home');
+  click(button);
+  await settle();
+  const add = sidebar.children[2].children[1];
+  const empty = () => nodes['v2-home'].children[2].children[1].children[0];
+  fixtures['/api/projects'] = {projects: []};
+  await go('#/home');
+  assert.equal(empty().attrs.role, 'status');
+  assert.match(empty().textContent, /Ainda não há projetos/);
+  fixtures['/api/projects'] = {projects: [{id: 'a', name: 'Exemplo', archived: true}]};
+  await go('#/home');
+  assert.match(empty().textContent, /arquivados/);
+  for (const invalid of [null, {}, {projects: [null]}]) {
+    fixtures['/api/projects'] = invalid;
+    await go('#/home');
+    assert.ok(add.disabled && !nodes.newproj && !nodes['v2-home']);
+    assert.match(nodes.view.innerHTML, /role="alert".*não foram recriados/);
+    assert.match(nodes.view.innerHTML, /href="#\/recovery"/);
+  }
+  fixtures['/api/projects'] = {projects: []};
+  const retry = nodes.view.innerHTML.match(/onclick="([^"]+)">Tentar novamente/)[1];
+  context.event = new Event('click');
+  await vm.runInContext(retry, context);
+  assert.ok(!add.disabled && !nodes['v2-home'].hidden);
+  assert.match(empty().textContent, /Ainda não há projetos/);
+  await go('#/recovery');
+  assert.deepEqual(calls.at(-1), ['GET', '/api/storage/health']);
+  assert.ok(calls.every(([method]) => method === 'GET'));
+});
+
+test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async () => {
+  for (const route of ['brief', 'guided']) {
+    const {nodes, button, fixtures, calls, payloads, location, context} = studio('#/home');
+    await settle();
+    click(button);
+    const game = context.document.getElementById('v2-game');
+    click(game);
+    assert.ok(!nodes.newproj.hidden && focused === nodes['np-name']);
+    const html = nodes.view.innerHTML;
+    const submit = html.match(/onclick="([^"]+)">Criar e abrir/)[1];
+    const radios = [...html.matchAll(/name="np-route" value="(\w+)"([^>]*)>/g)]
+      .map(([, value, attrs]) => Object.assign(new Element('input'), {value, checked: /checked/.test(attrs)}));
+    assert.deepEqual(radios.map(r => r.value), ['guided', 'brief']);
+    context.document.querySelector = selector => selector.endsWith(':checked')
+      ? radios.find(r => r.checked) : radios[0];
+    nodes['np-name'].value = 'Ilhas';
+    nodes['np-intent'].value = 'Ideia ainda em revisão';
+    await vm.runInContext(submit, context);
+    assert.ok(!nodes['np-route-error'].hidden && focused === radios[0]);
+    assert.deepEqual(calls, [['GET', '/api/projects']]);
+    radios.find(r => r.value === route).checked = true;
+    fixtures['/api/projects'] = {id: 'criado'};
+    await vm.runInContext(submit, context);
+    assert.deepEqual(calls.slice(1), [['POST', '/api/projects']]);
+    assert.deepEqual(payloads.at(-1), {name: 'Ilhas', start_route: route});
+    assert.equal(location.hash, '#/project/criado/bootstrap');
+  }
 });

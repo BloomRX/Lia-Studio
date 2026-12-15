@@ -57,14 +57,32 @@ vm.runInNewContext(source.replace(/navigate\(\);\s*$/, ''),context);
   assert.equal(radios[0].checked,false); // sugestão não troca a escolha
   assert.equal(radios[1].checked,false);
   assert.match(elements['np-suggestion'].textContent,/Sugestão: brief para executor/);
+  // Uma resposta atrasada, inclusive de erro, não pode substituir a intenção atual.
+  const fetch = context.fetch;
+  for (const ok of [false, true]) {
+    let resolve;
+    context.fetch = () => new Promise(done => { resolve = done; });
+    const pending = context.suggestStartRoute();
+    elements['np-intent'].value = 'Organizar meu jogo';
+    elements['np-suggestion'].textContent = 'Texto atual';
+    radios[0].checked = true;
+    resolve({ok, json: async () => ({suggested:'brief',reason:'Antiga',error:'Antigo'})});
+    await pending;
+    assert.equal(elements['np-suggestion'].textContent, 'Texto atual');
+    assert.ok(radios[0].checked && !radios[1].checked);
+    elements['np-intent'].value = 'Outro texto';
+  }
+  context.fetch = fetch;
   radios[0].checked=false; radios[1].checked=true; // escolha consciente do Dev
   await context.createProject();
-  assert.equal(JSON.parse(calls.at(-1)[1].body).start_route,'brief');
+  assert.deepEqual(JSON.parse(calls.at(-1)[1].body), {name:'Ilhas',start_route:'brief'});
   assert.equal(context.location.hash,'#/project/project-1/bootstrap');
   // Manual selection remains possible even after a suggestion.
   radios[1].checked=false;radios[0].checked=true;
+  elements['np-loc'].value = '  pasta-do-jogo  ';
   await context.createProject();
-  assert.equal(JSON.parse(calls.at(-1)[1].body).start_route,'guided');
+  assert.deepEqual(JSON.parse(calls.at(-1)[1].body),
+    {name:'Ilhas',location:'pasta-do-jogo',start_route:'guided'});
   const inputs={
     'b-idea':'Explorar ilhas','b-origin':'','b-exp':'Curiosidade','b-aud':'','b-plat':'',
     'b-pillars':'','b-rest':'','b-ref':'','b-vs':'','b-eng':'','b-delivery':'Protótipo',
