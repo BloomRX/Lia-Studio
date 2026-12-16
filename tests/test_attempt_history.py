@@ -83,7 +83,7 @@ class TestAttemptHistory(unittest.TestCase):
         with self.assertRaises(storage.StorageError):
             self.event(first, "running")
 
-    def test_interleaved_records_survive_reopening_and_export(self):
+    def test_interleaved_records_survive_reopening(self):
         one, two = self.begin()["attempt_id"], self.begin()["attempt_id"]
         self.event(one, "running")
         self.event(two, "cancel_requested")
@@ -92,10 +92,6 @@ class TestAttemptHistory(unittest.TestCase):
         self.assertEqual(len(attempt_history.list_events(reopened, self.pid)), 5)
         self.assertEqual([r["state"] for r in attempt_history.list_attempts(reopened, self.pid)],
                          ["validating", "cancellation_pending"])
-        with (tempfile.TemporaryDirectory(prefix="lia_export_") as destination,
-              patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")):
-            exported = Path(reopened.export_project(self.pid, destination))
-            self.assertEqual((exported / attempt_history.NAME).read_bytes(), self.file.read_bytes())
 
     def test_corrupt_or_cross_project_data_diagnosed_before_append(self):
         event = self.begin()

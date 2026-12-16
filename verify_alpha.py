@@ -45,7 +45,7 @@ CORE_PARTS = (
      "TestHttpApi.test_dependency_blocker_exposed_and_approval_rejected_over_http",
      "TestHttpApi.test_stage_api_rejects_bypass_and_records_explicit_advance",
      "TestHttpApi.test_corrupt_index_is_visible_and_recoverable_via_api",
-     "TestHttpApi.test_export_api_writes_snapshot_without_touching_source",
+     "TestHttpApi.test_export_api_always_refuses_without_disclosing_paths",
      "TestHttpApi.test_storage_recovery_api_requires_confirmation",
      "TestHttpApi.test_skills_api_and_path_validation", "TestLocalModelDiscovery"),
 )

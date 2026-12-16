@@ -909,11 +909,6 @@ function projectOverview(pid, data) {
       <p>Estado: ${pill(gate.status)} · saúde: ${esc(stateLabel(data.health))}. O avanço precisa de aprovação explícita do Dev.</p>
       ${blockers}${approval}${history}</div>
     ${conflictBanner}${dependencyBanner}
-    <div class="card"><h3>Backup manual</h3><p>Copie este projeto e o estado atual do índice para uma nova pasta no computador que executa o Studio.</p>
-      <label for="export-dest">Pasta de destino absoluta no computador que executa o Studio</label>
-      <input id="export-dest" type="text" autocomplete="off" spellcheck="false" placeholder="Ex.: C:/Backup/LiaStudio ou /home/user/backup" />
-      <button class="ghost" onclick="exportProject('${esc(pid)}')">Exportar projeto</button>
-      <p id="export-result" class="muted" aria-live="polite"></p></div>
     <div class="banner info"><b>Próximo passo:</b> ${esc(data.entry.next_step || "—")}</div>
     <div class="card"><h3>Resumo ativo</h3><p>${esc(r.summary || "—")}</p>
       <p class="muted">Atividade atual: ${esc(r.phase || "?")}</p>
@@ -926,16 +921,6 @@ function projectOverview(pid, data) {
     <h2>Journal (cauda)</h2>
     <pre class="card" style="white-space:pre-wrap">${esc(r.journal_tail || "vazio")}</pre>
   `;
-}
-
-async function exportProject(pid) {
-  const dest = document.getElementById("export-dest").value.trim();
-  if (!dest) return toast("Informe uma pasta de destino absoluta antes de exportar.");
-  try {
-    const result = await api("POST", `/api/projects/${pid}/export`, { dest_dir: dest });
-    document.getElementById("export-result").textContent = `Cópia criada em: ${result.path}. Guarde-a em local seguro.`;
-    toast("Projeto exportado.");
-  } catch (e) { toast("Falha na exportação: " + e.message); }
 }
 
 async function advanceStage(pid, target, game = true) {

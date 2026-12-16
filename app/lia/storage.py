@@ -9,14 +9,13 @@ import hashlib
 import json
 import os
 import shutil
-import stat
 import tempfile
 import threading
 import uuid
 import weakref
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NoReturn, Optional
 
 INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
@@ -100,48 +99,6 @@ def storage_id(path: Path) -> str:
 
 class StorageError(Exception):
     pass
-
-
-_SQLITE_HEADER = b"SQLite format 3\x00"
-_PRIVATE_NAMES = {"_skills", ".resource-staging", ".claude", ".agents", ".codex", ".git",
-                  ".env", ".envrc", ".library-key", "assets.json"}
-_SSH_KEYS = {f"id_{kind}{suffix}" for kind in ("rsa", "dsa", "ecdsa", "ed25519")
-             for suffix in ("", ".pub")}
-# Inclui os arquivos auxiliares do SQLite e as variantes de recuperação já cobertas.
-_DATABASE_SUFFIXES = tuple(ext + suffix for ext in (".db", ".sqlite", ".sqlite3", ".db3")
-                           for suffix in ("", "-wal", "-shm", "-journal", ".bak.txt"))
-
-
-def _private_export_name(name: str) -> bool:
-    key = name.casefold().rstrip(" .")
-    while key.endswith((".bak", ".old", ".tmp")):
-        key = key.rsplit(".", 1)[0].rstrip(" .")
-    return (key in _PRIVATE_NAMES or key in _SSH_KEYS
-            or key.startswith((".env.", ".env-", ".env_", ".library-key.", "assets.json."))
-            or key.endswith((".pem", ".key")) or key.endswith(_DATABASE_SUFFIXES))
-
-
-def _check_export_entries(directory, names, *, descend=False):
-    """Valida toda a árvore antes da cópia e cada pasta ao copiá-la."""
-    for name in names:
-        if _private_export_name(name):
-            raise StorageError("exportação bloqueada para proteger o catálogo, a biblioteca e dados privados")
-        child = Path(directory) / name
-        info = child.lstat()
-        if (stat.S_ISLNK(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-                or stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
-            raise StorageError("exportação bloqueada por vínculo de arquivo ou pasta")
-        if stat.S_ISDIR(info.st_mode):
-            if descend:
-                _check_export_entries(child, os.listdir(child), descend=True)
-        elif stat.S_ISREG(info.st_mode):
-            with child.open("rb") as stream:
-                if stream.read(len(_SQLITE_HEADER)) == _SQLITE_HEADER:
-                    raise StorageError("exportação bloqueada para proteger o catálogo SQLite local")
-        else:
-            raise StorageError("exportação bloqueada por arquivo especial")
-    return ()  # contrato de ignore do copytree, sem omitir arquivos silenciosamente
 
 
 class FieldError(StorageError):
@@ -765,49 +722,8 @@ class Storage:
                 self._atomic_write(backup, content)
             return {"restored": name, "preserved": saved.name if saved else ""}
 
-    def export_project(self, project_id: str, dest_dir: str) -> str:
-        if os.environ.get("LIA_ENABLE_TREE_EXPORT") != "1":
-            raise StorageError("Exportação da pasta do projeto desabilitada neste candidato.")
-        if not isinstance(dest_dir, str) or not dest_dir.strip():
-            raise StorageError("informe a pasta de destino para exportação")
-        with self.stage_lock:
-            try:
-                root = Path(dest_dir).expanduser()
-                if not root.is_absolute():
-                    raise StorageError("use um caminho absoluto para exportação")
-                entry = self.get_entry(project_id)
-                if not entry:
-                    raise StorageError("projeto não encontrado para exportação")
-                source = self._project_folder(entry)
-                for item in (*reversed(source.parents), source):
-                    if item.name:
-                        _check_export_entries(item.parent, [item.name])
-                src = source.resolve(strict=True)
-                if not src.is_dir():
-                    raise StorageError("pasta do projeto não encontrada")
-                _check_export_entries(src, os.listdir(src), descend=True)
-                dest = root.resolve() / src.name
-                if src == dest or src in dest.parents:
-                    raise StorageError("destino de exportação não pode ficar dentro do projeto")
-                if dest.exists() or dest.is_symlink():
-                    raise StorageError("destino de exportação já existe; escolha outra pasta")
-            except (OSError, ValueError, RuntimeError):
-                raise StorageError("não foi possível conferir as pastas para exportação") from None
-            try:
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                # Só expõe a pasta final depois de conferir os bytes efetivamente copiados.
-                with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
-                    snapshot = Path(staging) / src.name
-                    shutil.copytree(src, snapshot, symlinks=True, ignore=_check_export_entries)
-                    _check_export_entries(snapshot, os.listdir(snapshot), descend=True)
-                    self._atomic_write(snapshot / "_export_meta.json", json.dumps({
-                        "schema_version": SCHEMA_VERSION, "exported_at": _now(),
-                        "source": str(src), "project": entry,
-                    }, ensure_ascii=False, indent=2))
-                    snapshot.rename(dest)
-            except (OSError, ValueError, RuntimeError):
-                raise StorageError("não foi possível exportar. Verifique o destino e o espaço em disco") from None
-            return str(dest)
+    def export_project(self, project_id: str, dest_dir: str) -> NoReturn:
+        raise StorageError("Exportação da pasta do projeto desabilitada neste candidato.")
 
     # ---- helpers ----
     def _touch(self, project_id: str) -> None:

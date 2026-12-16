@@ -21,8 +21,8 @@ supervisionáveis, sem substituir a direção criativa do Dev.
 ## O que está implementado na Alpha aceita
 - Gerenciamento de projetos (criar, renomear, arquivar, reabrir, excluir com confirmação).
 - JSON versionado, backup local da versão anterior, diagnóstico e recuperação
-  com confirmação. No candidato V2, a [exportação da pasta do projeto](docs/armazenamento-privacidade.md)
-  fica desabilitada por padrão.
+  com confirmação. O candidato V2 não oferece [exportação da árvore do projeto](docs/armazenamento-privacidade.md).
+  A pesquisa sobre essa função fica no ramo `studio/v2-exportacao-experimental`.
 - **Etapa 0** com duas entradas escolhidas na Home: preparação guiada ou brief
   revisável para outro executor. Uma sugestão local por regras pode indicar a rota,
   mas o Dev confirma; não há Agent Runtime orquestrador conectado. Ambas geram os

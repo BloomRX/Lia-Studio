@@ -257,7 +257,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "POST" and sub == ["export"]:
         if not _local_engine_access(handler):
             return {"error": "exportação exige o Studio local em loopback"}, 403
-        return {"path": storage.export_project(pid, body.get("dest_dir"))}
+        return storage.export_project(pid, body.get("dest_dir"))
 
     if method == "POST" and sub == ["engine-inspection", "external"]:
         if not _local_engine_access(handler):

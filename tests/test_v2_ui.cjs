@@ -304,7 +304,7 @@ test('A V2 não expõe nem habilita a exportação da árvore de projeto', () =>
   for (const [, file] of index.matchAll(/src="\/static\/(v2-[^"]+\.js)"/g)) {
     assert.doesNotMatch(read(file), /exportProject\b|\/export\b|LIA_ENABLE_TREE_EXPORT/, file);
   }
-  assert.doesNotMatch(read('app.js'), /LIA_ENABLE_TREE_EXPORT/);
+  assert.doesNotMatch(read('app.js'), /exportProject\b|\/export\b|LIA_ENABLE_TREE_EXPORT/);
 });
 
 // A interface pode tratar erros de fetch. Confira também chamadas que ela absorveu.

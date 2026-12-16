@@ -172,7 +172,7 @@ No fim de cada edição com `write_paths`, o Studio compara o diff Git com os ar
 
 Use `GET $project/development-resources?query=<pedido>` em loopback para pré-visualizar até quatro referências em projetos Unreal, Godot ou Unity. A consulta local pesquisa os assets do projeto e o catálogo SQLite opcional indicado por `LIA_RESOURCE_CATALOG_DB`. Os recursos registrados no projeto continuam disponíveis quando o catálogo está fora do ar. A delegação e os passos de uma cadeia não consultam essas duas fontes para montar o brief. Confira a compatibilidade e os direitos antes de incorporar um item.
 
-A Biblioteca de Skills e o catálogo de assets exigem cliente e servidor em loopback. A exportação de projeto fica bloqueada quando a árvore contém registros de assets, cópias de recuperação desses registros, bases SQLite, pastas de Skills, áreas de preparação de recursos ou vínculos de sistema de arquivos. Preserve os arquivos originais.
+A Biblioteca de Skills e o catálogo de assets exigem cliente e servidor em loopback. O candidato V2 recusa toda [exportação da árvore do projeto](armazenamento-privacidade.md). Preserve os arquivos originais.
 
 Para Unreal, a seleção também considera templates, plugins e documentação da instalação identificada pelo `EngineAssociation`. A prévia anterior em `GET $project/unreal/development-resources?query=<pedido>` continua disponível.
 

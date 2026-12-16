@@ -6,8 +6,6 @@ const vm = require('node:vm');
 
 const pre = { style: {}, textContent: '' };
 const approval = { disabled: true };
-const exportResult = { textContent: '' };
-const exportDest = { value: '' };
 const stageNote = { value: '' };
 const toast = { hidden: true, textContent: '' };
 // O editor clássico ganha novos controles a cada substituição do HTML.
@@ -29,7 +27,7 @@ let reloads = 0;
 const requests = [];
 const context = {
   document: { getElementById: id => ({ view, toast, 'exec-task': pre, 'approve-task': approval,
-    'export-result': exportResult, 'export-dest': exportDest, 'stage-note': stageNote,
+    'stage-note': stageNote,
     'desktop-reload': desktopReload })[id] },
   window: { addEventListener(name, fn) { if (name === 'hashchange') onHashChange = fn; } },
   location: { hash: '#/home', reload: () => { reloads++; } },
@@ -485,7 +483,7 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   assert.match(pipeline, /aria-current="step"/);
   assert.match(ready, /advanceStage\('project-1','mvp'\)/);
   assert.match(ready, /id="stage-note"/);
-  assert.match(ready, /id="export-dest"/);
+  assert.doesNotMatch(ready, /export-dest|exportProject|Exportar projeto/);
   assert.doesNotMatch(ready, /stage-pipeline/); // renderProject a desenha uma única vez
   const post = context.fetch;
   context.fetch = async () => ({ ok: true, json: async () => ({
@@ -513,18 +511,6 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   await context.renderRecovery();
   assert.match(view.innerHTML, /Restaurar backup/);
   assert.match(view.innerHTML, /modules\.json/);
-  context.fetch = async (url, options) => {
-    requests.push({ url, options });
-    return { ok: true, json: async () => ({ path: '/tmp/backup-lia/jogo' }) };
-  };
-  exportDest.value = '   ';
-  await context.exportProject('project-1');
-  assert.equal(requests.length, 3); // destino em branco não exporta
-  exportDest.value = ' /tmp/backup-lia ';
-  await context.exportProject('project-1');
-  assert.equal(requests[3].url, '/api/projects/project-1/export');
-  assert.deepEqual(JSON.parse(requests[3].options.body), { dest_dir: '/tmp/backup-lia' });
-  assert.match(exportResult.textContent, /backup-lia\/jogo/);
   const handoffTask = { value: '0' };
   const handoffButton = { disabled: true };
   const handoffPreview = { style: { display: 'none' }, textContent: '' };
@@ -551,9 +537,9 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   await context.window.previewHandoff();
   assert.equal(handoffPreview.textContent, '# Handoff revisável');
   assert.equal(handoffButton.disabled, false);
-  assert.deepEqual(JSON.parse(requests[5].options.body), {module_id: 'module-1', task_id: 'task'});
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), {module_id: 'module-1', task_id: 'task'});
   await context.window.saveHandoff();
-  assert.deepEqual(JSON.parse(requests[6].options.body), {
+  assert.deepEqual(JSON.parse(requests.at(-1).options.body), {
     module_id: 'module-1', task_id: 'task', digest: 'a'.repeat(64), confirm: true, replace: false,
   });
   assert.equal(handoffButton.disabled, true);

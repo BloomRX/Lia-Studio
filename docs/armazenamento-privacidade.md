@@ -18,10 +18,10 @@
     backup de edições assistidas aprovadas) e `draft_jobs.json` (opcional;
     somente metadados de inferência, nunca prompt, fonte, resposta ou diff).
     Na **raiz local** da instalação,
-    fora da pasta exportável do projeto, `runtime_policy.json` opcional guarda
+    fora da pasta do projeto, `runtime_policy.json` opcional guarda
     capacidades fixas, grants/negações por projeto e Task vinculados ao local;
     ausente significa negar operações reais restritas. Não contém segredos, mas
-    não é proteção contra processos locais hostis; exportar projeto não o copia.
+    não protege contra processos locais hostis.
 - O registro de decisões usa `decisions.json` como fonte estruturada; a aba Decisões
   reescreve a projeção `DECISIONS.md` após revisão. Se o Markdown foi editado
   manualmente, substituí-lo exige confirmação explícita. A revisão SHA-256 do
@@ -31,8 +31,7 @@
   Markdown UTF-8 independente de todos os projetos. Skills verificadas do Hub
   em `.agents/skills/` são opcionais, locais e somente leitura no app; uma cópia editável vai para
   `_skills`. Não há sincronização, importação, backup automático, migração nem
-  aplicação a Agent. A exportação de um projeto **não inclui** a biblioteca;
-  faça cópia separada antes de mover ou apagar `LIA_PROJECTS_DIR`. Escrita é
+  aplicação a Agent. Faça uma cópia separada da biblioteca antes de mover ou apagar `LIA_PROJECTS_DIR`. Escrita é
   atômica sob lock do processo e checa revisão antes de sobrescrever; como os
   demais arquivos locais, não é transação entre processos. Não coloque segredos
   nessas instruções: a API local da biblioteca pode servir seu conteúdo.
@@ -43,7 +42,7 @@
   preferência de modo/provider do catálogo e `keys_present: false`, sem chaves.
 
 ## Formato
-- Tudo é texto (Markdown/JSON) — legível, versionável e exportável. Nenhum binário de
+- Tudo é texto (Markdown/JSON) — legível e versionável. Nenhum binário de
   projeto é gerado pelo app nesta alpha.
 - Índice novo usa `version: 2`; os demais JSONs novos usam
   `{ "schema_version": 2, "data": ... }`. Leitura de JSONs antigos sem envelope
@@ -53,8 +52,7 @@
   é cópia da primeira versão; nas seguintes, contém a **última versão anterior**.
   Escrita usa arquivo temporário + substituição atômica com `fsync` do arquivo.
   Isso não é histórico nem substitui backup em outro disco. Links simbólicos para
-  JSONs/backup são recusados; exportação preserva links em vez de copiar dados
-  externos que eles apontem. Markdown editável e journal também recusam links
+  JSONs/backup são recusados. Markdown editável e journal também recusam links
   simbólicos e tipos/conteúdos inválidos antes de ler ou gravar; a pasta do projeto
   não pode ser link simbólico nem apontar para fora da localização registrada no
   índice. As verificações e o lock são locais ao processo (sem transação entre
@@ -62,22 +60,16 @@
   a pasta recém-criada **vazia e não registrada**. Caso o índice já cite o projeto,
   esteja ilegível ou a pasta tenha conteúdo, preserva-a para revisão manual.
 
-## Backup / exportação e recuperação
-- **A exportação da pasta do projeto está desabilitada por padrão no candidato V2.**
-  A ação clássica **Exportar projeto** chama `POST /api/projects/<id>/export`.
-  Em loopback, a API retorna HTTP 400 sem revelar caminhos nem criar o destino.
-  A interface e o corpo da requisição não habilitam a cópia. Os fluxos V2,
-  o headless, o handoff, os backups locais de JSON e as Skills do Hub
-  independem dessa rota. O backup de animação tem formato próprio.
-- Somente para testes de desenvolvimento com dados sintéticos, inicie o Studio
-  com `LIA_ENABLE_TREE_EXPORT=1` no ambiente do processo. Qualquer outro valor
-  mantém a recusa. Remova a variável e reinicie o Studio para desabilitar.
-  Com a opção ativa, a API local aceita `{"dest_dir": "..."}` com uma pasta
-  absoluta e cria uma subpasta nova com a árvore e `_export_meta.json`,
-  incluindo o caminho de origem e a entrada do índice. A validação bloqueia
-  nomes privados conhecidos, vínculos e arquivos com cabeçalho SQLite.
-  Outros arquivos podem conter dados sensíveis. A cópia não é transacional
-  e sua segurança para compartilhar projetos arbitrários não foi comprovada.
+## Backup e recuperação
+- **O candidato V2 não oferece exportação da árvore do projeto.** A rota legada
+  `POST /api/projects/<id>/export` só responde com uma recusa, sem revelar
+  caminhos, percorrer a árvore ou criar o destino. A resposta é HTTP 400 em
+  loopback e HTTP 403 fora dele. Nenhuma variável de ambiente, configuração,
+  opção da interface ou campo da requisição habilita a cópia.
+- A pesquisa sobre exportação fica no ramo `studio/v2-exportacao-experimental`
+  (base `6fbd09d`). O candidato mantém os backups locais de JSON, o handoff
+  revisado e o backup interno de animação. Cada um tem seu próprio formato e
+  nenhum deles copia a pasta inteira.
 - **Dados → Integridade** consulta `GET /api/storage/health` e mostra problemas
   JSON, Markdown e de pasta de projeto. Se um JSON estiver inválido ou desaparecer
   tendo backup, o app **não** cria um estado vazio nem sobrescreve o arquivo.
@@ -100,7 +92,7 @@
   anteriores desatualizados, preservando-os para auditoria humana. Retomada e
   Handoff expõem só contagens/estado e o fingerprint, não copiam os relatos.
   Texto pode conter dados privados: não cole informações pessoais de participantes,
-  prompts ou credenciais; revise antes de exportar. Backups `.bak` contêm versões
+  prompts ou credenciais; revise antes de compartilhar. Backups `.bak` contêm versões
   anteriores e não são um sistema de exclusão segura de dados. Recuperação exige
   confirmação e validação sem promover relatório a teste verificado.
 - A inspeção de descritor de engine (`POST .../engine-inspection`) lê, após
@@ -117,8 +109,7 @@
   de uso, aprovação visual, importação na engine ou gameplay. Para mudar metadados,
   a API exige revisão atual e confirmação; arquivo e hash anteriores são imutáveis
   no registro. Dados privados na origem/nota permanecem no JSON e podem ser
-  expostos pela API local ou exportados junto com o projeto: revise antes de salvar
-  ou compartilhar. Projeto arquivado bloqueia cadastro e edição.
+  expostos pela API local. Revise esses campos antes de salvar ou compartilhar. Projeto arquivado bloqueia cadastro e edição.
   **Lia Forge (proposta, não conectado):** `.spriteforge/assets.json` pertence ao
   workspace do Forge e não é o `assets.json` do Studio; não compartilhar escrita
   ou tratar uma etapa do Forge como QA. Se um asset estiver fora da pasta do jogo,
@@ -132,8 +123,8 @@
   confiáveis; recuperar exige backup válido e confirmação. Se o arquivo
   mudar/desaparecer, a integridade calculada passa a `changed`/`unavailable`,
   **sem** mudar estado de tarefa ou QA. O hash não atesta execução real nem
-  autoriza publicação. Arquivos referenciados podem viajar
-  na exportação da pasta: revise conteúdo/segredos antes de compartilhar.
+  autoriza publicação. Revise o conteúdo dos arquivos referenciados
+  antes de compartilhá-los.
 - `sessions.json` contém metadados de Session, não a saída bruta do worker:
   runtime `simulator`, Profile/Skills/MCP/Tools/Provider/Model não atribuídos,
   Computer Use nulo (campo opcional em registros novos), permissões efetivas e
@@ -145,9 +136,9 @@
 - `attempt_events.json`, quando criado por código interno, guarda apenas IDs,
   estados/códigos, sequência e horários de tentativas **não verificadas**. Não
   alimenta `sessions.json`, QA ou gates; não existe rota que o produza na Alpha.
-  É incluído na exportação da pasta. Append-only é somente lógico: o JSON é
-  regravado e seu `.bak` pode perder o evento mais recente numa recuperação.
-  Inspecione-o junto com os demais dados antes de compartilhar/exportar.
+  Cada evento é acrescentado ao histórico lógico. O Studio regrava o JSON e
+  seu `.bak` pode perder o evento mais recente numa recuperação.
+  Inspecione-o junto com os demais dados antes de compartilhar.
 - `HANDOFF.md` é uma projeção local, não uma cópia dos arquivos de projeto nem das
   evidências brutas de QA. A prévia não grava nada; a confirmação salva o Markdown.
   O hash do snapshot indica alteração nas fontes estruturadas, inclusive hipótese/relatos do loop, Jobs,
@@ -176,7 +167,7 @@
   arquivo inicial não gera backup: registra hash e estado `file_created`.
   O backup `*.lia-backup-<id>` das edições é uma cópia local do arquivo anterior,
   e pode conter segredos de projeto: revisar
-  antes de exportar/compartilhar. Uma falha entre backup/arquivo/índice pode
+  antes de compartilhar. Uma falha entre backup/arquivo/índice pode
   exigir inspeção manual; não há rollback automático nem transação entre
   arquivos. Rascunho não aplicado existe só na memória do processo por tempo
   limitado; perder a sessão exige pedir outra prévia. Aplicar o diff não muda
@@ -215,7 +206,7 @@ implementado. Flags Read/Grep/Glob não são sandbox do SO.
 fusion, sem execução. `combo_canary.py` adiciona armazenamento local **opt-in
 por confirmação do Dev**, com editor HTTP/UI de declaração e consulta local
 somente de metadados (Decisão 42): o arquivo global
-`combo_declarations.json` (raiz `LIA_PROJECTS_DIR`, fora dos projetos/export)
+`combo_declarations.json` (raiz `LIA_PROJECTS_DIR`, fora dos projetos)
 guarda composição, juiz, classe/estimativa declarada, data UTC, capacidades e
 janela normalizadas do tier e decisões de seguir sem conferência associadas a
 IDs de tentativa (máximo 100 por tier ativo e 1000 no histórico local de

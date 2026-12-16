@@ -1,5 +1,4 @@
 """Canário puro e persistência local; respostas simuladas, sem gateway/Session."""
-import os
 import sys
 import tempfile
 import unittest
@@ -79,16 +78,14 @@ class TestComboCanary(unittest.TestCase):
         with self.assertRaises(storage.StorageError):
             combo_canary.make_record(self.data, {"data":[]}, "2026-10-19T10:00:00Z")
 
-    def test_local_file_not_project_export_and_stale_revision_rejected(self):
+    def test_declaration_outside_project_and_stale_revision_rejected(self):
         record = combo_canary.save_declaration(self.store, self.data, self.response,
                                                 "2026-09-15T10:00:00Z", None, True)
         path = self.store.projects_dir / combo_canary.NAME
         self.assertTrue(path.is_file())
         self.assertEqual(combo_canary.load(self.store)["records"]["meu-tier"]["revision"], record["revision"])
-        pid = self.store.create_project("Export")['id']
-        with patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1"):
-            export = Path(self.store.export_project(pid, str(Path(self.tmp.name) / "export")))
-        self.assertFalse((export / combo_canary.NAME).exists())
+        pid = self.store.create_project("Projeto local")["id"]
+        self.assertFalse((self.store.project_path(pid) / combo_canary.NAME).exists())
         check = combo_canary.compare(record, None, "2026-10-19T10:00:00Z")
         combo_canary.save_unavailable_decision(self.store, "meu-tier", check, "attempt-1", True, True)
         self.assertEqual(combo_canary.load(self.store)["records"]["meu-tier"]

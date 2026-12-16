@@ -1,6 +1,5 @@
 """Grants estritos no ponto de uso; simulador e gates permanecem separados."""
 import json
-import os
 import sys
 import tempfile
 import threading
@@ -44,9 +43,7 @@ class TestRuntimePolicy(unittest.TestCase):
                                     "game/loop.py", "model", True)
             chat.assert_not_called()
         self.change("project.python.write", "allow")
-        with patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1"):
-            exported = Path(self.store.export_project(self.pid, str(Path(self.tmp.name) / "export")))
-        self.assertFalse((exported / runtime_policy.NAME).exists())
+        self.assertFalse((self.store.project_path(self.pid) / runtime_policy.NAME).exists())
         self.assertTrue((self.store.projects_dir / runtime_policy.NAME).exists())
         created = code_drafts.create_stub(self.store, self.pid, self.mid, self.tid, "game/loop.py", True)
         self.assertEqual(created["runtime_id"], "user-stub")
@@ -113,11 +110,9 @@ class TestRuntimePolicy(unittest.TestCase):
 
     def test_grants_tied_to_installation_project_location(self):
         self.change("project.python.write", "allow")
-        with patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1"):
-            exported = Path(self.store.export_project(self.pid, str(Path(self.tmp.name) / "portable")))
-        self.assertFalse((exported / runtime_policy.NAME).exists())
+        other = self.store.create_project("Outro local")
         raw = self.store.read_structured_global(runtime_policy.NAME)
-        raw["projects"][self.pid]["location"] = str(exported)
+        raw["projects"][self.pid]["location"] = str(self.store.project_path(other["id"]))
         self.store.write_structured_global(runtime_policy.NAME, raw)
         with self.assertRaises(storage.StorageError):
             code_drafts.create_stub(self.store, self.pid, self.mid, self.tid, "game/loop.py", True)

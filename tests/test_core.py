@@ -173,27 +173,20 @@ class TestStorage(Base):
         with self.assertRaises(storage.StorageError):
             self.store.write_doc(e["id"], "../evil.md", "x")
 
-    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
-    def test_export(self):
-        e = self.store.create_project("Exp")
-        dest = os.path.join(self.tmp, "exp_out")
-        out = self.store.export_project(e["id"], dest)
-        self.assertTrue(Path(out).exists())
-
-    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
-    def test_export_external_project_keeps_destination_inside_export_root(self):
-        with tempfile.TemporaryDirectory(prefix="lia_external_") as external:
-            e = self.store.create_project("Externo", location=external)
-            self.store.write_doc(e["id"], "GDD.md", "# jogo")
-            dest_root = Path(self.tmp) / "exports"
-            out = Path(self.store.export_project(e["id"], str(dest_root)))
-            self.assertEqual(out.parent, dest_root)
-            self.assertEqual((out / "GDD.md").read_text(encoding="utf-8"), "# jogo")
-            self.assertFalse((self.store.project_path(e["id"]) / "_export_meta.json").exists())
-            with self.assertRaises(storage.StorageError):
-                self.store.export_project(e["id"], str(dest_root))
-            with self.assertRaises(storage.StorageError):
-                self.store.export_project(e["id"], str(self.store.project_path(e["id"])))
+    def test_external_project_reopens_and_recovers_local_backup_without_export(self):
+        with tempfile.TemporaryDirectory(prefix="lia_external_") as external, \
+                patch.object(storage.Storage, "export_project", side_effect=AssertionError) as export:
+            pid = self.store.create_project("Externo", location=external)["id"]
+            self.store.write_doc(pid, "GDD.md", "# Projeto")
+            self.store.write_structured(pid, "qa.json", [{"result": "planejado"}])
+            path = self.store.project_path(pid) / "qa.json"
+            original = path.read_bytes()
+            path.write_text("{", encoding="utf-8")
+            reopened = storage.Storage(self.store.projects_dir)
+            self.assertEqual(reopened.read_doc(pid, "GDD.md"), "# Projeto")
+            reopened.recover_json("qa.json", pid, confirm=True)
+            self.assertEqual(path.read_bytes(), original)
+            export.assert_not_called()
 
     def test_global_files_are_whitelisted(self):
         with self.assertRaises(storage.StorageError):
@@ -479,9 +472,8 @@ class TestPersistence(Base):
         stages.advance(self.store, pid, "mvp", True, "Escopo revisado")
         self.assertEqual(self.store.get_entry(pid)["name"], "Jogo atualizado")
         self.assertEqual(self.store.get_entry(pid)["stage"], "mvp")
-        with patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1"):
-            export = Path(self.store.export_project(pid, str(Path(self.tmp) / "export")))
-        self.assertEqual(json.loads((export / "_export_meta.json").read_text(encoding="utf-8"))["project"]["stage"], "mvp")
+        reopened = storage.Storage(self.store.projects_dir)
+        self.assertEqual(reopened.get_entry(pid)["stage"], "mvp")
 
     def test_evidence_v1_read_backup_and_explicit_recovery(self):
         pid = self.store.create_project("Evidência JSON")["id"]
@@ -1909,12 +1901,12 @@ class TestHttpApi(Base):
                                          "digest": fresh_handoff["digest"], "confirm": True,
                                          "replace": True})
         self.assertEqual(api("GET", base)["modules"][0]["tasks"][0]["execution_status"], "simulated")
-        with patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1"):
-            dest = Path(api("POST", base + "/export", {"dest_dir": str(Path(self.tmp) / "exports")})["path"])
-        self.assertTrue((dest / "sessions.json").is_file())
-        self.assertTrue((dest / "HANDOFF.md").is_file())
         reloaded = storage.Storage(Path(self.tmp))
-        self.assertFalse(handoff.get_saved(reloaded, pid)["stale"])
+        saved = handoff.get_saved(reloaded, pid)
+        self.assertFalse(saved["stale"])
+        self.assertEqual(saved["content"], fresh_handoff["content"])
+        self.assertEqual(reloaded.get_entry(pid)["stage"], "mvp")
+        self.assertTrue((folder / "sessions.json.bak").is_file())
         self.assertEqual(len(reloaded.read_structured(pid, "sessions.json")), 1)
         self.assertEqual(api("GET", "/api/storage/health")["issues"], [])
 
@@ -2160,34 +2152,29 @@ class TestHttpApi(Base):
         with urlopen(self.base + "/api/projects") as response:
             self.assertEqual(json.load(response)["projects"][0]["id"], e["id"])
 
-    def test_export_api_writes_snapshot_without_touching_source(self):
+    def test_export_api_always_refuses_without_disclosing_paths(self):
         from urllib.error import HTTPError
         from urllib.request import Request, urlopen
 
-        e = self.store.create_project("Jogo")
-        url = self.base + f"/api/projects/{e['id']}/export"
-        def export(body):
-            return Request(url, data=json.dumps(body).encode(), method="POST",
-                           headers={"Content-Type": "application/json", "Origin": self.base})
-        root = Path(self.tmp) / "backup"
+        pid = self.store.create_project("Projeto local")["id"]
+        url = self.base + f"/api/projects/{pid}/export"
+        destination = Path(self.tmp) / "destino-privado"
         with patch.dict(os.environ):
             os.environ.pop("LIA_ENABLE_TREE_EXPORT", None)
-            for extra in ({}, {"LIA_ENABLE_TREE_EXPORT": "1"}):
-                with self.assertRaises(HTTPError) as error:
-                    urlopen(export({"dest_dir": str(root), **extra}))
-                self.assert_http_status(error.exception, 400)
-                self.assertEqual(json.load(error.exception), {
-                    "error": "Exportação da pasta do projeto desabilitada neste candidato."})
-                self.assertFalse(root.exists())
-        with patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1"):
-            with self.assertRaises(HTTPError) as error:
-                urlopen(export({"dest_dir": "relative/path"}))
-            self.assert_http_status(error.exception, 400)
-            with urlopen(export({"dest_dir": str(root)})) as response:
-                destination = Path(json.load(response)["path"])
-        self.assertEqual(destination.parent, Path(self.tmp) / "backup")
-        self.assertEqual(json.loads((destination / "_export_meta.json").read_text(encoding="utf-8"))["project"]["id"], e["id"])
-        self.assertFalse((self.store.project_path(e["id"]) / "_export_meta.json").exists())
+            for value in (None, "1", "0", "", "true", " 1 "):
+                if value is not None:
+                    os.environ["LIA_ENABLE_TREE_EXPORT"] = value
+                for extra in ({}, {"LIA_ENABLE_TREE_EXPORT": "1", "confirm": True}):
+                    with self.subTest(value=value, extra=extra):
+                        body = {"dest_dir": str(destination), **extra}
+                        request = Request(url, data=json.dumps(body).encode(),
+                                          headers={"Content-Type": "application/json", "Origin": self.base})
+                        with self.assertRaises(HTTPError) as error:
+                            urlopen(request)
+                        self.assert_http_status(error.exception, 400)
+                        self.assertEqual(json.load(error.exception), {
+                            "error": "Exportação da pasta do projeto desabilitada neste candidato."})
+                        self.assertFalse(destination.exists())
 
     def test_storage_recovery_api_requires_confirmation(self):
         from urllib.error import HTTPError
@@ -2296,9 +2283,7 @@ class TestUserSkills(Base):
             skills.save_skill(self.store, builtin["id"], "# Não alterar", builtin["revision"])
         self.assertEqual(skills.get_skill(builtin["id"], self.store)["content"], builtin["content"])
         pid = self.store.create_project("Jogo sem Skills acopladas")["id"]
-        with tempfile.TemporaryDirectory() as target, patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1"):
-            exported = Path(self.store.export_project(pid, target))
-            self.assertFalse((exported / "_skills").exists())
+        self.assertFalse((self.store.project_path(pid) / "_skills").exists())
 
     def test_bad_inputs_links_and_external_changes_fail_closed(self):
         from app.lia import skills
