@@ -39,8 +39,8 @@ class WindowsEvidenceTests(unittest.TestCase):
             if n == 3:
                 raise TimeoutExpired(command, 180)
             return CompletedProcess(command, 0 if n != 5 else 1,
-                                    'TOKEN_SECRETO C:\\Users\\alguem' + (' NÃO EXECUTADO' if n == 10 else ''), '')
-        with patch.object(we.shutil, 'which', return_value='C:\\Users\\alguem\\bin'), redirect_stdout(io.StringIO()) as out:
+                                    'TOKEN_SECRETO C:\\Fixtures\\alguem' + (' NÃO EXECUTADO' if n == 10 else ''), '')
+        with patch.object(we.shutil, 'which', return_value='C:\\Fixtures\\alguem\\bin'), redirect_stdout(io.StringIO()) as out:
             report = we.collect(runner=fake)
         self.assertEqual([c[-1] for c in calls if c[0] != 'git'], list(map(str, we.PARTS)))
         self.assertEqual([c['result'] for c in report['checks']],
@@ -55,7 +55,7 @@ class WindowsEvidenceTests(unittest.TestCase):
         self.assertEqual(report['checks'][4]['failed_groups'], [])
 
     def test_diagnose_reports_only_allowlisted_check_keys_not_raw_output(self):
-        secret = 'TOKEN_SECRETO C:\\Users\\alguem\\private.json'
+        secret = 'TOKEN_SECRETO C:\\Fixtures\\alguem\\private.json'
         def fake(command, **kwargs):
             if command[:2] == ['git', 'status']:
                 return CompletedProcess(command, 0, '', '')
@@ -82,7 +82,7 @@ class WindowsEvidenceTests(unittest.TestCase):
         collect.assert_called_once_with(parts=(7, 9, 10))
 
     def test_named_failure_summary_is_allowlisted_and_never_exports_messages(self):
-        private = 'C:\\Users\\privado\\token.txt SECRET_KEY'
+        private = 'C:\\Fixtures\\privado\\token.txt SECRET_KEY'
         def fake(command, **kwargs):
             if command[:2] == ['git', 'status']:
                 return CompletedProcess(command, 0, '', '')

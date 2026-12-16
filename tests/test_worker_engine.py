@@ -380,7 +380,7 @@ class WorkerEngineTest(unittest.TestCase):
         report = json.loads(fixture.read_text(encoding="utf-8"))
         test, = report["tests"]
         entries = test["entries"]
-        entries[1]["event"]["message"] += r' Source: "C:\Users\Fixture Owner\Private Folder\Test.cpp"'
+        entries[1]["event"]["message"] += r' Source: "C:\Fixtures\Fixture Owner\Private Folder\Test.cpp"'
         entries[2]["event"]["message"] += " /home/fixture-owner/Private Folder/Test.cpp"
         entries[-1]["event"]["context"] = "Project context excluded from the projection."
         entries += [None, {"event": None}, {"event": {"type": "Error", "message": None}},
@@ -423,7 +423,7 @@ class WorkerEngineTest(unittest.TestCase):
         worker = self.fixture_worker()
         successes = [{"state": "Success", "fullTestPath": f"Fixture.Test{number}"} for number in range(30)]
         event = {"event": {"type": "Error", "message": '🧪"' * 400}}
-        failed = {"state": "Fail", "fullTestPath": r"C:\Users\Fixture Owner\Test", "entries": [event] * 10}
+        failed = {"state": "Fail", "fullTestPath": r"C:\Fixtures\Fixture Owner\Test", "entries": [event] * 10}
         run, _ = self.automation_failure(worker, {"succeeded": 30, "failed": 3, "tests": successes + [failed] * 3})
         reply = worker_engine._summary(run, worker.cwd)
         automation = reply["automation"]

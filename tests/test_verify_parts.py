@@ -3,6 +3,7 @@ import ast
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -16,6 +17,36 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import verify_alpha  # noqa: E402
+from app.lia import engine_process  # noqa: E402
+
+
+class TestPublicPaths(unittest.TestCase):
+    # Inclui caminhos em JSON, logs com barras duplicadas e texto UTF-16.
+    personal = re.compile(
+        rb"(?i)(?:[/\\]+users[/\\]+|[/\\]+appdata[/\\]+|"
+        rb"/home" rb"/(?!(?:user|fixture-owner)/))[^\s/\\]+"
+    )
+
+    def test_profile_formats(self):
+        for sample in (b"D:" + rb"\Users" + rb"\example", b"/Users" + b"/example",
+                       b"C:" + rb"\\Users" + rb"\\example", b"/home" + b"/example/project",
+                       rb"folder\AppData" + rb"\Local"):
+            self.assertRegex(sample, self.personal)
+        self.assertNotRegex(rb"%LOCALAPPDATA%\Lia", self.personal)
+
+    def test_tracked_files_have_no_personal_paths(self):
+        files = engine_process.run_command(
+            ["git", "ls-files", "-z"], cwd=ROOT, timeout=30
+        )
+        files.check_returncode()
+        self.assertTrue(files.stdout)
+        violations = []
+        for name in files.stdout.rstrip(b"\0").split(b"\0"):
+            path = ROOT / os.fsdecode(name)
+            self.assertFalse(path.is_symlink())
+            if self.personal.search(path.read_bytes().replace(b"\0", b"")):
+                violations.append(path.relative_to(ROOT).as_posix())
+        self.assertEqual(violations, [], "substitua caminhos pessoais por marcadores neutros")
 
 
 class TestParts(unittest.TestCase):

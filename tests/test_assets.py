@@ -7,6 +7,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -124,8 +125,65 @@ class TestAssets(unittest.TestCase):
             finally:
                 http.shutdown();thread.join(5);http.server_close()
 
+    def test_catalog_and_library_are_local_and_have_no_export_route(self):
+        import app.server as server
+        from app.lia import headless
+
+        project = f"/api/projects/{self.pid}"
+        catalog = project + "/assets/resource-catalog"
+        request = SimpleNamespace(server=SimpleNamespace(), _body={})
+        with patch.object(server, "storage", self.store):
+            for bind, client in (("0.0.0.0", "127.0.0.1"), ("127.0.0.1", "192.0.2.1")):
+                request.server.server_address = (bind, 8080)
+                request.client_address = (client, 5000)
+                request._body = {"skill_id": "lia-user-000000000001"}
+                for request.path, request.command in (
+                    ("/api/skills", "GET"), ("/api/skills/lia-user-000000000001", "GET"),
+                    ("/api/skills", "POST"), (project + "/assets", "GET"),
+                    (project + "/tasks/module/task/draft", "POST"),
+                    (project + "/tasks/module/task/draft-jobs", "POST"),
+                    (catalog + "/search", "POST"), (project + "/export", "POST"),
+                ):
+                    with self.subTest(bind=bind, client=client, route=request.path):
+                        self.assertEqual(server.Handler._dispatch_api(request)[1], 403)
+            request.server.server_address = ("127.0.0.1", 8080)
+            request.client_address = ("127.0.0.1", 5000)
+            request._body = {}
+            for request.command in ("GET", "POST"):
+                for request.path in ("/api/library", "/api/library/local", "/api/library/index",
+                                     "/api/library/export", "/api/skills/export", catalog + "/export"):
+                    with self.subTest(method=request.command, route=request.path):
+                        result = server.Handler._dispatch_api(request)
+                        if result is not None:  # None vira 404 no handler
+                            self.assertIn(result[1], (400, 403, 404))
+                        self.assertFalse(headless.coordinator_route(request.command, request.path[1:].split("/")))
+
+    def test_project_export_blocks_local_catalog_and_recovery_files(self):
+        destination = self.folder.parent / "exports"
+        for name in ("assets.json", "ASSETS.JSON.bak", "assets.json.corrupt-1", "_skills",
+                     ".resource-staging", "catalog.sqlite", "catalog.sqlite-wal", "arte/cache.sqlite"):
+            with self.subTest(name=name):
+                source = self.folder / name
+                source.write_bytes(b"local")
+                with self.assertRaisesRegex(StorageError, "catálogo"):
+                    self.store.export_project(self.pid, str(destination))
+                self.assertFalse(destination.exists())
+                self.assertEqual(source.read_bytes(), b"local")
+                source.unlink()
+        self.assertTrue(Path(self.store.export_project(self.pid, str(destination))).is_dir())
+
+    def test_project_export_refuses_alias_of_catalog_before_copy(self):
+        catalog = self.folder.parent / "catalog.sqlite"
+        catalog.write_bytes(b"local")
+        alias = self.folder / "arte" / "alias.bin"
+        alias.hardlink_to(catalog)
+        destination = self.folder.parent / "exports"
+        with self.assertRaisesRegex(StorageError, "vínculo"):
+            self.store.export_project(self.pid, str(destination))
+        self.assertFalse(destination.exists())
+        self.assertEqual(catalog.read_bytes(), b"local")
+
     def test_resource_catalog_search_and_links_are_local_and_recoverable(self):
-        from types import SimpleNamespace
         import app.server as server
 
         catalog = Path(self.tmp.name).resolve() / "catalog.sqlite"
@@ -172,6 +230,8 @@ class TestAssets(unittest.TestCase):
                     assets.link_resource(self.store, self.pid, {**body, **invalid})
             linked, status = server.api_projects(local, self.pid, base + ["links"], "POST", body, {})
             self.assertEqual(status, 201)
+            with self.assertRaisesRegex(StorageError, "catálogo"):
+                self.store.export_project(self.pid, str(self.folder.parent / "exports"))
             with self.assertRaisesRegex(StorageError, "já vinculado"):
                 assets.link_resource(self.store, self.pid, body)
             with self.assertRaises(StorageError):

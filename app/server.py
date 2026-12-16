@@ -255,6 +255,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         return storage.update_entry(pid, name=body["name"].strip())
 
     if method == "POST" and sub == ["export"]:
+        if not _local_engine_access(handler):
+            return {"error": "exportação exige o Studio local em loopback"}, 403
         return {"path": storage.export_project(pid, body.get("dest_dir"))}
 
     if method == "POST" and sub == ["engine-inspection", "external"]:
@@ -365,6 +367,9 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
         if set(body) != {"path", "confirm"}:
             raise StorageError("envie arquivo e confirmação")
         return code_drafts.create_stub(storage, pid, sub[1], sub[2], body["path"], body["confirm"]), 201
+    if (method == "POST" and len(sub) == 4 and sub[0] == "tasks" and sub[3] in ("draft", "draft-jobs")
+            and "skill_id" in body and not _local_engine_access(handler)):
+        return {"error": "rascunhos com Skill exigem o Studio local em loopback"}, 403
     if method == "POST" and len(sub) == 4 and sub[0] == "tasks" and sub[3] == "draft-jobs":
         if set(body) not in ({"path", "model", "confirm_send"},
                              {"path", "model", "confirm_send", "skill_id"}):
@@ -520,7 +525,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                 or not terms[0].strip() or len(terms[0]) > 1200):
             raise FieldError("query", "consulta de recursos inválida", "um texto de até 1200 caracteres",
                              "envie GET com um único parâmetro query e sem corpo")
-        return {"references": project_source.resources_for_task(storage, pid, terms[0]),
+        return {"references": project_source.resources_for_task(storage, pid, terms[0], local_preview=True),
                 "context_authority": "reference"}
 
     if sub and sub[0] == "unreal":
@@ -620,9 +625,9 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "POST" and sub == ["gameplay-loop", "observations"]:
         return gameplay_loop.add_observation(storage, pid, body), 201
 
+    if sub[:1] == ["assets"] and not _local_engine_access(handler):
+        return {"error": "catálogo de assets disponível somente no Studio local"}, 403
     if sub[:2] == ["assets", "resource-catalog"]:
-        if not _local_engine_access(handler):
-            return {"error": "Resource Catalog disponível somente no Studio local"}, 403
         if method == "GET" and len(sub) == 2:
             return {"configured": resource_catalog.configured(), "links": assets.list_resource_links(storage, pid)}
         if method == "POST" and sub[2:] == ["search"]:
@@ -800,6 +805,8 @@ class Handler(BaseHTTPRequestHandler):
                 if set(body) != {"intent"}:
                     raise StorageError("descreva apenas a intenção; a sugestão não cria projeto")
                 return start_routes.recommend(body["intent"]), 200
+            if parts[:2] == ["api", "skills"] and not _local_engine_access(self):
+                return {"error": "biblioteca de Skills disponível somente no Studio local"}, 403
             if parts == ["api", "skills"] and method == "GET":
                 return {"skills": skills.list_skills(storage)}, 200
             if parts == ["api", "skills"] and method == "POST":

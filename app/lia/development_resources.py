@@ -42,8 +42,8 @@ def requested_sections(query):
     return {section for section, signals in _RESOURCE_SIGNALS.items() if any(f" {signal} " in words for signal in signals)}
 
 
-def task_references(storage, pid, descriptor, engine, query, sections):
-    """Select stable identifiers for a worker without sending inventory prose or paths."""
+def task_references(storage, pid, descriptor, engine, query, sections, *, local_preview=False):
+    """Keep catalog IDs and revisions out of worker briefs, including linked assets."""
     words = _words(query).split()
     terms = set(words) - _GENERIC
     candidates = []
@@ -62,7 +62,7 @@ def task_references(storage, pid, descriptor, engine, query, sections):
         except (OSError, StorageError):
             pass  # The project and catalog sources are independent of the engine.
 
-    if sections & {"assets", "animation", "templates", "plugins"}:
+    if local_preview is True and sections & {"assets", "animation", "templates", "plugins"}:
         # Search words beside a resource cue first, even if a long task title precedes it.
         # Keep the catalog lookup bounded regardless of the length of the brief.
         cues = [i for i, word in enumerate(words) if word in _SIGNAL_WORDS]
@@ -77,7 +77,7 @@ def task_references(storage, pid, descriptor, engine, query, sections):
             add("Resource Catalog", row["resource_id"], row["name"],
                 "confirme compatibilidade, disponibilidade e licença", row["revision"], rank=rank)
 
-    if sections & {"assets", "animation"}:
+    if local_preview is True and sections & {"assets", "animation"}:
         try:
             for row in assets._load(storage, pid):
                 if "path" in row:

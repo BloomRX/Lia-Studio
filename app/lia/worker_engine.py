@@ -525,7 +525,12 @@ class WorkerEngine:
             snapshot_bytes = _snapshot_size(self.cwd, tree, include_lfs=self._prepared_root is not None)
         _check_snapshot_space(self.snapshot_root, snapshot_bytes)
         if self._prepared_root is not None:
-            _private_directory(revision_dir)
+            if os.name == "nt":
+                from .windows_appcontainer import create_work_directory
+
+                create_work_directory(revision_dir)
+            else:
+                _private_directory(revision_dir)
         commit = runtime._git_out(self.cwd, "-c", "commit.gpgSign=false", "-c", "user.name=Lia Studio", "-c",
                                   "user.email=studio@lia.local", "commit-tree", tree, "-p", base,
                                   "-m", "Snapshot de validação do worker")

@@ -195,13 +195,14 @@ def knowledge_for_task(storage, pid, query, *, workspace=None, include_candidate
                                repository=knowledge.repository_identity(origin), include_candidates=include_candidates)
 
 
-def resources_for_task(storage, pid, query):
+def resources_for_task(storage, pid, query, *, local_preview=False):
     sections = development_resources.requested_sections(query)
     if not sections:
         return []
     try:
         _, descriptor, kind, _ = source_of(storage, pid)
-        return development_resources.task_references(storage, pid, descriptor, kind, query, sections)
+        return development_resources.task_references(storage, pid, descriptor, kind, query, sections,
+                                                      local_preview=local_preview)
     except (StorageError, OSError):
         pass  # An unavailable optional inventory cannot prevent a delegation.
     return []

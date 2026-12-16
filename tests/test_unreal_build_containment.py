@@ -21,7 +21,7 @@ from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
 from app.lia import engine_process, godot, planning, resource_admission, unreal_adapter
 from app.lia.storage import Storage, StorageError
 from app.lia.unreal_build_plan import _BuildAction, _BuildPlanScope, _exported_actions, _replay_argv
-from app.lia.windows_appcontainer import Profile, prepare_workspace
+from app.lia.windows_appcontainer import Profile, create_work_directory, prepare_workspace
 
 
 _OPT_IN = "LIA_TEST_UNREAL_BUILD_CONTAINMENT"
@@ -409,7 +409,7 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="uht-", dir=fixtures)))
         engine, work = root / "ue", root / "work"
         engine.mkdir()
-        work.mkdir()
+        create_work_directory(work)
         _copy_inputs(source, engine)
         project = work / "DelegateSmoke.uproject"
         project.write_text('{"FileVersion":3}', encoding="utf-8")
@@ -463,7 +463,8 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ubt-", dir=fixtures)))
         print(f"UBT: preparando fixture em {root}", flush=True)
         engine, work, autosdk = (root / name for name in ("ue", "work", "sdk"))
-        for folder in (engine, work, autosdk):
+        create_work_directory(work)
+        for folder in (engine, autosdk):
             folder.mkdir()
         toolchain = autosdk / "HostWin64/Win64/VS2022" / _MSVC_PACKAGE
         sdk = autosdk / "HostWin64/Win64/Windows Kits/10"
@@ -775,7 +776,7 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="ue-editor-", dir=fixtures)))
         engine, work = root / "ue", root / "work"
         engine.mkdir()
-        work.mkdir()
+        create_work_directory(work)
         print(f"Editor: preparando fixture em {root}", flush=True)
         project = work / "EditorProbe.uproject"
         project.write_text('{"FileVersion":3,"EngineAssociation":"5.9","DisableEnginePluginsByDefault":true}',

@@ -106,7 +106,8 @@ Categories=Ignored
             task_query = "Third Person template, asset Mannequin Idle e plugin Enhanced Input"
             headless._start(self.store, self.pid, {"revision": "revision"}, self.descriptor.parent, "codex", "read_only",
                             "module", "task", task_query, {})
-            references = project_source.resources_for_task(self.store, self.pid, task_query)
+            references = project_source.resources_for_task(self.store, self.pid, task_query, local_preview=True)
+            worker_refs = project_source.resources_for_task(self.store, self.pid, task_query)
             service = self.http()
             service.coordinator_only = True
             code, preview = self.request(service, "GET", suffix="?query=" + quote(task_query))
@@ -117,7 +118,10 @@ Categories=Ignored
         self.assertTrue(any(f"asset registrado no projeto {record['id']}" in item for item in references))
         self.assertTrue(any("EnhancedInput (desabilitado no descritor do Editor)" in item for item in references))
         prompt = run.call_args.args[2]["prompt"]
-        for item in references:
+        self.assertNotIn(record["id"], prompt)
+        self.assertNotIn(record["sha256"][:12], prompt)
+        self.assertTrue(any("template instalado ThirdPerson" in item for item in worker_refs))
+        for item in worker_refs:
             self.assertIn(item, prompt)
         self.assertNotIn(str(self.engine), prompt)
         self.assertNotIn("metadata must not reach", prompt)
@@ -127,7 +131,7 @@ Categories=Ignored
         with patch.object(unreal_adapter, "discover_installs", side_effect=AssertionError("must not scan")):
             self.assertEqual(project_source.resources_for_task(self.store, self.pid, "Revisar checkpoints Git"), [])
 
-    def test_task_catalog_candidates_in_preview_and_worker_brief_for_three_engines(self):
+    def test_catalog_candidates_stay_in_local_preview_for_three_engines(self):
         db_path = self.root / "catalog.sqlite"
         with closing(sqlite3.connect(db_path)) as db, db:
             db.executescript("""
@@ -166,20 +170,23 @@ Categories=Ignored
                     self.assertEqual(result, {"references": expected, "context_authority": "reference"})
                     long_query = ("Conferir primeiro os componentes anteriores envolvidos nesta entrega delimitada "
                                   "pelo coordenador. " + query)
-                    self.assertEqual(project_source.resources_for_task(self.store, pid, long_query), expected)
+                    self.assertEqual(project_source.resources_for_task(self.store, pid, long_query,
+                                                                       local_preview=True), expected)
                     with (patch.object(headless.runtime, "task_of", return_value={"name": "Arte", "objective": query}),
+                          patch.object(resource_catalog, "_connection", side_effect=AssertionError("worker catalog")),
+                          patch.object(assets, "_load", side_effect=AssertionError("worker assets")),
                           patch.object(headless.runtime, "run", return_value={}) as run):
                         headless._start(self.store, pid, {"revision": "fixture"}, descriptor.parent, "codex",
                                         "read_only", "module", "task", "Pesquisar", {})
                         prompt = run.call_args.args[2]["prompt"]
-                        for reference in expected:
-                            self.assertIn(reference, prompt)
+                        self.assertNotIn("tex:", prompt)
+                        self.assertNotIn("Resource Catalog", prompt)
                         self.assertNotIn("PRIVATE-", prompt)
                         chain_step = headless.runtime.compose_prompt(self.store, pid, "module", "task",
                                                                     "Pesquisar", handoff="passo anterior da fixture")
                         self.assertIn("passo anterior da fixture", chain_step)
-                        for reference in expected:
-                            self.assertIn(reference, chain_step)
+                        self.assertNotIn("tex:", chain_step)
+                        self.assertNotIn("Resource Catalog", chain_step)
                         self.assertNotIn("PRIVATE-", chain_step)
                     with patch.object(resource_catalog, "_connection", side_effect=AssertionError("unrelated task")):
                         self.assertEqual(project_source.resources_for_task(self.store, pid, "Revisar commits Git"), [])
@@ -193,7 +200,8 @@ Categories=Ignored
                                "source_ref": "", "license_note": "", "target_ref": "", "note": ""})
         missing = self.root / "missing.sqlite"
         with patch.dict(os.environ, {resource_catalog.ENV_PATH: str(missing)}):
-            refs = project_source.resources_for_task(self.store, self.pid, "Reutilizar a textura Basalto")
+            refs = project_source.resources_for_task(self.store, self.pid, "Reutilizar a textura Basalto",
+                                                     local_preview=True)
         self.assertEqual(len(refs), 1)
         self.assertIn(f"asset registrado no projeto {asset['id']}", refs[0])
         self.assertFalse(missing.exists())

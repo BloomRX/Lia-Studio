@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import uuid
@@ -99,6 +100,25 @@ def storage_id(path: Path) -> str:
 
 class StorageError(Exception):
     pass
+
+
+def _check_export_entries(directory, names, *, descend=False):
+    """Recusa o catálogo e suas cópias antes de criar o destino e ao copiar."""
+    for name in names:
+        key = name.casefold().rstrip(" .")
+        if (key.startswith("assets.json") or key in {"_skills", ".resource-staging"}
+                or key == "skills" and Path(directory).name.casefold() == ".agents"
+                or key.endswith((".sqlite", ".sqlite-wal", ".sqlite-shm", ".sqlite-journal"))):
+            raise StorageError("exportação bloqueada para preservar o catálogo e a biblioteca locais")
+        info = (Path(directory) / name).lstat()
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or stat.S_ISREG(info.st_mode) and info.st_nlink > 1):
+            raise StorageError("exportação bloqueada por vínculo de arquivo ou pasta")
+        if descend and stat.S_ISDIR(info.st_mode):
+            child = Path(directory) / name
+            _check_export_entries(child, os.listdir(child), descend=True)
+    return ()  # contrato de ignore do copytree, sem omitir arquivos silenciosamente
 
 
 class FieldError(StorageError):
@@ -732,7 +752,15 @@ class Storage:
             entry = self.get_entry(project_id)
             if not entry:
                 raise StorageError(f"projeto não encontrado: {project_id}")
-            src = self.project_path(project_id).resolve()
+            source = self.project_path(project_id)
+            try:
+                for item in (*reversed(source.parents), source):
+                    if item.name:
+                        _check_export_entries(item.parent, [item.name])
+                src = source.resolve(strict=True)
+                _check_export_entries(src, os.listdir(src), descend=True)
+            except OSError as exc:
+                raise StorageError("não foi possível conferir a pasta para exportação") from exc
             dest = (root / src.name).resolve()
             if not src.is_dir():
                 raise StorageError("pasta do projeto não encontrada")
@@ -741,7 +769,7 @@ class Storage:
             if dest.exists():
                 raise StorageError("destino de exportação já existe; escolha outra pasta")
             try:
-                shutil.copytree(src, dest, symlinks=True)  # não seguir links para arquivos externos
+                shutil.copytree(src, dest, symlinks=True, ignore=_check_export_entries)
                 # A cópia contém o estado atual do índice sem criar um segundo
                 # registro editável na pasta original do jogo.
                 self._atomic_write(dest / "_export_meta.json", json.dumps({

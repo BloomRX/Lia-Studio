@@ -27,19 +27,19 @@
         },
         {
           "event": {"type": "Error", "message": "/Game/Animation/AP_First.AP_First has a null animation sequence in field BreathingAdditive.", "context": "", "artifact": ""},
-          "filename": "C:\\Users\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
+          "filename": "C:\\Fixtures\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
           "lineNumber": 42,
           "timestamp": "2026.12.12-00.00.00"
         },
         {
           "event": {"type": "Error", "message": "/Game/Animation/AP_Second.AP_Second has a null animation sequence in field Pivot.", "context": "", "artifact": ""},
-          "filename": "C:\\Users\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
+          "filename": "C:\\Fixtures\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
           "lineNumber": 42,
           "timestamp": "2026.12.12-00.00.00"
         },
         {
           "event": {"type": "Error", "message": "/Game/Animation/AP_Second.AP_Second has a null animation sequence in field BreathingAdditive.", "context": "", "artifact": ""},
-          "filename": "C:\\Users\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
+          "filename": "C:\\Fixtures\\Fixture Owner\\Project\\Source\\AnimationTest.cpp",
           "lineNumber": 42,
           "timestamp": "2026.12.12-00.00.00"
         }

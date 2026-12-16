@@ -179,7 +179,7 @@ class HygieneReportTest(unittest.TestCase):
 
     def test_reads_configured_file_and_sanitizes_every_display_field(self):
         source = self.root / "relatorio.json"
-        private = r"C:\Users\Nome Privado\AppData\arquivo.txt"
+        private = r"C:\Fixtures\Nome Privado\Dados\arquivo.txt"
         payload = sample()
         payload["contagens"][private] = 4
         payload["recursos"]["vram_motivo"] = f"Contador em {private}"
