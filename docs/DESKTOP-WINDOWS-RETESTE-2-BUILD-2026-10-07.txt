@@ -3,13 +3,13 @@
 160 INFO: Platform: Windows-10-10.0.26200-SP0
 160 INFO: Python environment: J:\Lia-Studio\.venv
 160 INFO: wrote J:\Lia-Studio\LiaStudio.spec
-164 INFO: Removing temporary files and cleaning cache in C:\Users\lucas\AppData\Local\pyinstaller
+164 INFO: Removing temporary files and cleaning cache in %LOCALAPPDATA%\pyinstaller
 178 INFO: Module search paths (PYTHONPATH):
 ['J:\\Lia-Studio',
- 'C:\\Users\\lucas\\AppData\\Local\\Programs\\Python\\Python311\\python311.zip',
- 'C:\\Users\\lucas\\AppData\\Local\\Programs\\Python\\Python311\\DLLs',
- 'C:\\Users\\lucas\\AppData\\Local\\Programs\\Python\\Python311\\Lib',
- 'C:\\Users\\lucas\\AppData\\Local\\Programs\\Python\\Python311',
+ '%LOCALAPPDATA%\\Programs\\Python\\Python311\\python311.zip',
+ '%LOCALAPPDATA%\\Programs\\Python\\Python311\\DLLs',
+ '%LOCALAPPDATA%\\Programs\\Python\\Python311\\Lib',
+ '%LOCALAPPDATA%\\Programs\\Python\\Python311',
  'J:\\Lia-Studio\\.venv',
  'J:\\Lia-Studio\\.venv\\Lib\\site-packages',
  'J:\\Lia-Studio']
@@ -17,7 +17,7 @@
 544 INFO: checking Analysis
 544 INFO: Building Analysis because Analysis-00.toc is non existent
 544 INFO: Looking for Python shared library...
-544 INFO: Using Python shared library: C:\Users\lucas\AppData\Local\Programs\Python\Python311\python311.dll
+544 INFO: Using Python shared library: %LOCALAPPDATA%\Programs\Python\Python311\python311.dll
 544 INFO: Running Analysis Analysis-00.toc
 544 INFO: Target bytecode optimization level: 0
 544 INFO: Initializing module dependency graph...

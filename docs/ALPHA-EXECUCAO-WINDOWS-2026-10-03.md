@@ -10,7 +10,7 @@
 - Windows 11 Home, versão 10.0.26200 (build 26200)
 - Python 3.14.7; Node.js 26.8.1
 - Projeto descartável `Alpha Windows descartável` (`cd5f4a83dd47`)
-- `LIA_PROJECTS_DIR`: `C:\Users\lucas\AppData\Local\Temp\LiaStudioAlpha-20261003-2206`
+- `LIA_PROJECTS_DIR`: `%TEMP%\LiaStudioAlpha-20261003-2206`
 - O servidor foi iniciado em `127.0.0.1:8080`, reiniciado uma vez e parado ao final.
 - Nenhum provider, integração, serviço externo, gasto ou publicação foi usado.
 - Nenhum código foi alterado. A execução deixou o worktree sem alterações.
@@ -104,8 +104,8 @@ Após parar o servidor pelo PID do listener e iniciá-lo novamente com o mesmo `
 
 ### Isolamento e encerramento do reteste
 
-- `LIA_PROJECTS_DIR`: `C:\Users\lucas\AppData\Local\Temp\LiaStudioAlphaRetest-20261003-2236`
-- Primeira exportação visual: `C:\Users\lucas\AppData\Local\Temp\LiaStudioAlphaRetestExport-20261003-2236`
-- Exportação completa verificada: `C:\Users\lucas\AppData\Local\Temp\LiaStudioAlphaRetestExportFull-20261003-2236`
+- `LIA_PROJECTS_DIR`: `%TEMP%\LiaStudioAlphaRetest-20261003-2236`
+- Primeira exportação visual: `%TEMP%\LiaStudioAlphaRetestExport-20261003-2236`
+- Exportação completa verificada: `%TEMP%\LiaStudioAlphaRetestExportFull-20261003-2236`
 - O Studio foi limitado a `127.0.0.1:8080`; sem providers, integrações externas, gastos ou publicação.
 - O servidor foi parado ao final do reteste; a indisponibilidade após parada foi confirmada.

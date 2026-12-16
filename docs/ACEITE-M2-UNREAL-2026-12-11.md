@@ -11,4 +11,4 @@ Tarefa idêntica (`J:\Lia\_bench\UE_TASK.md`): teste de Automation `Relatos.R1.A
 - Observação: o contorno do build fora do caminho normal é frágil e não auditado. A segurança depende só do sandbox do CLI.
 
 ## Rodada B — via Lia Studio (pendente)
-Bloqueada pela autorização do proprietário: canal do proprietário `unconfigured`; requer `run.py --init-owner` e `run.py --development-policy … --engine-action build --engine-action test` pelo Lucas. O projeto `eb82c119a8de` já está vinculado ao clone B.
+Bloqueada pela autorização do proprietário: canal do proprietário `unconfigured`; requer `run.py --init-owner` e `run.py --development-policy … --engine-action build --engine-action test` pelo proprietário. O projeto `eb82c119a8de` já está vinculado ao clone B.

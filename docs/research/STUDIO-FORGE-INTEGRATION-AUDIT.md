@@ -616,7 +616,7 @@ Interno ao Studio, não atravessa a fronteira. O catálogo `assets.json` tem con
 | Estado da Task | "pendente" | Não | Hoje vai no brief sem necessidade; recomendo retirar |
 | GDD, escopo, decisões, journal, QA, outras Tasks, políticas, Skills | — | Não | Só se anexados um a um, como referência |
 | Credenciais, endereço de gateway, memórias, prompts e streams | — | Nunca | — |
-| Caminhos absolutos | `C:\Users\<nome>\…` | Nunca | Revelam o nome de usuário |
+| Caminhos absolutos | `%USERPROFILE%\…` | Nunca | Revelam o nome de usuário |
 
 ### 10.2 Quatro consentimentos separados
 
@@ -1490,7 +1490,7 @@ def cmd_negativos():
     for label, path in (("N5a caminho absoluto para o workspace do Forge", str(forge_png)),
                         ("N5b ../ para fora do projeto", "../fora.png"),
                         ("N5c barra invertida", "forge\\x.png"),
-                        ("N5d letra de drive", "C:/Users/x/a.png"),
+                        ("N5d letra de drive", "C:/Fixtures/x/a.png"),
                         ("N5e travessia interna", "forge/../forge/x.png")):
         refused(label, lambda path=path: assets.register(store, pid, dict(meta, path=path)))
     link = project / "forge" / "link.png"

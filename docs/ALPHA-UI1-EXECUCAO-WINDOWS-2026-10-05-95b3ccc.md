@@ -38,7 +38,7 @@ Os 12 testes pulados dependem de symlink indisponível/sem privilégio neste Win
 
 | Passo | Resultado | Evidência |
 |---|---|---|
-| Criar `LIA_PROJECTS_DIR` novo e vazio | PASSOU | Criado e confirmado com zero entradas em `C:\Users\lucas\AppData\Local\Temp\LiaStudioAlphaUI1-95b3ccc-20261005-0140`. |
+| Criar `LIA_PROJECTS_DIR` novo e vazio | PASSOU | Criado e confirmado com zero entradas em `%TEMP%\LiaStudioAlphaUI1-95b3ccc-20261005-0140`. |
 | Iniciar o Studio no loopback | PASSOU | `py run.py`, `HOST=127.0.0.1`, `PORT=8080`; listener confirmado em `127.0.0.1:8080` e resposta HTTP `200`. Sem exposição à rede. |
 | Manter providers, engines, Agents, diagnósticos e publicação desligados | PASSOU | Nenhum provider/engine/Agent foi instalado ou conectado; o diagnóstico opcional Ollama não foi acionado. Não houve envio, compra ou publicação. |
 | Encerrar o servidor | PASSOU | Processo Python exato do listener encerrado; confirmado sem listener em `127.0.0.1:8080` ao final. |

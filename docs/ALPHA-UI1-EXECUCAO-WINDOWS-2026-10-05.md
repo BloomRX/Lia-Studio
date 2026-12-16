@@ -33,7 +33,7 @@ A saída contém `ResourceWarning` de limpeza de respostas HTTP de erro intencio
 
 ## Execução visual no navegador
 
-O Studio foi iniciado por `py run.py` em `127.0.0.1:8080`, com `LIA_PROJECTS_DIR=C:\Users\lucas\AppData\Local\Temp\LiaStudioAlphaUI1-20261004-2300`. A pasta estava vazia antes do teste. O projeto temporário criado foi `Alpha UI1 Reteste` (`56f656fd265e`). Não foram usados projetos reais, providers, integrações, serviços externos ou diagnósticos locais.
+O Studio foi iniciado por `py run.py` em `127.0.0.1:8080`, com `LIA_PROJECTS_DIR=%TEMP%\LiaStudioAlphaUI1-20261004-2300`. A pasta estava vazia antes do teste. O projeto temporário criado foi `Alpha UI1 Reteste` (`56f656fd265e`). Não foram usados projetos reais, providers, integrações, serviços externos ou diagnósticos locais.
 
 | Passo | Resultado | Evidência observada |
 |---|---|---|

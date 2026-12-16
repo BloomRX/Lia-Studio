@@ -99,7 +99,7 @@ sincronizada com o OneDrive por padrão** em boa parte das instalações.
 Se os pesos de modelo e o cache caírem lá, o usuário começa a subir **gigabytes** pro
 OneDrive sem saber, estoura a cota gratuita dele e leva a culpa pro seu app.
 
-Por isso a raiz visível proposta é `C:\Users\<nome>\Lia\`, e não `Documentos\Lia\`. Aparece
+Por isso a raiz visível proposta é `%USERPROFILE%\Lia\`, e não `Documentos\Lia\`. Aparece
 no Explorer logo na pasta do usuário, é achável na busca, e fica fora do OneDrive por
 padrão. Se o Dev preferir Documentos, que seja **escolha explícita do usuário**, com aviso.
 
@@ -110,7 +110,7 @@ padrão. Se o Dev preferir Documentos, que seja **escolha explícita do usuário
 ## 4.1 A raiz visível
 
 ```
-C:\Users\<nome>\Lia\
+%USERPROFILE%\Lia\
 ├── LEIA-ME.txt              o que é cada pasta, em português, 10 linhas
 ├── Waifu\
 │   ├── Memorias\            conversas, fatos, o que ela lembra
@@ -149,8 +149,8 @@ Você já usa isso duas vezes: no vault do Obsidian e no espelho das skills. Ter
 aplicação, mesmo princípio — **uma pasta, duas portas de entrada**, sem cópia e sem admin:
 
 ```
-C:\Users\<nome>\Lia\Waifu\_tecnico\   →  %LOCALAPPDATA%\Lia\Waifu\
-C:\Users\<nome>\Lia\_modelos\         →  %LOCALAPPDATA%\Lia\Modelos\
+%USERPROFILE%\Lia\Waifu\_tecnico\   →  %LOCALAPPDATA%\Lia\Waifu\
+%USERPROFILE%\Lia\_modelos\         →  %LOCALAPPDATA%\Lia\Modelos\
 ```
 
 Quem quiser ver o lado técnico entra por ali. Quem não quiser, nem percebe. E se o usuário
@@ -380,7 +380,7 @@ administrador — e nenhum dos dois se move quando o usuário muda a pasta da Li
 {
   "versao": 1,
   "home":     "J:\\MinhaLia",
-  "dados":    "C:\\Users\\lucas\\AppData\\Local\\Lia",
+  "dados":    "%LOCALAPPDATA%\\Lia",
   "modelos":  "J:\\MinhaLia\\_modelos",
   "apps": {
     "waifu":  { "home": "J:\\MinhaLia\\Waifu",  "versao": "1.2.0", "instalado_em": "2026-10-18" },
@@ -419,7 +419,7 @@ Todo app resolve os caminhos sempre nesta ordem, parando no primeiro que valer:
 ```
 Onde salvar seus arquivos da Lia?
 
-  [ C:\Users\lucas\Lia                    ]  [ Procurar... ]
+  [ %USERPROFILE%\Lia                    ]  [ Procurar... ]
 
   Aqui ficam seus projetos, memórias e vozes.
   Você pode mudar depois, nas configurações.
@@ -450,7 +450,7 @@ A Lia Waifu está registrada em J:\MinhaLia, mas essa pasta não foi encontrada.
 O drive pode estar desconectado.
 
   ( ) Vou conectar o drive — tentar de novo
-  ( ) Usar a pasta padrão  C:\Users\lucas\Lia
+  ( ) Usar a pasta padrão  %USERPROFILE%\Lia
   ( ) Escolher outra pasta
 ```
 
@@ -559,7 +559,7 @@ junto, porque script baixado chega bloqueado pelo Windows.
 | Tudo na pasta do app? | Não. **Trabalho do usuário** numa pasta visível; cache no AppData; segredo no Gerenciador de Credenciais. |
 | Cada app baixa o próprio modelo de IA? | **Não.** `%LOCALAPPDATA%\Lia\Modelos\` é **uma só** para a marca. Nome com versão junto, trava de download, lista de quem usa (4.4). |
 | Modelo de IA é obrigatório? | Não. Três modos sempre disponíveis: na máquina · servidor do usuário (Colab, LAN, túnel) · serviço online. Só o primeiro ocupa disco (4.4.1). |
-| Dá pra ter tudo "em um lugar só"? | Sim: prefixo `Lia\` em **todas** as raízes + `C:\Users\<nome>\Lia\` como porta de entrada + junction pro lado técnico. |
+| Dá pra ter tudo "em um lugar só"? | Sim: prefixo `Lia\` em **todas** as raízes + `%USERPROFILE%\Lia\` como porta de entrada + junction pro lado técnico. |
 | Documentos ou pasta do usuário? | **Pasta do usuário.** Documentos é sincronizada com OneDrive por padrão e viraria desastre com os modelos. |
 | Instalar como? | **Por usuário**, sem admin, em `%LOCALAPPDATA%\Programs\Lia\<App>`. |
 | O usuário pode mudar a pasta? | Sim, na instalação e depois. O padrão vem pronto e pré-selecionado. |
