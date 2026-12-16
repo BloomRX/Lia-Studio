@@ -92,7 +92,8 @@ class TestAttemptHistory(unittest.TestCase):
         self.assertEqual(len(attempt_history.list_events(reopened, self.pid)), 5)
         self.assertEqual([r["state"] for r in attempt_history.list_attempts(reopened, self.pid)],
                          ["validating", "cancellation_pending"])
-        with tempfile.TemporaryDirectory(prefix="lia_export_") as destination:
+        with (tempfile.TemporaryDirectory(prefix="lia_export_") as destination,
+              patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")):
             exported = Path(reopened.export_project(self.pid, destination))
             self.assertEqual((exported / attempt_history.NAME).read_bytes(), self.file.read_bytes())
 

@@ -1,5 +1,8 @@
 """Assets locais: contrato declarativo, integridade, origem e revisão sem engine."""
+import ast
 import json
+import os
+import shutil
 import sqlite3
 import sys
 import tempfile
@@ -148,6 +151,7 @@ class TestAssets(unittest.TestCase):
                         self.assertEqual(server.Handler._dispatch_api(request)[1], 403)
             request.server.server_address = ("127.0.0.1", 8080)
             request.client_address = ("127.0.0.1", 5000)
+            self.assertFalse(headless.coordinator_route("POST", (project + "/export")[1:].split("/")))
             request._body = {}
             for request.command in ("GET", "POST"):
                 for request.path in ("/api/library", "/api/library/local", "/api/library/index",
@@ -158,20 +162,172 @@ class TestAssets(unittest.TestCase):
                             self.assertIn(result[1], (400, 403, 404))
                         self.assertFalse(headless.coordinator_route(request.command, request.path[1:].split("/")))
 
+    def test_only_explicit_project_api_uses_tree_export(self):
+        # Uma nova dependência no headless, handoff, backup ou Hub exige revisão.
+        root = Path(__file__).resolve().parents[1]
+        consumers = []
+        for source in [root / "desktop.py", *(root / "app").rglob("*.py")]:
+            code = source.read_text(encoding="utf-8-sig")
+            if "export_project" not in code:
+                continue
+            for node in ast.walk(ast.parse(code)):
+                if isinstance(node, ast.Attribute) and node.attr == "export_project":
+                    consumers.append(source.relative_to(root).as_posix())
+        self.assertEqual(consumers, ["app/server.py"])
+
+    def test_project_export_disabled_before_reading_project_or_destination(self):
+        destination = self.folder.parent / "exports"
+        with patch.dict(os.environ), patch.object(self.store, "get_entry") as lookup:
+            os.environ.pop("LIA_ENABLE_TREE_EXPORT", None)
+            for value in (None, "", "0", "true", "yes", "01", " 1", "1 "):
+                if value is not None:
+                    os.environ["LIA_ENABLE_TREE_EXPORT"] = value
+                with self.subTest(value=value), self.assertRaises(StorageError) as error:
+                    self.store.export_project(self.pid, str(destination))
+                self.assertEqual(str(error.exception), "Exportação da pasta do projeto desabilitada neste candidato.")
+            lookup.assert_not_called()
+        self.assertFalse(destination.exists())
+
+    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
     def test_project_export_blocks_local_catalog_and_recovery_files(self):
         destination = self.folder.parent / "exports"
+        databases = [f"arte/catalog{extension}{suffix}"
+                     for extension in (".sqlite", ".SQLITE3", ".db", ".Db3")
+                     for suffix in ("", ".bak", ".OLD", ".tmp", ".bak.OLD.tmp", "-wal", "-shm", "-journal", ".bak.txt")]
         for name in ("assets.json", "ASSETS.JSON.bak", "assets.json.corrupt-1", "_skills",
-                     ".resource-staging", "catalog.sqlite", "catalog.sqlite-wal", "arte/cache.sqlite"):
+                     ".resource-staging", "catalog.sqlite", "catalog.sqlite-wal", "arte/cache.sqlite",
+                     "catalog.sqlite.bak", "catalog.sqlite3", "catalog.db", ".db", ".sqlite3", *databases):
             with self.subTest(name=name):
                 source = self.folder / name
                 source.write_bytes(b"local")
-                with self.assertRaisesRegex(StorageError, "catálogo"):
+                with patch("app.lia.storage.shutil.copytree") as copy, self.assertRaisesRegex(StorageError, "catálogo"):
                     self.store.export_project(self.pid, str(destination))
+                copy.assert_not_called()
                 self.assertFalse(destination.exists())
                 self.assertEqual(source.read_bytes(), b"local")
                 source.unlink()
         self.assertTrue(Path(self.store.export_project(self.pid, str(destination))).is_dir())
 
+    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
+    def test_project_export_allows_similar_but_unrelated_names(self):
+        names = ("safe.dbg", "manual.dbus.md", "catalog.sqliteinfo", "data.db.md", "note.sqlite3.txt",
+                 ".environment", ".envrc.md", "id_rsa_notes", "id_ecdsa.pub.md", "key.pem.txt", "note.keymap")
+        for name in names:
+            (self.folder / "arte" / name).write_bytes(b"fixture")
+        exported = Path(self.store.export_project(self.pid, str(self.folder.parent / "exports")))
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual((exported / "arte" / name).read_bytes(), b"fixture")
+
+    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
+    def test_project_export_refuses_renamed_sqlite_by_header(self):
+        destination = self.folder.parent / "exports"
+        catalog = self.folder / "arte" / "renomeado.txt"
+        db = sqlite3.connect(catalog)
+        try:
+            db.executescript("PRAGMA user_version=3; CREATE TABLE resources(id); INSERT INTO resources VALUES (1),(2);")
+        finally:
+            db.close()
+        header = b"SQLite format 3\x00"
+        for name, data in (("renomeado.txt", catalog.read_bytes()), ("sem_extensao", header),
+                           ("imagem.PNG", header + b"fixture"), ("copia.old.tmp", header)):
+            with self.subTest(name=name):
+                source = catalog.with_name(name)
+                source.write_bytes(data)
+                with patch("app.lia.storage.shutil.copytree") as copy, self.assertRaises(StorageError) as error:
+                    self.store.export_project(self.pid, str(destination))
+                copy.assert_not_called()
+                self.assertNotIn(name, str(error.exception))
+                self.assertNotIn(str(self.folder), str(error.exception))
+                self.assertFalse(destination.exists())
+                self.assertEqual(source.read_bytes(), data)
+                source.unlink()
+        catalog.write_bytes(b"texto " + header)
+        exported = Path(self.store.export_project(self.pid, str(destination)))
+        self.assertEqual((exported / "arte" / catalog.name).read_bytes(), catalog.read_bytes())
+
+    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
+    def test_project_export_refuses_private_names_before_copy(self):
+        destination = self.folder.parent / "exports"
+        keys = [name + suffix for name in ("id_rsa", "id_dsa", "id_ecdsa", "id_ed25519")
+                for suffix in ("", ".pub")]
+        for name in (".env", "arte/.env", "arte/.EnV.local", ".ENV.production.bak",
+                     ".env-prod", ".env_backup", ".envrc", "arte/.ENVRC.old", "arte/.ENV-Test",
+                     ".claude/skills/x/SKILL.md", "arte/.CLAUDE/skills/x/SKILL.md",
+                     "arte/.Agents/other.txt", ".CODEX/config.toml", "arte/.Git/config",
+                     "arte/privado.PEM", "cert.Key", "cert.pem.old", "cert.KEY.bak.tmp",
+                     *keys, "arte/ID_RSA.pub", "arte/ID_ED25519.PUB.tmp", ".library-key"):
+            with self.subTest(name=name):
+                source = self.folder / name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(b"fixture")
+                with patch("app.lia.storage.shutil.copytree") as copy, self.assertRaises(StorageError) as error:
+                    self.store.export_project(self.pid, str(destination))
+                copy.assert_not_called()
+                self.assertFalse(destination.exists())
+                self.assertNotIn(source.name, str(error.exception))
+                self.assertNotIn(str(self.folder), str(error.exception))
+                source.unlink()
+                for parent in source.parents:
+                    if parent in (self.folder, self.folder / "arte"):
+                        break
+                    parent.rmdir()
+        for name in (".claude", ".agents", ".codex", ".git"):
+            with self.subTest(empty=name):
+                folder = self.folder / name
+                folder.mkdir()
+                with self.assertRaises(StorageError):
+                    self.store.export_project(self.pid, str(destination))
+                self.assertFalse(destination.exists())
+                folder.rmdir()
+
+    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
+    def test_project_export_fails_closed_on_unreadable_header(self):
+        destination = self.folder.parent / "exports"
+        original_open = Path.open
+
+        def deny_read(path, *args, **kwargs):
+            if path.name == "personagem.png":
+                raise PermissionError(str(path))
+            return original_open(path, *args, **kwargs)
+
+        with (patch.object(Path, "open", deny_read), patch("app.lia.storage.shutil.copytree") as copy,
+              self.assertRaises(StorageError) as error):
+            self.store.export_project(self.pid, str(destination))
+        copy.assert_not_called()
+        self.assertNotIn(str(self.folder), str(error.exception))
+        self.assertFalse(destination.exists())
+
+    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
+    def test_project_export_discards_partial_copy_and_late_sqlite(self):
+        destination = self.folder.parent / "exports"
+        destination.mkdir()
+        marker = destination / "existente.txt"
+        marker.write_bytes(b"preservar")
+        original_copy = shutil.copytree
+
+        def changed_copy(src, dest, *args, **kwargs):
+            result = original_copy(src, dest, *args, **kwargs)
+            if src == self.folder.resolve():  # só na volta da chamada externa de copytree
+                (dest / "arte" / "personagem.png").write_bytes(b"SQLite format 3\x00")
+            return result
+
+        def partial_copy(src, dest, **kwargs):
+            dest.mkdir()
+            (dest / "partial").write_bytes(b"fixture")
+            raise PermissionError(str(dest))
+
+        for target, failure, message in (("shutil.copytree", changed_copy, "SQLite"),
+                                         ("shutil.copytree", partial_copy, "exportar"),
+                                         ("Storage._atomic_write", OSError(str(destination)), "exportar")):
+            with self.subTest(failure=failure), patch("app.lia.storage." + target, side_effect=failure):
+                with self.assertRaisesRegex(StorageError, message) as error:
+                    self.store.export_project(self.pid, str(destination))
+                self.assertNotIn(str(destination), str(error.exception))
+                self.assertEqual(list(destination.iterdir()), [marker])
+                self.assertEqual(marker.read_bytes(), b"preservar")
+
+    @patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1")
     def test_project_export_refuses_alias_of_catalog_before_copy(self):
         catalog = self.folder.parent / "catalog.sqlite"
         catalog.write_bytes(b"local")
@@ -230,7 +386,7 @@ class TestAssets(unittest.TestCase):
                     assets.link_resource(self.store, self.pid, {**body, **invalid})
             linked, status = server.api_projects(local, self.pid, base + ["links"], "POST", body, {})
             self.assertEqual(status, 201)
-            with self.assertRaisesRegex(StorageError, "catálogo"):
+            with patch.dict(os.environ, LIA_ENABLE_TREE_EXPORT="1"), self.assertRaisesRegex(StorageError, "catálogo"):
                 self.store.export_project(self.pid, str(self.folder.parent / "exports"))
             with self.assertRaisesRegex(StorageError, "já vinculado"):
                 assets.link_resource(self.store, self.pid, body)

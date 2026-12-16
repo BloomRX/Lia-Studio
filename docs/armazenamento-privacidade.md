@@ -63,14 +63,21 @@
   esteja ilegível ou a pasta tenha conteúdo, preserva-a para revisão manual.
 
 ## Backup / exportação e recuperação
-- Na Visão geral, **Exportar projeto** copia a pasta para um caminho absoluto novo
-  no computador que executa o Studio. A API é `POST /api/projects/<id>/export`
-  com `{"dest_dir": "..."}`. A exportação inclui `_export_meta.json` com a entrada
-  atual do índice e os `.bak` dos JSONs do projeto; não sobrescreve um destino
-  existente. A cópia não inclui o índice global inteiro nem substitui backup
-  externo; se houver escrita concorrente entre arquivos, a cópia não é snapshot
-  transacional de toda a aplicação. Em preview remoto, a pasta é no servidor do
-  preview, **não** no navegador do Dev.
+- **A exportação da pasta do projeto está desabilitada por padrão no candidato V2.**
+  A ação clássica **Exportar projeto** chama `POST /api/projects/<id>/export`.
+  Em loopback, a API retorna HTTP 400 sem revelar caminhos nem criar o destino.
+  A interface e o corpo da requisição não habilitam a cópia. Os fluxos V2,
+  o headless, o handoff, os backups locais de JSON e as Skills do Hub
+  independem dessa rota. O backup de animação tem formato próprio.
+- Somente para testes de desenvolvimento com dados sintéticos, inicie o Studio
+  com `LIA_ENABLE_TREE_EXPORT=1` no ambiente do processo. Qualquer outro valor
+  mantém a recusa. Remova a variável e reinicie o Studio para desabilitar.
+  Com a opção ativa, a API local aceita `{"dest_dir": "..."}` com uma pasta
+  absoluta e cria uma subpasta nova com a árvore e `_export_meta.json`,
+  incluindo o caminho de origem e a entrada do índice. A validação bloqueia
+  nomes privados conhecidos, vínculos e arquivos com cabeçalho SQLite.
+  Outros arquivos podem conter dados sensíveis. A cópia não é transacional
+  e sua segurança para compartilhar projetos arbitrários não foi comprovada.
 - **Dados → Integridade** consulta `GET /api/storage/health` e mostra problemas
   JSON, Markdown e de pasta de projeto. Se um JSON estiver inválido ou desaparecer
   tendo backup, o app **não** cria um estado vazio nem sobrescreve o arquivo.

@@ -1,5 +1,6 @@
 """A divisão curta deve preservar todos os testes da suíte anterior."""
 import ast
+import hashlib
 import io
 import json
 import os
@@ -13,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -34,6 +36,37 @@ class TestPublicPaths(unittest.TestCase):
             self.assertRegex(sample, self.personal)
         self.assertNotRegex(rb"%LOCALAPPDATA%\Lia", self.personal)
 
+    # Desde 0e83874, a linha 6 das duas cópias de capture-character.mjs
+    # contém um caminho do autor terceiro, sem relação com o proprietário.
+    # A exceção vale somente para os bytes originais desse ZIP público.
+    third_party_zip = "docs/Mr-Mak-Skills-Free.zip"
+    third_party_sha256 = "9e4ad7fea76ffd982190a7a4eb7d4875e54138c4b7fc326d2259deab8bf08ee2"
+    third_party_members = {
+        f"{host}/skills/img2threejs/integrations/glb_character_pipeline/node/capture-character.mjs"
+        for host in (".agents", ".claude")
+    }
+
+    def _zip_violations(self, name, data):
+        known = name == self.third_party_zip and hashlib.sha256(data).hexdigest() == self.third_party_sha256
+        with ZipFile(io.BytesIO(data)) as archive:
+            for member in archive.infolist():
+                content = archive.read(member).replace(b"\0", b"")
+                if known and member.filename in self.third_party_members:
+                    lines = content.split(b"\n")
+                    self.assertRegex(lines[5], self.personal)
+                    del lines[5]
+                    content = b"\n".join(lines)
+                if self.personal.search(content):
+                    yield f"{name}!{member.filename}"
+
+    def test_third_party_exception_requires_exact_zip_and_path(self):
+        data = (ROOT / self.third_party_zip).read_bytes()
+        self.assertEqual(list(self._zip_violations(self.third_party_zip, data)), [])
+        for name, copy in (("outro.zip", data), (self.third_party_zip, data + b"changed")):
+            with self.subTest(name=name):
+                self.assertCountEqual(self._zip_violations(name, copy),
+                                      [f"{name}!{member}" for member in self.third_party_members])
+
     def test_tracked_files_have_no_personal_paths(self):
         files = engine_process.run_command(
             ["git", "ls-files", "-z"], cwd=ROOT, timeout=30
@@ -44,8 +77,12 @@ class TestPublicPaths(unittest.TestCase):
         for name in files.stdout.rstrip(b"\0").split(b"\0"):
             path = ROOT / os.fsdecode(name)
             self.assertFalse(path.is_symlink())
-            if self.personal.search(path.read_bytes().replace(b"\0", b"")):
-                violations.append(path.relative_to(ROOT).as_posix())
+            relative = path.relative_to(ROOT).as_posix()
+            data = path.read_bytes()
+            if self.personal.search(data.replace(b"\0", b"")):
+                violations.append(relative)
+            if path.suffix.casefold() == ".zip":
+                violations.extend(self._zip_violations(relative, data))
         self.assertEqual(violations, [], "substitua caminhos pessoais por marcadores neutros")
 
 

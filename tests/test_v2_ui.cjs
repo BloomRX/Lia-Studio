@@ -300,6 +300,19 @@ test('Filtros, fixação e restauração da demonstração', {timeout: 2000}, as
   assert.equal(view.empty.hidden, false);
 });
 
+test('A V2 não expõe nem habilita a exportação da árvore de projeto', () => {
+  for (const [, file] of index.matchAll(/src="\/static\/(v2-[^"]+\.js)"/g)) {
+    assert.doesNotMatch(read(file), /exportProject\b|\/export\b|LIA_ENABLE_TREE_EXPORT/, file);
+  }
+  assert.doesNotMatch(read('app.js'), /LIA_ENABLE_TREE_EXPORT/);
+});
+
+// A interface pode tratar erros de fetch. Confira também chamadas que ela absorveu.
+const treeExports = [];
+test.afterEach(() => {
+  assert.deepEqual(treeExports.splice(0), [], 'Os fluxos V2 devem funcionar sem exportar a árvore');
+});
+
 // Executa a shell junto com o roteador real. Cada caso tem um documento novo.
 function studio(hash, compact = false) {
   const files = ['v2-components.js', 'v2-composer.js', 'v2-project-dialog.js', 'v2-settings.js', 'v2-library.js', 'v2-shell.js', 'app.js'];
@@ -409,6 +422,7 @@ function studio(hash, compact = false) {
         return [];
       }},
     fetch: async (url, options = {}) => {
+      if (/^\/api\/projects\/[^/]+\/export(?:[/?#]|$)/.test(url)) treeExports.push(url);
       calls.push([options.method || 'GET', url]);
       payloads.push(options.body && JSON.parse(options.body));
       const data = await fixtures[url];
