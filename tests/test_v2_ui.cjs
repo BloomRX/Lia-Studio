@@ -541,6 +541,47 @@ function chatFixture(id, project_type) {
     modules:[{name:'Conversas', tasks:[{name:'Conversa livre'}]}], runs:[{status:'running'}]};
 }
 
+test('P0.3 • Ver todos e a criação mantêm a entrada do Início fora do conteúdo rolável', async () => {
+  const {nodes, fixtures, context} = studio('');
+  await settle();
+  const field = nodes['np-intent'];
+  const strip = field.parent;
+  assert.equal(strip.parent, nodes.view, 'faixa irmã do conteúdo central');
+  assert.match(strip.className, /v2-composer/);
+  const all = nodes['v2-home'].children[2].children[0].children[1];
+  field.value = 'Uma linha\n'.repeat(24);
+  click(all);
+  assert.equal(all.attrs['aria-expanded'], 'true');
+  fixtures['/api/start-routes/recommend'] = new Response(JSON.stringify({error:'Erro '.repeat(100)}), {status:400});
+  click(strip.children.at(-1));
+  await settle();
+  assert.match(nodes['np-suggestion'].textContent, /Não foi possível/);
+  assert.ok(!strip.contains(nodes['np-suggestion']));
+  assert.equal(nodes.newproj.scrolled, 'start');
+  context.hideNewProject();
+  assert.equal(field.parent, strip);
+  assert.equal(field.value, 'Uma linha\n'.repeat(24));
+});
+
+test('P0.3 • Chat separa a entrada do histórico, avisos e ferramentas ao retomar o projeto', async () => {
+  const {nodes, fixtures, context, go} = studio('');
+  await settle();
+  fixtures['/api/projects/a'] = chatFixture('a', 'app');
+  const chat = context.projectChat('a');
+  chat.turns = Array.from({length:100}, (_,i) => 'Turno ' + i);
+  chat.draft = 'Texto\n'.repeat(20);
+  await go('#/project/a');
+  const [middle, strip] = nodes.view.innerHTML.split('<section class="v2-composer"');
+  assert.ok(strip, 'faixa do Chat');
+  for (const token of ['project-tools', 'lia-chat-log', 'lia-chat-status']) assert.ok(middle.includes(token));
+  assert.match(strip, /id="lia-chat-prompt"[\s\S]*id="lia-chat-send"/);
+  assert.equal(nodes['lia-chat-prompt'].value, chat.draft);
+  assert.match(nodes['lia-chat-log'].textContent, /Turno 99$/);
+  assert.ok(nodes['lia-chat-send'].disabled);
+  await go('#/project/ab');
+  assert.doesNotMatch(nodes.view.innerHTML, /v2-composer/);
+});
+
 test('P0.2 • Chat passivo nos seis tipos e no legado, mesmo com painéis salvos abertos', async () => {
   const {nodes, sidebar, calls, fixtures, go, context, location} = studio('', false, '', undefined,
     {getItem: () => 'false', setItem: assert.fail});
@@ -2191,7 +2232,8 @@ test('Alternar e remontar a Home não acumula listeners nem duplica sugestões',
     click(button);
   }
   const input = nodes['np-intent'];
-  const [, categories, recent, , composer] = nodes['v2-home'].children;
+  const [, categories, recent] = nodes['v2-home'].children;
+  const composer = input.parent;
   const game = categories.children[0];
   const suggest = composer.children.at(-1);
   const key = props => input.dispatchEvent(Object.assign(new Event('keydown', {cancelable: true}),
@@ -2227,7 +2269,7 @@ test('Alternar e remontar a Home não acumula listeners nem duplica sugestões',
   assert.equal(key({ctrlKey: true}), false);
   await settle();
   assert.equal(nodes.newproj.hidden, false);
-  assert.equal(composer.scrolled, 'start');
+  assert.equal(nodes.newproj.scrolled, 'start');
   assert.ok(nodes['np-suggestion'].textContent.startsWith(unsafe));
   assert.deepEqual(payloads.at(-1), {intent: input.value});
   input.value = 'Nova ideia';

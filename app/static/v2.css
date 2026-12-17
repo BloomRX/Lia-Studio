@@ -158,7 +158,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 }
 .v2-switch:checked { background: var(--v2-active); }
 .v2-switch:checked::before { transform: translateX(1.25rem); }
-.v2:disabled, button.v2-button:disabled {
+.v2:disabled, button.v2-button:disabled, .v2-composer #lia-chat-send:disabled {
   opacity: 1;
   background: var(--v2-panel);
   color: var(--v2-muted);
@@ -177,8 +177,53 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-dialog[open] { display: flex; flex-wrap: wrap; gap: var(--v2-gap); justify-content: flex-end; }
 .v2-dialog .v2-title { flex-basis: 100%; margin-bottom: .5rem; }
 
+/* Início e Chat. A linha do aviso entre a barra e a área principal
+   colapsa quando ele está oculto. Só o miolo cede espaço. */
+.shell-v2:has(.view > .v2-scroll) {
+  height: 100dvh;
+  min-height: 0;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-rows: var(--bar-height) auto minmax(0, 1fr);
+}
+.shell-v2:has(.view > .v2-scroll) .toast {
+  position: static;
+  transform: none;
+  grid-area: 2 / 2;
+  justify-self: center;
+  max-width: 90%;
+  max-height: 16dvh;
+  overflow: auto;
+  margin-top: 6px;
+  padding-block: 4px;
+  box-shadow: none;
+}
+.shell-v2 .view:has(> .v2-scroll) {
+  grid-row: 3;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
+  min-height: 0;
+  padding-block: 0 clamp(8px, 2dvh, 20px);
+  row-gap: clamp(6px, 1.5dvh, 16px);
+}
+.shell-v2 .v2-scroll {
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  max-width: calc(80rem + 12px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: clamp(8px, 2dvh, 24px) 6px 6px;
+  scroll-padding-block: 6px;
+}
+.shell-v2 .view > .v2-scroll :focus { scroll-margin-top: 0; }
+.shell-v2 .v2-scroll :is(.workspace-canvas, .chat-answer) {
+  max-height: none;
+  overflow: visible;
+}
+.v2-scroll .workspace-canvas { margin-bottom: 0; }
+
 /* Home. A largura disponível varia com a navegação lateral. */
-.shell-v2[data-space="home"] .view { padding-block: clamp(1rem, 3vh, 2rem); }
 .v2-home { max-width: 80rem; margin-inline: auto; display: grid; gap: clamp(.875rem, 2vh, 1.75rem); }
 .v2-welcome {
   position: relative;
@@ -239,7 +284,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 }
 .v2-category-copy, .v2-project-copy { display: grid; gap: .25rem; min-width: 0; }
 .v2-category-copy strong { font-size: 1.0625rem; line-height: 1.25; }
-.v2-home small, .v2-composer .muted {
+.v2-home small, #v2-home-suggestion .muted {
   font-size: .84375rem;
   font-weight: 400;
   color: var(--v2-muted);
@@ -295,26 +340,28 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-home-links a:hover { background: var(--v2-hover); }
 .v2-composer {
   min-width: 0;
-  scroll-margin-top: calc(var(--bar-height) + 1rem);
+  width: 100%;
+  max-width: 80rem;
+  margin-inline: auto;
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  padding: 1rem 1.25rem;
+  padding: clamp(.5rem, 2dvh, 1rem) clamp(.5rem, 2cqi, 1.25rem);
   gap: .5rem 1rem;
   border-color: var(--v2-edge);
   box-shadow: 0 .75rem 2rem #08010938;
 }
-.v2-composer label { font-weight: 600; font-size: 1rem; color: inherit; margin: 0; }
-.v2-composer label, .v2-composer textarea { grid-column: 1 / -1; }
+.v2-composer label { grid-column: 1 / -1; font-weight: 600; font-size: 1rem; color: inherit; margin: 0; }
 .v2-composer textarea {
   font: inherit;
   color: inherit;
-  min-height: 3.5rem;
-  height: 3.5rem;
+  field-sizing: content;
+  min-height: 3rem;
+  max-height: clamp(3rem, 16dvh, 8rem);
+  resize: none;
+  overflow-y: auto;
   padding: .5rem;
 }
-
-.v2-composer .muted { margin: 0; }
 .v2-composer .v2-icon { color: var(--v2-sakura); }
 .v2-composer .v2-primary .v2-icon { color: inherit; order: 1; }
 .shell-v2 .new-project, .shell-v2 .home-error { max-width: 46rem; margin: 1.5rem auto; }
@@ -335,6 +382,19 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   .v2-welcome { padding-block: .25rem; }
   .v2-welcome .v2-sakura { width: 2rem; height: 2rem; }
   .v2-categories .v2-button { min-height: 5rem; padding-block: .75rem; }
+}
+@media (max-height: 34rem) {
+  .shell-v2 .v2-scroll .project-heading {
+    flex-flow: row wrap;
+    align-items: center;
+    gap: .5rem;
+    margin-bottom: .5rem;
+  }
+  .v2-scroll .project-heading h1 { margin: 0; }
+  .v2-scroll .project-tools { margin-bottom: .5rem; }
+  .v2-scroll .workspace-canvas { padding: .75rem; }
+  .v2-scroll .lia-chat p { margin-block: .375rem; }
+  .v2-composer { row-gap: .375rem; }
 }
 @container (max-width: 58rem) {
   .v2-recent-grid, .v2-categories { grid-template-columns: repeat(2, minmax(0, 1fr)); }

@@ -19,7 +19,7 @@ function homeComposer() {
   function suggest() {
     if (input.value.trim()) {
       showNewProject();
-      box.scrollIntoView({block: "start"});
+      document.getElementById("newproj").scrollIntoView({block: "start"});
     }
     suggestStartRoute();
   }
@@ -35,7 +35,8 @@ function homeComposer() {
     box.hidden = !enabled;
     document.getElementById("classic-assist").hidden = enabled;
     if (enabled) {
-      box.append(input, status, action);
+      box.append(input, action);
+      document.getElementById("v2-home-suggestion").append(status);
     } else {
       document.getElementById("classic-intent").append(input);
       document.getElementById("classic-suggestion").append(status);

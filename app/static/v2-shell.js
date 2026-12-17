@@ -185,7 +185,8 @@ window.LiaV2Shell = (() => {
     const composer = homeComposer();
     home.recent = homeNode("section", "v2-recent");
     recentProjects(entries, home.recent);
-    root.append(hero, categories(), home.recent, shortcuts, composer.box);
+    root.append(hero, categories(), home.recent, shortcuts);
+    document.getElementById("view").append(composer.box);
     return enabled => {
       root.hidden = !enabled;
       document.getElementById("classic-start").hidden = enabled;

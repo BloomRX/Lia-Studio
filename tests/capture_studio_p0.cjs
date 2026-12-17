@@ -10,7 +10,7 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 const sizes = [[1920,1080], [1280,850], [1280,720], [1024,600], [800,600], [760,560]];
 const matrix = sizes.flatMap(([w,h]) => [100,125,150].flatMap(zoom =>
   ['dark','light'].map(theme => ({w,h,zoom,theme}))));
-const index = ['# Lia Studio · P0.0 a P0.2', '',
+const index = ['# Lia Studio · P0.0 a P0.3', '',
   'Simulação de espaço útil em Chromium, com dados fictícios e sem execução. Zoom real no WebView2 pendente.',
   'Base ' + bundle.base + ' · árvore local sobre ' + bundle.head + ' · ' + new Date().toISOString(), '',
   '| Captura | PNG (px) | SHA-256 PNG | SHA-256 JSON |',
@@ -71,9 +71,11 @@ function scenario(theme) {
 async function measure() {
   await document.fonts.ready;
   const selectors = {
-    header:'.topbar', title:'#shell-context', sidebar:'#v2-sidebar', main:'#view',
-    surface:'.v2-composer, .workspace-canvas', field:'#np-intent, #conversation-panel textarea, #b-idea, .workspace-canvas > .lia-chat #lia-chat-prompt',
-    action:'.v2-composer .v2-primary, #conversation-panel button[type=submit], #b-submit button, .workspace-canvas > .lia-chat #lia-chat-send',
+    header:'.topbar', title:'#shell-context', toast:'#toast:not([hidden])', sidebar:'#v2-sidebar', main:'#view',
+    surface:document.querySelector('.v2-composer') ? '.v2-composer' : '.workspace-canvas',
+    middle:'#view > .v2-scroll',
+    field:'#np-intent, #conversation-panel textarea, #b-idea, #lia-chat-prompt',
+    action:'.v2-composer .v2-primary, #conversation-panel button[type=submit], #b-submit button, #lia-chat-send',
     form:'#newproj', dialog:'dialog[open]', dialogField:'dialog[open] input',
     log:'[role=log]', footer:'.foot', last:'[role=log] > :last-child'
   };
@@ -85,15 +87,24 @@ async function measure() {
       const r = el.getBoundingClientRect(), css = getComputedStyle(el);
       const hit = document.elementFromPoint(r.x+r.width/2, r.y+r.height/2);
       elements[key] = {rect:r.toJSON(), scrollTop:el.scrollTop, scrollHeight:el.scrollHeight,
+        clientHeight:el.clientHeight, overflowY:css.overflowY,
         bottomGap:visualViewport.height-r.bottom, centerHit:!!hit && el.contains(hit),
         visible:r.x>=0 && r.y>=0 && r.right<=innerWidth && r.bottom<=innerHeight,
-        font:css.fontFamily, color:css.color, background:css.backgroundColor,
+        font:css.fontFamily, color:css.color, background:css.backgroundColor, opacity:css.opacity,
         image:css.backgroundImage, border:css.borderColor, outline:css.outline,
         focused:el.matches(':focus-visible')};
+    }
+    function toastOverlap(target) {
+      if (!elements.toast || !target) return null;
+      const a = elements.toast.rect, b = target.rect;
+      return Math.max(0, Math.min(a.right,b.right)-Math.max(a.left,b.left)) *
+        Math.max(0, Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top));
     }
     const doc = document.documentElement;
     const main = getComputedStyle(document.querySelector('#view'));
     return {elements, hash:location.hash, theme:document.body.dataset.v2Theme, scale:document.body.dataset.v2Scale,
+      toastOverlapPx2:{title:toastOverlap(elements.title), surface:toastOverlap(elements.surface)},
+      strips:document.querySelectorAll('#view > .v2-composer:not([hidden])').length,
       viewport:[innerWidth, innerHeight], dpr:devicePixelRatio, scroll:[scrollX,scrollY],
       contentWidth:parseFloat(main.width)-parseFloat(main.paddingLeft)-parseFloat(main.paddingRight),
       overflow:[doc.scrollWidth-doc.clientWidth,doc.scrollHeight-doc.clientHeight],
@@ -112,9 +123,51 @@ async function measure() {
   throw Error('Geometria instável');
 }
 
+// A ação desabilitada usa o painel e o texto secundário da V2, ambos opacos.
+function actionContrast(action) {
+  if (action.opacity!=='1' || action.image!=='none') return 0;
+  function luminance(color) {
+    const rgb = /^rgb\((\d+), (\d+), (\d+)\)$/.exec(color);
+    if (!rgb) return NaN;
+    const [r,g,b] = rgb.slice(1).map(channel => {
+      const c = Number(channel)/255;
+      return c<=.04045 ? c/12.92 : ((c+.055)/1.055)**2.4;
+    });
+    return .2126*r + .7152*g + .0722*b;
+  }
+  const fg = luminance(action.color), bg = luminance(action.background);
+  return (Math.max(fg,bg)+.05)/(Math.min(fg,bg)+.05);
+}
+
+function checkGeometry(state, step, issues) {
+  const {header, title, toast, middle, surface, field, action, sidebar, footer, last} = state.elements;
+  const fail = reason => issues.push(step+' '+reason);
+  if (step==='lateral' && (!toast?.visible || !toast.centerHit || !title?.centerHit))
+    fail('aviso ou título ausente ou encoberto');
+  if (state.toastOverlapPx2.title>0) fail('aviso sobre o título');
+  if (state.toastOverlapPx2.surface>0) fail('aviso sobre a faixa de entrada');
+  if (!middle || !surface || !field || !action || state.strips!==1) return fail('sem miolo, faixa única, campo ou ação');
+  if (!(actionContrast(action)>=4.5)) fail('ação sem contraste opaco de 4,5:1');
+  if (state.overflow[1]>1 || state.scroll[1]!==0) fail('com rolagem da página');
+  if (surface.bottomGap<0 || surface.bottomGap>24 || !surface.visible) fail('faixa fora da base');
+  if (middle.rect.height<=0 || middle.rect.bottom>surface.rect.top || middle.rect.top<header.rect.bottom ||
+      middle.overflowY!=='auto')
+    fail('miolo sem espaço próprio');
+  for (const control of [field,action]) {
+    if (!control.centerHit || !control.visible || control.rect.left<sidebar.rect.right ||
+        control.rect.top<surface.rect.top || control.rect.bottom>surface.rect.bottom ||
+        (footer && control.rect.bottom>footer.rect.top)) fail('controle encoberto');
+  }
+  if (step.includes('multilinha') && (field.scrollHeight<=field.clientHeight ||
+      !['auto','scroll'].includes(field.overflowY))) fail('sem rolagem interna');
+  if (step==='cem-turnos-fim' && (!last || last.rect.bottom>middle.rect.bottom+1 ||
+      last.rect.bottom<=middle.rect.top)) fail('último turno inacessível');
+}
+
 async function run(browser, revision, options) {
   const {w,h,zoom,theme} = options;
-  const before = revision==='antes', files = bundle[revision], mock = scenario(theme);
+  const baseline = revision==='antes', files = bundle[revision], mock = scenario(theme);
+  const before = baseline && bundle.legacy;
   if (before) mock.allowTools();
   const factor = zoom/100;
   const context = await browser.newContext({viewport:{width:Math.round(w/factor),height:Math.round(h/factor)},
@@ -152,15 +205,17 @@ async function run(browser, revision, options) {
     assert.deepEqual(errors,[]);
     const png = await page.screenshot({fullPage:false,animations:'disabled',scale:'device'});
     const dimensions = [png.readUInt32BE(16),png.readUInt32BE(20)];
-    const json = JSON.stringify({revision:before ? bundle.base : bundle.head+' + worktree', staticHash,
-      source:before ? 'git show' : 'app/static', step, options, dimensions, mode:'espaço útil simulado',
+    const json = JSON.stringify({revision:baseline ? bundle.base : bundle.head+' + worktree', staticHash,
+      source:baseline ? 'git show' : 'app/static', step, options, dimensions, mode:'espaço útil simulado',
       chromium:browser.version(), node:process.version, os:process.platform, counts:mock.counts, ...state}, null, 2);
     const file = folder+'/'+step;
     fs.mkdirSync(path.join(dest,folder),{recursive:true});
     fs.writeFileSync(path.join(dest,file+'.png'),png);
     fs.writeFileSync(path.join(dest,file+'.json'),json);
     index.push('| '+file+' | '+dimensions.join('×')+' | '+sha(png)+' | '+sha(json)+' |');
-    if (!before) {
+    if (!baseline) {
+      const editable = !state.hash || state.hash==='#/home' || /^#\/project\/[^/]+$/.test(state.hash);
+      if (editable && step!=='arquivado' && !state.elements.dialog) checkGeometry(state,step,issues);
       if (state.parallel) issues.push(step+' com navegação paralela');
       if (state.overflow[0]>1) issues.push(step+' com estouro horizontal');
       if (!state.elements.title || !state.elements.sidebar) issues.push(step+' sem título ou lateral');
@@ -185,17 +240,55 @@ async function run(browser, revision, options) {
     await page.evaluate(value => {location.hash=value;},hash);
     await visible(selector);
   }
-  async function scroll(step) {
-    await page.evaluate(() => window.scrollTo({top:0,behavior:'instant'}));
+  async function scroll(step, initial) {
+    await page.evaluate(() => {
+      const middle = document.querySelector('#view > .v2-scroll');
+      if (middle) middle.scrollTop = 0;
+      else window.scrollTo({top:0,behavior:'instant'});
+    });
     const top = await snap(step+'-topo');
     await page.evaluate(() => {
+      const middle = document.querySelector('#view > .v2-scroll');
+      if (middle) {
+        middle.scrollTop = middle.scrollHeight;
+        return;
+      }
       const log = document.getElementById('lia-chat-log');
       if (log) log.scrollTop = log.scrollHeight;
       window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
     });
     const bottom = await snap(step+'-fim');
+    if (!baseline) {
+      const start = top.elements.middle, end = bottom.elements.middle;
+      if (end.scrollHeight>end.clientHeight) assert.ok(end.scrollTop>start.scrollTop);
+      const gaps = [initial,top,bottom].map(state => state.elements.surface.bottomGap);
+      assert.ok(Math.max(...gaps)-Math.min(...gaps)<=2,step+' deslocou a entrada');
+    }
     assert.ok(top.elements.field && bottom.elements.field);
     if (top.overflow[1]>1) assert.ok(bottom.scroll[1]>top.scroll[1]);
+  }
+  async function resize(area) {
+    if (w!==1280 || h!==720 || zoom!==100) return;
+    const widths = [1099,1101];
+    // Medir a largura útil do contêiner após a mudança da lateral e do padding.
+    for (const [boundary, estimate] of [[680,775],[800,900],[1100,1404]]) {
+      let width = estimate;
+      for (let i=0;i<4;i++) {
+        await page.setViewportSize({width,height:h});
+        const {contentWidth} = await page.evaluate(measure);
+        if (Math.abs(boundary-contentWidth)<0.5) break;
+        width += Math.round(boundary-contentWidth);
+      }
+      widths.push(width-1,width+1);
+    }
+    widths.sort((a,b)=>a-b);
+    for (const [direction,sequence] of [['ampliar',widths],['reduzir',[...widths].reverse()]]) {
+      for (const width of sequence) {
+        await page.setViewportSize({width,height:h});
+        await snap(area+'-'+direction+'-'+width);
+      }
+    }
+    await page.setViewportSize({width:w,height:h});
   }
   async function chat(id, archived=false) {
     await visible('#v2-sidebar [data-project-id="'+id+'"][aria-current=location]');
@@ -227,12 +320,13 @@ async function run(browser, revision, options) {
     const focus = await focusField('.v2-composer button','teclado');
     await page.locator('#np-intent').fill('Linha fictícia\n'.repeat(7));
     await snap('ideia-multilinha');
+    if (!before) await resize('inicio');
     await page.locator('#np-intent').fill('');
     await button(/^(Expandir|Recolher) navegação$/).click();
     await snap('lateral-alternada');
     await button(/^(Expandir|Recolher) navegação$/).click();
     await button(/^Ver todos/).click();
-    await scroll('todos');
+    await scroll('todos',home);
     await button('Ver recentes').click();
     await button(/^Aplicativo/).click();
     await page.getByLabel('Nome do projeto',{exact:true}).fill('Novo');
@@ -244,6 +338,8 @@ async function run(browser, revision, options) {
     await button('Criar e abrir').click();
     if (before) await visible('#bootstrap-fields');
     else await chat('p3');
+    // Mantenha o aviso real de criação até a troca pela lateral, mesmo em máquinas lentas.
+    if (!before) await page.locator('#toast:not([hidden])').evaluate(el => clearTimeout(el._t));
     const project = await snap('criado');
     const projectFocus = before ? await focusField('#b-origin','teclado-projeto') :
       await focusField('.lia-chat summary','teclado-projeto','Tab');
@@ -251,7 +347,7 @@ async function run(browser, revision, options) {
     else {
       if (focus!==projectFocus) issues.push('Foco diferente entre Início e projeto');
       for (const [key,props] of Object.entries({body:['background','color','font'],surface:['background','image'],
-        field:['color','background','border','font'],action:['color','background','font']})) {
+        field:['color','background','border','font'],action:['font']})) {
         for (const prop of props) {
           if (project.elements[key][prop]!==home.elements[key][prop]) issues.push(key+' '+prop);
         }
@@ -291,6 +387,7 @@ async function run(browser, revision, options) {
       assert.equal(await page.locator('#lia-chat-prompt').inputValue(),'');
     }
     const sidebar = await snap('lateral');
+    if (!before) await page.locator('#toast').evaluate(el => { el.hidden = true; });
     if (before) assert.equal(sidebar.hash,'#/project/p1/stage');
     await link('Arquivo (arquivado)').click();
     await page.waitForSelector('#v2-sidebar [data-project-id=p2][aria-current]');
@@ -328,8 +425,12 @@ async function run(browser, revision, options) {
         log.append(turn);
       }
     });
-    await scroll('cem-turnos');
+    await scroll('cem-turnos',recent);
     if (!before) {
+      await page.locator('#lia-chat-status').evaluate(el => { el.textContent='Erro fictício. '.repeat(40); });
+      await page.locator('#lia-chat-prompt').fill('Texto longo\n'.repeat(30));
+      await snap('historico-erro-multilinha');
+      await resize('chat');
       mock.allowTools();
       await direct('#/project/p0/conversa/production','#conversation-panel textarea');
       await snap('conversa');
@@ -343,36 +444,25 @@ async function run(browser, revision, options) {
     await link('Configurações').click();
     await visible('#v2-pref-auto');
     await snap('preferencias');
-    if (w===1280 && h===720 && zoom===100) {
-      const widths = [1099,1101];
-      // Ajustar pelo conteúdo efetivo, inclusive se o navegador reservar largura para a barra de rolagem.
-      for (const [boundary, estimate] of [[680,775],[800,900],[1100,1404]]) {
-        await page.setViewportSize({width:estimate,height:h});
-        const {contentWidth} = await page.evaluate(measure);
-        const center = estimate+Math.round(boundary-contentWidth);
-        widths.push(center-1,center+1);
-      }
-      widths.sort((a,b)=>a-b);
-      for (const [direction,sequence] of [['ampliar',widths],['reduzir',[...widths].reverse()]]) {
-        for (const width of sequence) {
-          await page.setViewportSize({width,height:h});
-          await snap(direction+'-'+width);
-        }
-      }
-    }
+    await resize('preferencias');
     if (!before && w===760 && zoom===150) {
       await button('Automático').click();
       await page.locator('#v2-pref-scale').selectOption('125');
       await button('Salvar alterações').click();
       await page.getByText('Preferências salvas.',{exact:true}).waitFor();
-      await direct('#/project/p0/stage/production','.stage-landing');
+      await direct('#/project/p0','#lia-chat-prompt');
       await page.reload();
-      await visible('.stage-landing');
+      await visible('#lia-chat-prompt');
       await visible('body[data-v2-scale="125"][data-v2-theme="dark"]');
-      await snap('automatico-escuro');
-      await page.emulateMedia({colorScheme:'light'});
-      await visible('body[data-v2-theme="light"]');
-      await snap('automatico-claro');
+      for (const [area,field] of [['chat','#lia-chat-prompt'],['inicio','#np-intent']]) {
+        if (area==='inicio') await link('Início').click();
+        await page.locator(field).fill('Texto fictício\n'.repeat(12));
+        for (const scheme of ['dark','light']) {
+          await page.emulateMedia({colorScheme:scheme});
+          await visible('body[data-v2-theme="'+scheme+'"]');
+          await snap('automatico-'+area+'-'+scheme+'-multilinha');
+        }
+      }
     }
     assert.deepEqual(errors,[]);
     if (issues.length) throw Error(issues.join(', '));
@@ -413,6 +503,6 @@ async function main() {
     fs.writeFileSync(path.join(dest,'INDICE.md'),index.join('\n')+'\n');
   }
   assert.deepEqual(failures,[]);
-  console.log('Matriz concluída. Consulte o-ux-p02/INDICE.md.');
+  console.log('Matriz concluída. Consulte INDICE.md na pasta de saída.');
 }
 main().catch(error => { console.error(error.message.split('\n')[0]); process.exitCode=1; });
