@@ -235,11 +235,12 @@ window.LiaV2ProjectDialog = (() => {
     const linked = node("div");
     linked.append(engine, node("h3", "Recursos vinculados"), links);
     const profile = data => details([["Perfil de engine", data.name]]);
-    const agentPanel = snapshot?.chat ? node("div") : agents(snapshot);
+    const deferAgents = snapshot?.chat || snapshot?.deferAgents;
+    const agentPanel = deferAgents ? node("div") : agents(snapshot);
     const tabs = LiaV2.tabs("Detalhes do projeto", [
       {label: "Geral", content: general(entry, dialog, title, base)},
       {label: "Agentes", content: agentPanel, async onActivate() {
-        if (!snapshot?.chat || agentPanel.children.length) return;
+        if (!deferAgents || agentPanel.children.length) return;
         agentPanel.append(LiaV2.state("Carregando…"));
         const config = await projectAgentStatus(entry.id, false);
         if (dialog.open) agentPanel.replaceChildren(agents(config));

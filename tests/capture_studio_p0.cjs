@@ -10,9 +10,11 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 const sizes = [[1920,1080], [1280,850], [1280,720], [1024,600], [800,600], [760,560]];
 const matrix = sizes.flatMap(([w,h]) => [100,125,150].flatMap(zoom =>
   ['dark','light'].map(theme => ({w,h,zoom,theme}))));
-const index = ['# Lia Studio · P0.0 a P0.4', '',
+const revisions = Object.keys(bundle.revisions);
+const index = ['# Lia Studio · P0.6', '',
   'Simulação de espaço útil em Chromium, com dados fictícios e sem execução. Zoom real no WebView2 pendente.',
-  'Base ' + bundle.base + ' · árvore local sobre ' + bundle.head + ' · ' + new Date().toISOString(), '',
+  'Antes ' + bundle.revisions.antes + ' · base P0.6 ' + bundle.revisions['base-p06'] +
+  ' · árvore local sobre ' + bundle.head + ' · ' + new Date().toISOString(), '',
   '| Captura | PNG (px) | SHA-256 PNG | SHA-256 JSON |',
   '|---|---|---|---|'];
 const entries = ['Atlas', 'Estudo de composição e referências para uma coleção muito extensa', 'Arquivo']
@@ -174,8 +176,11 @@ function checkGeometry(state, step, issues) {
 
 async function run(browser, revision, options) {
   const {w,h,zoom,theme} = options;
-  const baseline = revision==='antes', files = bundle[revision], mock = scenario(theme);
-  const before = baseline && bundle.legacy;
+  const files = bundle.files[revision], mock = scenario(theme);
+  const reference = bundle.revisions[revision];
+  // A base P0.6 já tem o modal de criação da P0.4 e ainda tem Dados locais na lateral.
+  const preModal = revision==='antes';
+  const before = preModal && bundle.legacy;
   if (before) mock.allowTools();
   const factor = zoom/100;
   const context = await browser.newContext({viewport:{width:Math.round(w/factor),height:Math.round(h/factor)},
@@ -193,7 +198,7 @@ async function run(browser, revision, options) {
         return await route.fulfill({contentType:type+'; charset=utf-8',body:files[name]});
       }
       const body = req.method()==='GET' ? null : req.postDataJSON();
-      if (!baseline && req.method()==='POST' && name==='/api/projects') {
+      if (!preModal && req.method()==='POST' && name==='/api/projects') {
         assert.deepEqual(body, {name:'Novo', start_route:'guided', project_type:'app'});
       }
       const json = mock.data(req.method(),name,body);
@@ -217,15 +222,15 @@ async function run(browser, revision, options) {
     assert.deepEqual(errors,[]);
     const png = await page.screenshot({fullPage:false,animations:'disabled',scale:'device'});
     const dimensions = [png.readUInt32BE(16),png.readUInt32BE(20)];
-    const json = JSON.stringify({revision:baseline ? bundle.base : bundle.head+' + worktree', staticHash,
-      source:baseline ? 'git show' : 'app/static', step, options, dimensions, mode:'espaço útil simulado',
+    const json = JSON.stringify({revision:reference || bundle.head+' + worktree', staticHash,
+      source:reference ? 'git show' : 'app/static', step, options, dimensions, mode:'espaço útil simulado',
       chromium:browser.version(), node:process.version, os:process.platform, counts:mock.counts, ...state}, null, 2);
     const file = folder+'/'+step;
     fs.mkdirSync(path.join(dest,folder),{recursive:true});
     fs.writeFileSync(path.join(dest,file+'.png'),png);
     fs.writeFileSync(path.join(dest,file+'.json'),json);
     index.push('| '+file+' | '+dimensions.join('×')+' | '+sha(png)+' | '+sha(json)+' |');
-    if (!baseline) {
+    if (!preModal) {
       const editable = !state.hash || state.hash==='#/home' || /^#\/project\/[^/]+$/.test(state.hash);
       if (editable && step!=='arquivado' && !state.elements.dialog) checkGeometry(state,step,issues);
       if (state.elements.form) {
@@ -279,7 +284,7 @@ async function run(browser, revision, options) {
       window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
     });
     const bottom = await snap(step+'-fim');
-    if (!baseline) {
+    if (!preModal) {
       const start = top.elements.middle, end = bottom.elements.middle;
       if (end.scrollHeight>end.clientHeight) assert.ok(end.scrollTop>start.scrollTop);
       const gaps = [initial,top,bottom].map(state => state.elements.surface.bottomGap);
@@ -342,13 +347,13 @@ async function run(browser, revision, options) {
     await page.locator('#np-intent').fill('Linha fictícia\n'.repeat(7));
     await snap('ideia-multilinha');
     if (!before) await resize('inicio');
-    await page.locator('#np-intent').fill(baseline ? '' : 'Quero um brief');
+    await page.locator('#np-intent').fill(preModal ? '' : 'Quero um brief');
     await button(/^(Expandir|Recolher) navegação$/).click();
     await snap('lateral-alternada');
     await button(/^(Expandir|Recolher) navegação$/).click();
     await button(/^Ver todos/).click();
     await scroll('todos',home);
-    if (!baseline) {
+    if (!preModal) {
       const readScroll = () => page.locator('.v2-scroll').evaluate(el=>el.scrollTop);
       const position = await readScroll();
       await button('Sugerir rota').click();
@@ -374,7 +379,7 @@ async function run(browser, revision, options) {
     await visible('#np-route-error');
     const creation = await snap('criacao-erro');
     if (before) assert.ok(creation.elements.form && !creation.elements.dialog);
-    if (!baseline) {
+    if (!preModal) {
       assert.ok(!mock.counts['POST /api/projects']);
       for (const [pair,area] of Object.entries(creation.formOverlapPx2)) {
         if (area!==0) issues.push('criacao-erro '+pair+': '+(area===null ? 'controle ausente' : area+' px² de sobreposição'));
@@ -384,7 +389,7 @@ async function run(browser, revision, options) {
     await button('Criar e abrir').click();
     if (before) await visible('#bootstrap-fields');
     else await chat('p3');
-    if (!baseline) {
+    if (!preModal) {
       assert.equal(mock.counts['POST /api/projects'],1);
       assert.equal(await page.locator('#lia-chat-prompt').inputValue(),'Quero um brief');
     }
@@ -407,7 +412,7 @@ async function run(browser, revision, options) {
     await visible('#newproj');
     const overChat = await snap('mais-no-projeto');
     await button('Cancelar').click();
-    if (!baseline) {
+    if (!preModal) {
       assert.equal(overChat.hash,project.hash);
       assert.equal(overChat.focus,'np-name');
       assert.ok(await page.locator('#v2-sidebar button[aria-label="Criar projeto"]:focus').count());
@@ -496,9 +501,15 @@ async function run(browser, revision, options) {
     await link('Biblioteca de Skills').click();
     await visible('.v2-library');
     await snap('biblioteca');
-    await link('Dados locais').click();
-    await visible('#view .banner');
-    await snap('recuperacao');
+    if (reference) {
+      await link('Dados locais').click();
+    } else {
+      await link('Configurações').click();
+      await page.getByRole('tab',{name:'Armazenamento',exact:true}).click();
+      await link('Verificar integridade e recuperação').click();
+    }
+    await visible('#view .banner.ok');
+    assert.equal((await snap('recuperacao')).hash,'#/recovery');
     await link('Configurações').click();
     await visible('#v2-pref-auto');
     await snap('preferencias');
@@ -529,7 +540,9 @@ async function run(browser, revision, options) {
 
 async function main() {
   assert.equal(matrix.length,36);
-  for (const files of [bundle.antes,bundle.depois]) {
+  assert.deepEqual(revisions,['antes','base-p06','depois']);
+  for (const revision of revisions) {
+    const files = bundle.files[revision];
     for (const file of ['app.js','conversation.js','v2-shell.js','v2-settings.js','styles.css','v2.css']) {
       assert.ok(files['/static/'+file]);
     }
@@ -547,7 +560,7 @@ async function main() {
   const browser = await chromium.launch({headless:true,channel:'chrome'});
   const failures = [];
   try {
-    for (const revision of ['antes','depois']) for (const options of matrix) {
+    for (const revision of revisions) for (const options of matrix) {
       try { await run(browser,revision,options); }
       catch (error) {
         const reason = error.message.split('\n')[0];

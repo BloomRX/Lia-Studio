@@ -1004,9 +1004,9 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   // Explorar uma fase não altera o estágio salvo nem duplica a pipeline.
   const phase = context.renderStageContext('delivery', {
     stage_gate: project.stage_gate, docs: ['GDD.md'], modules: [], qa: [],
-  }, null);
+  });
   assert.match(phase, /04 \/ FINALIZAÇÃO/);
-  assert.match(phase, /Build, Run e Agent reais ainda não estão conectados/);
+  assert.match(phase, /Consultar a fase não inicia execuções/);
   assert.match(phase, /estágio salvo continua/);
   const stageNav = context.renderStagePipeline(project.stage_gate, 'project-1', 'delivery');
   assert.equal((stageNav.match(/class="stage-step/g) || []).length, 4);
@@ -1054,44 +1054,48 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   assert.equal((view.innerHTML.match(/class="stage-pipeline"/g) || []).length, 1);
   assert.match(view.innerHTML, /<details class="project-tools">/);
   assert.match(view.innerHTML, /<details class="project-support">/);
-  assert.match(view.innerHTML, /id="lia-chat-probe"/);
+  assert.doesNotMatch(view.innerHTML, /id="lia-chat-probe"/);
+  assert.match(view.innerHTML, /href="#\/project\/project-1">Voltar ao Chat/);
   assert.equal(shellContext.textContent, 'Jogo');
   assert.match(view.innerHTML, /Como evoluir sem perder o rumo/);
   assert.match(view.innerHTML, /O estágio salvo continua/);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/qa\/production"/);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/assets\/production"/);
   assert.equal(context.document.body.dataset.space, 'project');
-  assert.match(view.innerHTML, /Build, Run e Agent reais ainda não estão conectados/);
+  assert.match(view.innerHTML, /Consultar a fase não inicia execuções/);
   assert.match(view.innerHTML, /Ainda não há Sessions neste projeto/);
   assert.ok(!pageCalls.some(({url}) => url.endsWith('/agent-runs')));
 
   agentRuntimeEnabled = true;
   agentRuns = [{status:'running'}, {status:'completed'}];
   await context.renderProject('project-1', 'stage', 'production');
-  assert.equal((view.innerHTML.match(/2 execuções de agente\. Há execução ativa\./g) || []).length, 1);
+  assert.ok(!pageCalls.some(({url}) => url.includes('/agent-')));
   assert.equal((view.innerHTML.match(/href="#\/project\/project-1\/agents\/production">Conversas e agentes</g) || []).length, 1);
+  assert.doesNotMatch(view.innerHTML, /ainda não estão conectados|runtime de código não conectado/);
+
+  await context.renderProject('project-1', 'agents', 'production');
+  assert.equal((view.innerHTML.match(/2 execuções de agente\. Há execução ativa\./g) || []).length, 1);
   assert.doesNotMatch(view.innerHTML, /ainda não estão conectados|runtime de código não conectado|Ainda não há Sessions/);
 
   agentRuns = [{status:'cancellation_pending'}];
-  await context.renderProject('project-1', 'stage', 'mvp');
+  await context.renderProject('project-1', 'agents', 'mvp');
   assert.match(view.innerHTML, /1 execução de agente\. Há execução ativa\./);
-  assert.doesNotMatch(view.innerHTML, /hoje só existe Session simulada/);
 
   agentRuns = [{status:'completed'}];
-  await context.renderProject('project-1', 'stage', 'production');
+  await context.renderProject('project-1', 'agents', 'production');
   assert.match(view.innerHTML, /1 execução de agente\. Nenhuma execução ativa\./);
 
   agentRuns = [];
-  await context.renderProject('project-1', 'stage', 'production');
+  await context.renderProject('project-1', 'agents', 'production');
   assert.match(view.innerHTML, /0 execuções de agente\. Nenhuma execução ativa\./);
 
   agentError = '/agent-runs';
-  await context.renderProject('project-1', 'stage', 'production');
+  await context.renderProject('project-1', 'agents', 'production');
   assert.match(view.innerHTML, /Runtime de agente habilitado\. Histórico de execuções indisponível/);
   assert.doesNotMatch(view.innerHTML, /0 execuções de agente|ainda não estão conectados|Ainda não há Sessions/);
 
   agentError = '/agent-runtime';
-  await context.renderProject('project-1', 'stage', 'production');
+  await context.renderProject('project-1', 'agents', 'production');
   assert.match(view.innerHTML, /Não foi possível consultar o runtime de agente/);
   assert.doesNotMatch(view.innerHTML, /ainda não estão conectados|Ainda não há Sessions/);
   agentError = '';

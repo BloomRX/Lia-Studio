@@ -47,8 +47,6 @@ window.LiaV2Shell = (() => {
   list.setAttribute("aria-label", "Projetos");
   sidebar.append(toggle, area("home", "Início", "home"), heading, list,
     area("skills", "Biblioteca de Skills", "library"),
-    link("Animações", "/static/animation.html", "animation"),
-    area("recovery", "Dados locais", "data"),
     area("config", "Configurações", "settings", "#/config/v2/general"));
 
   function expand(expanded) {
@@ -175,10 +173,11 @@ window.LiaV2Shell = (() => {
     const hero = homeNode("header", "v2-welcome");
     hero.append(LiaV2.icon("sakura"), homeNode("h1", "", "O que vamos criar hoje?"),
       homeNode("p", "", "Escolha uma categoria, retome um projeto ou descreva uma ideia para escolher uma rota."));
-    const shortcuts = homeNode("div", "v2-home-links");
+    const shortcuts = homeNode("nav", "v2-home-links");
+    shortcuts.setAttribute("aria-label", "Ferramentas");
     const example = LiaV2.button("Carregar exemplo local", {symbol: "project"});
     example.addEventListener("click", loadExample);
-    shortcuts.append(example, link("Criar Skill", "#/skills/new", "add"));
+    shortcuts.append(example, link("Animações", "/static/animation.html", "animation"));
     const composer = homeComposer();
     home.recent = homeNode("section", "v2-recent");
     recentProjects(entries, home.recent);
@@ -275,7 +274,7 @@ window.LiaV2Shell = (() => {
   }
 
   function setSpace(next, project) {
-    space = next;
+    space = next === "recovery" ? "config" : next;
     home = undefined;
     active = project;
     if (active) projects?.set(active.id, active);
@@ -310,5 +309,6 @@ window.LiaV2Shell = (() => {
     window.LiaV2Settings?.appearance();
   });
   switcher.hidden = !compatibility;
-  return {setSpace, homeReady, projectChanged};
+  const accountsHref = compatibility ? "#/config/accounts" : "#/config/v2/accounts";
+  return {setSpace, homeReady, projectChanged, accountsHref};
 })();

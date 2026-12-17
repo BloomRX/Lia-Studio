@@ -360,10 +360,11 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
         this.append(panel);
       }
       for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
-        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|bootstrap-fields|b-|doc-|lia-chat-|reopen-project|mode-sel|combo-json|gateway-|skill-)/.test(id)) continue;
+        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|bootstrap-fields|b-|doc-|dec-select|lia-chat-|reopen-project|mode-sel|combo-json|gateway-|skill-|handoff-|history-task)/.test(id)) continue;
         assert.ok(!mounted.has(id), 'id duplicado: ' + id);
         mounted.add(id);
         nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
+        if (id === 'handoff-preview') nodes[id].style = {};
         const parent = id.startsWith('np-') && id !== 'np-intent' ? nodes.newproj :
           id.startsWith('b-') ? nodes['bootstrap-fields'] : null;
         (parent || this).append(nodes[id]);
@@ -377,6 +378,12 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
             if (nodes[id].children.length === 1 || attrs.includes('selected')) nodes[id].value = value;
           }
         }
+      }
+      for (const [, i] of html.matchAll(/class="recover-btn" data-i="(\d+)"/g)) {
+        const restore = new Element('button');
+        restore.classList.add('recover-btn');
+        restore.dataset.i = i;
+        this.append(restore);
       }
       if (!html.includes('name="np-route"')) return;
       radios = [...html.matchAll(/name="np-route" value="(\w+)"([^>]*)>/g)].map(([, value, attrs]) => {
@@ -435,6 +442,7 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
         return null;
       },
       querySelectorAll(selector) {
+        if (selector === '#view .recover-btn') return nodes.view.children.filter(el => el.classes.includes('recover-btn'));
         if (selector === '[data-project-name]') return projectLabels;
         if (selector === 'input[name="np-route"]') return radios;
         if (selector === '#bootstrap-fields input, #bootstrap-fields textarea')
@@ -546,6 +554,215 @@ function chatFixture(id, project_type) {
   return {entry:{id, name:'Estudo ' + id, ...(project_type && {project_type})},
     stage_gate:{stage:'production', blockers:['revisão'], history:['preparation']},
     modules:[{name:'Conversas', tasks:[{name:'Conversa livre'}]}], runs:[{status:'running'}]};
+}
+
+async function parityStudio() {
+  const app = studio('');
+  await settle();
+  for (const id of ['a', 'b']) {
+    const path = '/api/projects/' + id;
+    const data = chatFixture(id, id === 'a' ? 'app' : 'research');
+    data.entry.revision = 'r1';
+    data.docs = ['SCOPE.md', 'DECISIONS.md'];
+    data.modules = [{id:'m', name:'M', tasks:[{id:'t', name:'T'}]}];
+    app.fixtures[path] = data;
+    app.fixtures[path + '/agent-runtime'] = {enabled:false};
+    app.fixtures[path + '/handoff'] = {exists:false};
+    app.fixtures[path + '/runs'] = {runs:[{id:'r', module_id:'m', task_id:'t', status:'completed'}]};
+    for (const doc of data.docs) app.fixtures[path + '/docs/' + doc] = {content:id + doc};
+  }
+  app.fixtures['/api/projects'] = {projects:['a','b'].map(id => app.fixtures['/api/projects/' + id].entry)};
+  app.fixtures['/api/storage/health'] = {issues:[{name:'qa.json', project_id:'a', backup_available:true}]};
+  await app.go('#/home');
+  return app;
+}
+
+test('P0.6 • atalhos equivalentes, links salvos, conflito e retorno ao Chat do mesmo projeto', async () => {
+  const {nodes, sidebar, body, fixtures, calls, go, canLeave} = await parityStudio();
+  assert.deepEqual(sidebar.children.filter(el => el.tag === 'a').map(el => el.href),
+    ['#/home', '#/skills', '#/config/v2/general']);
+  await go(sidebar.children.find(el => el.href === '#/skills').href);
+  await go(descendants(nodes.view).find(el => el.href === '#/skills/new').href);
+  assert.ok(descendants(nodes.view).some(el => el.tag === 'textarea'));
+  const settings = sidebar.children.find(el => el.href === '#/config/v2/general');
+  assert.equal(settings.attrs['aria-label'], 'Configurações');
+  await go(settings.href);
+  assert.equal(checkSettings(nodes, 0).links[0].href, '#/config');
+  click(checkSettings(nodes, 0).tabs[4]);
+  const recovery = checkSettings(nodes, 4).links[0];
+  assert.equal(recovery.textContent, 'Verificar integridade e recuperação');
+  await go(recovery.href);
+  assert.match(nodes.view.innerHTML, /Restaurar backup/);
+
+  await go('#/project/a/runs/mvp/task/m/t');
+  assert.equal(nodes['history-task'].value, 'm/t');
+  assert.match(nodes.view.innerHTML, /href="#\/project\/a\/runs\/mvp\/run\/r"/);
+  const back = () => go(nodes.view.innerHTML.match(/href="([^"]+)">Voltar ao Chat/)[1]);
+  const tool = key => go(nodes.view.innerHTML.match(new RegExp('href="(#/project/a/' + key + '/production)"'))[1]);
+  await back();
+  assert.equal(nodes['shell-context'].textContent, 'Estudo a');
+  editGeneral(nodes['lia-chat-prompt'], 'Mensagem de A');
+  await tool('docs');
+  assert.doesNotMatch(nodes.view.innerHTML, /lia-chat-(prompt|probe|send)/);
+  nodes['doc-sel'].value = 'DECISIONS.md';
+  await nodes['doc-sel'].onchange();
+  const editor = nodes['doc-content'];
+  editor.value = 'Documento em edição';
+  editor.oninput();
+  const open = () => inspectProject(body, nodes['v2-project-details'].children[0]);
+  const form = open();
+  editGeneral(form.description, 'Minha descrição');
+  const current = {...fixtures['/api/projects/a'].entry, name:'Alteração externa', revision:'r2'};
+  fixtures['/api/projects/a/general'] = Response.json({current}, {status:409});
+  activateControl(form.save);
+  await settle();
+  assert.match(form.status.textContent, /projeto mudou/);
+  assert.equal(form.description.value, 'Minha descrição');
+  fixtures['/api/projects/a'].entry = current;
+  pressEscape(form.dialog);
+  assert.equal(nodes['doc-content'], editor);
+  await back();
+  assert.equal(nodes['lia-chat-prompt'].value, 'Mensagem de A');
+  await tool('bootstrap');
+  nodes['b-idea'].value = 'Ideia de A';
+  await back();
+  assert.equal(nodes['lia-chat-prompt'].value, 'Mensagem de A');
+  await tool('agents');
+  assert.equal(nodes.view.innerHTML.match(/href="#\/project\/a\/conversa\/production"/g).length, 1);
+  await go('#/project/b/docs/mvp');
+  assert.equal(nodes['doc-content'].value, 'bSCOPE.md');
+  await back();
+  assert.equal(nodes['lia-chat-prompt'].value, '');
+  // O índice pode passar a listar só os documentos já gravados.
+  fixtures['/api/projects/a'].docs = ['SCOPE.md'];
+  await go('#/project/a/docs/production');
+  assert.equal(nodes['doc-sel'].value, 'DECISIONS.md');
+  assert.equal(nodes['doc-content'].value, 'Documento em edição');
+  const resumed = open();
+  assert.equal(resumed.description.value, 'Minha descrição');
+  assert.match(resumed.status.textContent, /projeto mudou/);
+  pressEscape(resumed.dialog);
+  await tool('bootstrap');
+  assert.equal(nodes['b-idea'].value, 'Ideia de A');
+  await back();
+  assert.equal(nodes['lia-chat-prompt'].value, 'Mensagem de A');
+  assert.equal(canLeave(), false);
+  assert.deepEqual(calls.filter(([method]) => method !== 'GET'), [['PUT','/api/projects/a/general']]);
+});
+
+test('P0.6 • links de leitura não descobrem CLIs nem reconciliam execuções', async () => {
+  const {fixtures, nodes, go, calls, body, context} = await parityStudio();
+  const path = '/api/projects/a';
+  delete fixtures[path].entry.project_type; // índice antigo, sem tipo
+  fixtures[path + '/agent-runtime'] = {enabled:true, agents:{codex:{model:'Fictício'}}};
+  // Os três links usam o mesmo GET cuja paridade em disco é verificada em test_project_journey_parity.
+  for (const [route, heading] of [
+    ['stage/production', 'Como evoluir sem perder o rumo?'],
+    ['overview', 'Visão geral'],
+    ['plan', 'Plano — módulos e tarefas'],
+  ]) {
+    const start = calls.length;
+    await go('#/project/a/' + route);
+    assert.ok(nodes.view.innerHTML.includes('<h1>' + heading + '</h1>'), route);
+    assert.deepEqual(calls.slice(start), [['GET', path]], route);
+  }
+  fixtures[path + '/gameplay-loop'] = {observations:[]};
+  fixtures[path + '/godot'] = {};
+  fixtures[path + '/vertical-slice'] = {tasks:[]};
+  fixtures[path + '/assets'] = {assets:[]};
+  fixtures[path + '/evidence'] = {evidence:[]};
+  for (const [section] of vm.runInContext('SECTIONS', context)) {
+    if (['agents', 'conversa'].includes(section)) continue;
+    const start = calls.length;
+    await go('#/project/a/' + section + '/delivery');
+    assert.ok(calls.slice(start).every(([method, url]) => method === 'GET' && !url.includes('agent-')), section);
+    assert.ok(nodes.view.innerHTML.includes('/' + section + '/delivery" aria-current="page"'), section);
+    assert.match(nodes.view.innerHTML, /Voltar ao Chat/);
+    assert.doesNotMatch(nodes.view.innerHTML, /lia-chat-prompt/);
+  }
+  const {tabs, dialog} = inspectProject(body, nodes['v2-project-details'].children[0]);
+  assert.ok(calls.every(([method, url]) => method === 'GET' && !url.includes('agent-')));
+  click(tabs[1]);
+  await settle();
+  assert.match(visibleText(dialog), /Fictício/);
+  assert.deepEqual(calls.filter(([,url]) => url.includes('agent-')), [['GET',path + '/agent-runtime']]);
+});
+
+test('P0.6 • sair do painel antes da resposta do runtime impede a reconciliação tardia', async () => {
+  const {fixtures, go, calls} = await parityStudio();
+  const path = '/api/projects/a';
+  delete fixtures[path].entry.project_type;
+  let finish;
+  fixtures[path + '/agent-runtime'] = new Promise(resolve => { finish = resolve; });
+  await go('#/project/a/agents');
+  assert.deepEqual(calls.at(-1), ['GET', path + '/agent-runtime']);
+  await go('#/project/a/plan');
+  finish({enabled:true});
+  await settle();
+  assert.ok(!calls.some(([,url]) => url.endsWith('/agent-runs')));
+});
+
+test('P0.6 • arquivar pela lista e reabrir pelo Chat conserva a edição e o projeto selecionado', async () => {
+  const {nodes, fixtures, go, calls, sidebar} = await parityStudio();
+  const project = fixtures['/api/projects/a'].entry;
+  await go('#/project/a');
+  editGeneral(nodes['lia-chat-prompt'], 'Rascunho antes de arquivar');
+  await go('#/home');
+  const [heading, , list] = nodes['v2-home'].children[2].children;
+  click(heading.children[1]);
+  const [, archive] = list.children[0].children;
+  assert.equal(archive.textContent, 'Arquivar');
+  fixtures['/api/projects/a/archive'] = Object.assign(project, {archived:true});
+  click(archive);
+  await settle();
+  const archived = sidebar.children[3].children.find(el => el.dataset.projectId === 'a');
+  assert.match(archived.title, /arquivado/);
+  await go(archived.href);
+  assert.ok(!nodes['lia-chat-prompt']);
+  fixtures['/api/projects/a/reopen'] = Object.assign(project, {archived:false});
+  click(nodes['reopen-project']);
+  await settle();
+  assert.equal(nodes['lia-chat-prompt'].value, 'Rascunho antes de arquivar');
+  assert.deepEqual(sidebar.children[3].children.filter(el => el.attrs['aria-current']).map(el => el.dataset.projectId), ['a']);
+  assert.deepEqual(calls.filter(([method]) => method !== 'GET'), [
+    ['POST','/api/projects/a/archive'], ['POST','/api/projects/a/reopen'],
+  ]);
+});
+
+for (const action of ['preview', 'save', 'recover']) {
+  test('P0.6 • resposta tardia de ' + action + ' em A não altera a tela de B', async () => {
+    const {nodes, context, window, fixtures, go, location} = await parityStudio();
+    let finish;
+    const delayed = new Promise(resolve => { finish = resolve; });
+    context.confirm = () => true;
+    let request;
+    if (action === 'recover') {
+      await go('#/recovery');
+      fixtures['/api/storage/recover'] = delayed;
+      request = context.document.querySelectorAll('#view .recover-btn')[0].onclick();
+    } else {
+      await go('#/project/a/handoff/mvp');
+      const path = '/api/projects/a/handoff';
+      fixtures[path + '/preview'] = action === 'preview' ? delayed : {digest:'a', content:'Prévia A'};
+      request = window.previewHandoff();
+      if (action === 'save') {
+        await request;
+        fixtures[path] = delayed;
+        request = window.saveHandoff();
+      }
+    }
+    await go('#/project/b/handoff/delivery');
+    const preview = nodes['handoff-preview'];
+    const notice = nodes.toast.textContent;
+    finish({digest:'a', content:'Prévia A'});
+    await request;
+    await settle();
+    assert.equal(location.hash, '#/project/b/handoff/delivery');
+    assert.equal(nodes['shell-context'].textContent, 'Estudo b');
+    assert.ok(preview === nodes['handoff-preview']);
+    assert.notEqual(preview.textContent, 'Prévia A');
+    assert.equal(nodes.toast.textContent, notice);
+  });
 }
 
 test('P0.3 • Ver todos e a criação mantêm a entrada do Início fora do conteúdo rolável', async () => {
@@ -1294,6 +1511,7 @@ test('Geral no workspace atualiza os títulos sem remontar o editor e mantém a 
   fixtures['/api/projects/ab/general'] = {...entry, name: unsafe, revision: 'r2'};
   editGeneral(a.name, unsafe);
   activateControl(a.save);
+  assert.deepEqual(calls.slice(baseline), [['PUT', '/api/projects/ab/general']]);
   activateControl(a.tabs[1]);
   await settle();
   assert.equal(focused, a.tabs[1]);
@@ -1307,7 +1525,7 @@ test('Geral no workspace atualiza os títulos sem remontar o editor e mantém a 
   assert.equal(focused, trigger);
   assert.equal(nodes['doc-content'], editor);
   assert.equal(editor.value, 'Rascunho no editor');
-  assert.deepEqual(calls.slice(baseline), [['PUT', '/api/projects/ab/general']]);
+  assert.deepEqual(calls.slice(baseline + 1), [['GET', '/api/projects/ab/agent-runtime']]);
 });
 
 test('Geral rejeita conflito sem trocar a revisão do rascunho nem regravar', async () => {
@@ -1450,7 +1668,9 @@ test('Consulta no projeto usa dados locais e preserva documentos, mensagem, fase
   assert.equal(nodes['doc-save'].disabled, false);
   assert.equal(nodes['lia-chat-prompt'].value, 'Mensagem em edição');
   assert.equal(location.hash, route);
-  assert.deepEqual(calls.slice(baseline), [['GET', '/api/projects/ab/assets/resource-catalog']]);
+  assert.deepEqual(calls.slice(baseline), [
+    ['GET', '/api/projects/ab/agent-runtime'], ['GET', '/api/projects/ab/assets/resource-catalog'],
+  ]);
 
   const beforeSwitch = calls.length;
   const old = inspectProject(body, trigger);
@@ -1466,7 +1686,7 @@ test('Consulta no projeto usa dados locais e preserva documentos, mensagem, fase
   click(next.tabs[1]);
   await settle();
   assert.doesNotMatch(visibleText(next.dialog), /Modelo salvo|Nome atual/);
-  assert.deepEqual(calls.slice(beforeNext), [], 'Geral e Agentes usam apenas dados locais no segundo projeto');
+  assert.deepEqual(calls.slice(beforeNext), [['GET', '/api/projects/a/agent-runtime']]);
   await go(route);
   assert.deepEqual(calls.slice(beforeSwitch).filter(([method]) => method !== 'GET'), [],
     'a troca de projeto com o diálogo aberto não deve escrever');
@@ -1485,9 +1705,9 @@ test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao vol
   click(button);
   assert.ok(!sidebar.hidden && body.classes.includes('shell-v2'));
   assert.equal(focused, button);
-  const [toggle, start, heading, list, skills, animation, recovery, config] = sidebar.children;
-  assert.deepEqual([start, skills, animation, recovery, config].map(a => a.href),
-    ['#/home', '#/skills', '/static/animation.html', '#/recovery', '#/config/v2/general']);
+  const [toggle, start, heading, list, skills, config] = sidebar.children;
+  assert.deepEqual([start, skills, config].map(a => a.href),
+    ['#/home', '#/skills', '#/config/v2/general']);
   assert.equal(start.attrs['aria-current'], 'page');
   assert.equal(list.children[0].children[1].textContent, unsafe);
   assert.equal(list.children[1].href, '#/project/ab');
@@ -1529,11 +1749,10 @@ test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao vol
   await go('#/skills/new');
   assert.equal(skills.attrs['aria-current'], 'page');
   await go('#/recovery');
-  assert.equal(recovery.attrs['aria-current'], 'page');
+  assert.equal(config.attrs['aria-current'], 'page');
   assert.equal(skills.attrs['aria-current'], undefined);
   await go(config.href);
   assert.equal(config.attrs['aria-current'], 'page');
-  assert.equal(recovery.attrs['aria-current'], undefined);
   click(heading.children[1]);
   assert.equal(location.hash, config.href);
   assert.equal(focused, nodes['np-name']);
@@ -1541,7 +1760,7 @@ test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao vol
 
 const settingsTabs = [
   ['general', 'Geral', ['#/config', '#/config/engines']],
-  ['accounts', 'Contas e agentes', ['#/config/accounts', '#/config']],
+  ['accounts', 'Contas e agentes', []],
   ['execution', 'Execução', []],
   ['permissions', 'Permissões', ['#/home']],
   ['storage', 'Armazenamento', ['#/recovery']],
@@ -1962,8 +2181,8 @@ test('Contas preserva os dois formulários entre abas, lateral, erro e resposta 
   await go(location.hash);
   assert.notEqual(get('account-add'), add);
   check();
-  const [, home, , projects, skills, , recovery, config] = sidebar.children;
-  for (const link of [config, skills, recovery, projects.children[1], home]) {
+  const [, home, , projects, skills, config] = sidebar.children;
+  for (const link of [config, skills, {href:'#/recovery'}, projects.children[1], home]) {
     await go(link.href);
     assert.equal(get('account-add'), undefined);
     let release;
@@ -2037,6 +2256,8 @@ test('Provedores recupera endereço, JSON incompleto e modo pelas cinco abas e l
   fixtures['/api/gateway/connection'] = {address: saved};
   const providers = checkSettings(nodes, 0).links[0].href;
   await go(providers);
+  assert.match(nodes.view.innerHTML, /href="#\/config\/v2\/accounts"/);
+  assert.doesNotMatch(nodes.view.innerHTML, /href="#\/config\/accounts"/);
   assert.equal(nodes['gateway-address'].value, saved);
   assert.deepEqual([...nodes.view.innerHTML.matchAll(/<(?:input|textarea|select)\b[^>]*\bid="([^"]+)"/g)]
     .map(match => match[1]), ['mode-sel', 'gateway-address', 'gateway-key', 'combo-json']);
@@ -2046,7 +2267,7 @@ test('Provedores recupera endereço, JSON incompleto e modo pelas cinco abas e l
     get() { assert.fail('A captura não pode ler a chave'); },
     set(value) { assert.equal(value, ''); },
   });
-  const [, home, , projects, skills, animation, recovery, config] = sidebar.children;
+  const [, home, , projects, skills, config] = sidebar.children;
   const json = '{\n  "mode": "fallback"';
   nodes['combo-json'].value = json;
   nodes['mode-sel'].value = 'local';
@@ -2064,7 +2285,7 @@ test('Provedores recupera endereço, JSON incompleto e modo pelas cinco abas e l
   assert.equal(nodes['combo-json'].value, json);
   assert.equal(nodes['mode-sel'].value, 'local');
   for (const route of [...settingsTabs.map(([key]) => '#/config/v2/' + key),
-    home.href, skills.href, recovery.href, projects.children[1].href]) {
+    home.href, skills.href, '#/recovery', projects.children[1].href]) {
     await go(route);
     assert.equal(nodes['combo-json'], undefined);
     await go(providers);
@@ -2073,7 +2294,6 @@ test('Provedores recupera endereço, JSON incompleto e modo pelas cinco abas e l
     assert.equal(nodes['gateway-address'].value, address, route);
   }
   assert.ok(calls.every(([method]) => method === 'GET'));
-  assert.equal(animation.href, '/static/animation.html');
   const leave = () => window.dispatchEvent(new Event('beforeunload', {cancelable: true}));
   assert.equal(leave(), false);
   nodes['combo-json'].value = '';
@@ -2101,7 +2321,8 @@ test('Somente os links explícitos abrem o cadastro, engines e recuperação', a
   const engines = checkSettings(nodes, 0).links[1].href;
   await go('#/config/v2/accounts');
   assert.deepEqual(opened, []);
-  await go(checkSettings(nodes, 1).links[0].href);
+  checkSettings(nodes, 1);
+  await go('#/config/accounts'); // link salvo do cadastro clássico
   await go(engines);
   await go(engines + '/ab');
   assert.deepEqual(opened, ['accounts', ['engines', undefined], ['engines', 'ab']]);
@@ -2166,7 +2387,8 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   assert.equal(first.children[1].children[0].textContent, unsafe);
   assert.match(first.children[1].children[1].textContent, /Atualizado em .*2026/);
   assert.equal(second.children[1].children[1].textContent, 'MVP jogável');
-  assert.deepEqual(links.children.slice(1).map(a => a.href), ['#/skills/new']);
+  assert.equal(links.attrs['aria-label'], 'Ferramentas');
+  assert.deepEqual(links.children.slice(1).map(a => a.href), ['/static/animation.html']);
   assert.ok(full.hidden);
   click(all);
   assert.ok(grid.hidden && !full.hidden);

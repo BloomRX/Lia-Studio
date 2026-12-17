@@ -188,14 +188,7 @@ window.LiaV2Settings = (() => {
     if (section.key === "accounts") {
       const accounts = node("div");
       accounts.id = "v2-accounts";
-      const links = node("nav");
-      links.className = "settings-nav";
-      for (const [text, href] of [["Cadastro clássico", "#/config/accounts"], ["Configurar provedores", "#/config"]]) {
-        const link = node("a", text);
-        link.href = href;
-        links.append(link);
-      }
-      panel.append(accounts, links);
+      panel.append(accounts);
       return panel;
     }
     const grid = node("div");

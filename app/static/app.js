@@ -622,9 +622,10 @@ async function renderRecovery() {
           await api("POST", "/api/storage/recover", {
             name: issue.name, project_id: issue.project_id, confirm: true,
           });
+          if (!current()) return;
           toast("Backup restaurado. Revise os dados recuperados.");
-          renderRecovery();
-        } catch (e) { toast("Recuperação falhou: " + e.message); }
+          await renderRecovery();
+        } catch (e) { if (current()) toast("Recuperação falhou: " + e.message); }
       };
     });
   } catch (e) { if (!current()) return; view.innerHTML = `<div class="banner danger">Não foi possível verificar dados: ${esc(e.message)}</div>`; }
@@ -679,7 +680,7 @@ function wireProjectPanel(selector, key) {
   });
 }
 
-async function projectAgentStatus(pid, includeRuns) {
+async function projectAgentStatus(pid, includeRuns, current = () => true) {
   const base = `/api/projects/${encodeURIComponent(pid)}`;
   const config = await api("GET", `${base}/agent-runtime`).catch(() => null);
   if (typeof config?.enabled !== "boolean") return {status: "Não foi possível consultar o runtime de agente."};
@@ -688,7 +689,7 @@ async function projectAgentStatus(pid, includeRuns) {
     .map(([name, agent]) => [name, agent.model])};
   if (!config.enabled) return {agents, status: null};
   // Listar execuções pode reconciliar e gravar estado. A abertura genérica é passiva.
-  if (!includeRuns) return {agents, status: "Runtime de agente habilitado."};
+  if (!includeRuns || !current()) return {agents, status: "Runtime de agente habilitado."};
   try {
     const {runs} = await api("GET", `${base}/agent-runs`);
     const count = runs.length;
@@ -753,10 +754,16 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
     return;
   }
 
-  const {status: agentStatus, agents} = await projectAgentStatus(pid, game);
+  const compatibility = location.search === "?classic=1";
+  // Só as ferramentas de agente descobrem CLIs. Apenas o painel de agentes
+  // pode reconciliar o histórico ao abrir, inclusive no modo clássico.
+  const deferAgents = !["agents", "conversa"].includes(section);
+  const {status: agentStatus, agents} = deferAgents
+    ? {status: null}
+    : await projectAgentStatus(pid, section === "agents" && game, current);
   if (!current()) return;
   let content = "";
-  if (section === "stage") content = renderStageContext(selectedStage, data, agentStatus);
+  if (section === "stage") content = renderStageContext(selectedStage, data);
   else if (section === "overview") content = await projectOverview(pid, data);
   else if (section === "bootstrap") content = await projectBootstrap(pid, data);
   else if (section === "docs") content = await projectDocs(pid, data);
@@ -766,7 +773,6 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
   else if (section === "handoff") content = await projectHandoff(pid, data);
   else if (section === "execute") content = projectExecute(pid, data, selectedStage);
   else if (section === "agents") content = `<h2>Conversas e agentes</h2>
-    <p><a class="quick-link" href="#/project/${esc(pid)}/conversa/${selectedStage}">Abrir conversa com agente →</a></p>
     <div id="agent-panel"><p role="status">Carregando Agent Runtime…</p></div>`;
   else if (section === "conversa") content = `<h2>Conversa com agente</h2>
     <p>O envio inicia uma execução e pode criar um módulo e uma tarefa no plano.</p>
@@ -787,7 +793,9 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
 
   if (!current()) return;
   const recent = data.recent_sessions || [];
-  const localChat = !entry.archived && !["conversa", "agents", "execute"].includes(section);
+  // Só o modo de compatibilidade mantém a conversa embutida nas ferramentas.
+  const localChat = compatibility && !entry.archived &&
+    !["conversa", "agents", "execute"].includes(section);
   const support = `<details class="project-support">
     <summary>Acompanhamento${localChat ? " e conversa local" : ""}</summary>
     <div class="panel-body">
@@ -812,7 +820,7 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
   wireProjectPanel(".project-tools", "lia-ui-left-collapsed");
   wireProjectPanel(".project-support", "lia-ui-right-collapsed");
   if (window.LiaV2ProjectDialog) {
-    const snapshot = {agents, engine: data.engine, policy: data.runtime_policy};
+    const snapshot = {agents, deferAgents, engine: data.engine, policy: data.runtime_policy};
     document.getElementById("v2-project-details").append(window.LiaV2ProjectDialog.trigger(project, snapshot));
   }
   if (section === "bootstrap" && document.getElementById("bootstrap-fields")) {
@@ -826,7 +834,7 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
   if (section === "decisions") wireDecisions(pid, data);
   if (section === "plan") wirePlan(pid, data.modules);
   if (section === "gameplay-loop") wireGameplayLoop(pid, data);
-  if (section === "handoff") wireHandoff(pid, data.modules, data.resume?.handoff);
+  if (section === "handoff") wireHandoff(pid, data.modules, data.resume?.handoff, current);
   if (section === "execute") wireExecute(pid, data.modules);
   if (section === "agents" && window.mountAgentPanel) {
     window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(entry.archived), selectedStage);
@@ -981,7 +989,7 @@ function genericStage(stage, labels) {
   return {kicker: labels[stage], question, intro, cards: areas.map(area => cards[area])};
 }
 
-function renderStageContext(stage, data, agentStatus) {
+function renderStageContext(stage, data) {
   const game = isGame(data.entry);
   const labels = stageLabels(data.entry);
   const details = game ? {
@@ -995,13 +1003,13 @@ function renderStageContext(stage, data, agentStatus) {
     mvp: { kicker: "02 / MVP JOGÁVEL", question: "O núcleo funciona?",
       intro: "Valide mecânicas e core loop com protótipos, UI básica e assets provisórios antes de investir em polish.",
       cards: [["Mecânicas e tarefas", "Planeje o greybox e seus critérios de aceite."],
-              ["Execução supervisionada", agentStatus === null ? "Leia a proposta; hoje só existe Session simulada, sem jogo produzido." : "Leia a proposta e simule a execução da tarefa."],
+              ["Execução supervisionada", "Leia a proposta e simule a execução da tarefa."],
               ["QA / Playtest", "Relate testes e feedback manual, separados de validação automática."],
               ["Evidências", "Vincule arquivos existentes; integridade não prova gameplay."]]},
     production: { kicker: "03 / PRODUÇÃO", question: "Como evoluir sem perder o rumo?",
       intro: "Desenvolva sistemas e conteúdo em ciclos. Assets definitivos, game feel, UX e balance vêm depois do núcleo validado.",
       cards: [["Sistemas e assets", "Registre origem e integridade dos arquivos locais antes de integrar na engine."],
-              ["Implementação", agentStatus === null ? "Prévia e Session simulada; runtime de código não conectado." : "Revise a prévia e simule a execução da tarefa."],
+              ["Implementação", "Revise a prévia e simule a execução da tarefa."],
               ["Documentação", "Acompanhe revisões de GDD e escopo."],
               ["Playtest contínuo", "Documente decisões sobre o loop, depois registre QA com evidência separada."]]},
     delivery: { kicker: "04 / FINALIZAÇÃO", question: "O que precisa ser revisto antes de entregar?",
@@ -1018,8 +1026,8 @@ function renderStageContext(stage, data, agentStatus) {
     <div class="phase-summary"><span><b>${(data.docs || []).length}</b> documentos</span><span><b>${count}</b> tarefas planejadas</span><span><b>${(data.qa || []).length}</b> registros QA</span></div>
     <dl class="phase-guide">${details.cards.map(([title, description]) =>
       `<div><dt>${esc(title)}</dt><dd>${esc(description)}</dd></div>`).join("")}</dl>
-    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>${game ? "Implementar → Build → Playtest" : "Planejar → Criar → Validar"} → Feedback → Ajustar ↺</p>${agentStatus === null
-      ? "<small>Build, Run e Agent reais ainda não estão conectados. QA e evidências manuais continuam disponíveis.</small>" : ""}</div>
+    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>${game ? "Implementar → Build → Playtest" : "Planejar → Criar → Validar"} → Feedback → Ajustar ↺</p>
+      <small>Consultar a fase não inicia execuções. QA e evidências manuais continuam disponíveis.</small></div>
   </div>`;
 }
 
@@ -1234,12 +1242,22 @@ function wireDecisions(pid, data) {
 
 /* ----- docs ----- */
 const documentDrafts = new Map();
+const selectedDocuments = new Map();
+const docsPath = pid => `/api/projects/${pid}/docs/`;
 
 function projectDocs(pid, data) {
-  const docs = data.docs.length ? data.docs :
+  const docs = data.docs.length ? [...data.docs] :
     ["PROJECT_BRIEF.md", ...(isGame(data.entry) ? ["GDD.md"] : []), "SCOPE.md", "DECISIONS.md", "REFERENCIAS.md"];
+  // Após a primeira gravação a API lista só arquivos existentes. Mantenha os demais rascunhos acessíveis.
+  const prefix = docsPath(pid);
+  for (const url of documentDrafts.keys()) {
+    if (!url.startsWith(prefix)) continue;
+    const name = decodeURIComponent(url.slice(prefix.length));
+    if (!docs.includes(name)) docs.push(name);
+  }
   return `<h1>Documentos do projeto</h1>
-    <div class="row"><div><label for="doc-sel">Documento</label><select id="doc-sel">${docs.map(d=>`<option>${esc(d)}</option>`).join("")}</select></div></div>
+    <div class="row"><div><label for="doc-sel">Documento</label><select id="doc-sel">${docs.map(d =>
+      `<option${d === selectedDocuments.get(pid) ? " selected" : ""}>${esc(d)}</option>`).join("")}</select></div></div>
     <label for="doc-content">Conteúdo (Markdown editável)</label>
     <textarea id="doc-content" aria-describedby="doc-status" disabled></textarea>
     <div class="row" style="margin-top:10px"><button id="doc-save" disabled>Salvar</button>
@@ -1253,10 +1271,11 @@ function wireDocs(pid) {
   const save = document.getElementById("doc-save");
   const retry = document.getElementById("doc-retry");
   const status = document.getElementById("doc-status");
-  const path = () => `/api/projects/${pid}/docs/${encodeURIComponent(sel.value)}`;
+  const path = () => docsPath(pid) + encodeURIComponent(sel.value);
   let loadVersion = 0;
 
   async function load() {
+    selectedDocuments.set(pid, sel.value);
     const url = path();
     const version = ++loadVersion;
     retry.hidden = true;
@@ -1505,7 +1524,7 @@ async function projectHandoff(pid, data) {
       <p id="handoff-status" class="muted" aria-live="polite"></p>
       <pre id="handoff-preview" class="skill-content" style="display:none"></pre></div>`;
 }
-function wireHandoff(pid, modules, existing = {}) {
+function wireHandoff(pid, modules, existing = {}, current = () => true) {
   const tasks = (modules || []).flatMap(m => (m.tasks || []).map(t => ({m, t})));
   let pending = null;
   let generation = 0;
@@ -1523,14 +1542,16 @@ function wireHandoff(pid, modules, existing = {}) {
     try {
       const {m, t} = selected;
       const r = await api("POST", `/api/projects/${pid}/handoff/preview`, {module_id: m.id, task_id: t.id});
-      if (requestGeneration !== generation) return; // seleção mudou durante a requisição
+      if (!current() || requestGeneration !== generation) return;
       pending = {module_id: m.id, task_id: t.id, digest: r.digest};
       const pre = document.getElementById("handoff-preview");
       pre.textContent = r.content;
       pre.style.display = "block";
       document.getElementById("handoff-status").textContent = r.warning;
       document.getElementById("handoff-save").disabled = false;
-    } catch (e) { toast("Falha ao gerar prévia: " + e.message); }
+    } catch (e) {
+      if (current() && requestGeneration === generation) toast("Falha ao gerar prévia: " + e.message);
+    }
   };
   window.saveHandoff = async function () {
     if (!pending) return toast("Revise a prévia antes de salvar.");
@@ -1539,11 +1560,15 @@ function wireHandoff(pid, modules, existing = {}) {
       "Salvar este handoff revisado no projeto? Verifique segredos e dados pessoais antes de compartilhar.")) return;
     const request = {...pending, confirm: true, replace};
     window.resetHandoffPreview();
+    const requestGeneration = generation;
     try {
       await api("POST", `/api/projects/${pid}/handoff`, request);
+      if (!current() || generation !== requestGeneration) return;
       toast("HANDOFF.md salvo no projeto; não enviado a terceiros.");
       await renderProject(pid, "handoff");
-    } catch (e) { toast("Handoff não salvo: " + e.message + " Gere outra prévia."); }
+    } catch (e) {
+      if (current() && generation === requestGeneration) toast("Handoff não salvo: " + e.message + " Gere outra prévia.");
+    }
   };
 }
 
@@ -3121,9 +3146,10 @@ function comboDeclarationPanel(payload) {
 }
 
 function settingsNavigation(section) {
+  const accounts = section === "accounts" ? "#/config/accounts" : window.LiaV2Shell?.accountsHref || "#/config/accounts";
   return `<nav class="settings-nav" aria-label="Configurações">
     <a href="#/config"${section === "providers" ? ' aria-current="page"' : ""}>Provedores de IA</a>
-    <a href="#/config/accounts"${section === "accounts" ? ' aria-current="page"' : ""}>Contas e agentes</a>
+    <a href="${accounts}"${section === "accounts" ? ' aria-current="page"' : ""}>Contas e agentes</a>
     <a href="#/config/engines"${section === "engines" ? ' aria-current="page"' : ""}>Engines</a>
   </nav>`;
 }

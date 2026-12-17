@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 from app.lia.engine_process import run_command
 
 BASE = "a66253cf2388bdc5cdfbf24ac252f6c306cb43e5"
+BASE_P06 = "231d79019574033c6b6c501961ed6d82d934f3f8"
 LEGACY = "f058bfc464c6a07654d7edb4b6c38df556392ac0"
 
 
@@ -39,18 +40,19 @@ def main():
         result.check_returncode()
         return result.stdout.decode("utf-8")
 
-    def assets(before):
+    def assets(revision):
         def read(name):
             path = "app/static/" + name
-            return git("show", base + ":" + path) if before else (ROOT / path).read_bytes().decode("utf-8")
+            return git("show", revision + ":" + path) if revision else (ROOT / path).read_bytes().decode("utf-8")
         index = read("index.html")
         files = re.findall(r'"/static/([\w.-]+\.(?:js|css))"', index)
         return {"/": index, **{"/static/" + name: read(name) for name in files}}
 
     if dest:
         dest.mkdir(parents=True, exist_ok=True)
-    bundle = dict(base=base, legacy=args.legacy, head=git("rev-parse", "HEAD").strip(),
-                  antes=assets(True), depois=assets(False))
+    revisions = {"antes": base, "base-p06": BASE_P06, "depois": None}
+    bundle = dict(revisions=revisions, legacy=args.legacy, head=git("rev-parse", "HEAD").strip(),
+                  files={name: assets(rev) for name, rev in revisions.items()})
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest, delete=False) as temp:
         json.dump(bundle, temp)
     try:

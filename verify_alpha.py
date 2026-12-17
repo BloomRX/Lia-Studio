@@ -32,6 +32,7 @@ CORE_PARTS = (
      "TestHttpApi.test_unknown_module_returns_client_error_not_server_error",
      "TestHttpApi.test_malformed_json_and_unsupported_project_method_are_client_errors",
      "TestHttpApi.test_invalid_persisted_decision_is_a_client_error_not_500",
+     "TestHttpApi.test_project_journey_parity",
      "TestHttpApi.test_general_api_is_passive_and_rejects_stale_or_extra_fields",
      "TestHttpApi.test_decisions_api_validates_and_guards_stale_edits"),
     ("TestHttpApi.test_evidence_api_returns_metadata_without_file_body_or_gate_promotion",

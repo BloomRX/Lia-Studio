@@ -1716,6 +1716,124 @@ class TestHttpApi(Base):
         self.assert_http_status(error.exception, 400)
         self.assertNotIn("erro interno", error.exception.read().decode())
 
+    def test_project_journey_parity(self):
+        """P0.6 — dois projetos descartáveis, sem iniciar agente ou provedor."""
+        from app.lia import agent_runtime
+        from urllib.error import HTTPError
+        from urllib.request import Request, urlopen
+
+        def api(path, method="GET", body=None, status=200):
+            request = Request(self.base + "/api/" + path, method=method,
+                              data=json.dumps(body).encode() if body is not None else None,
+                              headers={"Content-Type": "application/json", "Origin": self.base})
+            try:
+                response = urlopen(request)
+            except HTTPError as error:
+                response = error
+            with response:
+                self.assertEqual(response.status, status, path)
+                return json.load(response)
+
+        a = self.store.create_project("Alfa", project_type="app")["id"]
+        b = self.store.create_project("Beta", project_type="research")["id"]
+        for pid in (a, b):
+            self.store.write_doc(pid, "SCOPE.md", "# " + pid)
+            module = planning.create_module(self.store, pid, {"name": "M"})
+            task = planning.create_task(self.store, pid, module["id"], {"name": "T"})
+            sessions.record_simulated(self.store, pid, module["id"], task["id"],
+                                      "preparation", "2026-01-01T00:00:00+00:00")
+        index = self.store.projects_dir / storage.INDEX_FILE
+        backup = index.with_suffix(".json.bak")
+        base = "projects/" + a
+
+        def snapshot():
+            result = {}
+            for entry in api("projects")["projects"]:
+                pid = entry["id"]
+                data = api("projects/" + pid)
+                self.assertEqual(data["entry"], entry)
+                folder = self.store.project_path(pid)
+                result[pid] = {
+                    "entry": entry, "gate": data["stage_gate"], "modules": data["modules"],
+                    "blockers": data["module_blockers"], "sessions": data["recent_sessions"],
+                    "docs": data["docs"], "decisions": data["decisions_revision"],
+                    "files": {p.relative_to(folder): p.read_bytes()
+                              for p in folder.rglob("*") if p.is_file()},
+                }
+            return result
+
+        expected = snapshot()
+        self.assertEqual(set(expected), {a, b})
+        self.assertTrue(expected[a]["gate"]["blockers"])
+        self.assertTrue(expected[a]["sessions"][0]["simulated"])
+        entry = expected[a]["entry"]
+        old = dict(name="Conflito", description="Rascunho", revision=entry["revision"])
+        for action, changes in [
+            ("general", dict(name="Alfa editado", description="Revisado")),
+            ("archive", dict(archived=True, status="arquivado")),
+            ("reopen", dict(archived=False, status="ativo")),
+        ]:
+            previous = index.read_bytes()
+            if action == "general":
+                api(base + "/general", "PUT", dict(changes, revision=entry["revision"]))
+            else:
+                api(base + "/" + action, "POST", {})
+            self.assertEqual(backup.read_bytes(), previous)
+            current = self.store.get_entry(a)
+            revision = storage.project_revision(current)
+            self.assertNotEqual(revision, entry["revision"])
+            entry.update(changes, updated=current["updated"], revision=revision)
+            actual = snapshot()
+            if action == "archive":
+                self.assertEqual(actual[a]["gate"]["blockers"].pop(0)["code"], "PROJECT_ARCHIVED")
+            self.assertEqual(actual, expected)
+
+        unchanged = index.read_bytes(), backup.read_bytes()
+        self.assertEqual(api(base + "/general", "PUT", old, 409)["current"], entry)
+        self.assertEqual(api(base + "/docs/SCOPE.md")["content"], "# " + a)
+        self.assertEqual(api("storage/health")["issues"], [])
+        self.assertFalse(api(base + "/handoff")["exists"])
+        session = expected[a]["sessions"][0]
+        preview = api(base + "/handoff/preview", "POST",
+                      {key: session[key] for key in ("module_id", "task_id")})
+        self.assertIn(session["id"], preview["content"])
+        destination = self.store.projects_dir / "destino"
+        refusal = api(base + "/export", "POST", {"dest_dir": str(destination)}, 400)
+        self.assertIn("desabilitada", refusal["error"])
+        self.assertFalse(destination.exists())
+        self.assertEqual(snapshot(), expected)
+        self.assertEqual((index.read_bytes(), backup.read_bytes()), unchanged)
+
+        # Índice anterior aos tipos e execução fictícia sem processo após reinício.
+        raw = json.loads(index.read_bytes())
+        del next(p for p in raw["projects"] if p["id"] == a)["project_type"]
+        index.write_bytes(json.dumps(raw).encode())
+        self.store.write_history(a, agent_runtime.CONFIG, {"enabled": True, "agents": {}, "edit_roots": []})
+        self.store.write_history(a, agent_runtime.NAME, [{
+            "id": "abcdef012345", "agent": "codex", "mode": "read_only",
+            "module_id": session["module_id"], "task_id": session["task_id"],
+            "workspace": "", "cwd": "", "branch": None, "resume_of": None,
+            "prompt_sha256": "0" * 64, "state": "running", "review": None,
+            "started_at": "2026-01-01T00:00:00+00:00", "finished_at": None, "result": None,
+        }])
+
+        def project_bytes():
+            root = self.store.projects_dir
+            return {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+        # test_v2_ui.cjs exige exatamente este GET por abertura, sem consultar agentes.
+        before = project_bytes()
+        for route in ("stage/production", "overview", "plan"):
+            with self.subTest(route=route):
+                self.assertEqual(api(base)["entry"]["project_type"], "game")
+                self.assertEqual(project_bytes(), before)
+
+        # Controle positivo na fixture descartável: a consulta indevida mudaria os bytes.
+        run, = api(base + "/agent-runs")["runs"]
+        self.assertEqual((run["state"], run["result"]["code"]), ("failed", "interrupted"))
+        history = (self.store.project_path(a) / agent_runtime.NAME).relative_to(self.store.projects_dir)
+        self.assertNotEqual(project_bytes()[history], before[history])
+
     def test_general_api_is_passive_and_rejects_stale_or_extra_fields(self):
         from urllib.error import HTTPError
         from urllib.request import Request, urlopen

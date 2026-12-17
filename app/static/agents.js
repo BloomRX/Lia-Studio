@@ -643,7 +643,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       field("Raízes liberadas para leitura", readRoots), save),
     h("fieldset", {}, h("legend", {}, "Conversa com agente"),
       field("Agente", agent), accountField, modelField, aliasField, effortField, claudeEffortField,
-      reloadAccounts, " ", h("a", { href: "#/config/accounts" }, "Contas e agentes"), accountStatus,
+      reloadAccounts, " ", h("a", { href: window.LiaV2Shell?.accountsHref || "#/config/accounts" }, "Contas e agentes"), accountStatus,
       field("Modo de permissão", mode), field("Task", task), field("Workspace", workspace),
       suggestBtn, suggestBox, field("Skills do Hub (opcional)", skills),
       field("Faixa de capacidade (T0–T2 baratas; T3+ exige motivo)", tier), field("Motivo da faixa", tierReason), field("Instrução", instruction), clearResume, start, startStatus, handoffField),
