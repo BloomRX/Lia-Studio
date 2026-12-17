@@ -1,9 +1,12 @@
 "use strict";
 
-// A opção vale apenas para este documento. O roteador continua dono de #view.
+// O roteador continua dono de #view. O retorno técnico fica restrito a ?classic=1.
 window.LiaV2Shell = (() => {
   const sidebar = document.getElementById("v2-sidebar");
   const switcher = document.getElementById("switch-shell");
+  const compatibility = location.search === "?classic=1";
+  sidebar.hidden = compatibility;
+  document.body.classList.toggle("shell-v2", !compatibility);
   const compact = window.matchMedia("(max-width: 1100px)");
   const toggle = LiaV2.button("");
   const add = LiaV2.button("", {symbol: "add"});
@@ -178,8 +181,7 @@ window.LiaV2Shell = (() => {
     const shortcuts = homeNode("div", "v2-home-links");
     const example = LiaV2.button("Carregar exemplo local", {symbol: "project"});
     example.addEventListener("click", loadExample);
-    shortcuts.append(example, link("Explorar Skills", "#/skills", "library"),
-      link("Criar Skill", "#/skills/new", "add"));
+    shortcuts.append(example, link("Criar Skill", "#/skills/new", "add"));
     const composer = homeComposer();
     home.recent = homeNode("section", "v2-recent");
     recentProjects(entries, home.recent);
@@ -251,7 +253,7 @@ window.LiaV2Shell = (() => {
     if (row) row.name = entry.name;
     if (active?.id === entry.id) {
       Object.assign(active, entry);
-      document.getElementById("shell-context").textContent = entry.name;
+      setShellTitle(entry.name);
       const trigger = document.getElementById("v2-project-details")?.children[0];
       if (trigger) {
         trigger.title = "Detalhes do projeto " + entry.name;
@@ -320,7 +322,7 @@ window.LiaV2Shell = (() => {
     openForm = false;
   }
 
-  switcher.addEventListener("click", () => {
+  if (compatibility) switcher.addEventListener("click", () => {
     window.LiaV2ProjectDialog.dismiss();
     sidebar.hidden = !sidebar.hidden;
     document.body.classList.toggle("shell-v2", !sidebar.hidden);
@@ -333,6 +335,6 @@ window.LiaV2Shell = (() => {
     loadIndex();
     window.LiaV2Settings?.appearance();
   });
-  switcher.hidden = false;
+  switcher.hidden = !compatibility;
   return {setSpace, homeReady, formClosed, projectChanged};
 })();

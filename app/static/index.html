@@ -8,14 +8,14 @@
   <link rel="stylesheet" href="/static/styles.css" />
   <link rel="stylesheet" href="/static/v2.css" />
 </head>
-<body data-space="home">
+<body class="shell-v2" data-space="home">
   <a class="skip-link" href="#view" onclick="event.preventDefault(); document.getElementById('view').focus()">Ir para o conteúdo</a>
   <header class="topbar">
-    <a class="brand" href="#/home" aria-label="Lia Studio — voltar ao launcher">
+    <span class="brand">
       <span class="badge" aria-hidden="true">✿</span>
       <span class="brand-copy"><strong>Lia <em>Studio</em></strong><small>CRIE · EXPERIMENTE · EVOLUA</small></span>
-    </a>
-    <span id="shell-context" class="shell-context">Launcher</span>
+    </span>
+    <span id="shell-context" class="shell-context">Início</span>
     <nav class="topnav" aria-label="Áreas do Studio">
       <a href="#/home" data-nav="home">Home</a>
       <a href="#/skills" data-nav="skills">Skills</a>
@@ -29,7 +29,7 @@
             onclick="reloadDesktop()">↻ Recarregar</button>
   </header>
 
-  <nav id="v2-sidebar" class="v2 v2-sidebar" aria-label="Navegação do Studio" hidden></nav>
+  <nav id="v2-sidebar" class="v2 v2-sidebar" aria-label="Navegação do Studio"></nav>
   <main id="view" class="view" tabindex="-1">
     <div class="loading" role="status">Carregando…</div>
   </main>

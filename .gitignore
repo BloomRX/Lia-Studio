@@ -61,3 +61,7 @@ dist/
 /.agents/skills/lia-module-planning/
 /.agents/skills/lia-project-resume/
 /.agents/skills/lia-task-handoff/
+
+# Capturas e medições locais. O índice Markdown conserva dimensões e hashes.
+/evidencias/antes/
+/evidencias/depois/

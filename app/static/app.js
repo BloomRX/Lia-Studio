@@ -59,10 +59,14 @@ const routes = {
   project: renderProject,
 };
 
+function setShellTitle(label) {
+  const context = document.getElementById("shell-context");
+  if (context) context.textContent = context.title = label;
+  document.title = label + " · Lia Studio";
+}
 function setShellSpace(space, label, project) {
   if (document.body) document.body.dataset.space = space;
-  const context = document.getElementById("shell-context");
-  if (context) context.textContent = label;
+  setShellTitle(label);
   window.LiaV2Shell?.setSpace(space, project);
 }
 let renderVersion = 0;
@@ -102,7 +106,8 @@ function navigate(event) {
   const [first, ...rest] = parts;
   if (first === "home") return renderHome();
   if (first === "config") {
-    setShellSpace("config", "Preferências globais");
+    setShellSpace("config", rest[0] === "accounts" ? "Contas e agentes" :
+      rest[0] === "engines" ? "Engines" : "Provedores de IA");
     if (rest[0] === "accounts") return renderAgentAccounts();
     return rest[0] === "engines" ? renderEngineSettings(rest[1]) : renderGlobalConfig();
   }
@@ -176,7 +181,7 @@ function restoreCreationDraft() {
 async function renderHome({projectsOnly = false} = {}) {
   const current = beginRender();
   const list = projectsOnly && document.getElementById("classic-projects");
-  if (!list) setShellSpace("home", "Launcher");
+  if (!list) setShellSpace("home", "Início");
   let projects = [];
   try {
     projects = (await api("GET", "/api/projects"))?.projects;
@@ -457,7 +462,7 @@ async function writeSkill({current, key, body, button, status, copy = false, fie
 
 async function renderSkills(selected, mode) {
   const current = beginRender();
-  setShellSpace("skills", "Workspace de Skills");
+  setShellSpace("skills", "Biblioteca de Skills");
   try {
     // Uma remontagem não deve oferecer outra gravação enquanto a anterior termina.
     if (skillWrites.has(selected)) await skillWrites.get(selected).catch(() => {});
@@ -582,27 +587,26 @@ const SECTIONS = [
   ["config", "Configuração"],
 ];
 
-const PANEL_PREFS = { left: false, right: false };
-try {
-  if (typeof localStorage !== "undefined") {
-    PANEL_PREFS.left = localStorage.getItem("lia-ui-left-collapsed") === "true";
-    PANEL_PREFS.right = localStorage.getItem("lia-ui-right-collapsed") === "true";
+// As chaves dos painéis antigos guardam o inverso de details.open.
+// Sem escolha explícita, a V2 mantém os dois painéis recolhidos.
+const projectPanelOpen = new Map();
+function wireProjectPanel(selector, key) {
+  const panel = view.querySelector?.(selector);
+  if (!panel) return;
+  if (!projectPanelOpen.has(key)) {
+    let open = false;
+    try { open = localStorage.getItem(key) === "false"; }
+    catch (_) { /* O armazenamento pode estar bloqueado. */ }
+    projectPanelOpen.set(key, open);
   }
-} catch (_) { /* navegador sem storage: layout continua utilizável */ }
-
-function togglePanel(which) {
-  if (which !== "left" && which !== "right") return;
-  PANEL_PREFS[which] = !PANEL_PREFS[which];
-  try { if (typeof localStorage !== "undefined") localStorage.setItem(`lia-ui-${which}-collapsed`, String(PANEL_PREFS[which])); }
-  catch (_) { /* só preferência visual */ }
-  const shell = document.querySelector(".project-shell");
-  if (!shell) return;
-  shell.dataset[which + "Collapsed"] = String(PANEL_PREFS[which]);
-  const button = document.getElementById(`toggle-${which}`);
-  if (button) {
-    button.setAttribute("aria-expanded", String(!PANEL_PREFS[which]));
-    button.setAttribute("aria-label", PANEL_PREFS[which] ? `Expandir painel ${which === "left" ? "de contexto" : "da Lia"}` : `Recolher painel ${which === "left" ? "de contexto" : "da Lia"}`);
-  }
+  panel.open = projectPanelOpen.get(key);
+  panel.addEventListener("toggle", () => {
+    // A restauração também pode enfileirar um toggle, inclusive após trocar de tela.
+    if (!view.contains(panel) || panel.open === projectPanelOpen.get(key)) return;
+    projectPanelOpen.set(key, panel.open);
+    try { localStorage.setItem(key, String(!panel.open)); }
+    catch (_) { /* A escolha continua válida nesta sessão. */ }
+  });
 }
 
 async function projectAgentStatus(pid, includeRuns) {
@@ -649,27 +653,15 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section !== "stage" && !sections.some(([name]) => name === section)) section = "stage";
   const {status: agentStatus, agents} = await projectAgentStatus(pid, game);
   if (!current()) return;
-  const agentsLink = `#/project/${esc(pid)}/agents/${selectedStage}`;
-  const activeSections = ({preparation: ["bootstrap", "docs", "decisions", "gameplay-loop", "plan"],
-    mvp: ["gameplay-loop", "plan", "execute", "qa", "evidence"],
-    production: ["plan", "execute", "assets", "gameplay-loop", "qa"],
-    delivery: ["qa", "evidence", "release", "handoff"]})[selectedStage].filter(name => sections.some(([id]) => id === name));
-  const left = `<aside class="context-panel" aria-label="Contexto do projeto">
-    <div class="panel-top"><span class="panel-mini">CONTEXTO</span><button id="toggle-left" class="icon-button" aria-expanded="${!PANEL_PREFS.left}" aria-label="${PANEL_PREFS.left ? "Expandir" : "Recolher"} painel de contexto" title="Recolher / expandir contexto" onclick="togglePanel('left')">≡</button></div>
-    <div class="panel-body"><div class="context-project" data-project-name="${esc(pid)}">${esc(entry.name)}</div><p class="muted">${pill(entry.status)} · ${esc(labels[gate.stage])}</p>
-      <span class="nav-group-title">NESTA FASE</span>
-      ${activeSections.map(name => {
-        const label = sections.find(([s]) => s === name)[1];
-        return `<a href="#/project/${esc(pid)}/${name}/${selectedStage}" class="${section === name ? "active" : ""}">${esc(label)}</a>`;
-      }).join("")}
-      <span class="nav-group-title">TODAS AS ÁREAS</span>
-      <a href="#/project/${esc(pid)}/overview/${selectedStage}" class="${section === "overview" ? "active" : ""}">Visão geral · gates</a>
-      ${sections.filter(([name]) => name !== "overview" && !activeSections.includes(name)).map(([name,label]) =>
-        `<a href="#/project/${esc(pid)}/${name}/${selectedStage}" class="${section === name ? "active" : ""}">${esc(label)}</a>`).join("")}
-      <a class="context-home" href="#/home">← Voltar ao launcher</a>
-    </div></aside>`;
+  const tools = `<details class="project-tools">
+    <summary>Ferramentas do projeto · ${esc(labels[selectedStage])}</summary>
+    ${renderStagePipeline(gate, pid, selectedStage, labels)}
+    <div class="project-areas">${sections.map(([name, label]) =>
+      `<a href="#/project/${esc(pid)}/${name}/${selectedStage}"${section === name ? ' aria-current="page"' : ""}>${esc(label)}</a>`).join("")}
+    </div>
+  </details>`;
   let content = "";
-  if (section === "stage") content = renderStageContext(pid, selectedStage, data, agentStatus);
+  if (section === "stage") content = renderStageContext(selectedStage, data, agentStatus);
   else if (section === "overview") content = await projectOverview(pid, data);
   else if (section === "bootstrap") content = await projectBootstrap(pid, data);
   else if (section === "docs") content = await projectDocs(pid, data);
@@ -699,21 +691,14 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
 
   if (!current()) return;
   const recent = data.recent_sessions || [];
-  const right = `<aside class="lia-panel" aria-label="Lia e acompanhamento">
-    <div class="panel-top"><span class="panel-mini">LIA · ACOMPANHAMENTO</span><button id="toggle-right" class="icon-button" aria-expanded="${!PANEL_PREFS.right}" aria-label="${PANEL_PREFS.right ? "Expandir" : "Recolher"} painel da Lia" title="Recolher / expandir Lia" onclick="togglePanel('right')">✦</button></div>
-    <div class="panel-body"><div class="lia-presence"><span class="lia-monogram">L</span><div><strong>Vamos por partes.</strong><small>Contexto: ${esc(labels[selectedStage])}</small></div></div>
-      <p class="lia-message">${gate.blockers.length ? `Há ${gate.blockers.length} pendência(s) no gate. Você pode revisar os critérios na Visão geral.` : "Nenhum bloqueio no gate atual. A decisão de avançar ainda é sua."}</p>
-      <a class="quick-link" href="#/project/${esc(pid)}/overview/${selectedStage}">Ver bloqueios e decisões →</a>
-      <div class="agent-status"><span class="nav-group-title">AGENT / STATUS</span>
-        ${agentStatus === null
-          ? `<a class="quick-link" href="${agentsLink}">Conversar ou delegar uma Task →</a>`
-          : `<p>${agentStatus}</p><a class="quick-link" href="${agentsLink}">Conversas e agentes →</a>`}</div>
-      ${agentStatus === null ? `<div class="lia-separator"></div><span class="nav-group-title">SESSIONS E RESULTADOS</span>
-      <p>${recent.length ? `${recent.length} Session(s) recente(s). A simulação não valida o resultado.` : "Ainda não há Sessions neste projeto."}</p>
-      <a class="quick-link" href="#/project/${esc(pid)}/execute/${selectedStage}">Acompanhar execução →</a>` : ""}
-      <div class="lia-separator"></div><span class="nav-group-title">${game ? "FEEDBACK / PLAYTEST" : "VERIFICAÇÕES"}</span>
-      <p>Registre verificações e feedback manual em QA.</p>
-      <a class="quick-link" href="#/project/${esc(pid)}/qa/${selectedStage}">Abrir ${game ? "QA / Playtest" : "QA"} →</a>
+  const support = `<details class="project-support">
+    <summary>Acompanhamento e conversa local</summary>
+    <div class="panel-body">
+      <p>Contexto: ${esc(labels[selectedStage])} · ${gate.blockers.length ? `${gate.blockers.length} pendência(s) no gate. Confira a Visão geral.` : "Nenhum bloqueio no gate atual. A decisão de avançar ainda é sua."}</p>
+      <p>${agentStatus === null
+        ? (recent.length ? `${recent.length} Session(s) recente(s). A simulação não valida o resultado.` : "Ainda não há Sessions neste projeto.")
+        : agentStatus}</p>
+      <p>Use as ferramentas do projeto para consultar o histórico, delegar tarefas e registrar verificações em QA.</p>
       <div class="lia-chat" aria-label="Chat opcional com serviço local"><strong>Conversa opcional com serviço local</strong>
         <p class="muted">Apenas sua mensagem é enviada ao modelo escolhido. Um modelo anunciado pode usar nuvem; confirme antes de cada envio. Resposta não executa tarefas.</p>
         <button type="button" class="ghost small" id="lia-chat-probe">Buscar modelos disponíveis</button>
@@ -723,14 +708,19 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
         <p id="lia-chat-status" class="muted" role="status" aria-live="polite"></p>
         <pre id="lia-chat-answer" class="chat-answer" aria-live="polite"></pre>
       </div>
-    </div></aside>`;
-  view.innerHTML = `<div class="project-shell" data-left-collapsed="${PANEL_PREFS.left}" data-right-collapsed="${PANEL_PREFS.right}">
-    <div class="project-heading"><div><a href="#/home" class="back-link">← Launcher</a><span class="eyebrow">${esc(projectType(entry).name)}</span><h1 data-project-name="${esc(pid)}">${esc(entry.name)}</h1><p>${esc(entry.next_step || "Trabalhe na sua fase atual.")}</p></div>
-      <div><div class="project-status"><span class="live-dot"></span> ${esc(labels[gate.stage])} · ${esc(stateLabel(data.health))}</div><div id="v2-project-details"></div></div></div>
-    ${renderStagePipeline(gate, pid, selectedStage, labels)}
-    <p class="mobile-stage-hint">Deslize para ver todas as fases →</p>
-    <div class="workbench">${left}<section class="workspace-canvas" aria-label="Área de trabalho da fase">${section !== "stage" ? `<div class="canvas-breadcrumb"><a href="#/project/${esc(pid)}/stage/${selectedStage}">${esc(labels[selectedStage])}</a><span> / ${esc(sections.find(([s]) => s === section)?.[1] || "Área")}</span></div>` : ""}${content}</section>${right}</div>
+    </div></details>`;
+  view.innerHTML = `<div class="project-shell">
+    <header class="project-heading">
+      <div><span class="eyebrow">${esc(projectType(entry).name)} · ${esc(labels[gate.stage])}</span>
+        <p>${pill(entry.status)} · ${esc(stateLabel(data.health))} · ${esc(entry.next_step || "Trabalhe na sua fase atual.")}</p></div>
+      <div id="v2-project-details"></div>
+    </header>
+    ${tools}
+    <section class="workspace-canvas" aria-label="${esc(sections.find(([name]) => name === section)?.[1] || labels[selectedStage])}">${content}</section>
+    ${support}
   </div>`;
+  wireProjectPanel(".project-tools", "lia-ui-left-collapsed");
+  wireProjectPanel(".project-support", "lia-ui-right-collapsed");
   if (window.LiaV2ProjectDialog) {
     const snapshot = {agents, engine: data.engine, policy: data.runtime_policy};
     document.getElementById("v2-project-details").append(window.LiaV2ProjectDialog.trigger(project, snapshot));
@@ -812,15 +802,15 @@ function renderStagePipeline(gate, pid, selected = gate.stage, labels = STAGE_LA
 
 function genericStage(stage, labels) {
   const cards = {
-    bootstrap: ["Etapa 0", "Defina o objetivo e prepare os documentos iniciais.", "COMEÇAR"],
-    docs: ["Documentos", "Revise o brief, o escopo e as referências.", "REVISAR"],
-    decisions: ["Decisões", "Separe escolhas confirmadas e questões em aberto.", "DECIDIR"],
-    plan: ["Plano", "Organize módulos, tarefas e critérios de aceite.", "PLANEJAR"],
-    execute: ["Execução", "Revise a proposta antes de simular uma tarefa.", "SIMULADO"],
-    qa: ["QA", "Registre critérios e resultados das verificações.", "VERIFICAR"],
-    evidence: ["Evidências", "Vincule arquivos e confira sua integridade.", "CONFERIR"],
-    release: ["Entrega", "Prepare notas e revise a lista de entrega.", "PREPARAR"],
-    handoff: ["Handoff", "Confira o histórico e os próximos passos.", "REVISAR"],
+    bootstrap: ["Etapa 0", "Defina o objetivo e prepare os documentos iniciais."],
+    docs: ["Documentos", "Revise o brief, o escopo e as referências."],
+    decisions: ["Decisões", "Separe escolhas confirmadas e questões em aberto."],
+    plan: ["Plano", "Organize módulos, tarefas e critérios de aceite."],
+    execute: ["Execução", "Revise a proposta antes de simular uma tarefa."],
+    qa: ["QA", "Registre critérios e resultados das verificações."],
+    evidence: ["Evidências", "Vincule arquivos e confira sua integridade."],
+    release: ["Entrega", "Prepare notas e revise a lista de entrega."],
+    handoff: ["Handoff", "Confira o histórico e os próximos passos."],
   };
   const [question, intro, areas] = {
     preparation: ["Qual é o objetivo do projeto?", "Defina o que pretende entregar e para quem.", ["bootstrap", "docs", "decisions", "plan"]],
@@ -828,52 +818,48 @@ function genericStage(stage, labels) {
     production: ["O que falta produzir?", "Acompanhe as tarefas e revise os resultados.", ["plan", "execute", "docs", "qa"]],
     delivery: ["Tudo pronto para entregar?", "Confira evidências e pendências antes de compartilhar.", ["qa", "evidence", "release", "handoff"]],
   }[stage];
-  return {kicker: labels[stage], question, intro, cards: areas.map(area => {
-    const [title, description, tag] = cards[area];
-    return [title, description, area, tag];
-  })};
+  return {kicker: labels[stage], question, intro, cards: areas.map(area => cards[area])};
 }
 
-function renderStageContext(pid, stage, data, agentStatus) {
-  const id = esc(pid);
+function renderStageContext(stage, data, agentStatus) {
   const game = isGame(data.entry);
   const labels = stageLabels(data.entry);
   const details = game ? {
     preparation: { kicker: "01 / PREPARAÇÃO", question: "O que vamos construir?",
       intro: "Comece pela ideia, esclareça decisões e transforme a visão em um plano. Nada é implementado sem sua direção.",
-      cards: [["Etapa 0", "Definir a ideia e gerar Brief, GDD e Escopo.", "bootstrap", "COMEÇAR AQUI"],
-              ["Documentos", "Revise GDD, direção visual, sistemas e mecânicas nos documentos existentes.", "docs", "REVISAR"],
-              ["Decisões", "Marque o que é confirmado, proposto ou ainda está em aberto.", "decisions", "DECIDIR"],
-              ["Loop do jogo", "Escreva a sensação desejada e uma pergunta para prototipar, sem declarar gameplay validado.", "gameplay-loop", "HIPÓTESE"],
-              ["Plano", "Organize módulos, tarefas, asset plan e produção sem executar código.", "plan", "PLANEJAR"]]},
+      cards: [["Etapa 0", "Definir a ideia e gerar Brief, GDD e Escopo."],
+              ["Documentos", "Revise GDD, direção visual, sistemas e mecânicas nos documentos existentes."],
+              ["Decisões", "Marque o que é confirmado, proposto ou ainda está em aberto."],
+              ["Loop do jogo", "Escreva a sensação desejada e uma pergunta para prototipar, sem declarar gameplay validado."],
+              ["Plano", "Organize módulos, tarefas, asset plan e produção sem executar código."]]},
     mvp: { kicker: "02 / MVP JOGÁVEL", question: "O núcleo funciona?",
       intro: "Valide mecânicas e core loop com protótipos, UI básica e assets provisórios antes de investir em polish.",
-      cards: [["Mecânicas e tarefas", "Planeje o greybox e seus critérios de aceite.", "plan", "PLANEJAR"],
-              ["Execução supervisionada", agentStatus === null ? "Leia a proposta; hoje só existe Session simulada, sem jogo produzido." : "Leia a proposta e simule a execução da tarefa.", "execute", "SIMULADO"],
-              ["QA / Playtest", "Relate testes e feedback manual, separados de validação automática.", "qa", "REVISAR"],
-              ["Evidências", "Vincule arquivos existentes; integridade não prova gameplay.", "evidence", "REGISTRAR"]]},
+      cards: [["Mecânicas e tarefas", "Planeje o greybox e seus critérios de aceite."],
+              ["Execução supervisionada", agentStatus === null ? "Leia a proposta; hoje só existe Session simulada, sem jogo produzido." : "Leia a proposta e simule a execução da tarefa."],
+              ["QA / Playtest", "Relate testes e feedback manual, separados de validação automática."],
+              ["Evidências", "Vincule arquivos existentes; integridade não prova gameplay."]]},
     production: { kicker: "03 / PRODUÇÃO", question: "Como evoluir sem perder o rumo?",
       intro: "Desenvolva sistemas e conteúdo em ciclos. Assets definitivos, game feel, UX e balance vêm depois do núcleo validado.",
-      cards: [["Sistemas e assets", "Registre origem e integridade dos arquivos locais antes de integrar na engine.", "assets", "CATALOGAR"],
-              ["Implementação", agentStatus === null ? "Prévia e Session simulada; runtime de código não conectado." : "Revise a prévia e simule a execução da tarefa.", "execute", "SIMULADO"],
-              ["Documentação", "Acompanhe revisões de GDD e escopo.", "docs", "ATUALIZAR"],
-              ["Playtest contínuo", "Documente decisões sobre o loop, depois registre QA com evidência separada.", "gameplay-loop", "ITERAR"]]},
+      cards: [["Sistemas e assets", "Registre origem e integridade dos arquivos locais antes de integrar na engine."],
+              ["Implementação", agentStatus === null ? "Prévia e Session simulada; runtime de código não conectado." : "Revise a prévia e simule a execução da tarefa."],
+              ["Documentação", "Acompanhe revisões de GDD e escopo."],
+              ["Playtest contínuo", "Documente decisões sobre o loop, depois registre QA com evidência separada."]]},
     delivery: { kicker: "04 / FINALIZAÇÃO", question: "O que precisa ser revisto antes de entregar?",
       intro: "Reúna QA, polish, performance e preparação de release. Build, execução e publicação ainda não são automáticas.",
-      cards: [["QA final", "Registre verificações e playtest, sem alegar teste executado pelo Studio.", "qa", "VERIFICAR"],
-              ["Evidências", "Confira a integridade dos arquivos registrados.", "evidence", "CONFERIR"],
-              ["Release", "Créditos, checklist e notas: preparação documental, sem build.", "release", "PREPARAR"],
-              ["Entrega / Handoff", "Revise histórico e próximos passos antes de compartilhar.", "handoff", "REVISAR"]]},
+      cards: [["QA final", "Registre verificações e playtest, sem alegar teste executado pelo Studio."],
+              ["Evidências", "Confira a integridade dos arquivos registrados."],
+              ["Release", "Créditos, checklist e notas: preparação documental, sem build."],
+              ["Entrega / Handoff", "Revise histórico e próximos passos antes de compartilhar."]]},
   }[stage] : genericStage(stage, labels);
   const count = (data.modules || []).reduce((total, module) => total + (module.tasks || []).length, 0);
   const otherStage = stage !== data.stage_gate.stage;
   return `<div class="stage-landing"><span class="eyebrow">${details.kicker}</span><h1>${details.question}</h1><p class="stage-intro">${details.intro}</p>
     ${otherStage ? `<div class="banner info">Você está explorando ${esc(labels[stage])}. O estágio salvo continua <b>${esc(labels[data.stage_gate.stage])}</b>; selecionar a fase não aprova nem avança o projeto.</div>` : ""}
     <div class="phase-summary"><span><b>${(data.docs || []).length}</b> documentos</span><span><b>${count}</b> tarefas planejadas</span><span><b>${(data.qa || []).length}</b> registros QA</span></div>
-    <div class="phase-grid">${details.cards.map(([title, description, section, tag], i) => `<a class="phase-card" href="#/project/${id}/${section}/${stage}"><span class="eyebrow">${tag}</span><span class="phase-index">0${i+1}</span><h2>${title}</h2><p>${description}</p><span class="phase-arrow">Abrir área →</span></a>`).join("")}</div>
-    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>${game ? "Implementar → Build → Playtest" : "Planejar → Criar → Validar"} → Feedback → Ajustar ↺</p><small>${agentStatus === null
-      ? "Build, Run e Agent reais ainda não estão conectados. QA e evidências manuais continuam disponíveis."
-      : `${agentStatus} <a href="#/project/${id}/agents/${stage}">Conversas e agentes →</a>`}</small></div>
+    <dl class="phase-guide">${details.cards.map(([title, description]) =>
+      `<div><dt>${esc(title)}</dt><dd>${esc(description)}</dd></div>`).join("")}</dl>
+    <div class="iteration-strip"><span class="eyebrow">DESENVOLVIMENTO É UM CICLO</span><p>${game ? "Implementar → Build → Playtest" : "Planejar → Criar → Validar"} → Feedback → Ajustar ↺</p>${agentStatus === null
+      ? "<small>Build, Run e Agent reais ainda não estão conectados. QA e evidências manuais continuam disponíveis.</small>" : ""}</div>
   </div>`;
 }
 
@@ -904,7 +890,7 @@ function projectOverview(pid, data) {
     ? `<div class="banner danger"><b>Conflito detectado:</b> há decisão confirmada em desacordo com suposição/em-aberto. O produto NÃO escolheu silenciosamente — revise na aba <a href="#/project/${esc(pid)}/decisions">Decisões</a>.</div>`
     : "";
   return `
-    <h1 data-project-name="${esc(pid)}">${esc(data.entry.name)}</h1>
+    <h1>Visão geral</h1>
     <div class="card"><h2>Gate: ${esc(labels[gate.stage])} → ${esc(labels[gate.next_stage] || "fim")}</h2>
       <p>Estado: ${pill(gate.status)} · saúde: ${esc(stateLabel(data.health))}. O avanço precisa de aprovação explícita do Dev.</p>
       ${blockers}${approval}${history}</div>
@@ -3592,4 +3578,5 @@ window.addEventListener("pywebviewready", showDesktopReload);
 showDesktopReload();
 
 /* ----------------------- boot ----------------------- */
+window.LiaV2Settings?.appearance?.();
 navigate();

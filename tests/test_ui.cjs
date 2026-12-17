@@ -999,8 +999,8 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
 
   context.document.getElementById = globalSettingsGet;
   context.location.hash = hashBeforeEngines;
-  // Alpha UI.1: contextos visuais não alteram o estágio nem duplicam a pipeline.
-  const phase = context.renderStageContext('project-1', 'delivery', {
+  // Explorar uma fase não altera o estágio salvo nem duplica a pipeline.
+  const phase = context.renderStageContext('delivery', {
     stage_gate: project.stage_gate, docs: ['GDD.md'], modules: [], qa: [],
   }, null);
   assert.match(phase, /04 \/ FINALIZAÇÃO/);
@@ -1012,13 +1012,8 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   assert.match(stageNav, /aria-current="step"/);
   assert.doesNotMatch(stageNav, />Entrega</);
   const shellContext = {textContent: ''};
-  const shell = {dataset: {}};
-  const leftToggle = {attributes: {}, setAttribute(k,v) {this.attributes[k]=v;}};
-  const rightToggle = {attributes: {}, setAttribute(k,v) {this.attributes[k]=v;}};
   context.document.body = {dataset: {}};
-  context.document.querySelector = () => shell;
-  context.document.getElementById = id => ({view, toast, 'shell-context': shellContext,
-    'toggle-left': leftToggle, 'toggle-right': rightToggle})[id] || skillFields[id];
+  context.document.getElementById = id => ({view, toast, 'shell-context': shellContext})[id] || skillFields[id];
   const pageCalls = [];
   let agentRuntimeEnabled = false;
   let agentRuns = [];
@@ -1055,8 +1050,10 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   context.renderProject = originalRenderProject;
   await context.renderProject('project-1', 'stage', 'production');
   assert.equal((view.innerHTML.match(/class="stage-pipeline"/g) || []).length, 1);
-  assert.match(view.innerHTML, /CONTEXTO/);
-  assert.match(view.innerHTML, /LIA · ACOMPANHAMENTO/);
+  assert.match(view.innerHTML, /<details class="project-tools">/);
+  assert.match(view.innerHTML, /<details class="project-support">/);
+  assert.match(view.innerHTML, /id="lia-chat-probe"/);
+  assert.equal(shellContext.textContent, 'Jogo');
   assert.match(view.innerHTML, /Como evoluir sem perder o rumo/);
   assert.match(view.innerHTML, /O estágio salvo continua/);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/qa\/production"/);
@@ -1069,8 +1066,8 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   agentRuntimeEnabled = true;
   agentRuns = [{status:'running'}, {status:'completed'}];
   await context.renderProject('project-1', 'stage', 'production');
-  assert.equal((view.innerHTML.match(/2 execuções de agente\. Há execução ativa\./g) || []).length, 2);
-  assert.equal((view.innerHTML.match(/href="#\/project\/project-1\/agents\/production">Conversas e agentes →/g) || []).length, 2);
+  assert.equal((view.innerHTML.match(/2 execuções de agente\. Há execução ativa\./g) || []).length, 1);
+  assert.equal((view.innerHTML.match(/href="#\/project\/project-1\/agents\/production">Conversas e agentes</g) || []).length, 1);
   assert.doesNotMatch(view.innerHTML, /ainda não estão conectados|runtime de código não conectado|Ainda não há Sessions/);
 
   agentRuns = [{status:'cancellation_pending'}];
@@ -1100,15 +1097,7 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   assert.match(view.innerHTML, /Contexto: Finalização/);
   assert.match(view.innerHTML, /href="#\/project\/project-1\/release\/delivery"/);
   assert.equal(pageCalls.filter(x => x.options.method !== 'GET').length, 0);
-  context.togglePanel('left');
-  context.togglePanel('right');
-  assert.equal(shell.dataset.leftCollapsed, 'true');
-  assert.equal(shell.dataset.rightCollapsed, 'true');
-  assert.equal(leftToggle.attributes['aria-expanded'], 'false');
-  context.togglePanel('left');
-  context.togglePanel('right');
-  assert.equal(shell.dataset.leftCollapsed, 'false');
-  assert.equal(shell.dataset.rightCollapsed, 'false');
+  assert.doesNotMatch(view.innerHTML, /toggle-left|toggle-right|context-panel|lia-panel/);
   await context.renderSkills('new');
   assert.match(view.innerHTML, /Criar Skill/);
   assert.doesNotMatch(view.innerHTML, /PROJECT WORKSPACE/);

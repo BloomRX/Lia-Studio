@@ -1,5 +1,6 @@
-﻿/* Componentes e superfícies da interface opcional V2. */
-.v2 {
+﻿/* A shell e os componentes isolados compartilham a mesma paleta. */
+:root {
+  --v2-scheme: dark;
   --v2-bg: #14010b;
   --v2-panel: #260b1a;
   --v2-field: #351324;
@@ -20,8 +21,10 @@
   --v2-hover: #43172c;
   --v2-motion: 150ms cubic-bezier(.2, 0, 0, 1);
   --v2-font: "Plus Jakarta Sans", "Segoe UI", system-ui, sans-serif;
+}
+.shell-v2, .v2 {
   box-sizing: border-box;
-  color-scheme: dark;
+  color-scheme: var(--v2-scheme);
   font: 400 1rem/1.5 var(--v2-font);
   color: var(--v2-ink);
   overflow-wrap: anywhere;
@@ -30,7 +33,7 @@
 }
 .v2[hidden] { display: none; }
 .v2.v2-card, .v2-dialog, .v2-state, .v2-tablist {
-  background: linear-gradient(120deg, var(--v2-panel), var(--v2-bg));
+  background: var(--v2-panel);
   border: 1px solid var(--v2-line);
   border-radius: var(--v2-radius);
   padding: var(--v2-pad);
@@ -218,7 +221,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-categories .v2-button, .v2-project-tile, .v2-composer {
   border: 1px solid var(--v2-line);
   border-radius: 1rem;
-  background: linear-gradient(115deg, #341b2d, #241421);
+  background: var(--v2-panel);
 }
 .v2-categories .v2-button {
   justify-content: flex-start;
@@ -291,13 +294,14 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-home-links { flex-wrap: wrap; justify-content: center; gap: .25rem 1rem; }
 .v2-home-links a:hover { background: var(--v2-hover); }
 .v2-composer {
+  min-width: 0;
   scroll-margin-top: calc(var(--bar-height) + 1rem);
   display: grid;
   grid-template-columns: 1fr auto;
   align-items: center;
   padding: 1rem 1.25rem;
   gap: .5rem 1rem;
-  border-color: #97506d;
+  border-color: var(--v2-edge);
   box-shadow: 0 .75rem 2rem #08010938;
 }
 .v2-composer label { font-weight: 600; font-size: 1rem; color: inherit; margin: 0; }
@@ -307,11 +311,9 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   color: inherit;
   min-height: 3.5rem;
   height: 3.5rem;
-  padding: .25rem;
-  background: transparent;
-  border-color: transparent;
+  padding: .5rem;
 }
-.v2-composer textarea::placeholder { color: #cda7b7; }
+
 .v2-composer .muted { margin: 0; }
 .v2-composer .v2-icon { color: var(--v2-sakura); }
 .v2-composer .v2-primary .v2-icon { color: inherit; order: 1; }
@@ -319,14 +321,14 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .shell-v2 .home-error { overflow-wrap: anywhere; }
 .shell-v2 .home-error .btn { margin-top: .5rem; }
 .shell-v2 .new-project .card, .shell-v2 .home-error {
-  background: #281423;
-  border: 1px solid #97506d;
+  background: var(--v2-panel);
+  border: 1px solid var(--v2-line);
   border-radius: 1rem;
   padding: 1.5rem;
 }
 .shell-v2 .new-project .row button:first-child, .shell-v2 .home-error button {
-  background: #ff4a8e;
-  color: #590028;
+  background: var(--v2-sakura);
+  color: var(--v2-action);
   min-height: 2.75rem;
 }
 @media (max-height: 54rem) {
@@ -351,7 +353,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 
 /* Consulta do projeto, sem sair do formulário ou da fase em uso. */
 #v2-project-details { display: none; }
-.shell-v2 #v2-project-details { display: flex; margin-top: .5rem; }
+.shell-v2 #v2-project-details { display: flex; flex-shrink: 0; }
 .v2-project-tile [aria-haspopup="dialog"] {
   position: absolute;
   top: .375rem;
@@ -379,7 +381,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   align-items: center;
   gap: .75rem;
   padding: var(--v2-pad);
-  background: linear-gradient(110deg, var(--v2-action), var(--v2-panel));
+  background: var(--v2-panel);
   border-bottom: 1px solid var(--v2-line);
 }
 .v2-project-dialog header .v2-icon { color: var(--v2-focus); width: 1.75rem; height: 1.75rem; }
@@ -445,8 +447,8 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 :root:has(.shell-v2[data-v2-scale="90"]) { font-size: 90%; }
 :root:has(.shell-v2[data-v2-scale="110"]) { font-size: 110%; }
 :root:has(.shell-v2[data-v2-scale="125"]) { font-size: 125%; }
-.shell-v2[data-v2-theme="light"] .v2 {
-  color-scheme: light;
+.shell-v2[data-v2-theme="light"] {
+  --v2-scheme: light;
   --v2-bg: #fff7fa;
   --v2-panel: #ffffff;
   --v2-field: #fbeaf1;
@@ -463,32 +465,77 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   --v2-success: #106348;
   --v2-warning: #784000;
 }
-/* A área de trabalho clássica ainda usa cartões escuros com cores próprias. */
-.shell-v2[data-v2-theme="light"]:has(.view :is(.v2-home, .v2-settings, .v2-library):not([hidden])) {
-  background: radial-gradient(ellipse at top right, #ffdeed, transparent 45rem), #fff7fa;
+/* Os editores e rotas de compatibilidade usam os mesmos papéis visuais. */
+.shell-v2 {
+  --bg: var(--v2-bg);
+  --panel: var(--v2-panel);
+  --panel-2: var(--v2-field);
+  --ink: var(--v2-ink);
+  --muted: var(--v2-muted);
+  --line: var(--v2-line);
+  --accent: var(--v2-sakura);
+  --accent-2: var(--v2-focus);
+  --ok: var(--v2-success);
+  --warn: var(--v2-warning);
+  --danger: var(--v2-error);
+  --radius: var(--v2-radius);
+  background: var(--bg);
 }
-.shell-v2[data-v2-theme="light"] :is(.topbar, .foot) {
-  --ink: #351123;
-  --muted: #704157;
-  --panel-2: #fbeaf1;
-  --line: #dbbdca;
-  background: #fff;
-  border-color: var(--line);
-  color: var(--muted);
+.shell-v2 .eyebrow { color: var(--accent); }
+.shell-v2 a:where(:not(.btn, .v2, .stage-step, .v2-sidebar a, .project-areas a, .v2-project-tile a)) {
+  color: var(--v2-focus);
 }
-.shell-v2[data-v2-theme="light"] :is(.v2-categories button.v2-button, .v2-project-tile, .v2-composer) {
-  background: linear-gradient(115deg, var(--v2-panel), var(--v2-field));
-  border-color: var(--v2-line);
+.shell-v2 :is(.banner, .pill) {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  color: var(--ink);
 }
+.shell-v2 :is(.banner, .pill):is(.ok, .confirmado) { color: var(--ok); }
+.shell-v2 :is(.banner, .pill):is(.warn, .pendente, .proposto) { color: var(--warn); }
+.shell-v2 :is(.banner, .pill):is(.danger, .bloqueado), .shell-v2 .field-error { color: var(--danger); }
+.shell-v2 :is(input:not([type=checkbox], [type=radio]), select, textarea):not(.v2-switch) {
+  color: var(--ink);
+  background: var(--panel-2);
+  border: 1px solid var(--v2-edge);
+  font-family: var(--v2-font);
+  min-width: 0;
+  max-width: 100%;
+}
+.shell-v2 :is(input, textarea)::placeholder { color: var(--muted); }
+.shell-v2 :is(button, .btn):not(.v2) {
+  background: var(--v2-sakura);
+  color: var(--v2-action);
+  border: 1px solid var(--v2-sakura);
+  font: 600 .875rem/1.25rem var(--v2-font);
+  min-height: 2.75rem;
+}
+.shell-v2 :is(button, .btn):is(.ghost, .danger, .ok) {
+  background: var(--panel-2);
+  border-color: var(--v2-edge);
+  color: var(--ink);
+}
+.shell-v2 button.danger:not(.v2) { color: var(--danger); }
+.shell-v2 button.ok:not(.v2) { color: var(--ok); }
+.shell-v2 :is(button, .btn):not(.v2, :disabled):hover { filter: none; border-color: var(--v2-focus); }
+.shell-v2 :is(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 3px solid var(--v2-focus);
+  outline-offset: 2px;
+}
+.shell-v2 :is(.project-tools, .project-support) > summary:focus-visible { outline-offset: -3px; }
+.shell-v2 :is(.project-areas, .stage-pipeline) a:is([aria-current="page"], .selected) {
+  background: var(--v2-active);
+}
+.shell-v2 fieldset { min-inline-size: 0; }
+.shell-v2 :is(pre, code) { font-family: "Geist Mono", Consolas, monospace; }
+.shell-v2 .skip-link { background: var(--panel); color: var(--ink); }
 .shell-v2[data-v2-theme="light"] .v2-categories .v2-button:enabled {
   border-color: var(--v2-sakura);
   background: var(--v2-hover);
 }
 .shell-v2[data-v2-theme="light"] .v2-categories .v2-button .v2-icon:first-child { color: var(--v2-sakura); }
-.shell-v2[data-v2-theme="light"] .v2-composer textarea::placeholder { color: var(--v2-muted); }
 .shell-v2[data-v2-theme="light"] #v2-accounts { --accent: var(--v2-sakura); }
 
-/* Configurações globais. Os formulários clássicos mantêm seus próprios estilos. */
+/* Configurações globais. */
 .v2-settings { max-width: 76rem; margin-inline: auto; }
 .v2-settings header {
   display: flex;

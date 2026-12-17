@@ -34,7 +34,7 @@ function luminance(colors, name) {
   });
   return .2126 * r + .7152 * g + .0722 * b;
 }
-for (const colors of [palette('.v2'), palette('.shell-v2[data-v2-theme="light"] .v2')]) {
+for (const colors of [palette(':root'), palette('.shell-v2[data-v2-theme="light"]')]) {
   function contrast(fg, bg, min) {
     const ratio = (luminance(colors, fg) + .05) / (luminance(colors, bg) + .05);
     assert.ok(Math.max(ratio, 1 / ratio) >= min, [fg, bg, ratio].join(' '));
@@ -99,6 +99,8 @@ class Element extends EventTarget {
   setAttribute(key, value) { this.attrs[key] = value; }
   getAttribute(key) { return this.attrs[key]; }
   querySelector(selector) {
+    if (selector === '.project-tools' || selector === '.project-support')
+      return this.children.find(el => el.tag === 'details' && el.classes.includes(selector.slice(1))) || null;
     assert.equal(selector, '[role="tab"][aria-selected="true"]');
     return descendants(this).find(el => el.attrs.role === 'tab' && el.attrs['aria-selected'] === 'true');
   }
@@ -314,21 +316,23 @@ test.afterEach(() => {
 });
 
 // Executa a shell junto com o roteador real. Cada caso tem um documento novo.
-function studio(hash, compact = false) {
+const classicStudio = (hash, compact) => studio(hash, compact, '?classic=1');
+function studio(hash, compact = false, search = '', preferences = {theme:'dark', scale:100}, storage) {
   const files = ['v2-components.js', 'v2-composer.js', 'v2-project-dialog.js', 'v2-settings.js', 'v2-library.js', 'v2-shell.js', 'app.js'];
   assert.deepEqual([...index.matchAll(/src="\/static\/([^"]+)"/g)].slice(-files.length).map(m => m[1]), files);
-  assert.match(index, /<nav id="v2-sidebar"[^>]* hidden>/);
+  assert.match(index, /<body class="shell-v2"/);
+  assert.doesNotMatch(index, /<nav id="v2-sidebar"[^>]* hidden>/);
   const nodes = {};
   for (const id of ['view', 'toast', 'shell-context', 'switch-shell', 'v2-sidebar']) {
     nodes[id] = Object.assign(new Element('div'), {id});
   }
   const sidebar = nodes['v2-sidebar'];
   const button = nodes['switch-shell'];
-  sidebar.hidden = button.hidden = true;
+  button.hidden = true;
   const body = new Element('body');
   const calls = [];
   const payloads = [];
-  const location = {hash};
+  const location = {hash, search};
   // A troca de innerHTML invalida os controles antigos, como no navegador.
   const mounted = new Set();
   let radios = [];
@@ -347,6 +351,12 @@ function studio(hash, compact = false) {
         });
       for (const id of mounted) delete nodes[id];
       mounted.clear();
+      for (const [, name, attrs] of html.matchAll(/<details class="(project-tools|project-support)"([^>]*)>/g)) {
+        const panel = new Element('details');
+        panel.classList.add(name);
+        panel.open = /\bopen\b/.test(attrs);
+        this.append(panel);
+      }
       for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
         if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|bootstrap-fields|b-|doc-|lia-chat-prompt|mode-sel|combo-json|gateway-|skill-)/.test(id)) continue;
         assert.ok(!mounted.has(id), 'id duplicado: ' + id);
@@ -393,8 +403,9 @@ function studio(hash, compact = false) {
       clear: () => calls.push(['clear', store]),
     };
   }
+  if (storage) window.localStorage = storage;
   const fixtures = {
-    '/api/preferences': {theme: 'dark', scale: 100},
+    '/api/preferences': preferences,
     '/api/agent-accounts': {accounts: [], agents: []},
     '/api/projects': {projects: [{id: 'a', name: unsafe}, {id: 'ab', name: 'Outro', archived: true}]},
     '/api/projects/ab': {entry: {name: 'Nome atual', archived: true}, stage_gate: {stage: 'preparation', blockers: []}},
@@ -451,8 +462,111 @@ function descendants(node) {
 }
 const visibleText = node => node.hidden ? '' : [node.textContent, ...node.children.map(visibleText)].join(' ');
 
+test('P0 • percurso pela raiz, criação e retomada com o roteador real', async t => {
+  const app = studio('');
+  await settle();
+  const {nodes, sidebar, button, context, fixtures, location, go} = app;
+  const manual = sidebar.hidden;
+  if (manual) click(button);
+  const home = nodes['v2-home'];
+  assert.equal(home.children[1].children.length, 6);
+  const recent = home.children[2].children[1].children[0].children[0];
+  const lateral = sidebar.children[3].children[0];
+  click(context.document.getElementById('v2-app'));
+  assert.equal(nodes.newproj.hidden, false);
+  const inline = /<div id="newproj"/.test(nodes.view.innerHTML);
+  nodes['np-name'].value = 'Atlas';
+  context.document.querySelectorAll('input[name="np-route"]')[0].checked = true;
+  fixtures['/api/projects'] = {id: 'novo'};
+  await context.createProject();
+  t.diagnostic(JSON.stringify({manual, inline, criar: location.hash, recente: recent.href, lateral: lateral.href}));
+  assert.equal(location.hash, '#/project/novo/bootstrap', 'Destino da criação');
+  assert.equal(recent.href, '#/project/a/stage', 'Destino dos recentes');
+  assert.equal(lateral.href, '#/project/a/stage', 'Destino da lateral');
+  assert.equal(manual, false, 'A raiz precisa abrir o Início sem ativação manual');
+  assert.ok(button.hidden && nodes['classic-start'].hidden && nodes['classic-end'].hidden);
+  assert.equal(nodes['shell-context'].textContent, 'Início');
+  const reloaded = studio('');
+  await settle();
+  assert.ok(!reloaded.sidebar.hidden && !reloaded.nodes['v2-home'].hidden);
+  fixtures['/api/projects/novo'] = {entry: {name: 'Atlas', project_type: 'app'}, docs: [],
+    stage_gate: {stage: 'preparation', blockers: []}};
+  fixtures['/api/projects/novo/agent-runtime'] = {enabled: false};
+  fixtures['/api/projects/a'] = {entry: {name: 'Aurora', project_type: 'app'}, docs: [],
+    stage_gate: {stage: 'mvp', blockers: []}};
+  fixtures['/api/projects/a/agent-runtime'] = {enabled: false};
+  for (const [route, id, name, marker] of [
+    [location.hash, 'novo', 'Atlas', /bootstrap-fields/],
+    [recent.href, 'a', 'Aurora', /Como validar a primeira versão/],
+    ['#/project/novo/stage/production', 'novo', 'Atlas', /O que falta produzir/],
+    [lateral.href, 'a', 'Aurora', /Como validar a primeira versão/],
+    ['#/project/novo/conversa/production', 'novo', 'Atlas', /conversation-panel/],
+  ]) {
+    await go(route);
+    assert.equal(location.hash, route);
+    assert.equal(nodes['shell-context'].textContent, name);
+    assert.deepEqual(sidebar.children[3].children.filter(a => a.attrs['aria-current']).map(a => a.dataset.projectId), [id]);
+    assert.match(nodes.view.innerHTML, marker);
+    assert.doesNotMatch(nodes.view.innerHTML, /context-panel|context-home|back-link|TODAS AS ÁREAS|NESTA FASE/);
+    assert.match(nodes.view.innerHTML, /Ferramentas do projeto/);
+    assert.equal(nodes.view.querySelector('.project-tools').open, false);
+    assert.equal(nodes.view.querySelector('.project-support').open, false);
+    assert.ok(nodes.view.innerHTML.includes('#/project/' + id + '/docs/'));
+    assert.doesNotMatch(nodes.view.innerHTML, /#\/project\/(?:novo|a)\/(?:godot|gameplay-loop|export)/);
+  }
+});
+
+test('P0 • Ferramentas e Acompanhamento restauram as escolhas independentes após navegar e recarregar', async () => {
+  const left = 'lia-ui-left-collapsed';
+  const right = 'lia-ui-right-collapsed';
+  const saved = new Map([[left, 'false'], [right, 'true']]);
+  const writes = [];
+  const storage = {
+    getItem: key => saved.get(key) ?? null,
+    setItem(key, value) { writes.push([key, value]); saved.set(key, value); },
+  };
+  const load = async () => {
+    const app = studio('#/project/ab/stage', false, '', undefined, storage);
+    await settle();
+    return app;
+  };
+  const panels = app => ['.project-tools', '.project-support'].map(s => app.nodes.view.querySelector(s));
+  const state = app => panels(app).map(panel => panel.open);
+  const app = await load();
+  assert.deepEqual(state(app), [true, false]);
+  const [tools, support] = panels(app);
+  tools.dispatchEvent(new Event('toggle')); // evento nativo da restauração de open
+  assert.deepEqual(writes, []);
+  tools.open = false;
+  tools.dispatchEvent(new Event('toggle'));
+  assert.deepEqual(writes, [[left, 'true']]);
+  support.open = true;
+  support.dispatchEvent(new Event('toggle'));
+  assert.deepEqual(writes, [[left, 'true'], [right, 'false']]);
+  await app.go('#/project/ab/stage/production');
+  assert.deepEqual(state(app), [false, true]);
+  tools.open = true;
+  tools.dispatchEvent(new Event('toggle')); // painel da tela anterior já desmontado
+  assert.deepEqual(state(await load()), [false, true]);
+  assert.equal(writes.length, 2);
+});
+
+test('P0 • sem armazenamento os painéis começam fechados e mantêm escolhas na sessão', async () => {
+  const blocked = () => { throw new Error('Armazenamento bloqueado'); };
+  const {nodes, go} = studio('#/project/ab/stage', false, '', undefined, {getItem: blocked, setItem: blocked});
+  await settle();
+  const tools = nodes.view.querySelector('.project-tools');
+  assert.equal(tools.open, false);
+  assert.equal(nodes.view.querySelector('.project-support').open, false);
+  tools.open = true;
+  tools.dispatchEvent(new Event('toggle'));
+  await go('#/project/ab/stage/mvp');
+  assert.equal(nodes.view.querySelector('.project-tools').open, true);
+  assert.equal(nodes.view.querySelector('.project-support').open, false);
+});
+
 async function library() {
-  const app = studio('#/home');
+  const app = classicStudio('#/home');
   await settle();
   const mine = {id: 'lia-user-123456abcdef', title: 'Revisão', origin: 'user',
     content: '# Revisão\nOriginal', revision: 'a'.repeat(64)};
@@ -710,7 +824,7 @@ function inspectProject(body, trigger) {
 }
 
 async function generalEditor() {
-  const app = studio('#/home');
+  const app = classicStudio('#/home');
   await settle();
   const {nodes, fixtures, button, body, calls} = app;
   const original = {id: 'a', name: 'Inicial', revision: 'r1', description: 'Um\r\nDois',
@@ -929,7 +1043,6 @@ test('Geral no workspace atualiza os títulos sem remontar o editor e mantém a 
   project.docs = ['GDD.md'];
   fixtures['/api/projects/ab/docs/GDD.md'] = {content: 'Original'};
   await go(route);
-  click(button);
   const editor = nodes['doc-content'];
   assert.equal(canLeave(), true);
   editor.value = 'Rascunho no editor';
@@ -938,7 +1051,7 @@ test('Geral no workspace atualiza os títulos sem remontar o editor e mantém a 
   const trigger = nodes['v2-project-details'].children[0];
   const a = inspectProject(body, trigger);
   const labels = context.document.querySelectorAll('[data-project-name]');
-  assert.equal(labels.length, 2);
+  assert.equal(labels.length, 0);
   const baseline = calls.length;
   fixtures['/api/projects/ab/general'] = {...entry, name: unsafe, revision: 'r2'};
   editGeneral(a.name, unsafe);
@@ -949,7 +1062,7 @@ test('Geral no workspace atualiza os títulos sem remontar o editor e mantém a 
   a.check(1);
   assert.equal(location.hash, route);
   assert.equal(nodes['shell-context'].textContent, unsafe);
-  assert.deepEqual(labels.map(label => label.textContent), [unsafe, unsafe]);
+  assert.equal(context.document.title, unsafe + ' · Lia Studio');
   assert.equal(trigger.attrs['aria-label'], 'Detalhes do projeto ' + unsafe);
   pressEscape(a.dialog);
   await settle();
@@ -996,7 +1109,6 @@ test('Geral rejeita conflito sem trocar a revisão do rascunho nem regravar', as
 test('Consulta na Home mantém o formulário e o composer ao trocar de projeto com leitura pendente', async () => {
   const {nodes, button, body, fixtures, location, calls, context} = studio('#/home');
   await settle();
-  click(button);
   click(context.document.getElementById('v2-game'));
   const drafts = {'np-name': 'Ilhas', 'np-loc': 'projetos/ilhas', 'np-intent': 'Ideia\nsem salvar'};
   const before = {...nodes};
@@ -1012,7 +1124,7 @@ test('Consulta na Home mantém o formulário e o composer ao trocar de projeto c
   click(a.tabs[1]);
   a.check(1);
   assert.match(visibleText(a.dialog), /Abra o projeto/);
-  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences]);
+  assert.deepEqual(calls, [readPreferences, ['GET', '/api/projects']]);
   click(a.tabs[2]);
   await settle();
   assert.match(visibleText(a.dialog), /Genérico.*Carregando/);
@@ -1046,13 +1158,13 @@ test('Consulta na Home mantém o formulário e o composer ao trocar de projeto c
     assert.equal(nodes[id].value, value);
   }
   assert.equal(nodes['np-intent'].selectionStart, 3);
-  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences,
+  assert.deepEqual(calls, [readPreferences, ['GET', '/api/projects'],
     ...['/a/engines','/a/assets/resource-catalog','/ab/engines',
     '/ab/assets/resource-catalog','/ab/runtime-policy'].map(suffix => ['GET', '/api/projects' + suffix])]);
 });
 
 test('Consulta no projeto usa dados locais e preserva documentos, mensagem, fase e foco', async () => {
-  const {nodes, button, body, fixtures, location, calls, go} = studio('#/home');
+  const {nodes, button, body, fixtures, location, calls, go} = classicStudio('#/home');
   await settle();
   const route = '#/project/ab/docs/production';
   const project = fixtures['/api/projects/ab'];
@@ -1121,8 +1233,8 @@ test('Consulta no projeto usa dados locais e preserva documentos, mensagem, fase
   assert.equal(nodes['doc-content'].value, 'Texto ainda não salvo');
 });
 
-test('V2 explícita preserva rota, rascunho, painéis e foco ao voltar', async () => {
-  const {nodes, sidebar, button, body, calls, location, go} = studio('#/home');
+test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao voltar', async () => {
+  const {nodes, sidebar, button, body, calls, location, go} = classicStudio('#/home');
   await settle();
   assert.ok(sidebar.hidden && !button.hidden);
   assert.deepEqual(body.classes, []);
@@ -1277,9 +1389,51 @@ function generalControls(app, repair = false) {
   };
 }
 
+test('P0.1 • Salvar persiste o tema no início, links diretos, diálogo e troca de sistema', async () => {
+  for (const theme of ['dark', 'light', 'auto']) {
+    const previous = {theme:theme === 'dark' ? 'light' : 'dark', scale:100};
+    const app = studio(general, false, '', previous);
+    await settle();
+    const form = generalControls(app);
+    form.press(theme);
+    form.choose('125');
+    assert.ok(app.calls.every(([method]) => method === 'GET'));
+    const saved = {theme, scale:125};
+    app.fixtures['/api/preferences'] = saved;
+    form.press('save');
+    await settle();
+    form.check(theme, 125, false);
+    assert.deepEqual(app.calls.filter(([method]) => method !== 'GET'), [['PUT','/api/preferences']]);
+    assert.deepEqual(app.payloads.at(-1), saved);
+    for (const route of ['', '#/home', '#/project/ab', '#/skills', '#/recovery', general]) {
+      const page = studio(route, true, '', app.payloads.at(-1));
+      await settle();
+      const {sidebar, nodes, body, button, light, calls, context} = page;
+      assert.ok(button.hidden && !sidebar.hidden && body.classes.includes('shell-v2'));
+      assert.equal(sidebar.dataset.expanded, 'false');
+      assert.equal(body.dataset.v2Scale, '125');
+      assert.equal(body.dataset.v2Theme, theme === 'auto' ? 'dark' : theme);
+      if (route.startsWith('#/project')) {
+        assert.equal(nodes['shell-context'].textContent, 'Nome atual');
+        assert.equal(context.document.title, 'Nome atual · Lia Studio');
+        assert.equal(sidebar.children[3].children.filter(a => a.attrs['aria-current']).length, 1);
+        click(nodes['v2-project-details'].children[0]);
+        assert.ok(body.children.some(el => el.tag === 'dialog' && el.open));
+      } else {
+        assert.equal(sidebar.children.filter(a => a.attrs['aria-current']).length, 1);
+      }
+      light.matches = true;
+      light.dispatchEvent(new Event('change'));
+      assert.equal(body.dataset.v2Theme, theme === 'auto' ? 'light' : theme);
+      assert.deepEqual(calls.filter(([,url]) => url === '/api/preferences'), [readPreferences]);
+      assert.ok(calls.every(([method]) => method === 'GET'));
+    }
+  }
+});
+
 test('Geral mescla a leitura tardia com edições de campo, mesmo saindo durante a carga', async () => {
   for (const field of ['theme', 'scale']) {
-    const app = studio(general);
+    const app = classicStudio(general);
     let finish;
     app.fixtures['/api/preferences'] = new Promise(resolve => { finish = resolve; });
     click(app.button);
@@ -1303,7 +1457,7 @@ test('Geral mescla a leitura tardia com edições de campo, mesmo saindo durante
 });
 
 test('Geral inicia na Home, acompanha o sistema e restaura só a aba mediante Salvar', async () => {
-  const app = studio('#/home');
+  const app = classicStudio('#/home');
   await settle();
   app.fixtures['/api/preferences'] = {theme: 'auto', scale: 110};
   click(app.button);
@@ -1339,7 +1493,7 @@ test('Geral inicia na Home, acompanha o sistema e restaura só a aba mediante Sa
 
 for (const action of ['save', 'discard', 'retry', 'recover']) {
   test('Geral preserva foco e Escape ao retirar a ação ' + action, async () => {
-    const app = studio(general);
+    const app = classicStudio(general);
     const repair = action === 'retry' || action === 'recover';
     if (repair) app.fixtures['/api/preferences'] = null;
     click(app.button);
@@ -1360,7 +1514,6 @@ for (const action of ['save', 'discard', 'retry', 'recover']) {
 
 test('Saída protege preferências em envio mesmo quando a prévia volta ao valor salvo', async () => {
   const app = studio(general);
-  click(app.button);
   await settle();
   const form = generalControls(app);
   assert.equal(app.canLeave(), true);
@@ -1381,7 +1534,7 @@ test('Saída protege preferências em envio mesmo quando a prévia volta ao valo
 });
 
 test('Geral conserva edições e foco durante gravação, erro e nova tentativa', async () => {
-  const app = studio(general);
+  const app = classicStudio(general);
   click(app.button);
   await settle();
   const form = generalControls(app);
@@ -1418,7 +1571,7 @@ test('Geral conserva edições e foco durante gravação, erro e nova tentativa'
 });
 
 test('Leitura inválida mantém Geral recuperável sem escrita nem reativação da V2', async () => {
-  const app = studio(general);
+  const app = classicStudio(general);
   app.fixtures['/api/preferences'] = {theme: unsafe, scale: '100'};
   click(app.button);
   await settle();
@@ -1439,7 +1592,7 @@ test('Leitura inválida mantém Geral recuperável sem escrita nem reativação 
 });
 
 test('Recuperar Geral confirma antes do POST e conserva a prévia não salva', async () => {
-  const app = studio(general);
+  const app = classicStudio(general);
   app.fixtures['/api/preferences'] = null;
   click(app.button);
   await settle();
@@ -1463,7 +1616,7 @@ test('Recuperar Geral confirma antes do POST e conserva a prévia não salva', a
 test('Links diretos de Configurações preservam a opção pela V2 e não iniciam diagnósticos', async () => {
   for (const [i, [key, label]] of settingsTabs.entries()) {
     const hash = '#/config/v2/' + key;
-    const {nodes, sidebar, button, body, location, calls} = studio(hash);
+    const {nodes, sidebar, button, body, location, calls} = classicStudio(hash);
     await settle();
     assert.ok(sidebar.hidden && nodes['v2-settings'].hidden && !nodes['classic-settings'].hidden);
     assert.equal(nodes['classic-settings-tab'].textContent, label);
@@ -1483,7 +1636,7 @@ test('Links diretos de Configurações preservam a opção pela V2 e não inicia
 });
 
 test('Configurações mantém foco, Escape e um listener por ação entre abas e remontagens', async () => {
-  const {nodes, sidebar, button, window, body, calls, go, location} = studio('#/home');
+  const {nodes, sidebar, button, window, body, calls, go, location} = classicStudio('#/home');
   await settle();
   click(button);
   for (let round = 0; round < 3; round++) {
@@ -1525,7 +1678,7 @@ test('Configurações mantém foco, Escape e um listener por ação entre abas e
 });
 
 test('Contas preserva os dois formulários entre abas, lateral, erro e resposta tardia', async () => {
-  const {nodes, button, sidebar, context, calls, payloads, go, fixtures, location, canLeave} = studio('#/config/v2/general');
+  const {nodes, button, sidebar, context, calls, payloads, go, fixtures, location, canLeave} = classicStudio('#/config/v2/general');
   const path = '/api/agent-accounts';
   const route = '#/config/v2/accounts';
   const data = {
@@ -1612,7 +1765,7 @@ test('Contas preserva os dois formulários entre abas, lateral, erro e resposta 
 });
 
 test('Provedores mantém rascunho e modo sem salvar ao alternar a interface', async () => {
-  const {nodes, button, calls, fixtures, go, location} = studio('#/config/v2/general');
+  const {nodes, button, calls, fixtures, go, location} = classicStudio('#/config/v2/general');
   click(button);
   Object.assign(fixtures, {
     '/api/providers/settings': {mode: 'offline'}, '/api/providers': {catalog: []},
@@ -1636,7 +1789,6 @@ test('Provedores mantém rascunho e modo sem salvar ao alternar a interface', as
 
 test('Provedores recupera endereço, JSON incompleto e modo pelas cinco abas e lateral, sem chave', async () => {
   const {nodes, sidebar, button, calls, fixtures, go, window} = studio('#/config/v2/general');
-  click(button);
   Object.assign(fixtures, {
     '/api/providers/settings': {mode: 'offline'}, '/api/providers': {catalog: []},
     '/api/combos/declarations': {combos: []}, '/api/gateway/connection': {},
@@ -1705,7 +1857,6 @@ test('Somente os links explícitos abrem o cadastro, engines e recuperação', a
   context.renderAgentAccounts = panel => panel ? renderAccounts(panel) : opened.push('accounts');
   context.renderEngineSettings = project => opened.push(['engines', project]);
   await settle();
-  click(button);
   await go('#/config/v2/general');
   const engines = checkSettings(nodes, 0).links[1].href;
   await go('#/config/v2/accounts');
@@ -1715,14 +1866,14 @@ test('Somente os links explícitos abrem o cadastro, engines e recuperação', a
   await go(engines + '/ab');
   assert.deepEqual(opened, ['accounts', ['engines', undefined], ['engines', 'ab']]);
   await go('#/config/v2/storage');
-  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences, ['GET', '/api/agent-accounts']]);
+  assert.deepEqual(calls, [readPreferences, ['GET', '/api/projects'], ['GET', '/api/agent-accounts']]);
   await go(checkSettings(nodes, 4).links[0].href);
   assert.match(nodes.view.innerHTML, /Integridade dos dados/);
-  assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences, ['GET', '/api/agent-accounts'], ['GET', '/api/storage/health']]);
+  assert.deepEqual(calls, [readPreferences, ['GET', '/api/projects'], ['GET', '/api/agent-accounts'], ['GET', '/api/storage/health']]);
 });
 
 test('Link direto e janela estreita ignoram índice atrasado após retorno à Home', async () => {
-  const {sidebar, button, calls, fixtures, go, nodes} = studio('#/project/ab/conversa', true);
+  const {sidebar, button, calls, fixtures, go, nodes} = classicStudio('#/project/ab/conversa', true);
   await settle();
   assert.ok(!calls.some(([, url]) => url === '/api/projects'));
   let resolve;
@@ -1758,7 +1909,6 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   ];
   fixtures['/api/projects'] = {projects: entries};
   await go('#/home');
-  click(button);
   const root = nodes['v2-home'];
   assert.ok(!root.hidden && nodes['classic-start'].hidden && nodes['classic-end'].hidden);
   const [, categories, recent, links] = root.children;
@@ -1776,7 +1926,7 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   assert.equal(first.children[1].children[0].textContent, unsafe);
   assert.match(first.children[1].children[1].textContent, /Atualizado em .*2026/);
   assert.equal(second.children[1].children[1].textContent, 'MVP jogável');
-  assert.deepEqual(links.children.slice(1).map(a => a.href), ['#/skills', '#/skills/new']);
+  assert.deepEqual(links.children.slice(1).map(a => a.href), ['#/skills/new']);
   assert.ok(full.hidden);
   click(all);
   assert.ok(grid.hidden && !full.hidden);
@@ -1789,7 +1939,7 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   click(all);
   click(all);
   assert.equal(full.children.length, entries.length);
-  assert.deepEqual(calls, [['GET', '/api/projects'], ['GET', '/api/projects'], readPreferences]);
+  assert.deepEqual(calls, [readPreferences, ['GET', '/api/projects'], ['GET', '/api/projects']]);
   fixtures['/api/projects/old/reopen'] = {};
   entries[0].archived = false;
   click(reopen);
@@ -1808,7 +1958,6 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
 test('Arquivar em Ver todos preserva o formulário aberto e o rascunho', async () => {
   const {nodes, button, fixtures, calls, context} = studio('#/home');
   await settle();
-  click(button);
   click(context.document.getElementById('v2-game'));
   nodes['np-name'].value = 'Ilhas';
   nodes['np-loc'].value = 'projetos/ilhas';
@@ -1828,7 +1977,7 @@ test('Arquivar em Ver todos preserva o formulário aberto e o rascunho', async (
 });
 
 test('Editar a ideia na interface clássica invalida a sugestão antes de ativar a V2', async () => {
-  const {nodes, button, fixtures, context} = studio('#/home');
+  const {nodes, button, fixtures, context} = classicStudio('#/home');
   await settle();
   context.showNewProject();
   const input = nodes['np-intent'];
@@ -1843,7 +1992,7 @@ test('Editar a ideia na interface clássica invalida a sugestão antes de ativar
 });
 
 test('Alternar e remontar a Home não acumula listeners nem duplica sugestões', async () => {
-  const {nodes, body, button, sidebar, media, window, calls, payloads, fixtures, go, context} = studio('#/home');
+  const {nodes, body, button, sidebar, media, window, calls, payloads, fixtures, go, context} = classicStudio('#/home');
   await settle();
   click(button);
   for (let i = 0; i < 3; i++) {
@@ -1903,7 +2052,6 @@ test('Alternar e remontar a Home não acumula listeners nem duplica sugestões',
 
 test('Home V2 distingue vazio, arquivados, erro, nova tentativa e recuperação', async () => {
   const {nodes, button, sidebar, fixtures, go, context, calls} = studio('#/home');
-  click(button);
   await settle();
   const add = sidebar.children[2].children[1];
   const empty = () => nodes['v2-home'].children[2].children[1].children[0];
@@ -1935,7 +2083,7 @@ test('Home V2 distingue vazio, arquivados, erro, nova tentativa e recuperação'
 test('Cada categoria escolhe um tipo sem escrever nem alterar a rota, inclusive após remontagem', async () => {
   const types = ['game', 'app', 'sdk', 'research', 'art', 'other'];
   for (const [index, kind] of types.entries()) {
-    const {nodes, button, fixtures, calls, payloads, context, go, location} = studio('#/home');
+    const {nodes, button, fixtures, calls, payloads, context, go, location} = classicStudio('#/home');
     await settle();
     click(button);
     const category = nodes['v2-home'].children[1].children[index];
@@ -1989,7 +2137,6 @@ test('Tipo salvo aparece nos recentes e em Geral sem consulta de engine para pro
   fixtures['/api/projects'] = {projects: [{id: 'a', name: 'Atlas', project_type: 'sdk', stage: 'mvp'}]};
   fixtures['/api/projects/a/assets/resource-catalog'] = {links: []};
   await go('#/home');
-  click(button);
   const tile = nodes['v2-home'].children[2].children[1].children[0];
   assert.match(tile.children[0].attrs['aria-label'], /SDK \/ Ferramenta.*Primeira versão/);
   const project = inspectProject(body, tile.children.at(-1));
@@ -2002,7 +2149,6 @@ test('Tipo salvo aparece nos recentes e em Geral sem consulta de engine para pro
 test('Abertura atrasada pela lateral respeita a nova posição do foco', async () => {
   const {nodes, button, sidebar, fixtures, go, location, calls} = studio('#/recovery');
   await settle();
-  click(button);
   await settle();
   let finish;
   fixtures['/api/projects'] = new Promise(resolve => { finish = resolve; });
@@ -2022,7 +2168,6 @@ test('Abertura atrasada pela lateral respeita a nova posição do foco', async (
 test('Resposta de criação atrasada não navega, duplica POST nem toma o foco do novo rascunho', async () => {
   const {nodes, button, fixtures, calls, context, go, location} = studio('#/home');
   await settle();
-  click(button);
   click(context.document.getElementById('v2-research'));
   nodes['np-name'].value = 'Atlas';
   click(context.document.querySelector('input[name="np-route"]'));
@@ -2048,7 +2193,6 @@ test('Criar projeto e carregar exemplo mantêm a edição feita durante o envio 
   for (const action of ['createProject', 'loadExample']) {
     const {nodes, button, fixtures, context, location} = studio('#/home');
     await settle();
-    click(button);
     click(context.document.getElementById('v2-research'));
     nodes['np-name'].value = 'Atlas';
     click(context.document.querySelector('input[name="np-route"]'));
@@ -2125,7 +2269,6 @@ test('Projeto genérico mantém Etapa 0 por projeto e não consulta engine, loop
   const fields = {'b-idea': 'Exposição', 'b-delivery': 'Catálogo', 'b-req': 'Digital\nImpresso'};
   for (const [id, value] of Object.entries(fields)) nodes[id].value = value;
   assert.equal(canLeave(), false);
-  click(button);
   await go('#/project/b/bootstrap');
   assert.equal(canLeave(), false);
   for (const id of Object.keys(fields)) assert.equal(nodes[id].value, '');
@@ -2152,7 +2295,6 @@ test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async ()
   for (const route of ['brief', 'guided']) {
     const {nodes, button, fixtures, calls, payloads, location, context} = studio('#/home');
     await settle();
-    click(button);
     const game = context.document.getElementById('v2-game');
     click(game);
     assert.ok(!nodes.newproj.hidden && focused === nodes['np-name']);
@@ -2164,7 +2306,7 @@ test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async ()
     nodes['np-intent'].value = 'Ideia ainda em revisão';
     await vm.runInContext(submit, context);
     assert.ok(!nodes['np-route-error'].hidden && focused === radios[0]);
-    assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences]);
+    assert.deepEqual(calls, [readPreferences, ['GET', '/api/projects']]);
     radios.find(r => r.value === route).checked = true;
     fixtures['/api/projects'] = {id: 'criado'};
     await vm.runInContext(submit, context);

@@ -5,7 +5,7 @@ window.LiaV2Settings = (() => {
   const sections = [
     {
       key: "general", label: "Geral", symbol: "settings",
-      description: "Ajuste a aparência da V2. A prévia vale até você salvar ou descartar as alterações.",
+      description: "Ajuste a aparência do Studio. A prévia vale até você salvar ou descartar as alterações.",
       cards: [
         ["Provedores de IA", "Escolha o modo de IA e configure a conexão com o provedor.", "Configurar provedores", "#/config"],
         ["Engines", "Consulte instalações locais e os plugins de cada projeto.", "Ver engines", "#/config/engines"],
@@ -236,7 +236,7 @@ window.LiaV2Settings = (() => {
       document.getElementById("v2-accounts").replaceChildren();
       return display();
     }
-    setShellSpace("config", "Preferências globais");
+    setShellSpace("config", "Configurações");
     view.innerHTML = `<div id="classic-settings">
       <h1>Configurações</h1>
       <p>Escolha “Experimentar V2” para abrir a aba <strong id="classic-settings-tab"></strong>.</p>
