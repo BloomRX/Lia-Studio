@@ -967,6 +967,13 @@ class AgentRuntimeTest(unittest.TestCase):
             (holder[0] / "parcial.txt").write_text("meio caminho", encoding="utf-8")
             with ar._lock:
                 proc = ar._active.pop(ar._key(self.store, self.pid, started["id"]))  # simula morte do Studio
+            history = self.store.project_path(self.pid) / ar.NAME
+            before = history.read_bytes()
+            with patch.object(ar, "_capture_diff", side_effect=AssertionError("checkpoint em consulta")):
+                observed, = ar.list_runs(self.store, self.pid)
+                self.assertEqual(ar.get_run(self.store, self.pid, started["id"]), observed)
+                self.assertEqual((observed["status"], observed["review"]), ("interrupted", None))
+            self.assertEqual(history.read_bytes(), before)
             self.assertEqual(ar.reconcile(self.store, self.pid), [started["id"]])
         item = ar.get_run(self.store, self.pid, started["id"])
         self.assertEqual((item["state"], item["result"]["code"], item["review"]), ("failed", "interrupted", "pending"))

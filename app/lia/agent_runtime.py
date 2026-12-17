@@ -868,7 +868,14 @@ def _process_for(storage, pid, record):
         return _active.get(_key(storage, pid, record["id"]))
 
 
-def _public(r, process=None, *, unreal_runs=(), queue_position=None, handoff_available=False) -> dict:
+def _interrupted(record, process, queue_position):
+    if record["state"] == "queued":
+        return queue_position is None
+    return (record["state"] in ("running", "cancellation_pending")
+            and record["finished_at"] is None and process is None)
+
+
+def _public(r, process=None, *, unreal_runs=(), queue_position=None, handoff_available=False, just_started=False) -> dict:
     item = {k: r[k] for k in _FIELDS if k not in ("result",)}
     if "account" in r:
         item.update(model=r["model"], effort=r["effort"], transport=r["transport"],
@@ -888,7 +895,8 @@ def _public(r, process=None, *, unreal_runs=(), queue_position=None, handoff_ava
         item["delivery_status"] = "outside_scope"
     elif r["review"] == "pending":
         item["delivery_status"] = "pending_review" if r["state"] == "completed" else "partial"
-    item["status"] = r["state"]
+    # state é o registro persistido. status reflete a supervisão nesta instância.
+    item["status"] = "interrupted" if not just_started and _interrupted(r, process, queue_position) else r["state"]
     if queue_position is not None:
         item["queue_position"] = queue_position
     if handoff_available:
@@ -923,13 +931,11 @@ def _unreal_links(record, unreal_runs):
 
 def initial_task_run(storage, pid, mid, tid):
     with storage.stage_lock:
-        positions = _queue_positions(storage, pid)
         for r in _load(storage, pid):
             if (r["module_id"], r["task_id"]) != (mid, tid) or r["resume_of"]:
                 continue
-            if r["state"] == "queued" and r["id"] not in positions:
-                _finish_queued(storage, pid, r["id"], "failed", "queue_interrupted")
-            elif (r["result"] or {}).get("code") != "queue_interrupted":
+            # Só uma interrupção da fila já confirmada libera a repetição do pedido.
+            if (r["result"] or {}).get("code") != "queue_interrupted":
                 return r["id"]
         return None
 
@@ -937,7 +943,6 @@ def initial_task_run(storage, pid, mid, tid):
 def list_runs(storage, pid) -> list[dict]:
     from . import unreal_adapter
     with storage.stage_lock:
-        reconcile(storage, pid)
         observed = [(record, _process_for(storage, pid, record)) for record in _load(storage, pid)]
         positions = _queue_positions(storage, pid)
         with _lock:
@@ -973,7 +978,6 @@ def read_reply(storage, pid, rid):
 def get_run(storage, pid, rid, *, include_handoff=False) -> dict:
     from . import unreal_adapter
     with storage.stage_lock:
-        reconcile(storage, pid)
         r = next((x for x in _load(storage, pid) if x["id"] == rid), None)
         if r is None:
             raise StorageError("execução de agente não encontrada")
@@ -1649,7 +1653,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         if account:
             agent_accounts.release(storage, data["account_id"])
         return get_run(storage, pid, rid)
-    return {**_public(record), **({"handoff": prompt} if native_session else {})}
+    return {**_public(record, just_started=True), **({"handoff": prompt} if native_session else {})}
 
 
 def cancel(storage, pid, rid, data) -> dict:
@@ -2029,6 +2033,8 @@ def _drive(storage, pid, chain, data, start_at=0) -> None:
             _chain_save(storage, pid, chain)
             while True:
                 r = get_run(storage, pid, started["id"])
+                if r["status"] == "interrupted":
+                    raise StorageError("execução interrompida, aguardando confirmação")
                 if r["finished_at"]:
                     break
                 threading.Event().wait(0.5)
@@ -2134,19 +2140,36 @@ def resume_chain(storage, pid, cid, data: dict) -> dict:
     return {"id": cid, "state": "running", "resumed_from_step": start_at + 1}
 
 
-def reconcile(storage, pid) -> list:
+def confirm_interruption(storage, pid, rid, data) -> dict:
+    if type(rid) is not str or not validation_sessions.ID.fullmatch(rid):
+        raise StorageError("identificador de execução inválido")
+    if type(data) is not dict or set(data) != {"confirm"} or data["confirm"] is not True:
+        raise StorageError("confirme o registro da interrupção")
+    with storage.stage_lock:
+        if not reconcile(storage, pid, rid=rid):
+            raise StorageError("esta execução não tem interrupção pendente de confirmação")
+        return get_run(storage, pid, rid)
+
+
+def reconcile(storage, pid, *, rid=None) -> list:
     """Após reinício: execuções 'running' sem processo vivo viram falha 'interrupted' PERSISTIDA;
     em edição, o diff parcial do worktree é capturado como checkpoint (revisão pendente)."""
     fixed = []
     with storage.stage_lock:
+        entry = storage.get_entry(pid)
+        if not entry:
+            raise StorageError("projeto não encontrado")
+        if entry.get("archived"):
+            raise StorageError("reabra o projeto arquivado antes de registrar interrupções")
         positions = _queue_positions(storage, pid)
         for r in _load(storage, pid):
-            if r["state"] == "queued":
-                if r["id"] not in positions:
-                    _finish_queued(storage, pid, r["id"], "failed", "queue_interrupted")
-                    fixed.append(r["id"])
+            if rid is not None and r["id"] != rid:
                 continue
-            if r["finished_at"] is not None or _process_for(storage, pid, r) is not None:
+            if not _interrupted(r, _process_for(storage, pid, r), positions.get(r["id"])):
+                continue
+            if r["state"] == "queued":
+                _finish_queued(storage, pid, r["id"], "failed", "queue_interrupted")
+                fixed.append(r["id"])
                 continue
             result = {"code": "interrupted", "verified_result": False}
             worktree = Path(r["cwd"]) if r["mode"] == "edit" else None

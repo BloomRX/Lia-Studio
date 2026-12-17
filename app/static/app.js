@@ -688,7 +688,7 @@ async function projectAgentStatus(pid, includeRuns, current = () => true) {
   const agents = {enabled: config.enabled, models: Object.entries(config.agents || {})
     .map(([name, agent]) => [name, agent.model])};
   if (!config.enabled) return {agents, status: null};
-  // Listar execuções pode reconciliar e gravar estado. A abertura genérica é passiva.
+  // A abertura genérica dispensa a consulta ao histórico de execuções.
   if (!includeRuns || !current()) return {agents, status: "Runtime de agente habilitado."};
   try {
     const {runs} = await api("GET", `${base}/agent-runs`);
@@ -755,8 +755,8 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
   }
 
   const compatibility = location.search === "?classic=1";
-  // Só as ferramentas de agente descobrem CLIs. Apenas o painel de agentes
-  // pode reconciliar o histórico ao abrir, inclusive no modo clássico.
+  // Só as ferramentas de agente descobrem CLIs. O painel consulta o histórico
+  // sem alterar as execuções, inclusive no modo clássico.
   const deferAgents = !["agents", "conversa"].includes(section);
   const {status: agentStatus, agents} = deferAgents
     ? {status: null}

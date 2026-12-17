@@ -41,7 +41,7 @@ const text = root => (root.textContent || "") + root.children.map(child => child
 
 async function fixture(accounts = rows, runs = [prior], archived = false, startError = null, {
   preferences = new Map(), approvals = [{action: "development_scope", state: "approved"}],
-  continueError = null, modules = [], pid = "project", queueDelegation = false,
+  continueError = null, modules = [], pid = "project", queueDelegation = false, confirmAction = () => true,
   tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]],
 } = {}) {
   const requests = [];
@@ -53,7 +53,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   const context = {
     window: {}, document: {getElementById: () => root, createElement: tag => new Element(tag)}, Option,
     localStorage: {getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value)},
-    confirm: message => { confirmDialog.push(message); return true; }, toast() {},
+    confirm: message => { confirmDialog.push(message); return confirmAction(); }, toast() {},
     setTimeout: callback => { refreshRuns = callback; return 1; }, clearTimeout() {},
     fetch: async (url, options) => {
       const method = options.method;
@@ -82,6 +82,8 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
       else if (url.endsWith("/agent-runs/waiting/cancel") && method === "POST") {
         runs.find(run => run.id === "waiting").status = "cancelled";
         data = {status: "cancelled"};
+      } else if (url.endsWith("/agent-runs/orphan/confirm-interruption") && method === "POST") {
+        data = Object.assign(runs[0], {status: "failed", state: "failed", result: {code: "interrupted"}});
       } else if (url.endsWith("/agent-runs/behind?handoff=1")) data = {handoff: "Contexto da fila"};
       else if (url.endsWith("/agent-runs")) {
         if (method === "GET") data = {runs};
@@ -390,7 +392,28 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   await queued.button("Mostrar contexto para o terminal").onclick();
   assert.equal(queued.control("Contexto para colar no terminal Claude Code").value, "Contexto da fila");
 
-  const archived = await fixture(rows, [prior], true);
+  const orphan = {...prior, id: "orphan", state: "running", status: "interrupted", result: null};
+  let approved = false;
+  const pending = await fixture(rows, [{...orphan}], false, null, {confirmAction: () => approved});
+  assert.match(text(pending.root), /interrompida, aguardando confirmação/i);
+  assert.equal(pending.button("Cancelar"), undefined);
+  assert.equal(pending.button("Ler resposta do Codex"), undefined);
+  assert.equal(pending.confirmDialog.length, 0);
+  const reconcile = pending.button("Confirmar interrupção");
+  await reconcile.onclick();
+  assert.match(pending.confirmDialog[0], /orphan.*falha/);
+  assert.ok(pending.requests.every(request => request.method === "GET"));
+  approved = true;
+  await reconcile.onclick();
+  assert.deepEqual(pending.latest("/confirm-interruption"), {
+    url: "/api/projects/project/agent-runs/orphan/confirm-interruption", method: "POST", body: {confirm: true},
+  });
+  assert.equal(pending.button("Confirmar interrupção"), undefined);
+  assert.match(text(pending.root), /falhou/);
+
+  const archived = await fixture(rows, [prior, orphan], true);
+  assert.match(text(archived.root), /interrompida, aguardando confirmação/i);
+  assert.equal(archived.button("Confirmar interrupção"), undefined);
   assert.equal(archived.button("Delegar (execução real)").disabled, true);
   assert.equal(archived.button("Retomar sessão"), undefined);
   const qa = await fixture(rows, [{...prior, status: "completed", mode: "edit", review: "accepted", result: {

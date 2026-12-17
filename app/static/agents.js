@@ -509,12 +509,14 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     const info = r.result || {};
     const bill = info.billing || {};
     const queued = r.status === "queued";
-    const stateLabel = queued ? `Aguardando recursos (posição ${r.queue_position})` :
+    const interrupted = r.status === "interrupted";
+    const stateLabel = interrupted ? "interrompida, aguardando confirmação" :
+      queued ? `Aguardando recursos (posição ${r.queue_position})` :
       r.transport === "native" && info.code === "terminal_closed" ? "terminal encerrado" : STATE_LABEL[r.status] || r.status;
     const card = h("div", { className: "card" },
       h("b", {}, `${r.agent} · ${r.mode} · ${stateLabel}`),
       ` (id ${r.id}${r.branch ? ", branch " + r.branch : ""}${r.resume_of ? ", retoma " + r.resume_of : ""})`);
-    if (!queued) card.append(h("div", { className: "muted" },
+    if (!queued && !interrupted) card.append(h("div", { className: "muted" },
         `eventos: ${(p.events ?? info.events) ?? 0} · ferramentas: ${JSON.stringify(p.tools || info.tools || {})}` +
         (info.code ? ` · resultado: ${QUEUE_RESULT_LABEL[info.code] || info.code}` : "") + " · resultado NÃO verificado pelo Studio"));
     if (r.account) {
@@ -522,6 +524,25 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       const effortLabel = effortLabels[r.effort] || "padrão do CLI";
       card.append(h("div", { className: "muted" }, `Conta ${r.account.name} · modelo ${modelLabel} · esforço ${effortLabel}`));
       if (info.session_id) card.append(h("div", { className: "muted" }, r.transport === "native" ? "Sessão atribuída pelo Studio " : "Sessão informada pelo Codex ", h("code", {}, info.session_id)));
+    }
+    if (interrupted) {
+      if (archived) {
+        card.append(h("p", { className: "muted" }, "Reabra o projeto para confirmar a interrupção."));
+        return card;
+      }
+      const register = h("button", { type: "button", className: "ghost" }, "Confirmar interrupção");
+      register.onclick = async () => {
+        const checkpoint = r.mode === "edit" && r.state !== "queued"
+          ? "\nO Studio tentará salvar as alterações parciais para revisão." : "";
+        if (!confirm(`Registrar a interrupção da execução ${r.id} como falha no histórico?${checkpoint}`)) return;
+        register.disabled = true;
+        try {
+          await call("POST", `/agent-runs/${encodeURIComponent(r.id)}/confirm-interruption`, { confirm: true });
+          await refresh();
+        } catch (e) { register.disabled = false; notify(e.message); }
+      };
+      card.append(register);
+      return card;
     }
     if (ERROR_LABEL[info.error_kind]) card.append(h("p", { className: "banner warn" }, ERROR_LABEL[info.error_kind]));
     if (info.identity_confirmed === false) card.append(h("p", { className: "banner warn" },

@@ -503,6 +503,8 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                 return outcome, 200 if outcome.get("reused") else 201
             if method == "POST" and sub[2:] == ["reconcile"]:
                 return headless.reconcile_edit(storage, pid, sub[1], body)
+            if method == "POST" and sub[2:] == ["confirm-interruption"]:
+                return agent_runtime.confirm_interruption(storage, pid, sub[1], body)
             if method == "GET" and len(sub) == 2:
                 return agent_runtime.get_run(storage, pid, sub[1], include_handoff=query.get("handoff") == ["1"])
             if method == "GET" and sub[2:] == ["diff"]:

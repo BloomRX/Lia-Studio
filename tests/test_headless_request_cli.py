@@ -23,6 +23,14 @@ from test_agent_runtime import FakeProcess
 
 
 class HeadlessRequestBodyTests(unittest.TestCase):
+    def test_interruption_waits_for_confirmation_without_fetching_a_reply(self):
+        run = {"id": "abcdef012345", "agent": "codex", "account": {"name": "Teste"}, "status": "interrupted"}
+        with patch.object(headless_request_cli, "_json_request") as request:
+            summary, code = headless_request_cli._result(0, "", run, reused=True)
+        request.assert_not_called()
+        self.assertEqual((summary["status"], code), ("interrupted", 1))
+        self.assertIn("confirmação", summary["mensagem"])
+
     def test_idempotency_canonicalizes_scope_and_distinguishes_accounts_and_labels(self):
         make = headless_request_cli.request_body
         first = make("Verifique o jogo", " ", ["Source/B.cpp", "Source/A.cpp"])

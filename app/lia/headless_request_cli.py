@@ -137,10 +137,13 @@ def _result(port, base, run, *, reused, handoff=None):
     rid = run.get("id")
     status = run.get("status")
     if not isinstance(rid, str) or not validation_sessions.ID.fullmatch(rid) or status not in (
-            "running", "cancellation_pending", "completed", "failed", "cancelled"):
+            "running", "cancellation_pending", "completed", "failed", "cancelled", "interrupted"):
         raise ValueError("a instância local retornou uma execução inválida")
     result = run.get("result") or {}
     summary = {"status": status, "conta": run["account"]["name"], "agente": run["agent"], "reutilizada": reused}
+    if status == "interrupted":
+        summary["mensagem"] = f"Execução {rid} interrompida, aguardando confirmação no painel de agentes."
+        return summary, 1
     if run.get("delivery_status"):
         summary["entrega"] = run["delivery_status"]
     validation = result.get("worker_engine_validation")

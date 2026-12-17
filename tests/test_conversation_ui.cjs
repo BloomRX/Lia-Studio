@@ -46,7 +46,7 @@ const nodes = root => [root, ...root.children.filter(item => item instanceof Ele
 const text = root => root.textContent + root.children.map(child => child instanceof Element ? text(child) : child).join("");
 const project = "/api/projects/project";
 
-async function fixture({ modules = [], archived = false, startError = null, failPoll = false } = {}) {
+async function fixture({ modules = [], archived = false, startError = null, failPoll = false, orphan = false } = {}) {
   const requests = [];
   const root = new Element("div");
   const storageWrites = [];
@@ -93,6 +93,10 @@ async function fixture({ modules = [], archived = false, startError = null, fail
       if (failPoll) {
         failPoll = false;
         return answer({ error: "Consulta temporariamente indisponível." }, 503);
+      }
+      if (orphan) {
+        orphan = false;
+        return answer({ id: run[1], status: "interrupted", state: "running", finished_at: null });
       }
       return answer({ id: run[1], status: "completed", finished_at: "2026-12-11T00:00:00Z",
         result: { session_id: "session", observation: { counted_tokens: 42, tokens_complete: true } } });
@@ -196,6 +200,16 @@ async function fixture({ modules = [], archived = false, startError = null, fail
   assert.equal(interrupted.posts("/modules").length, 0);
   assert.equal(interrupted.posts("/modules/mod/tasks").length, 1);
   assert.match(text(interrupted.root), /Resposta literal/);
+
+  const pending = await fixture({ orphan: true });
+  pending.selectAccount("one");
+  pending.control("Workspace").value = "J:/Fixture/Studio";
+  await pending.send("Consultar");
+  assert.match(text(pending.root), /interrompida, aguardando confirmação/);
+  assert.equal(pending.requests.filter(req => req.url.includes("/agent-runs/")).length, 1);
+  assert.equal(pending.posts("/agent-runs").length, 1);
+  assert.equal(pending.button("Tentar novamente"), undefined);
+  assert.equal(pending.button("Enviar").disabled, false);
 
   const archived = await fixture({ archived: true });
   assert.match(text(archived.root), /Reabra o projeto/);

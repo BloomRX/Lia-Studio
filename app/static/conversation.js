@@ -173,6 +173,11 @@ window.mountConversation = async function mountConversation(pid, archived) {
         if (!root.isConnected) return;
         turn.run = await call("GET", path);
         updateTokens(turn);
+        if (turn.run.status === "interrupted") {
+          turn.answer.className = "banner warn";
+          turn.answer.textContent = `Execução ${turn.run.id} interrompida, aguardando confirmação no painel de agentes.`;
+          return;
+        }
       }
       if (!root.isConnected) return;
       const run = turn.run;

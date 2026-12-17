@@ -1809,13 +1809,16 @@ class TestHttpApi(Base):
         del next(p for p in raw["projects"] if p["id"] == a)["project_type"]
         index.write_bytes(json.dumps(raw).encode())
         self.store.write_history(a, agent_runtime.CONFIG, {"enabled": True, "agents": {}, "edit_roots": []})
-        self.store.write_history(a, agent_runtime.NAME, [{
+        orphan = {
             "id": "abcdef012345", "agent": "codex", "mode": "read_only",
             "module_id": session["module_id"], "task_id": session["task_id"],
             "workspace": "", "cwd": "", "branch": None, "resume_of": None,
             "prompt_sha256": "0" * 64, "state": "running", "review": None,
             "started_at": "2026-01-01T00:00:00+00:00", "finished_at": None, "result": None,
-        }])
+        }
+        queued = dict(orphan, id="abcdef012346", task_id="abcdef012347", state="queued", started_at=None)
+        cancelling = dict(orphan, id="abcdef012348", state="cancellation_pending")
+        self.store.write_history(a, agent_runtime.NAME, [orphan, queued, cancelling])
 
         def project_bytes():
             root = self.store.projects_dir
@@ -1828,11 +1831,54 @@ class TestHttpApi(Base):
                 self.assertEqual(api(base)["entry"]["project_type"], "game")
                 self.assertEqual(project_bytes(), before)
 
-        # Controle positivo na fixture descartável: a consulta indevida mudaria os bytes.
-        run, = api(base + "/agent-runs")["runs"]
+        runs = base + "/agent-runs"
+        detail = runs + "/" + orphan["id"]
+        confirm = detail + "/confirm-interruption"
+        observed = api(runs)["runs"]
+        self.assertEqual(project_bytes(), before)
+        self.assertEqual([(r["state"], r["status"], r["result"], r["finished_at"]) for r in observed],
+                         [("running", "interrupted", None, None), ("queued", "interrupted", None, None),
+                          ("cancellation_pending", "interrupted", None, None)])
+        self.assertEqual(api(detail + "?handoff=1"), observed[0])
+        self.assertEqual(api(detail + "/reply"), {"reply": None})
+        api(detail + "/diff", status=400)
+        # Consultar o pedido original também deve preservar a fila até a confirmação.
+        task = (self.store, a, queued["module_id"], queued["task_id"])
+        self.assertEqual(agent_runtime.initial_task_run(*task), queued["id"])
+        self.assertEqual(project_bytes(), before)
+        for body in ({}, {"confirm": False}, {"confirm": 1}, {"confirm": True, "extra": True}):
+            api(confirm, "POST", body, 400)
+        with patch.dict(agent_runtime._active, {agent_runtime._key(self.store, a, orphan["id"]): object()}):
+            api(confirm, "POST", {"confirm": True}, 400)
+        with patch.dict(agent_runtime._queues, {self.store.projects_dir: {(a, queued["id"]): object()}}):
+            self.assertEqual(api(runs)["runs"][1]["status"], "queued")
+            api(runs + "/" + queued["id"] + "/confirm-interruption", "POST", {"confirm": True}, 400)
+        self.assertEqual(project_bytes(), before)
+
+        api(base + "/archive", "POST", {})
+        archived = project_bytes()
+        self.assertEqual(api(runs)["runs"], observed)
+        self.assertEqual(api(detail), observed[0])
+        self.assertIn("arquivado", api(confirm, "POST", {"confirm": True}, 400)["error"])
+        self.assertEqual(project_bytes(), archived)
+        api(base + "/reopen", "POST", {})
+
+        # A confirmação vale só para o registro escolhido e é revalidada sob o lock.
+        before = project_bytes()
+        run = api(confirm, "POST", {"confirm": True})
         self.assertEqual((run["state"], run["result"]["code"]), ("failed", "interrupted"))
+        self.assertIsNotNone(run["finished_at"])
         history = (self.store.project_path(a) / agent_runtime.NAME).relative_to(self.store.projects_dir)
         self.assertNotEqual(project_bytes()[history], before[history])
+        self.assertEqual(api(runs)["runs"], [run, observed[1], observed[2]])
+        self.assertEqual(self.store.read_structured(a, agent_runtime.NAME)[1], queued)
+        after = project_bytes()
+        api(confirm, "POST", {"confirm": True}, 400)
+        self.assertEqual(project_bytes(), after)
+        queued_run = api(runs + "/" + queued["id"] + "/confirm-interruption", "POST", {"confirm": True})
+        self.assertEqual((queued_run["state"], queued_run["result"]["code"]), ("failed", "queue_interrupted"))
+        self.assertIsNone(agent_runtime.initial_task_run(*task))
+        self.assertEqual(self.store.read_structured(a, agent_runtime.NAME)[2], cancelling)
 
     def test_general_api_is_passive_and_rejects_stale_or_extra_fields(self):
         from urllib.error import HTTPError
