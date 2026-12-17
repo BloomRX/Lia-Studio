@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.lia.engine_process import run_command
 
-BASE = "9bb8be1eef8e2a6cd1969a53aef49b9975f74fd5"
+BASE = "a66253cf2388bdc5cdfbf24ac252f6c306cb43e5"
 LEGACY = "f058bfc464c6a07654d7edb4b6c38df556392ac0"
 
 

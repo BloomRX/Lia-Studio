@@ -284,7 +284,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 }
 .v2-category-copy, .v2-project-copy { display: grid; gap: .25rem; min-width: 0; }
 .v2-category-copy strong { font-size: 1.0625rem; line-height: 1.25; }
-.v2-home small, #v2-home-suggestion .muted {
+.v2-home small {
   font-size: .84375rem;
   font-weight: 400;
   color: var(--v2-muted);
@@ -364,16 +364,16 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 }
 .v2-composer .v2-icon { color: var(--v2-sakura); }
 .v2-composer .v2-primary .v2-icon { color: inherit; order: 1; }
-.shell-v2 .new-project, .shell-v2 .home-error { max-width: 46rem; margin: 1.5rem auto; }
+.shell-v2 .home-error { max-width: 46rem; margin: 1.5rem auto; }
 .shell-v2 .home-error { overflow-wrap: anywhere; }
 .shell-v2 .home-error .btn { margin-top: .5rem; }
-.shell-v2 .new-project .card, .shell-v2 .home-error {
+.shell-v2 .home-error {
   background: var(--v2-panel);
   border: 1px solid var(--v2-line);
   border-radius: 1rem;
   padding: 1.5rem;
 }
-.shell-v2 .new-project .row button:first-child, .shell-v2 .home-error button {
+.shell-v2 .home-error button {
   background: var(--v2-sakura);
   color: var(--v2-action);
   min-height: 2.75rem;
@@ -459,7 +459,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-general [role="status"] { font-size: .875rem; color: var(--v2-focus); }
 .v2-general-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: .5rem; }
 .v2-general-conflict dd { white-space: pre-wrap; }
-.v2-general button.v2-button[aria-disabled="true"] {
+.v2-general button.v2-button[aria-disabled="true"], .v2-create button[aria-disabled="true"] {
   background: var(--v2-panel);
   border-color: var(--v2-edge);
   color: var(--v2-muted);
@@ -497,6 +497,41 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   font-weight: 600;
 }
 .v2-project-dialog li { list-style: none; margin-bottom: .5rem; }
+
+/* Conservar a largura do fundo nas rotas que já tinham barra de rolagem. */
+:root:has(.v2-create[open]) { overflow: hidden; }
+:root:has(.v2-create[open][data-gutter="true"]) { scrollbar-gutter: stable; }
+/* O título e as ações permanecem fora da única área rolável do diálogo. */
+.v2-create[open] {
+  width: min(42rem, 100vw - 24px);
+  height: min(47rem, 100dvh - 24px);
+  max-height: none;
+  overflow: hidden;
+  gap: 0;
+  margin: auto;
+}
+.v2-create header, .v2-create .v2-general-actions {
+  padding: clamp(8px, 2dvh, 16px) var(--v2-pad);
+  flex-wrap: nowrap;
+}
+.v2-create .v2-general-actions { border-top: 1px solid var(--v2-line); }
+.v2-create .v2-general {
+  min-height: 0;
+  grid-auto-rows: max-content;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block: .5rem;
+  padding: var(--v2-pad);
+  align-content: start;
+}
+.np-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(13rem, 100%), 1fr)); gap: .75rem; }
+.v2-create .start-route { margin: 0; min-width: 0; padding: .5rem; }
+.v2-create .start-route label { font-size: .9375rem; }
+.v2-create .start-route input { flex: none; }
+.v2-create p { margin: 0; }
+.v2-create [role="alert"] { color: var(--v2-error); font-weight: 600; }
+#np-close { font-size: 1.5rem; padding: 0; min-width: 2.75rem; }
+#np-suggest { justify-self: start; }
 @media (max-width: 30rem) {
   .v2-project-dialog header { flex-wrap: wrap; }
   .v2-project-dialog h2 { flex: 1 1 60%; }

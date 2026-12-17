@@ -96,6 +96,7 @@ function projectChatLink(id) {
 
 function navigate(event) {
   mountedChat = null;
+  hideNewProject();
   captureProjectDrafts();
   captureSettingsDraft();
   settingsDraft = null;
@@ -139,8 +140,11 @@ const PROJECT_TYPES = new Map([
 function isGame(entry) { return (entry?.project_type ?? "game") === "game"; }
 function projectType(entry) { return PROJECT_TYPES.get(entry?.project_type ?? "game"); }
 
-// Rascunhos desta aba. A intenção pode estar no composer, fora de #newproj.
-let creationDraft, submittedForm, creating = false;
+// O diálogo pertence à aba e sobrevive às trocas de rota. A ideia do Início
+// fica separada para que cancelar mantenha o texto e o cursor no fundo.
+const creationDialog = document.getElementById("newproj");
+let creationSession, creating = false, creationVersion = 0, suggestionVersion = 0;
+let homeIdea = "";
 const bootstrapDrafts = new Map();
 let bootstrapProject;
 function creationFields() {
@@ -148,9 +152,8 @@ function creationFields() {
     type: document.getElementById("np-type").value,
     name: document.getElementById("np-name").value,
     location: document.getElementById("np-loc").value,
-    intent: document.getElementById("np-intent").value,
+    intent: document.getElementById("np-idea").value,
     route: document.querySelector('input[name="np-route"]:checked')?.value,
-    open: !document.getElementById("newproj").hidden,
   };
 }
 function bootstrapFields() {
@@ -162,25 +165,18 @@ function creationChanged(submitted) {
   return Object.keys(submitted).some(key => current[key] !== submitted[key]);
 }
 function captureProjectDrafts() {
-  const form = document.getElementById("newproj");
-  if (form && form !== submittedForm) creationDraft = creationFields();
-  submittedForm = undefined;
+  const input = document.getElementById("np-intent");
+  if (input) rememberHomeIdea(input.value);
   if (bootstrapProject) {
     bootstrapDrafts.set(bootstrapProject, bootstrapFields());
     bootstrapProject = undefined;
   }
 }
-function restoreCreationDraft() {
-  if (!creationDraft) return;
-  const draft = creationDraft;
-  document.getElementById("np-type").value = draft.type;
-  document.getElementById("np-name").value = draft.name;
-  document.getElementById("np-loc").value = draft.location;
-  document.getElementById("np-intent").value = draft.intent;
-  for (const radio of document.querySelectorAll('input[name="np-route"]')) {
-    radio.checked = radio.value === draft.route;
-  }
-  document.getElementById("newproj").hidden = !draft.open;
+function rememberHomeIdea(value) {
+  if (homeIdea === value) return;
+  homeIdea = value;
+  document.getElementById("np-idea").value = value;
+  resetSuggestion();
 }
 
 async function renderHome({projectsOnly = false} = {}) {
@@ -223,41 +219,21 @@ async function renderHome({projectsOnly = false} = {}) {
         <span class="hero-mark" aria-hidden="true">✿</span>
       </div>
       <div class="launcher-grid" aria-label="Escolha uma área">
-        <button id="classic-create" class="launch-tile primary" onclick="showNewProject()"><span class="tile-icon">+</span><span class="tile-kicker">COMEÇAR</span><strong>Criar projeto</strong><small>Do conceito ao primeiro plano</small><span class="tile-arrow">↗</span></button>
+        <button id="classic-create" class="launch-tile primary" aria-haspopup="dialog" onclick="showNewProject(null, this)"><span class="tile-icon">+</span><span class="tile-kicker">COMEÇAR</span><strong>Criar projeto</strong><small>Do conceito ao primeiro plano</small><span class="tile-arrow">↗</span></button>
         <button class="launch-tile" onclick="document.getElementById('recent').scrollIntoView({behavior:'smooth'})"><span class="tile-icon">▣</span><span class="tile-kicker">CONTINUAR</span><strong>Abrir projeto</strong><small>Retome de onde parou</small><span class="tile-arrow">↗</span></button>
         <a class="launch-tile" href="#/skills"><span class="tile-icon">✧</span><span class="tile-kicker">REUTILIZAR</span><strong>Skills</strong><small>Explore, crie e edite instruções</small><span class="tile-arrow">↗</span></a>
         <a class="launch-tile" href="/static/animation.html"><span class="tile-icon">◷</span><span class="tile-kicker">MOVIMENTO</span><strong>Animações</strong><small>Edite trilhas, poses e expressões</small><span class="tile-arrow">↗</span></a>
       </div>
       </div>
-      <div id="newproj" hidden class="new-project"><div class="card">
-        <h2>Novo projeto</h2>
-        <div id="v2-home-suggestion"></div>
-        <p class="muted">Você poderá revisar cada decisão antes de avançar.</p>
-        <label for="np-type">Tipo de projeto</label><select id="np-type">${Array.from(PROJECT_TYPES, ([id, type]) =>
-          `<option value="${id}">${esc(type.name)}</option>`).join("")}</select>
-        <label for="np-name">Nome do projeto</label><input id="np-name" type="text" maxlength="120" placeholder="Ex.: Atlas" />
-        <label for="np-loc">Pasta local (opcional)</label><input id="np-loc" type="text" placeholder="Em branco: pasta padrão do Studio" />
-        <fieldset class="start-route" aria-describedby="route-help"><legend>Como você quer começar?</legend>
-          <label><input type="radio" name="np-route" value="guided" onchange="document.getElementById('np-route-error').hidden = true" /><span><b>Preparar o projeto comigo</b><small>Organize a ideia, o escopo e as decisões na Etapa 0.</small></span></label>
-          <label><input type="radio" name="np-route" value="brief" onchange="document.getElementById('np-route-error').hidden = true" /><span><b>Preparar um brief para executor</b><small>Um texto revisável para orientar outra IA, mais os mesmos documentos da Etapa 0.</small></span></label>
-        </fieldset>
-        <p id="np-route-error" class="field-error" role="alert" hidden>Escolha acima como você quer começar.</p>
-        <p id="route-help" class="muted">As duas rotas seguem pelo mesmo plano e exigem sua aprovação. Nenhum agente é acionado aqui.</p>
-        <div id="classic-assist">
-        <label for="np-intent">Em dúvida? Descreva o que quer fazer (opcional)</label>
-        <div id="classic-intent"><textarea id="np-intent" rows="3" maxlength="1000" class="short-text" placeholder="Ex.: quero um brief para passar a um agente"></textarea></div>
-        <button type="button" class="ghost small" onclick="suggestStartRoute()">Sugerir rota</button>
-        <div id="classic-suggestion"><p id="np-suggestion" role="status" aria-live="polite" class="muted">${START_ROUTE_HELP}</p></div>
-        </div>
-        <div class="row" style="margin-top:14px"><button onclick="createProject()">Criar e abrir</button><button class="ghost" onclick="hideNewProject()">Cancelar</button></div>
-      </div></div>
+      <textarea id="np-intent" hidden rows="3" maxlength="1000" placeholder="Ex.: quero um brief para passar a um agente"></textarea>
       <div id="classic-end">
       <section id="recent" class="home-recent"><div class="section-heading"><div><span class="eyebrow">SEUS MUNDOS</span><h2>Projetos recentes</h2></div><button class="ghost small" onclick="loadExample()">Carregar exemplo local</button></div>
         <div id="classic-projects">${cards}</div></section>
       <div class="home-note"><span class="lia-monogram">L</span><p><b>Um espaço para criar no seu ritmo.</b> O Studio organiza o trabalho; decisões criativas e aprovação continuam suas.</p><a href="#/skills/new">Criar Skill →</a></div>
       </div>
     </div>`;
-  restoreCreationDraft();
+  const input = document.getElementById("np-intent");
+  if (input) input.value = homeIdea;
   window.LiaV2Shell?.homeReady(projects);
 }
 
@@ -271,28 +247,96 @@ function projectCard(p) {
       <button class="danger small" onclick="deleteProject('${esc(p.id)}')">Excluir</button></div>
   </article>`;
 }
-function showNewProject(type) {
+function resetSuggestion() {
+  suggestionVersion++;
+  document.getElementById("np-suggestion").textContent = START_ROUTE_HELP;
+}
+function creationError(message, field) {
+  const error = document.getElementById("np-error");
+  error.hidden = !message;
+  error.textContent = message;
+  if (field) field.focus();
+  if (message) error.scrollIntoView({block: "nearest"});
+}
+
+if (creationDialog) {
+  const type = document.getElementById("np-type");
+  for (const [id, project] of PROJECT_TYPES) type.add(new Option(project.name, id));
+  type.value = "game";
+  const close = document.getElementById("np-close");
+  const submit = document.getElementById("np-submit");
+  function cancelCreation() {
+    document.getElementById("np-idea").value = homeIdea;
+    hideNewProject();
+  }
+  close.addEventListener("click", cancelCreation);
+  document.getElementById("np-cancel").addEventListener("click", cancelCreation);
+  document.getElementById("np-suggest").addEventListener("click", () => {
+    suggestStartRoute();
+    document.getElementById("np-suggestion").scrollIntoView({block: "nearest"});
+  });
+  submit.addEventListener("click", event => {
+    if (event.detail > 1) return;
+    createProject();
+  });
+  creationDialog.addEventListener("cancel", event => {
+    event.preventDefault();
+    cancelCreation();
+  });
+  creationDialog.addEventListener("keydown", event => {
+    if (event.key !== "Tab") return;
+    const edge = event.shiftKey ? close : submit;
+    if (document.activeElement === edge || document.activeElement === creationDialog) {
+      event.preventDefault();
+      (event.shiftKey ? submit : close).focus();
+    }
+  });
+  creationDialog.addEventListener("input", () => {
+    creationVersion++;
+    creationError("");
+  });
+  for (const radio of document.querySelectorAll('input[name="np-route"]')) {
+    radio.addEventListener("change", () => document.getElementById("np-route-error").hidden = true);
+  }
+  document.getElementById("np-idea").addEventListener("input", resetSuggestion);
+}
+
+function showNewProject(type, opener = document.activeElement) {
+  if (creationDialog.open) return;
+  const input = document.getElementById("np-intent");
+  if (input) rememberHomeIdea(input.value);
   if (type) document.getElementById("np-type").value = type;
-  document.getElementById("newproj").hidden = false;
+  creationSession = {opener};
+  creationVersion++;
+  resetSuggestion();
+  creationError("");
+  document.getElementById("np-route-error").hidden = true;
+  creationDialog.dataset.gutter = String(window.innerWidth > document.documentElement.clientWidth);
+  creationDialog.showModal();
+  document.getElementById("np-body").scrollTop = 0;
+  document.getElementById("np-name").focus({preventScroll: true});
 }
 function hideNewProject() {
-  if (!window.LiaV2Shell?.formClosed(document.getElementById("np-type").value)) {
-    document.getElementById("classic-create").focus();
-  }
-  document.getElementById("newproj").hidden = true;
+  if (!creationDialog?.open) return;
+  creationVersion++;
+  suggestionVersion++;
+  creationDialog.close();
+  creationSession.opener?.focus({preventScroll: true});
+  creationSession = null;
 }
-let suggestionVersion = 0;
+
 async function suggestStartRoute() {
-  const input = document.getElementById("np-intent");
+  const input = document.getElementById("np-idea");
   const intent = input.value.trim();
+  const status = document.getElementById("np-suggestion");
   if (!intent) {
     input.focus();
-    return toast("Descreva primeiro o que quer fazer.");
+    status.textContent = "Descreva primeiro o que quer fazer.";
+    return;
   }
-  const status = document.getElementById("np-suggestion");
   const version = ++suggestionVersion;
-  const current = () => version === suggestionVersion && input === document.getElementById("np-intent") &&
-    input.value.trim() === intent;
+  const current = () => creationDialog.open && version === suggestionVersion && input.value.trim() === intent;
+  status.textContent = "Consultando as regras locais…";
   try {
     const result = await api("POST", "/api/start-routes/recommend", { intent });
     // Nunca alterar a rota escolhida: o Dev pode selecionar outra enquanto a resposta chega.
@@ -305,53 +349,68 @@ async function suggestStartRoute() {
   }
 }
 async function createProject() {
-  if (creating) return;
-  const form = document.getElementById("newproj");
+  if (creating || !creationDialog.open) return;
+  const session = creationSession;
   const hash = location.hash;
+  const version = creationVersion;
   const submitted = creationFields();
-  const type = document.getElementById("np-type");
-  if (!PROJECT_TYPES.has(submitted.type)) {
-    type.focus();
-    return toast("Escolha o tipo de projeto.");
-  }
+  const current = () => creationSession === session && location.hash === hash &&
+    creationVersion === version && !creationChanged(submitted);
   const name = submitted.name.trim();
   const loc = submitted.location.trim();
-  // O que falta aparece junto do campo e recebe o foco, não só num aviso que some.
-  if (!name) {
-    document.getElementById("np-name").focus();
-    return toast("Informe um nome.");
+  if (!name || [...name].length > 120) {
+    return creationError("Informe um nome de até 120 caracteres.", document.getElementById("np-name"));
   }
-  if (!submitted.route) {
+  if (!PROJECT_TYPES.has(submitted.type)) {
+    return creationError("Escolha o tipo de projeto.", document.getElementById("np-type"));
+  }
+  if (!["guided", "brief"].includes(submitted.route)) {
     document.getElementById("np-route-error").hidden = false;
     document.querySelector('input[name="np-route"]').focus();
+    document.getElementById("np-route-error").scrollIntoView({block: "nearest"});
     return;
   }
+  creationError("");
   creating = true;
+  const submit = document.getElementById("np-submit");
+  submit.setAttribute("aria-disabled", "true");
   try {
     const p = await api("POST", "/api/projects", {
       name, location: loc || undefined, start_route: submitted.route, project_type: submitted.type,
     });
-    if (form !== document.getElementById("newproj") || form.hidden || hash !== location.hash) return;
-    if (creationChanged(submitted)) {
-      return toast("Projeto criado. As alterações posteriores ficaram no rascunho.");
+    if (creationSession !== session || location.hash !== hash) return;
+    if (!p?.id || typeof p.id !== "string") throw new Error("O Studio não confirmou a criação.");
+    if (!current()) {
+      return creationError("Projeto criado. As alterações posteriores ficaram no rascunho.");
     }
+    hideNewProject();
     toast("Projeto criado.");
-    // Não recapturar o formulário já enviado na mudança de rota.
-    creationDraft = undefined;
-    submittedForm = form;
+    document.getElementById("np-type").value = "game";
+    for (const key of ["np-name", "np-loc", "np-idea"]) document.getElementById(key).value = "";
+    for (const radio of document.querySelectorAll('input[name="np-route"]')) radio.checked = false;
+    homeIdea = "";
+    const input = document.getElementById("np-intent");
+    if (input) input.value = "";
     if (submitted.intent) projectChat(p.id).draft = submitted.intent;
     location.hash = projectChatLink(p.id);
-  } catch (e) { toast("Erro: " + e.message); }
-  finally { creating = false; }
+  } catch (e) {
+    if (current()) creationError("Erro ao criar projeto: " + e.message);
+  } finally {
+    creating = false;
+    submit.setAttribute("aria-disabled", "false");
+  }
 }
 async function loadExample() {
-  const form = document.getElementById("newproj");
+  const input = document.getElementById("np-intent");
+  const intent = input.value;
+  const version = creationVersion;
   const hash = location.hash;
-  const submitted = creationFields();
   try {
     const p = await api("POST", "/api/example", {});
-    if (form !== document.getElementById("newproj") || hash !== location.hash) return;
-    if (creationChanged(submitted)) return toast("Exemplo carregado. Seu rascunho foi mantido.");
+    if (input !== document.getElementById("np-intent") || hash !== location.hash) return;
+    if (version !== creationVersion || input.value !== intent || creationDialog.open) {
+      return toast("Exemplo carregado. Seu rascunho foi mantido.");
+    }
     toast("Exemplo carregado.");
     location.hash = projectChatLink(p.id);
   } catch (e) { toast("Erro: " + e.message); }
@@ -3450,9 +3509,8 @@ function hasUnsavedChanges() {
       settingsDraft?.hasDrafts?.() || (typeof accountDraft !== "undefined" && accountDraft?.dirty) ||
       window.LiaV2ProjectDialog?.hasDrafts() || window.LiaV2Settings?.hasDrafts()) return true;
 
-  // O formulário montado pode ter sido limpo desde a última troca de rota.
-  const form = document.getElementById("newproj");
-  const draft = form && form !== submittedForm ? creationFields() : creationDraft;
+  if (document.getElementById("np-intent")?.value ?? homeIdea) return true;
+  const draft = creationDialog && creationFields();
   if (draft && (draft.name || draft.location || draft.intent || draft.route ||
       draft.type !== PROJECT_TYPES.keys().next().value)) return true;
   const filled = fields => fields.some(([, value]) => value !== "");

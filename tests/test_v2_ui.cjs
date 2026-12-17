@@ -339,7 +339,7 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
   const mounted = new Set();
   let radios = [];
   let projectLabels = [];
-  Object.defineProperty(nodes.view, 'innerHTML', {
+  const markup = {
     get() { return this.html; },
     set(html) {
       this.replaceChildren();
@@ -364,7 +364,7 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
         assert.ok(!mounted.has(id), 'id duplicado: ' + id);
         mounted.add(id);
         nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
-        const parent = id.startsWith('np-') ? nodes.newproj :
+        const parent = id.startsWith('np-') && id !== 'np-intent' ? nodes.newproj :
           id.startsWith('b-') ? nodes['bootstrap-fields'] : null;
         (parent || this).append(nodes[id]);
         if (id === 'skill-content') nodes[id].value = html.match(/id="skill-content"[^>]*>([^<]*)<\/textarea>/)[1];
@@ -378,6 +378,7 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
           }
         }
       }
+      if (!html.includes('name="np-route"')) return;
       radios = [...html.matchAll(/name="np-route" value="(\w+)"([^>]*)>/g)].map(([, value, attrs]) => {
         const radio = Object.assign(new Element('input'), {value, checked: /\bchecked\b/.test(attrs)});
         radio.addEventListener('click', () => {
@@ -387,7 +388,12 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
         return radio;
       });
     }
-  });
+  };
+  Object.defineProperty(nodes.view, 'innerHTML', markup);
+  // O diálogo estático do index não pertence ao ciclo de vida de #view.
+  const dialogHTML = index.match(/<dialog id="newproj"[\s\S]*?<\/dialog>/)[0];
+  markup.set.call(new Element('body'), dialogHTML);
+  mounted.clear();
   const find = (node, id) => node?.id === id ? node :
     node?.children?.map(child => find(child, id)).find(Boolean);
   const media = Object.assign(new EventTarget(), {matches: compact});
@@ -419,7 +425,7 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
     Option: function(textContent, value) { return Object.assign(new Element('option'), {textContent, value}); },
     window, location, localStorage: window.localStorage, sessionStorage: window.sessionStorage,
     clearTimeout, setTimeout: () => 1, confirm: () => false,
-    document: {...document, body, getElementById: id => nodes[id] || find(nodes['v2-home'], id) ||
+    document: {...document, body, documentElement:{clientWidth:800}, getElementById: id => nodes[id] || find(nodes['v2-home'], id) ||
       find(nodes['v2-settings'], id) || find(nodes['v2-settings'], 'v2-accounts')?.accountNodes?.[id],
       addEventListener: (type, callback) => body.addEventListener(type, callback),
       get activeElement() { return focused; },
@@ -486,8 +492,9 @@ test('P0 • percurso pela raiz, criação e retomada com o roteador real', asyn
   const recent = home.children[2].children[1].children[0].children[0];
   const lateral = sidebar.children[3].children[0];
   click(context.document.getElementById('v2-app'));
-  assert.equal(nodes.newproj.hidden, false);
-  const inline = /<div id="newproj"/.test(nodes.view.innerHTML);
+  assert.equal(nodes.newproj.open, true);
+  const inline = nodes.view.contains(nodes.newproj);
+  assert.equal(inline, false);
   nodes['np-name'].value = 'Atlas';
   context.document.querySelectorAll('input[name="np-route"]')[0].checked = true;
   fixtures['/api/projects'] = {id: 'novo'};
@@ -557,7 +564,7 @@ test('P0.3 • Ver todos e a criação mantêm a entrada do Início fora do cont
   await settle();
   assert.match(nodes['np-suggestion'].textContent, /Não foi possível/);
   assert.ok(!strip.contains(nodes['np-suggestion']));
-  assert.equal(nodes.newproj.scrolled, 'start');
+  assert.ok(nodes.newproj.open && nodes.newproj.contains(nodes['np-suggestion']));
   context.hideNewProject();
   assert.equal(field.parent, strip);
   assert.equal(field.value, 'Uma linha\n'.repeat(24));
@@ -1133,6 +1140,7 @@ test('Saída protege a ideia na Home e o rascunho guardado em outra rota', async
   assert.equal(canLeave(), false);
   await go('#/home');
   nodes['np-intent'].value = '';
+  nodes['np-intent'].dispatchEvent(new Event('input'));
   assert.equal(canLeave(), true);
 });
 
@@ -1344,6 +1352,7 @@ test('Consulta na Home mantém o formulário e o composer ao trocar de projeto c
   const before = {...nodes};
   for (const [id, value] of Object.entries(drafts)) nodes[id].value = value;
   nodes['np-intent'].selectionStart = 3;
+  context.hideNewProject();
   const [bar, grid, list] = nodes['v2-home'].children[2].children;
   let finish;
   fixtures['/api/projects/a/engines'] = {profile: {name: 'Genérico'}};
@@ -1382,7 +1391,8 @@ test('Consulta na Home mantém o formulário e o composer ao trocar de projeto c
   assert.equal(body.children.length, 0);
   assert.equal(location.hash, '#/home');
   assert.equal(list.hidden, false);
-  assert.equal(nodes.newproj.hidden, false);
+  click(context.document.getElementById('v2-game'));
+  assert.equal(nodes.newproj.open, true);
   for (const [id, value] of Object.entries(drafts)) {
     assert.equal(nodes[id], before[id]);
     assert.equal(nodes[id].value, value);
@@ -1469,7 +1479,7 @@ test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao vol
   assert.ok(sidebar.hidden && !button.hidden);
   assert.deepEqual(body.classes, []);
   assert.deepEqual(calls, [['GET', '/api/projects']]);
-  assert.equal(nodes.newproj.hidden, true);
+  assert.ok(!nodes.newproj.open);
   nodes['np-name'].value = 'Rascunho';
   const home = nodes.view.innerHTML;
   click(button);
@@ -1491,6 +1501,7 @@ test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao vol
   assert.equal(sidebar.dataset.expanded, 'false');
   click(heading.children[1]);
   assert.equal(focused, nodes['np-name']);
+  pressEscape(nodes.newproj);
   click(button);
   assert.equal(focused, button);
   assert.equal(location.hash, '#/home');
@@ -1524,8 +1535,7 @@ test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao vol
   assert.equal(config.attrs['aria-current'], 'page');
   assert.equal(recovery.attrs['aria-current'], undefined);
   click(heading.children[1]);
-  await go(location.hash);
-  assert.equal(location.hash, '#/home');
+  assert.equal(location.hash, config.href);
   assert.equal(focused, nodes['np-name']);
 });
 
@@ -2192,6 +2202,7 @@ test('Arquivar em Ver todos preserva o formulário aberto e o rascunho', async (
   nodes['np-name'].value = 'Ilhas';
   nodes['np-loc'].value = 'projetos/ilhas';
   nodes['np-intent'].value = 'Explorar o mar';
+  context.hideNewProject();
   const [bar, , list] = nodes['v2-home'].children[2].children;
   click(bar.children[1]);
   fixtures['/api/projects/a/archive'] = {};
@@ -2199,7 +2210,8 @@ test('Arquivar em Ver todos preserva o formulário aberto e o rascunho', async (
   click(list.children[0].children[1]);
   await settle();
   assert.deepEqual(calls.slice(2), [['POST', '/api/projects/a/archive'], ['GET', '/api/projects']]);
-  assert.equal(nodes.newproj.hidden, false);
+  click(context.document.getElementById('v2-game'));
+  assert.equal(nodes.newproj.open, true);
   assert.equal(nodes['np-name'].value, 'Ilhas');
   assert.equal(nodes['np-loc'].value, 'projetos/ilhas');
   assert.equal(nodes['np-intent'].value, 'Explorar o mar');
@@ -2210,13 +2222,14 @@ test('Editar a ideia na interface clássica invalida a sugestão antes de ativar
   const {nodes, button, fixtures, context} = classicStudio('#/home');
   await settle();
   context.showNewProject();
-  const input = nodes['np-intent'];
+  const input = nodes['np-idea'];
   input.value = 'Quero um brief';
   fixtures['/api/start-routes/recommend'] = {suggested: 'brief', reason: 'Pedido inicial'};
   await context.suggestStartRoute();
   assert.match(nodes['np-suggestion'].textContent, /Pedido inicial/);
   input.value = 'Quero preparação guiada';
   input.dispatchEvent(new Event('input'));
+  context.hideNewProject();
   click(button);
   assert.match(nodes['np-suggestion'].textContent, /regras locais/);
 });
@@ -2239,16 +2252,17 @@ test('Alternar e remontar a Home não acumula listeners nem duplica sugestões',
   const key = props => input.dispatchEvent(Object.assign(new Event('keydown', {cancelable: true}),
     {key: 'Enter'}, props));
   click(game);
-  assert.ok(!nodes.newproj.hidden && focused === nodes['np-name']);
+  assert.ok(nodes.newproj.open && focused === nodes['np-name']);
   nodes['np-name'].value = 'Ilhas';
+  context.hideNewProject();
+  assert.ok(!nodes.newproj.open && focused === game);
   input.value = 'Brief\npara executor';
   for (let i = 0; i < 4; i++) {
     click(button);
-    assert.ok(nodes['v2-home'].hidden && !nodes['classic-assist'].hidden);
-    assert.ok(nodes['classic-intent'].contains(input) && !composer.contains(input));
+    assert.ok(nodes['v2-home'].hidden && composer.hidden);
     assert.equal(key({ctrlKey: true}), true);
     click(button);
-    assert.ok(composer.contains(input) && !nodes['classic-intent'].contains(input));
+    assert.ok(composer.contains(input) && !composer.hidden);
   }
   assert.equal(nodes['np-name'].value, 'Ilhas');
   assert.equal(input.value, 'Brief\npara executor');
@@ -2263,15 +2277,15 @@ test('Alternar e remontar a Home não acumula listeners nem duplica sugestões',
   assert.equal(key({metaKey: true, repeat: true}), false);
   assert.deepEqual(calls, [['GET', '/api/projects'], readPreferences, ...Array(3).fill([
     ['GET', '/api/skills'], ['GET', '/api/projects']]).flat()]);
-  context.hideNewProject();
-  assert.ok(nodes.newproj.hidden && focused === game);
+
   fixtures['/api/start-routes/recommend'] = {suggested: 'brief', reason: unsafe};
   assert.equal(key({ctrlKey: true}), false);
   await settle();
-  assert.equal(nodes.newproj.hidden, false);
-  assert.equal(nodes.newproj.scrolled, 'start');
+  assert.ok(nodes.newproj.open && nodes.newproj.contains(nodes['np-suggestion']));
   assert.ok(nodes['np-suggestion'].textContent.startsWith(unsafe));
   assert.deepEqual(payloads.at(-1), {intent: input.value});
+  pressEscape(nodes.newproj);
+  assert.equal(focused, input);
   input.value = 'Nova ideia';
   input.dispatchEvent(new Event('input'));
   assert.match(nodes['np-suggestion'].textContent, /regras locais/);
@@ -2296,7 +2310,7 @@ test('Home V2 distingue vazio, arquivados, erro, nova tentativa e recuperação'
   for (const invalid of [null, {}, {projects: [null]}]) {
     fixtures['/api/projects'] = invalid;
     await go('#/home');
-    assert.ok(add.disabled && !nodes.newproj && !nodes['v2-home']);
+    assert.ok(!add.disabled && !nodes.newproj.open && !nodes['v2-home']);
     assert.match(nodes.view.innerHTML, /role="alert".*não foram recriados/);
     assert.match(nodes.view.innerHTML, /href="#\/recovery"/);
   }
@@ -2326,31 +2340,35 @@ test('Cada categoria escolhe um tipo sem escrever nem alterar a rota, inclusive 
     nodes['np-type'].focus();
     context.hideNewProject();
     assert.equal(focused, category);
-    assert.ok(nodes.newproj.hidden);
+    assert.ok(!nodes.newproj.open);
     click(category);
     for (const [id, value] of Object.entries(fields)) nodes[id].value = value;
     click(radios()[1]);
+    context.hideNewProject();
     click(nodes['v2-home'].children[1].children[(index + 1) % types.length]);
     assert.equal(radios()[1].checked, true);
     nodes['np-type'].value = kind;
     nodes['np-type'].dispatchEvent(new Event('change'));
     const old = nodes['np-type'];
     await go('#/recovery');
-    assert.ok(!nodes['np-type']);
+    assert.equal(nodes['np-type'], old);
+    assert.ok(!nodes.newproj.open);
     await go('#/home');
-    assert.notEqual(old, nodes['np-type']);
     assert.equal(focused, nodes.view);
-    assert.equal(nodes.newproj.hidden, false);
+    click(context.document.getElementById('v2-' + kind));
+    assert.equal(nodes.newproj.open, true);
     assert.equal(nodes['np-type'].value, kind);
     assert.deepEqual(radios().map(r => r.checked), [false, true]);
     for (const [id, value] of Object.entries(fields)) assert.equal(nodes[id].value, value);
+    context.hideNewProject();
     click(button);
     assert.equal(focused, button);
+    context.showNewProject();
     assert.equal(nodes['np-type'].value, kind);
     assert.ok(calls.every(([method]) => method === 'GET'));
     fixtures['/api/projects'] = {id: 'novo'};
-    const submit = nodes.view.innerHTML.match(/onclick="([^"]+)">Criar e abrir/)[1];
-    await vm.runInContext(submit, context);
+    click(nodes['np-submit']);
+    await settle();
     assert.deepEqual(calls.filter(([m]) => m === 'POST'), [['POST','/api/projects']]);
     assert.deepEqual(payloads.at(-1), {name:'Atlas', location:'local', start_route:'brief', project_type:kind});
     assert.equal(location.hash, '#/project/novo');
@@ -2358,7 +2376,7 @@ test('Cada categoria escolhe um tipo sem escrever nem alterar a rota, inclusive 
     fixtures['/api/projects'] = {projects: []};
     await go('#/home');
     assert.equal(nodes['np-name'].value, '');
-    assert.ok(nodes.newproj.hidden);
+    assert.ok(!nodes.newproj.open);
   }
 });
 
@@ -2377,23 +2395,137 @@ test('Tipo salvo aparece nos recentes e em Geral sem consulta de engine para pro
   assert.ok(calls.every(([method, url]) => method === 'GET' && !url.endsWith('/engines')));
 });
 
-test('Abertura atrasada pela lateral respeita a nova posição do foco', async () => {
-  const {nodes, button, sidebar, fixtures, go, location, calls} = studio('#/recovery');
+test('P0.4 • + abre o mesmo diálogo sobre cada rota e devolve foco e rolagem sem remontar', async () => {
+  const {nodes, sidebar, context, fixtures, go, location, calls} = studio('', true);
   await settle();
-  await settle();
-  let finish;
-  fixtures['/api/projects'] = new Promise(resolve => { finish = resolve; });
   const add = sidebar.children[2].children[1];
-  add.focus();
-  click(add);
-  await go(location.hash);
-  assert.equal(focused, nodes.view);
-  sidebar.children[0].focus();
-  finish({projects: []});
+  const dialog = nodes.newproj;
+  assert.equal(dialog.tag, 'dialog');
+  assert.match(index, /<dialog id="newproj"[^>]*aria-labelledby="np-title"/);
+  assert.match(index, /<h2 id="np-title">Criar projeto<\/h2>/);
+  fixtures['/api/projects/a'] = {entry:{id:'a', name:'Atlas'}, stage_gate:{stage:'preparation'}};
+  for (const route of ['#/project/a','#/skills','#/recovery','#/config/v2/general','#/home']) {
+    await go(route);
+    const before = calls.length;
+    const field = nodes['lia-chat-prompt'] || nodes['np-intent'];
+    if (field) field.value = 'Rascunho de fundo';
+    const content = nodes.view.children[0];
+    nodes.view.scrollTop = 127;
+    add.focus();
+    click(add);
+    assert.equal(location.hash, route);
+    assert.ok(dialog.open && !nodes.view.contains(dialog));
+    assert.equal(focused, nodes['np-name']);
+    const tab = shiftKey => dialog.dispatchEvent(Object.assign(new Event('keydown', {cancelable:true}),
+      {key:'Tab', shiftKey}));
+    nodes['np-close'].focus();
+    assert.equal(tab(true), false);
+    assert.equal(focused, nodes['np-submit']);
+    assert.equal(tab(false), false);
+    assert.equal(focused, nodes['np-close']);
+    nodes['np-name'].value = 'Novo';
+    pressEscape(dialog);
+    assert.ok(!dialog.open && focused === add);
+    click(add);
+    assert.ok(dialog.open && focused === nodes['np-name']);
+    assert.equal(nodes['np-name'].value, 'Novo');
+    click(nodes['np-cancel']);
+    await settle();
+    assert.ok(!dialog.open && focused === add);
+    assert.equal(location.hash, route);
+    assert.equal(nodes.view.scrollTop, 127);
+    assert.equal(nodes.view.children[0], content);
+    if (field) assert.equal(field.value, 'Rascunho de fundo');
+    assert.equal(calls.length, before);
+  }
+});
+
+test('P0.4 • sugestão no diálogo, rota explícita, erro recuperável e duplo clique', async () => {
+  const {nodes, fixtures, context, calls, payloads, location} = studio('');
   await settle();
-  assert.ok(!nodes.newproj.hidden);
-  assert.equal(focused, sidebar.children[0]);
-  assert.ok(calls.every(([method]) => method === 'GET'));
+  const home = nodes['np-intent'];
+  const action = home.parent.children.at(-1);
+  home.value = 'Criar um aplicativo';
+  home.dispatchEvent(new Event('input'));
+  fixtures['/api/start-routes/recommend'] = {suggested:'brief', reason:'Texto para executor'};
+  click(action);
+  await settle();
+  const dialog = nodes.newproj;
+  assert.ok(dialog.open && dialog.contains(nodes['np-suggestion']));
+  assert.equal(focused, nodes['np-name']);
+  assert.match(nodes['np-suggestion'].textContent, /brief para executor/);
+  assert.ok(!context.document.querySelector('input[name="np-route"]:checked'));
+  const submit = nodes['np-submit'];
+  const posts = () => calls.filter(([m,p]) => m==='POST' && p==='/api/projects').length;
+  nodes['np-name'].value = '  ';
+  click(submit);
+  assert.equal(focused, nodes['np-name']);
+  nodes['np-name'].value = '  Atlas  ';
+  nodes['np-loc'].value = '  pasta  ';
+  click(submit);
+  assert.equal(posts(), 0);
+  assert.equal(focused, context.document.querySelector('input[name="np-route"]'));
+  click(focused);
+  nodes['np-type'].value = 'app';
+  fixtures['/api/projects'] = new Response(JSON.stringify({error:'Pasta inválida'}), {status:400});
+  click(submit);
+  click(submit);
+  await settle();
+  assert.equal(posts(), 1);
+  assert.match(nodes['np-error'].textContent, /Pasta inválida/);
+  assert.deepEqual(payloads.at(-1), {name:'Atlas', location:'pasta', start_route:'guided', project_type:'app'});
+  assert.equal(nodes['np-name'].value, '  Atlas  ');
+  assert.equal(nodes['np-loc'].value, '  pasta  ');
+  assert.equal(nodes['np-idea'].value, home.value);
+  assert.ok(dialog.open && !location.hash);
+  nodes['np-idea'].value = 'Ideia descartada';
+  nodes['np-idea'].dispatchEvent(new Event('input'));
+  click(nodes['np-cancel']);
+  assert.equal(focused, action);
+  assert.equal(home.value, 'Criar um aplicativo');
+  assert.equal(posts(), 1);
+  click(action);
+  await settle();
+  assert.deepEqual(calls.at(-1), ['POST','/api/start-routes/recommend']);
+  assert.deepEqual(payloads.at(-1), {intent:'Criar um aplicativo'});
+  assert.equal(nodes['np-idea'].value, home.value);
+  assert.equal(context.document.querySelector('input[name="np-route"]:checked').value, 'guided');
+  fixtures['/api/projects'] = {id:'atlas'};
+  nodes['np-loc'].value = '';
+  click(submit);
+  click(submit);
+  await settle();
+  assert.equal(posts(), 2, 'uma única criação na nova tentativa');
+  assert.equal(location.hash, '#/project/atlas');
+  assert.ok(!dialog.open);
+  fixtures['/api/projects/atlas'] = {entry:{id:'atlas', name:'Atlas', project_type:'app', start_route:'guided'},
+    stage_gate:{stage:'preparation'}, docs:[]};
+  await context.navigate();
+  assert.equal(nodes['lia-chat-prompt'].value, 'Criar um aplicativo');
+  assert.match(nodes.view.innerHTML, /href="#\/project\/atlas\/bootstrap\/preparation">Etapa 0/);
+  assert.deepEqual(calls.at(-1), ['GET','/api/projects/atlas']);
+});
+
+test('P0.4 • uma resposta anterior ao cancelamento não afeta a reabertura na mesma rota', async () => {
+  for (const result of [{id:'antigo'}, new Response('{"error":"antigo"}', {status:400})]) {
+    const {nodes, fixtures, context, location} = studio('');
+    await settle();
+    const category = context.document.getElementById('v2-app');
+    click(category);
+    nodes['np-name'].value = 'Atlas';
+    click(context.document.querySelector('input[name="np-route"]'));
+    let finish;
+    fixtures['/api/projects'] = new Promise(resolve => { finish = resolve; });
+    const pending = context.createProject();
+    click(nodes['np-cancel']);
+    click(category);
+    finish(result);
+    await pending;
+    assert.equal(location.hash, '');
+    assert.ok(nodes.newproj.open && focused === nodes['np-name']);
+    assert.equal(nodes['np-name'].value, 'Atlas');
+    assert.doesNotMatch(nodes['np-error'].textContent || '', /antigo/);
+  }
 });
 
 test('Resposta de criação atrasada não navega, duplica POST nem toma o foco do novo rascunho', async () => {
@@ -2408,6 +2540,7 @@ test('Resposta de criação atrasada não navega, duplica POST nem toma o foco d
   await go('#/recovery');
   fixtures['/api/projects'] = {projects: []};
   await go('#/home');
+  context.showNewProject();
   nodes['np-name'].value = 'Outro';
   nodes['np-name'].focus();
   await context.createProject();
@@ -2436,7 +2569,7 @@ test('Criar projeto e carregar exemplo mantêm a edição feita durante o envio 
     await pending;
     assert.equal(location.hash, '#/home');
     assert.equal(nodes['np-name'].value, 'Outro');
-    assert.match(nodes.toast.textContent, /rascunho/i);
+    assert.match((action === 'createProject' ? nodes['np-error'] : nodes.toast).textContent, /rascunho/i);
   }
 });
 
@@ -2528,25 +2661,32 @@ test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async ()
     await settle();
     const game = context.document.getElementById('v2-game');
     click(game);
-    assert.ok(!nodes.newproj.hidden && focused === nodes['np-name']);
-    const html = nodes.view.innerHTML;
-    const submit = html.match(/onclick="([^"]+)">Criar e abrir/)[1];
+    assert.ok(nodes.newproj.open && focused === nodes['np-name']);
     const radios = context.document.querySelectorAll('input[name="np-route"]');
     assert.deepEqual(radios.map(r => r.value), ['guided', 'brief']);
     nodes['np-name'].value = 'Ilhas';
-    nodes['np-intent'].value = 'Ideia ainda em revisão';
-    await vm.runInContext(submit, context);
+    nodes['np-idea'].value = 'Ideia ainda em revisão';
+    click(nodes['np-submit']);
+    await settle();
     assert.ok(!nodes['np-route-error'].hidden && focused === radios[0]);
     assert.deepEqual(calls, [readPreferences, ['GET', '/api/projects']]);
     radios.find(r => r.value === route).checked = true;
     fixtures['/api/projects'] = {id: 'criado'};
-    await vm.runInContext(submit, context);
+    click(nodes['np-submit']);
+    await settle();
     assert.deepEqual(calls.slice(2), [['POST', '/api/projects']]);
     assert.deepEqual(payloads.at(-1), {name: 'Ilhas', start_route: route, project_type: 'game'});
     assert.equal(location.hash, '#/project/criado');
-    fixtures['/api/projects/criado'] = {entry:{id:'criado', name:'Ilhas'}, stage_gate:{stage:'preparation'}};
+    fixtures['/api/projects/criado'] = {entry:{id:'criado', name:'Ilhas', start_route:route},
+      stage_gate:{stage:'preparation', blockers:[]}, docs:[]};
     await context.navigate();
     assert.equal(nodes['lia-chat-prompt'].value, 'Ideia ainda em revisão');
     assert.deepEqual(calls.slice(3), [['GET','/api/projects/criado']]);
+    const bootstrap = nodes.view.innerHTML.match(/href="(#\/project\/criado\/bootstrap\/preparation)">Etapa 0/)[1];
+    fixtures['/api/projects/criado/agent-runtime'] = {enabled:false};
+    location.hash = bootstrap;
+    await context.navigate();
+    assert.ok(nodes['bootstrap-fields']);
+    assert.equal(!!nodes['b-delivery'], route === 'brief');
   }
 });

@@ -196,7 +196,6 @@ body[data-space="recovery"] .topnav [data-nav="recovery"] { background: #542b48;
 .launch-tile strong { font-size: 23px; letter-spacing: -.035em; margin: 4px 0; }
 .launch-tile small { font-size: 13px; color: #c5b5c4; }
 .tile-arrow { position: absolute; right: 24px; bottom: 20px; color: #ffb6d1; font-size: 20px; }
-.new-project { margin: -10px 0 30px; max-width: 660px; }
 .section-heading { display: flex; justify-content: space-between; gap: 20px; align-items: flex-end; margin-bottom: 15px; }
 .section-heading h2 { font-size: 26px; margin: 4px 0 0; }
 .recent-list { display: grid; grid-template-columns: repeat(auto-fill,minmax(340px,1fr)); gap: 12px; }

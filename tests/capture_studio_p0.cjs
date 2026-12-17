@@ -10,7 +10,7 @@ const sha = data => createHash('sha256').update(data).digest('hex');
 const sizes = [[1920,1080], [1280,850], [1280,720], [1024,600], [800,600], [760,560]];
 const matrix = sizes.flatMap(([w,h]) => [100,125,150].flatMap(zoom =>
   ['dark','light'].map(theme => ({w,h,zoom,theme}))));
-const index = ['# Lia Studio · P0.0 a P0.3', '',
+const index = ['# Lia Studio · P0.0 a P0.4', '',
   'Simulação de espaço útil em Chromium, com dados fictícios e sem execução. Zoom real no WebView2 pendente.',
   'Base ' + bundle.base + ' · árvore local sobre ' + bundle.head + ' · ' + new Date().toISOString(), '',
   '| Captura | PNG (px) | SHA-256 PNG | SHA-256 JSON |',
@@ -43,6 +43,10 @@ function scenario(theme) {
         if (url === base) return {entry, health:'healthy', docs:[], modules:[], qa:[],
           stage_gate:{stage:entry.stage, blockers:[], history:[], status:'blocked'}};
       }
+    }
+    if (method === 'POST' && url === '/api/start-routes/recommend') {
+      assert.deepEqual(body, {intent:'Quero um brief'});
+      return {suggested:'brief', reason:'Pedido de brief.'};
     }
     if (method === 'POST' && url === '/api/projects') {
       const created = {...entries[0], id:'p3', name:'Novo', start_route:'guided'};
@@ -77,6 +81,8 @@ async function measure() {
     field:'#np-intent, #conversation-panel textarea, #b-idea, #lia-chat-prompt',
     action:'.v2-composer .v2-primary, #conversation-panel button[type=submit], #b-submit button, #lia-chat-send',
     form:'#newproj', dialog:'dialog[open]', dialogField:'dialog[open] input',
+    createTitle:'#np-title', close:'#np-close', cancel:'#np-cancel', create:'#np-submit', formBody:'#np-body',
+    folder:'#np-loc', ideaLabel:'#np-body label[for="np-idea"]', idea:'#np-idea', suggest:'#np-suggest',
     log:'[role=log]', footer:'.foot', last:'[role=log] > :last-child'
   };
   function sample() {
@@ -94,16 +100,18 @@ async function measure() {
         image:css.backgroundImage, border:css.borderColor, outline:css.outline,
         focused:el.matches(':focus-visible')};
     }
-    function toastOverlap(target) {
-      if (!elements.toast || !target) return null;
-      const a = elements.toast.rect, b = target.rect;
+    function overlap(first, second) {
+      if (!first || !second) return null;
+      const a = first.rect, b = second.rect;
       return Math.max(0, Math.min(a.right,b.right)-Math.max(a.left,b.left)) *
         Math.max(0, Math.min(a.bottom,b.bottom)-Math.max(a.top,b.top));
     }
     const doc = document.documentElement;
     const main = getComputedStyle(document.querySelector('#view'));
     return {elements, hash:location.hash, theme:document.body.dataset.v2Theme, scale:document.body.dataset.v2Scale,
-      toastOverlapPx2:{title:toastOverlap(elements.title), surface:toastOverlap(elements.surface)},
+      toastOverlapPx2:{title:overlap(elements.toast,elements.title), surface:overlap(elements.toast,elements.surface)},
+      formOverlapPx2:{folderIdeaLabel:overlap(elements.folder,elements.ideaLabel),
+        ideaSuggest:overlap(elements.idea,elements.suggest)},
       strips:document.querySelectorAll('#view > .v2-composer:not([hidden])').length,
       viewport:[innerWidth, innerHeight], dpr:devicePixelRatio, scroll:[scrollX,scrollY],
       contentWidth:parseFloat(main.width)-parseFloat(main.paddingLeft)-parseFloat(main.paddingRight),
@@ -184,7 +192,11 @@ async function run(browser, revision, options) {
         const type = name==='/' ? 'text/html' : name.endsWith('.js') ? 'text/javascript' : 'text/css';
         return await route.fulfill({contentType:type+'; charset=utf-8',body:files[name]});
       }
-      const json = mock.data(req.method(),name,req.method()==='PUT' ? req.postDataJSON() : null);
+      const body = req.method()==='GET' ? null : req.postDataJSON();
+      if (!baseline && req.method()==='POST' && name==='/api/projects') {
+        assert.deepEqual(body, {name:'Novo', start_route:'guided', project_type:'app'});
+      }
+      const json = mock.data(req.method(),name,body);
       await route.fulfill({json});
     } catch {
       errors.push('Requisição inesperada');
@@ -216,6 +228,15 @@ async function run(browser, revision, options) {
     if (!baseline) {
       const editable = !state.hash || state.hash==='#/home' || /^#\/project\/[^/]+$/.test(state.hash);
       if (editable && step!=='arquivado' && !state.elements.dialog) checkGeometry(state,step,issues);
+      if (state.elements.form) {
+        const {dialog,createTitle,close,cancel,create,formBody} = state.elements;
+        const r = dialog.rect, [width,height] = state.viewport;
+        if (Math.abs(r.x+r.width/2-width/2)>4 || Math.abs(r.y+r.height/2-height/2)>4 ||
+            Math.min(r.top,r.left,width-r.right,height-r.bottom)<8) issues.push(step+' modal fora do centro ou da margem');
+        if (dialog.scrollHeight>dialog.clientHeight+1 || formBody.overflowY!=='auto' ||
+            [createTitle,close,cancel,create].some(el=>!el.visible || !el.centerHit))
+          issues.push(step+' modal com ações encobertas ou rolagem externa');
+      }
       if (state.parallel) issues.push(step+' com navegação paralela');
       if (state.overflow[0]>1) issues.push(step+' com estouro horizontal');
       if (!state.elements.title || !state.elements.sidebar) issues.push(step+' sem título ou lateral');
@@ -321,12 +342,31 @@ async function run(browser, revision, options) {
     await page.locator('#np-intent').fill('Linha fictícia\n'.repeat(7));
     await snap('ideia-multilinha');
     if (!before) await resize('inicio');
-    await page.locator('#np-intent').fill('');
+    await page.locator('#np-intent').fill(baseline ? '' : 'Quero um brief');
     await button(/^(Expandir|Recolher) navegação$/).click();
     await snap('lateral-alternada');
     await button(/^(Expandir|Recolher) navegação$/).click();
     await button(/^Ver todos/).click();
     await scroll('todos',home);
+    if (!baseline) {
+      const readScroll = () => page.locator('.v2-scroll').evaluate(el=>el.scrollTop);
+      const position = await readScroll();
+      await button('Sugerir rota').click();
+      assert.equal(await page.getByRole('dialog',{name:'Criar projeto',exact:true}).count(),1);
+      await page.locator('#np-suggestion').filter({hasText:'Pedido de brief'}).waitFor();
+      assert.equal(await page.locator('dialog[open]').count(),1);
+      assert.equal(await page.locator('input[name=np-route]:checked').count(),0);
+      assert.equal((await snap('sugestao')).focus,'np-name');
+      for (const [key,id] of [['Shift+Tab','np-close'],['Shift+Tab','np-submit'],['Tab','np-close']]) {
+        await page.keyboard.press(key);
+        assert.equal(await page.evaluate(()=>document.activeElement.id),id);
+      }
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('.v2-composer button:focus').count());
+      assert.equal(await readScroll(),position);
+      assert.equal(await page.locator('#np-intent').inputValue(),'Quero um brief');
+      assert.ok(!mock.counts['POST /api/projects']);
+    }
     await button('Ver recentes').click();
     await button(/^Aplicativo/).click();
     await page.getByLabel('Nome do projeto',{exact:true}).fill('Novo');
@@ -334,10 +374,20 @@ async function run(browser, revision, options) {
     await visible('#np-route-error');
     const creation = await snap('criacao-erro');
     if (before) assert.ok(creation.elements.form && !creation.elements.dialog);
+    if (!baseline) {
+      assert.ok(!mock.counts['POST /api/projects']);
+      for (const [pair,area] of Object.entries(creation.formOverlapPx2)) {
+        if (area!==0) issues.push('criacao-erro '+pair+': '+(area===null ? 'controle ausente' : area+' px² de sobreposição'));
+      }
+    }
     await page.getByRole('radio',{name:/Preparar o projeto comigo/}).check();
     await button('Criar e abrir').click();
     if (before) await visible('#bootstrap-fields');
     else await chat('p3');
+    if (!baseline) {
+      assert.equal(mock.counts['POST /api/projects'],1);
+      assert.equal(await page.locator('#lia-chat-prompt').inputValue(),'Quero um brief');
+    }
     // Mantenha o aviso real de criação até a troca pela lateral, mesmo em máquinas lentas.
     if (!before) await page.locator('#toast:not([hidden])').evaluate(el => clearTimeout(el._t));
     const project = await snap('criado');
@@ -355,8 +405,16 @@ async function run(browser, revision, options) {
     }
     await button('Criar projeto').click();
     await visible('#newproj');
-    await snap('mais-no-projeto');
+    const overChat = await snap('mais-no-projeto');
     await button('Cancelar').click();
+    if (!baseline) {
+      assert.equal(overChat.hash,project.hash);
+      assert.equal(overChat.focus,'np-name');
+      assert.ok(await page.locator('#v2-sidebar button[aria-label="Criar projeto"]:focus').count());
+      await chat('p3');
+      assert.equal(await page.locator('#lia-chat-prompt').inputValue(),'Quero um brief');
+      await link('Início').click();
+    }
     await link(/^Abrir Atlas,/).click();
     if (before) await visible('.stage-landing');
     else await chat('p0');

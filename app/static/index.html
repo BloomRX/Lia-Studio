@@ -36,6 +36,42 @@
 
   <footer class="foot"><span>Lia Studio · local-first · você decide o próximo passo</span><span>Alpha UI.1 · Agent Runtime supervisionado (desligado por padrão)</span></footer>
   <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+  <dialog id="newproj" class="v2 v2-dialog v2-project-dialog v2-create" aria-labelledby="np-title">
+    <header>
+      <h2 id="np-title">Criar projeto</h2>
+      <button id="np-close" type="button" class="v2 v2-button" aria-label="Fechar">×</button>
+    </header>
+    <div id="np-body" class="v2-general">
+      <p id="np-error" role="alert" hidden></p>
+      <div class="np-fields">
+        <label class="v2 v2-field" for="np-name">Nome do projeto
+          <input id="np-name" class="v2 v2-control" type="text" maxlength="120" placeholder="Ex.: Atlas" autofocus required>
+        </label>
+        <label class="v2 v2-field" for="np-type">Tipo de projeto
+          <select id="np-type" class="v2 v2-control"></select>
+        </label>
+      </div>
+      <p id="np-suggestion" role="status" aria-live="polite"></p>
+      <fieldset class="start-route" aria-describedby="route-help">
+        <legend>Como você quer começar?</legend>
+        <p id="np-route-error" role="alert" hidden>Escolha como você quer começar.</p>
+        <label><input type="radio" name="np-route" value="guided" required><span><b>Preparar o projeto comigo</b><small>Organize a ideia, o escopo e as decisões na Etapa 0.</small></span></label>
+        <label><input type="radio" name="np-route" value="brief" required><span><b>Preparar um brief para executor</b><small>Crie um texto revisável para outra IA e os mesmos documentos da Etapa 0.</small></span></label>
+      </fieldset>
+      <p id="route-help">As duas rotas exigem sua aprovação. Nenhum agente é acionado aqui.</p>
+      <label class="v2 v2-field" for="np-loc">Pasta local (opcional)
+        <input id="np-loc" class="v2 v2-control" type="text" placeholder="Em branco, usar a pasta padrão do Studio">
+      </label>
+      <label class="v2 v2-field" for="np-idea">Ideia para o Chat (opcional, sem enviar)
+        <textarea id="np-idea" class="v2 v2-control" rows="2" maxlength="1000"></textarea>
+      </label>
+      <button id="np-suggest" class="v2 v2-button" type="button">Sugerir rota</button>
+    </div>
+    <div class="v2-general-actions">
+      <button id="np-cancel" type="button" class="v2 v2-button">Cancelar</button>
+      <button id="np-submit" type="button" class="v2 v2-button v2-primary">Criar e abrir</button>
+    </div>
+  </dialog>
   <script src="/static/agents.js"></script>
   <script src="/static/agent-accounts.js"></script>
   <script src="/static/unreal.js"></script>

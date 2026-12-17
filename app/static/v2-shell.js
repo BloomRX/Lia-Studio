@@ -3,6 +3,7 @@
 // O roteador continua dono de #view. O retorno técnico fica restrito a ?classic=1.
 window.LiaV2Shell = (() => {
   const sidebar = document.getElementById("v2-sidebar");
+  const creation = document.getElementById("newproj");
   const switcher = document.getElementById("switch-shell");
   const compatibility = location.search === "?classic=1";
   sidebar.hidden = compatibility;
@@ -15,7 +16,6 @@ window.LiaV2Shell = (() => {
   const list = document.createElement("div");
   const links = new Map();
   let space, active, projects, pending;
-  let openForm = false;
   let home;
 
   function link(label, href, symbol) {
@@ -36,6 +36,7 @@ window.LiaV2Shell = (() => {
   }
 
   toggle.setAttribute("aria-controls", sidebar.id);
+  add.setAttribute("aria-haspopup", "dialog");
   add.title = "Criar projeto";
   add.setAttribute("aria-label", add.title);
   heading.className = "v2-projects-heading";
@@ -67,17 +68,12 @@ window.LiaV2Shell = (() => {
     }
   });
   sidebar.addEventListener("focusout", event => {
-    if (compact.matches && event.relatedTarget && !sidebar.contains(event.relatedTarget)) expand(false);
+    if (!creation.open && compact.matches && event.relatedTarget && !sidebar.contains(event.relatedTarget)) expand(false);
   });
   document.addEventListener("pointerdown", event => {
-    if (!sidebar.hidden && compact.matches && sidebar.dataset.expanded === "true" &&
+    if (!creation.open && !sidebar.hidden && compact.matches && sidebar.dataset.expanded === "true" &&
         !sidebar.contains(event.target)) expand(false);
   });
-
-  function showForm(type) {
-    showNewProject(type);
-    document.getElementById("np-name").focus();
-  }
 
   function homeNode(tag, className, text) {
     const el = document.createElement(tag);
@@ -95,7 +91,8 @@ window.LiaV2Shell = (() => {
       item.append(copy, LiaV2.icon("next"));
       item.id = "v2-" + type;
       item.setAttribute("aria-controls", "newproj");
-      item.addEventListener("click", () => showForm(type));
+      item.setAttribute("aria-haspopup", "dialog");
+      item.addEventListener("click", () => showNewProject(type, item));
       grid.append(item);
     }
     return grid;
@@ -201,17 +198,7 @@ window.LiaV2Shell = (() => {
     home.display?.(!sidebar.hidden);
   }
 
-  function formClosed(type) {
-    if (space !== "home" || sidebar.hidden) return false;
-    document.getElementById("v2-" + type).focus();
-    return true;
-  }
-
-  add.addEventListener("click", () => {
-    if (space === "home") return showForm();
-    openForm = true;
-    location.hash = "#/home";
-  });
+  add.addEventListener("click", () => showNewProject(null, add));
 
   function update() {
     if (sidebar.hidden) return;
@@ -219,7 +206,6 @@ window.LiaV2Shell = (() => {
       if (key === space) item.setAttribute("aria-current", "page");
       else item.removeAttribute("aria-current");
     }
-    add.disabled = space === "home" && !document.getElementById("newproj");
     const rows = [];
     for (const project of projects?.values() || (active ? [active] : [])) {
       const label = project.name + (project.archived ? " (arquivado)" : "");
@@ -292,7 +278,6 @@ window.LiaV2Shell = (() => {
     space = next;
     home = undefined;
     active = project;
-    if (space !== "home") openForm = false;
     if (active) projects?.set(active.id, active);
     update();
     loadIndex();
@@ -307,20 +292,8 @@ window.LiaV2Shell = (() => {
       return;
     }
     home = entries && {entries};
-    if (home) {
-      const status = document.getElementById("np-suggestion");
-      document.getElementById("np-intent").addEventListener("input", () => {
-        suggestionVersion++;
-        status.textContent = START_ROUTE_HELP;
-      });
-    }
     displayHome();
     indexProjects(entries);
-    if (openForm && entries && !sidebar.hidden) {
-      showNewProject();
-      if (document.activeElement === document.getElementById("view")) document.getElementById("np-name").focus();
-    }
-    openForm = false;
   }
 
   if (compatibility) switcher.addEventListener("click", () => {
@@ -337,5 +310,5 @@ window.LiaV2Shell = (() => {
     window.LiaV2Settings?.appearance();
   });
   switcher.hidden = !compatibility;
-  return {setSpace, homeReady, formClosed, projectChanged};
+  return {setSpace, homeReady, projectChanged};
 })();

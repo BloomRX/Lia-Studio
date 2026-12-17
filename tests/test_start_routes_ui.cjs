@@ -8,19 +8,24 @@ const vm = require('node:vm');
 const elements = {
   view: {innerHTML: '', focus() {}},
   toast: {textContent: '', hidden: true},
-  newproj: {hidden: false},
-  'np-type': {value: 'game'},
-  'np-name': {value: 'Ilhas'},
+  newproj: {dataset:{}, showModal(){this.open=true;}, close(){this.open=false;}},
+  'np-type': {add() {}},
+  'np-name': {value: 'Ilhas', focus() {}},
   'np-loc': {value: ''},
-  'np-intent': {value: 'preciso de um prompt para executor'},
+  'np-idea': {value: 'preciso de um prompt para executor'},
   'np-suggestion': {textContent: ''},
-  'np-route-error': {hidden: true},
+  'np-route-error': {hidden: true, scrollIntoView() {}},
+  'np-error': {}, 'np-body': {}, 'np-close': {}, 'np-cancel': {}, 'np-suggest': {},
+  'np-submit': {setAttribute() {}},
 };
 let focused = null;
 const radios = [{value:'guided', checked:false}, {value:'brief', checked:false}].map(r => ({...r, focus() { focused = r.value; }}));
 const calls = [];
+for (const el of [...Object.values(elements), ...radios]) el.addEventListener = () => {};
 const context = {
+  Option: function() {},
   document: {
+    documentElement: {clientWidth:800},
     body: {dataset:{}},
     getElementById: id => elements[id],
     querySelectorAll: () => radios,
@@ -44,9 +49,11 @@ const source=fs.readFileSync(path.join(__dirname,'../app/static/app.js'),'utf8')
 vm.runInNewContext(source.replace(/navigate\(\);\s*$/, ''),context);
 (async()=>{
   await context.renderHome();
-  assert.match(elements.view.innerHTML,/value="guided"/);
-  assert.doesNotMatch(elements.view.innerHTML,/value="guided" checked/);
-  assert.match(elements.view.innerHTML,/value="brief"/);
+  context.showNewProject();
+  const index=fs.readFileSync(path.join(__dirname,'../app/static/index.html'),'utf8');
+  assert.match(index,/value="guided"/);
+  assert.doesNotMatch(index,/value="guided" checked/);
+  assert.match(index,/value="brief"/);
   await context.createProject();
   assert.equal(calls.filter(([url,opts])=>url==='/api/projects'&&opts.method==='POST').length,0);
   assert.equal(elements['np-route-error'].hidden,false); // o que falta aparece junto das opções
@@ -65,14 +72,14 @@ vm.runInNewContext(source.replace(/navigate\(\);\s*$/, ''),context);
     let resolve;
     context.fetch = () => new Promise(done => { resolve = done; });
     const pending = context.suggestStartRoute();
-    elements['np-intent'].value = 'Organizar meu jogo';
+    elements['np-idea'].value = 'Organizar meu jogo';
     elements['np-suggestion'].textContent = 'Texto atual';
     radios[0].checked = true;
     resolve({ok, json: async () => ({suggested:'brief',reason:'Antiga',error:'Antigo'})});
     await pending;
     assert.equal(elements['np-suggestion'].textContent, 'Texto atual');
     assert.ok(radios[0].checked && !radios[1].checked);
-    elements['np-intent'].value = 'Outro texto';
+    elements['np-idea'].value = 'Outro texto';
   }
   context.fetch = fetch;
   radios[0].checked=false; radios[1].checked=true; // escolha consciente do Dev
@@ -80,6 +87,8 @@ vm.runInNewContext(source.replace(/navigate\(\);\s*$/, ''),context);
   assert.deepEqual(JSON.parse(calls.at(-1)[1].body), {name:'Ilhas',start_route:'brief',project_type:'game'});
   assert.equal(context.location.hash,'#/project/project-1');
   // Manual selection remains possible even after a suggestion.
+  context.showNewProject();
+  elements['np-name'].value = 'Ilhas';
   radios[1].checked=false;radios[0].checked=true;
   elements['np-loc'].value = '  pasta-do-jogo  ';
   await context.createProject();
