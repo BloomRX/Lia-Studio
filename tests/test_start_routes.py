@@ -6,6 +6,7 @@ import threading
 import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -186,6 +187,51 @@ class TestStartRoutes(unittest.TestCase):
         self.assertEqual(outside.read_text(encoding="utf-8"), "privado")
         self.assertFalse((folder / "PROJECT_BRIEF.md").exists())
         self.assertFalse((folder / "decisions.json").exists())
+
+    def test_project_chat_is_passive_and_discussion_leaves_project_unchanged(self):
+        # Mesmo a inicialização do armazenamento do servidor fica na pasta descartável.
+        with patch.object(storage, "default_projects_dir", return_value=self.store.projects_dir):
+            from app import server
+
+        def files():
+            return {path.relative_to(self.store.projects_dir): path.read_bytes()
+                    for path in self.store.projects_dir.rglob("*") if path.is_file()}
+
+        def request(path, body=None):
+            handler = SimpleNamespace(path="/api/" + path, command="GET" if body is None else "POST",
+                                      _body=body or {})
+            return server.Handler._dispatch_api(handler)
+
+        for kind in ("game", "app", "sdk", "research", "art", "other", None):
+            with self.subTest(kind=kind):
+                pid = self.store.create_project("Estudo", project_type=kind or "game")["id"]
+                if kind is None:
+                    index = self.store._read_index()
+                    del next(p for p in index["projects"] if p["id"] == pid)["project_type"]
+                    self.store._write_index(index)
+                # Nomes históricos não autorizam reutilizar nem reclassificar dados do usuário.
+                module = server.planning.create_module(self.store, pid, {"name": "Conversas"})
+                server.planning.create_task(self.store, pid, module["id"], {"name": "Conversa livre"})
+                before = files()
+                gate = stages.evaluate(self.store, pid)
+                with (patch.object(server, "storage", self.store),
+                      patch.object(self.store, "_atomic_write", side_effect=AssertionError("escrita")),
+                      patch.object(server.agent_runtime, "discover_clis", side_effect=AssertionError("CLI")),
+                      patch.object(server.agent_accounts, "list_accounts", side_effect=AssertionError("contas")),
+                      patch.object(server.agent_runtime, "list_runs", side_effect=AssertionError("execuções")),
+                      patch.object(server.local_model_discovery, "probe_local_model", side_effect=AssertionError("sondagem")),
+                      patch.object(server.local_model_chat, "chat", return_value={"answer": "OK"}) as chat):
+                    request("projects")
+                    project = request("projects/" + pid)
+                    self.assertEqual(project["entry"]["id"], pid)
+                    self.assertEqual(project["stage_gate"], gate)
+                    chat.assert_not_called()
+                    result = request("providers/local-model/chat",
+                                     {"model": "fictício", "prompt": "Teste", "confirm": True})
+                    self.assertEqual(result, ({"answer": "OK"}, 200))
+                    chat.assert_called_once_with("Teste", "fictício", True)
+                    self.assertEqual(stages.evaluate(self.store, pid), gate)
+                    self.assertEqual(files(), before)
 
     def test_http_suggestion_creation_and_bootstrap(self):
         from app import server

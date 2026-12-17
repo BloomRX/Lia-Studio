@@ -90,7 +90,12 @@ function captureSettingsDraft(expectedCapture) {
   settingsDraft.capture();
 }
 
+function projectChatLink(id) {
+  return `#/project/${encodeURIComponent(id)}`;
+}
+
 function navigate(event) {
+  mountedChat = null;
   captureProjectDrafts();
   captureSettingsDraft();
   settingsDraft = null;
@@ -115,7 +120,7 @@ function navigate(event) {
   if (first === "recovery") { setShellSpace("recovery", "Dados locais"); return renderRecovery(); }
   if (first === "project" && rest[0]) {
     setShellSpace("project", "Workspace de projeto");
-    return renderProject(rest[0], rest[1] || "stage", rest[2], rest.slice(3));
+    return renderProject(rest[0], rest[1], rest[2], rest.slice(3));
   }
   return renderHome();
 }
@@ -259,7 +264,7 @@ function projectCard(p) {
     <div class="project-tile-symbol" aria-hidden="true">◇</div><div class="project-tile-info"><h3 data-project-name="${esc(p.id)}">${esc(p.name)}</h3>
     <p>${esc(projectType(p).name)} · ${esc(stageLabels(p)[p.stage] || "Preparação")} · ${esc(p.next_step || "Retomar projeto")}</p></div>
     <div class="project-tile-actions">${pill(p.status)}
-      <a class="btn small" href="#/project/${esc(p.id)}/stage">Abrir →</a>
+      <a class="btn small" href="${projectChatLink(p.id)}">Abrir →</a>
       <button class="ghost small" onclick="archiveProject('${esc(p.id)}', ${Boolean(p.archived)}, this)">${p.archived ? "Reabrir" : "Arquivar"}</button>
       <button class="danger small" onclick="deleteProject('${esc(p.id)}')">Excluir</button></div>
   </article>`;
@@ -332,7 +337,8 @@ async function createProject() {
     // Não recapturar o formulário já enviado na mudança de rota.
     creationDraft = undefined;
     submittedForm = form;
-    location.hash = `#/project/${p.id}/bootstrap`;
+    if (submitted.intent) projectChat(p.id).draft = submitted.intent;
+    location.hash = projectChatLink(p.id);
   } catch (e) { toast("Erro: " + e.message); }
   finally { creating = false; }
 }
@@ -345,17 +351,19 @@ async function loadExample() {
     if (form !== document.getElementById("newproj") || hash !== location.hash) return;
     if (creationChanged(submitted)) return toast("Exemplo carregado. Seu rascunho foi mantido.");
     toast("Exemplo carregado.");
-    location.hash = `#/project/${p.id}/overview`;
+    location.hash = projectChatLink(p.id);
   } catch (e) { toast("Erro: " + e.message); }
 }
-async function archiveProject(id, archived, button) {
+async function archiveProject(id, archived, button, fromChat = false) {
   const hash = location.hash;
   const action = archived ? "reopen" : "archive";
   if (button) button.disabled = true;
   try {
     await api("POST", `/api/projects/${id}/${action}`);
     toast(archived ? "Projeto reaberto." : "Projeto arquivado.");
-    if (location.hash === hash) await renderHome({projectsOnly: true});
+    if (location.hash !== hash) return;
+    if (fromChat) await renderProject(id, "chat");
+    else await renderHome({projectsOnly: true});
   } catch (e) {
     toast("Não foi possível " + (archived ? "reabrir" : "arquivar") + " o projeto: " + e.message);
   } finally {
@@ -367,6 +375,7 @@ async function deleteProject(id) {
   const hash = location.hash;
   try {
     await api("DELETE", `/api/projects/${id}?confirm=true`);
+    projectChats.delete(id);
     toast("Projeto excluído.");
     if (location.hash === hash) await renderHome({projectsOnly: true});
   }
@@ -577,7 +586,7 @@ const SECTIONS = [
   ["handoff", "Handoff"],
   ["execute", "Execução"],
   ["agents", "Conversas e agentes"],
-  ["conversa", "Conversa"],
+  ["conversa", "Conversa com agente"],
   ["godot", "Godot"],
   ["runs", "Histórico de execuções"],
   ["assets", "Assets"],
@@ -629,7 +638,7 @@ async function projectAgentStatus(pid, includeRuns) {
   }
 }
 
-async function renderProject(pid, section, visualStage, historySelection = []) {
+async function renderProject(pid, section = "chat", visualStage, historySelection = []) {
   const current = beginRender();
   let data;
   try { data = await api("GET", `/api/projects/${pid}`); }
@@ -650,16 +659,40 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
     visualStage = currentParts[3];
   }
   const selectedStage = STAGE_ORDER.includes(visualStage) ? visualStage : gate.stage;
-  if (section !== "stage" && !sections.some(([name]) => name === section)) section = "stage";
-  const {status: agentStatus, agents} = await projectAgentStatus(pid, game);
-  if (!current()) return;
+  const chat = section === "chat";
+  if (!chat && section !== "stage" && !sections.some(([name]) => name === section)) section = "stage";
   const tools = `<details class="project-tools">
-    <summary>Ferramentas do projeto · ${esc(labels[selectedStage])}</summary>
-    ${renderStagePipeline(gate, pid, selectedStage, labels)}
-    <div class="project-areas">${sections.map(([name, label]) =>
+    <summary>Ferramentas do projeto${chat ? "" : " · " + esc(labels[selectedStage])}</summary>
+    ${chat ? "" : renderStagePipeline(gate, pid, selectedStage, labels)}
+    <div class="project-areas">
+      ${chat ? `<a href="#/project/${esc(pid)}/stage/${selectedStage}">Fase atual</a>` : ""}
+      ${sections.map(([name, label]) =>
       `<a href="#/project/${esc(pid)}/${name}/${selectedStage}"${section === name ? ' aria-current="page"' : ""}>${esc(label)}</a>`).join("")}
     </div>
   </details>`;
+  // O Chat não monta o runtime nem restaura painéis de ferramentas abertos.
+  if (chat) {
+    view.innerHTML = `<div class="project-shell">
+      <header class="project-heading"><h1>Chat</h1><div id="v2-project-details"></div></header>
+      <section class="workspace-canvas" aria-label="Chat do projeto">
+        ${entry.archived ? `<p role="status">Projeto arquivado. Reabra o projeto para conversar.</p>
+          <button type="button" id="reopen-project">Reabrir projeto</button>` : chatMarkup()}
+      </section>
+      ${tools}
+    </div>`;
+    if (window.LiaV2ProjectDialog) {
+      const snapshot = {engine: data.engine, policy: data.runtime_policy, chat: true};
+      document.getElementById("v2-project-details").append(window.LiaV2ProjectDialog.trigger(project, snapshot));
+    }
+    if (entry.archived) {
+      const reopen = document.getElementById("reopen-project");
+      reopen.addEventListener("click", () => archiveProject(pid, true, reopen, true));
+    } else wireChat(pid);
+    return;
+  }
+
+  const {status: agentStatus, agents} = await projectAgentStatus(pid, game);
+  if (!current()) return;
   let content = "";
   if (section === "stage") content = renderStageContext(selectedStage, data, agentStatus);
   else if (section === "overview") content = await projectOverview(pid, data);
@@ -671,9 +704,10 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   else if (section === "handoff") content = await projectHandoff(pid, data);
   else if (section === "execute") content = projectExecute(pid, data, selectedStage);
   else if (section === "agents") content = `<h2>Conversas e agentes</h2>
-    <p><a class="quick-link" href="#/project/${esc(pid)}/conversa/${selectedStage}">Abrir Conversa →</a></p>
+    <p><a class="quick-link" href="#/project/${esc(pid)}/conversa/${selectedStage}">Abrir conversa com agente →</a></p>
     <div id="agent-panel"><p role="status">Carregando Agent Runtime…</p></div>`;
-  else if (section === "conversa") content = `<h2>Conversa</h2>
+  else if (section === "conversa") content = `<h2>Conversa com agente</h2>
+    <p>O envio inicia uma execução e pode criar um módulo e uma tarefa no plano.</p>
     <div id="conversation-panel"></div>`;
   else if (section === "godot") content = await projectGodot(pid, data, selectedStage);
   else if (section === "runs") content = await projectRunHistory(pid, data, selectedStage, historySelection);
@@ -691,25 +725,19 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
 
   if (!current()) return;
   const recent = data.recent_sessions || [];
+  const localChat = !entry.archived && !["conversa", "agents", "execute"].includes(section);
   const support = `<details class="project-support">
-    <summary>Acompanhamento e conversa local</summary>
+    <summary>Acompanhamento${localChat ? " e conversa local" : ""}</summary>
     <div class="panel-body">
       <p>Contexto: ${esc(labels[selectedStage])} · ${gate.blockers.length ? `${gate.blockers.length} pendência(s) no gate. Confira a Visão geral.` : "Nenhum bloqueio no gate atual. A decisão de avançar ainda é sua."}</p>
       <p>${agentStatus === null
         ? (recent.length ? `${recent.length} Session(s) recente(s). A simulação não valida o resultado.` : "Ainda não há Sessions neste projeto.")
         : agentStatus}</p>
       <p>Use as ferramentas do projeto para consultar o histórico, delegar tarefas e registrar verificações em QA.</p>
-      <div class="lia-chat" aria-label="Chat opcional com serviço local"><strong>Conversa opcional com serviço local</strong>
-        <p class="muted">Apenas sua mensagem é enviada ao modelo escolhido. Um modelo anunciado pode usar nuvem; confirme antes de cada envio. Resposta não executa tarefas.</p>
-        <button type="button" class="ghost small" id="lia-chat-probe">Buscar modelos disponíveis</button>
-        <label for="lia-chat-model">Modelo</label><select id="lia-chat-model"><option value="">Consulte a lista primeiro</option></select>
-        <label for="lia-chat-prompt">Mensagem</label><textarea id="lia-chat-prompt" maxlength="2000" placeholder="Faça uma pergunta, sem colar segredos."></textarea>
-        <button type="button" id="lia-chat-send">Enviar após confirmação</button>
-        <p id="lia-chat-status" class="muted" role="status" aria-live="polite"></p>
-        <pre id="lia-chat-answer" class="chat-answer" aria-live="polite"></pre>
-      </div>
+      ${localChat ? chatMarkup() : ""}
     </div></details>`;
   view.innerHTML = `<div class="project-shell">
+    <a class="quick-link" href="${projectChatLink(pid)}">Voltar ao Chat</a>
     <header class="project-heading">
       <div><span class="eyebrow">${esc(projectType(entry).name)} · ${esc(labels[gate.stage])}</span>
         <p>${pill(entry.status)} · ${esc(stateLabel(data.health))} · ${esc(entry.next_step || "Trabalhe na sua fase atual.")}</p></div>
@@ -749,41 +777,104 @@ async function renderProject(pid, section, visualStage, historySelection = []) {
   if (section === "evidence") wireEvidence(pid);
   if (section === "release") wireRelease(pid, data.release);
   if (section === "config" && game) wireConfig(pid, data, selectedStage);
-  wireChat();
+  if (localChat) wireChat(pid);
 }
 
-function wireChat() {
+// Só em memória nesta aba. A discussão não usa o contrato de execução de /conversa.
+const projectChats = new Map();
+let mountedChat;
+function projectChat(pid) {
+  if (!projectChats.has(pid)) projectChats.set(pid, {draft: "", turns: [], busy: false});
+  return projectChats.get(pid);
+}
+
+function chatMarkup() {
+  return `<div class="lia-chat">
+    <p class="muted">A conversa e os rascunhos ficam nesta aba até fechar ou recarregar.</p>
+    <pre id="lia-chat-log" class="chat-answer" role="log" aria-label="Mensagens do projeto"></pre>
+    <details>
+      <summary>Escolher modelo do serviço local</summary>
+      <p>Apenas a mensagem atual é enviada. O modelo pode usar nuvem e gerar custos.</p>
+      <button type="button" class="ghost small" id="lia-chat-probe">Buscar modelos disponíveis</button>
+      <label for="lia-chat-model">Modelo</label>
+      <select id="lia-chat-model"><option value="">Consulte a lista primeiro</option></select>
+    </details>
+    <p id="lia-chat-status" class="muted" role="status"></p>
+    <label for="lia-chat-prompt">Mensagem</label>
+    <textarea id="lia-chat-prompt" autocomplete="off" maxlength="2000" placeholder="Escreva uma mensagem sem incluir segredos."></textarea>
+    <button type="button" id="lia-chat-send" disabled>Enviar após confirmação</button>
+  </div>`;
+}
+
+function wireChat(pid) {
   const probe = document.getElementById("lia-chat-probe");
   if (!probe) return;
+  const state = projectChat(pid);
   const select = document.getElementById("lia-chat-model");
   const prompt = document.getElementById("lia-chat-prompt");
   const send = document.getElementById("lia-chat-send");
   const status = document.getElementById("lia-chat-status");
-  const answer = document.getElementById("lia-chat-answer");
+  const log = document.getElementById("lia-chat-log");
+  let probing = false;
+  const offline = "Envio indisponível sem modelo selecionado. Você pode escrever um rascunho.";
+  function controls() {
+    send.disabled = state.busy || !select.value || !state.draft.trim();
+    select.disabled = state.busy;
+    probe.disabled = state.busy || probing;
+  }
+  function refresh() {
+    if (prompt.value !== state.draft) prompt.value = state.draft;
+    log.textContent = state.turns.join("\n\n");
+    log.scrollTop = log.scrollHeight;
+    status.textContent = state.busy ? "Aguardando resposta…" :
+      [state.notice, !select.value && offline].filter(Boolean).join(" ");
+    controls();
+  }
+  mountedChat = {state, refresh};
+  refresh();
+  prompt.addEventListener("input", () => {
+    state.draft = prompt.value;
+    controls();
+  });
+  select.addEventListener("change", () => {
+    status.textContent = select.value ? "Modelo selecionado: " + select.value : offline;
+    controls();
+  });
   probe.addEventListener("click", async () => {
-    probe.disabled = true;
+    if (state.busy || probe.disabled || mountedChat?.refresh !== refresh) return;
+    probing = true;
     select.replaceChildren();
-    select.add(new Option("Consulte a lista primeiro", ""));
+    select.add(new Option("Selecione um modelo", ""));
+    controls();
+    status.textContent = "Consultando o serviço local…";
     try {
       const result = await api("POST", "/api/providers/local-model/probe", {confirm: true});
       (result.models || []).forEach(model => select.add(new Option(model, model)));
-      status.textContent = result.message;
-    } catch (e) { status.textContent = "Não foi possível consultar serviço local: " + e.message; }
-    finally { probe.disabled = false; }
+      status.textContent = result.models?.length ? result.message : offline;
+    } catch (e) { status.textContent = "Serviço local indisponível. " + e.message; }
+    finally { probing = false; controls(); }
   });
   send.addEventListener("click", async () => {
-    if (!select.value || !prompt.value.trim()) return toast("Selecione um modelo e escreva uma mensagem.");
-    if (!confirm("Enviar apenas esta mensagem ao modelo escolhido? Modelos serviço local podem usar nuvem e ter custo conforme sua configuração. Nenhuma Task será executada.")) return;
-    send.disabled = true;
-    answer.textContent = "";
-    status.textContent = "Aguardando resposta do modelo selecionado…";
+    const model = select.value;
+    const message = state.draft;
+    if (state.busy || !model || !message.trim() || mountedChat?.refresh !== refresh) return;
+    if (!confirm(`Enviar apenas esta mensagem ao modelo “${model}”? Pode usar nuvem e gerar custos. Nenhuma tarefa será executada.`)) return;
+    state.busy = true;
+    state.draft = "";
+    state.turns.push("Você\n" + message);
+    refresh();
     try {
-      const result = await api("POST", "/api/providers/local-model/chat",
-                               {model: select.value, prompt: prompt.value, confirm: true});
-      answer.textContent = result.answer; // resposta não confiável; nunca HTML
-      status.textContent = result.warning;
-    } catch (e) { status.textContent = "Resposta indisponível: " + e.message; }
-    finally { send.disabled = false; }
+      const result = await api("POST", "/api/providers/local-model/chat", {model, prompt: message, confirm: true});
+      state.turns.push(model + "\n" + result.answer);
+      state.notice = result.warning;
+    } catch (e) {
+      state.notice = "Resposta indisponível. " + e.message;
+      if (!state.draft) state.draft = message;
+    } finally {
+      state.busy = false;
+      // A resposta pode chegar em outro projeto ou numa nova montagem do mesmo Chat.
+      if (mountedChat?.state === state) mountedChat.refresh();
+    }
   });
 }
 
@@ -3343,6 +3434,7 @@ function captureProviderDraft() {
 
 function hasUnsavedChanges() {
   captureSettingsDraft(captureProviderDraft);
+  for (const chat of projectChats.values()) if (chat.draft) return true;
   if (pendingSubmissions || skillDrafts.size || documentDrafts.size ||
       comboDraft || modeDraft || addressDraft !== null ||
       settingsDraft?.hasDrafts?.() || (typeof accountDraft !== "undefined" && accountDraft?.dirty) ||

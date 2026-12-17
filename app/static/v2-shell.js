@@ -105,7 +105,7 @@ window.LiaV2Shell = (() => {
     const {id, archived} = project;
     const tile = homeNode("article", "v2-project-tile");
     const open = document.createElement("a");
-    open.href = `#/project/${encodeURIComponent(id)}/stage`;
+    open.href = projectChatLink(id);
     const copy = homeNode("span", "v2-project-copy");
     const type = projectType(project);
     open.append(LiaV2.icon(type.symbol), copy);
@@ -222,7 +222,7 @@ window.LiaV2Shell = (() => {
     const rows = [];
     for (const project of projects?.values() || (active ? [active] : [])) {
       const label = project.name + (project.archived ? " (arquivado)" : "");
-      const item = link(label, `#/project/${encodeURIComponent(project.id)}/stage`, "project");
+      const item = link(label, projectChatLink(project.id), "project");
       item.dataset.projectId = project.id;
       if (project.id === active?.id) item.setAttribute("aria-current", "location");
       rows.push(item);
@@ -256,7 +256,7 @@ window.LiaV2Shell = (() => {
       setShellTitle(entry.name);
       const trigger = document.getElementById("v2-project-details")?.children[0];
       if (trigger) {
-        trigger.title = "Detalhes do projeto " + entry.name;
+        trigger.title = trigger.textContent + " " + entry.name;
         trigger.setAttribute("aria-label", trigger.title);
       }
     }

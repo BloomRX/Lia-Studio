@@ -78,7 +78,7 @@ vm.runInNewContext(source.replace(/navigate\(\);\s*$/, ''),context);
   radios[0].checked=false; radios[1].checked=true; // escolha consciente do Dev
   await context.createProject();
   assert.deepEqual(JSON.parse(calls.at(-1)[1].body), {name:'Ilhas',start_route:'brief',project_type:'game'});
-  assert.equal(context.location.hash,'#/project/project-1/bootstrap');
+  assert.equal(context.location.hash,'#/project/project-1');
   // Manual selection remains possible even after a suggestion.
   radios[1].checked=false;radios[0].checked=true;
   elements['np-loc'].value = '  pasta-do-jogo  ';

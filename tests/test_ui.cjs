@@ -101,7 +101,7 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   finish({ok: true, json: async () => ({projects: []})});
   await stale;
   assert.match(view.innerHTML, /&lt;P&gt;/);
-  assert.match(view.innerHTML, /href="#\/project\/p\/stage"/);
+  assert.match(view.innerHTML, /href="#\/project\/p"/);
   context.fetch = originalFetch;
   const originalHome = context.renderHome;
   context.renderHome = async () => {};
@@ -327,10 +327,10 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   const chatElements = Object.fromEntries(['lia-chat-probe','lia-chat-send'].map(id =>
     [id, {disabled:false, addEventListener: (_, fn) => {handlers[id] = fn;}}]));
   chatElements['lia-chat-model'] = {value:'', options:[], replaceChildren() {this.options=[];},
-    add(item) {this.options.push(item);}};
-  chatElements['lia-chat-prompt'] = {value:'Uma pergunta'};
+    add(item) {this.options.push(item);}, addEventListener() {}};
+  chatElements['lia-chat-prompt'] = new EventTarget();
   chatElements['lia-chat-status'] = {textContent:''};
-  chatElements['lia-chat-answer'] = {textContent:'', innerHTML:''};
+  chatElements['lia-chat-log'] = {textContent:'', innerHTML:''};
   context.Option = function(text,value) {return {text,value,dataset:{}};};
   context.document.getElementById = id => chatElements[id] || oldGetElementById(id);
   const priorFetch = context.fetch;
@@ -341,7 +341,9 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
       ? {models:['local'], message:'Encontrado'}
       : {answer:'<img src=x onerror=alert(1)>', warning:'Resposta textual'}};
   };
-  context.wireChat();
+  context.wireChat('project-1');
+  chatElements['lia-chat-prompt'].value = 'Uma pergunta';
+  chatElements['lia-chat-prompt'].dispatchEvent(new Event('input'));
   assert.equal(chatRequests.length, 0);
   await handlers['lia-chat-probe']();
   assert.equal(chatElements['lia-chat-model'].options[1].value, 'local');
@@ -353,8 +355,8 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   await handlers['lia-chat-send']();
   assert.deepEqual(JSON.parse(chatRequests[1].opts.body),
     {model:'local', prompt:'Uma pergunta', confirm:true});
-  assert.equal(chatElements['lia-chat-answer'].textContent, '<img src=x onerror=alert(1)>');
-  assert.equal(chatElements['lia-chat-answer'].innerHTML, ''); // sem interpretar HTML remoto
+  assert.ok(chatElements['lia-chat-log'].textContent.includes('<img src=x onerror=alert(1)>'));
+  assert.equal(chatElements['lia-chat-log'].innerHTML, ''); // sem interpretar HTML remoto
   context.fetch = priorFetch;
   context.document.getElementById = oldGetElementById;
   const draftHandlers = {};

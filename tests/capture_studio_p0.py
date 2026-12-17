@@ -34,7 +34,7 @@ def main():
         files = re.findall(r'"/static/([\w.-]+\.(?:js|css))"', index)
         return {"/": index, **{"/static/" + name: read(name) for name in files}}
 
-    dest = ROOT / "evidencias"
+    dest = ROOT / "o-ux-p02"
     dest.mkdir(exist_ok=True)
     bundle = dict(base=BASE, head=git("rev-parse", "HEAD").strip(), antes=assets(True), depois=assets(False))
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=dest, delete=False) as temp:

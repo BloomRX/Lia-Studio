@@ -235,9 +235,15 @@ window.LiaV2ProjectDialog = (() => {
     const linked = node("div");
     linked.append(engine, node("h3", "Recursos vinculados"), links);
     const profile = data => details([["Perfil de engine", data.name]]);
+    const agentPanel = snapshot?.chat ? node("div") : agents(snapshot);
     const tabs = LiaV2.tabs("Detalhes do projeto", [
       {label: "Geral", content: general(entry, dialog, title, base)},
-      {label: "Agentes", content: agents(snapshot)},
+      {label: "Agentes", content: agentPanel, async onActivate() {
+        if (!snapshot?.chat || agentPanel.children.length) return;
+        agentPanel.append(LiaV2.state("Carregando…"));
+        const config = await projectAgentStatus(entry.id, false);
+        if (dialog.open) agentPanel.replaceChildren(agents(config));
+      }},
       {label: "Recursos", content: linked, onActivate() {
         if (links.children.length) return;
         if (isGame(entry)) {
@@ -267,8 +273,9 @@ window.LiaV2ProjectDialog = (() => {
   }
 
   function trigger(entry, snapshot) {
-    const button = LiaV2.button(snapshot ? "Detalhes do projeto" : "", {symbol: "settings"});
-    button.title = "Detalhes do projeto " + entry.name;
+    const label = snapshot?.chat ? "Configurar projeto" : "Detalhes do projeto";
+    const button = LiaV2.button(snapshot ? label : "", {symbol: "settings"});
+    button.title = label + " " + entry.name;
     button.setAttribute("aria-label", button.title);
     button.setAttribute("aria-haspopup", "dialog");
     button.addEventListener("click", () => open(button, entry, snapshot));

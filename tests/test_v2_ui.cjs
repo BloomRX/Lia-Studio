@@ -68,6 +68,7 @@ class Element extends EventTarget {
       },
     };
   }
+  add(option) { this.append(option); }
   replaceChildren(...nodes) {
     if (focused !== this && this.contains(focused)) focused = null;
     for (const child of this.children) if (child instanceof Element) child.parent = null;
@@ -359,7 +360,7 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
         this.append(panel);
       }
       for (const [, tag, id, attrs] of html.matchAll(/<(\w+)[^>]*?\sid="([^"]+)"([^>]*)>/g)) {
-        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|bootstrap-fields|b-|doc-|lia-chat-prompt|mode-sel|combo-json|gateway-|skill-)/.test(id)) continue;
+        if (!/^(v2-home|v2-project-details|v2-settings|classic-|np-|newproj|bootstrap-fields|b-|doc-|lia-chat-|reopen-project|mode-sel|combo-json|gateway-|skill-)/.test(id)) continue;
         assert.ok(!mounted.has(id), 'id duplicado: ' + id);
         mounted.add(id);
         nodes[id] = Object.assign(new Element(tag), {id, hidden: /\bhidden\b/.test(attrs), value: ''});
@@ -415,6 +416,7 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
     '/api/storage/health': {issues: []},
   };
   const context = vm.createContext({
+    Option: function(textContent, value) { return Object.assign(new Element('option'), {textContent, value}); },
     window, location, localStorage: window.localStorage, sessionStorage: window.sessionStorage,
     clearTimeout, setTimeout: () => 1, confirm: () => false,
     document: {...document, body, getElementById: id => nodes[id] || find(nodes['v2-home'], id) ||
@@ -491,9 +493,9 @@ test('P0 • percurso pela raiz, criação e retomada com o roteador real', asyn
   fixtures['/api/projects'] = {id: 'novo'};
   await context.createProject();
   t.diagnostic(JSON.stringify({manual, inline, criar: location.hash, recente: recent.href, lateral: lateral.href}));
-  assert.equal(location.hash, '#/project/novo/bootstrap', 'Destino da criação');
-  assert.equal(recent.href, '#/project/a/stage', 'Destino dos recentes');
-  assert.equal(lateral.href, '#/project/a/stage', 'Destino da lateral');
+  assert.equal(location.hash, '#/project/novo', 'Destino da criação');
+  assert.equal(recent.href, '#/project/a', 'Destino dos recentes');
+  assert.equal(lateral.href, '#/project/a', 'Destino da lateral');
   assert.equal(manual, false, 'A raiz precisa abrir o Início sem ativação manual');
   assert.ok(button.hidden && nodes['classic-start'].hidden && nodes['classic-end'].hidden);
   assert.equal(nodes['shell-context'].textContent, 'Início');
@@ -507,10 +509,11 @@ test('P0 • percurso pela raiz, criação e retomada com o roteador real', asyn
     stage_gate: {stage: 'mvp', blockers: []}};
   fixtures['/api/projects/a/agent-runtime'] = {enabled: false};
   for (const [route, id, name, marker] of [
-    [location.hash, 'novo', 'Atlas', /bootstrap-fields/],
-    [recent.href, 'a', 'Aurora', /Como validar a primeira versão/],
+    [location.hash, 'novo', 'Atlas', /<h1>Chat<\/h1>/],
+    ['#/project/novo/bootstrap', 'novo', 'Atlas', /bootstrap-fields/],
+    [recent.href, 'a', 'Aurora', /lia-chat-prompt/],
     ['#/project/novo/stage/production', 'novo', 'Atlas', /O que falta produzir/],
-    [lateral.href, 'a', 'Aurora', /Como validar a primeira versão/],
+    [lateral.href, 'a', 'Aurora', /lia-chat-prompt/],
     ['#/project/novo/conversa/production', 'novo', 'Atlas', /conversation-panel/],
   ]) {
     await go(route);
@@ -518,13 +521,188 @@ test('P0 • percurso pela raiz, criação e retomada com o roteador real', asyn
     assert.equal(nodes['shell-context'].textContent, name);
     assert.deepEqual(sidebar.children[3].children.filter(a => a.attrs['aria-current']).map(a => a.dataset.projectId), [id]);
     assert.match(nodes.view.innerHTML, marker);
+    if (route.includes('/conversa/')) assert.ok(!nodes['lia-chat-prompt'], 'envio ao agente separado do Chat');
     assert.doesNotMatch(nodes.view.innerHTML, /context-panel|context-home|back-link|TODAS AS ÁREAS|NESTA FASE/);
     assert.match(nodes.view.innerHTML, /Ferramentas do projeto/);
     assert.equal(nodes.view.querySelector('.project-tools').open, false);
-    assert.equal(nodes.view.querySelector('.project-support').open, false);
+    if (route === '#/project/' + id) assert.equal(nodes.view.querySelector('.project-support'), null);
+    else {
+      assert.equal(nodes.view.querySelector('.project-support').open, false);
+      assert.ok(nodes.view.innerHTML.includes('href="#/project/' + id + '">Voltar ao Chat'));
+    }
     assert.ok(nodes.view.innerHTML.includes('#/project/' + id + '/docs/'));
     assert.doesNotMatch(nodes.view.innerHTML, /#\/project\/(?:novo|a)\/(?:godot|gameplay-loop|export)/);
   }
+});
+
+function chatFixture(id, project_type) {
+  return {entry:{id, name:'Estudo ' + id, ...(project_type && {project_type})},
+    stage_gate:{stage:'production', blockers:['revisão'], history:['preparation']},
+    modules:[{name:'Conversas', tasks:[{name:'Conversa livre'}]}], runs:[{status:'running'}]};
+}
+
+test('P0.2 • Chat passivo nos seis tipos e no legado, mesmo com painéis salvos abertos', async () => {
+  const {nodes, sidebar, calls, fixtures, go, context, location} = studio('', false, '', undefined,
+    {getItem: () => 'false', setItem: assert.fail});
+  await settle();
+  const ids = ['game','app','sdk','research','art','other',undefined];
+  for (const kind of ids) {
+    const id = kind || 'legado', path = '/api/projects/' + id;
+    fixtures[path] = chatFixture(id, kind);
+    fixtures[path + '/agent-runtime'] = {enabled:true};
+    const start = calls.length;
+    await go('#/project/' + id);
+    assert.equal(nodes['shell-context'].textContent, 'Estudo ' + id);
+    assert.equal(sidebar.children[3].children.find(a => a.attrs['aria-current']).dataset.projectId, id);
+    const html = nodes.view.innerHTML;
+    assert.match(html, /<h1>Chat<\/h1>/);
+    assert.match(nodes['v2-project-details'].children[0].attrs['aria-label'], /Configurar.*Estudo/);
+    assert.doesNotMatch(html, /stage-landing|stage-pipeline|agent-panel|conversation-panel|project-support|exec-task/);
+    assert.equal(nodes.view.querySelector('.project-tools').open, false);
+    for (const tool of ['stage','bootstrap','docs','plan','execute','agents','conversa','runs','config']) {
+      assert.ok(html.includes('href="#/project/' + id + '/' + tool + '/production"'), tool);
+    }
+    assert.equal(html.includes('/godot/'), !kind || kind === 'game');
+    assert.match(nodes['lia-chat-status'].textContent, /indisponível/i);
+    assert.ok(nodes['lia-chat-send'].disabled && !nodes['lia-chat-prompt'].disabled);
+    assert.deepEqual(calls.slice(start), [['GET',path]]);
+  }
+  await go('#/home');
+  fixtures['/api/example'] = {id:'exemplo'};
+  fixtures['/api/projects/exemplo'] = chatFixture('exemplo');
+  await context.loadExample();
+  assert.equal(location.hash, '#/project/exemplo');
+  await go(location.hash);
+  assert.equal(nodes['shell-context'].textContent, 'Estudo exemplo');
+  assert.ok(nodes['lia-chat-prompt']);
+});
+
+test('P0.2 • rascunhos, discussão e respostas tardias ficam no ID de origem, sem efeitos no plano', async () => {
+  const {nodes, fixtures, context, calls, payloads, go, canLeave} = studio('');
+  await settle();
+  const a = '/api/projects/a', b = '/api/projects/b';
+  fixtures[a] = chatFixture('a', 'game');
+  fixtures[b] = chatFixture('b', 'app');
+  const local = '/api/providers/local-model/';
+  const start = calls.length;
+  const write = text => {
+    const field = nodes['lia-chat-prompt'];
+    field.value = text;
+    field.dispatchEvent(new Event('input'));
+  };
+  await go('#/project/a');
+  write('Texto de A');
+  await go('#/project/b');
+  assert.equal(nodes['lia-chat-prompt'].value, '');
+  assert.equal(canLeave(), false);
+  write('Texto de B');
+  await go('#/project/a');
+  assert.equal(nodes['lia-chat-prompt'].value, 'Texto de A');
+  assert.deepEqual(calls.slice(start), [['GET',a],['GET',b],['GET',a]]);
+  fixtures[local + 'probe'] = {models:['Fictício'], message:'Disponível'};
+  click(nodes['lia-chat-probe']);
+  await settle();
+  nodes['lia-chat-model'].value = 'Fictício';
+  nodes['lia-chat-model'].dispatchEvent(new Event('change'));
+  let finish;
+  fixtures[local + 'chat'] = new Promise(resolve => { finish = resolve; });
+  assert.equal(nodes['lia-chat-send'].disabled, false);
+  click(nodes['lia-chat-send']); // confirmação recusada
+  assert.equal(calls.at(-1)[1], local + 'probe');
+  context.confirm = message => /Fictício/.test(message) && /custo/.test(message);
+  click(nodes['lia-chat-send']);
+  assert.deepEqual(payloads.at(-1), {prompt:'Texto de A',model:'Fictício',confirm:true});
+  write('Próximo texto de A');
+  await go('#/project/b');
+  const draftB = nodes['lia-chat-prompt'];
+  assert.equal(draftB.value, 'Texto de B');
+  finish({answer:'Resposta de A <img>', warning:'Simulação'});
+  await settle();
+  assert.equal(nodes['lia-chat-prompt'], draftB);
+  assert.equal(draftB.value, 'Texto de B');
+  assert.ok(nodes['lia-chat-send'].disabled);
+  assert.doesNotMatch(visibleText(nodes['lia-chat-log']), /Resposta de A|Texto de A/);
+  await go('#/project/a');
+  assert.equal(nodes['lia-chat-prompt'].value, 'Próximo texto de A');
+  assert.match(visibleText(nodes['lia-chat-log']), /Texto de A.*Resposta de A <img>/s);
+  assert.deepEqual(calls.slice(start+3), [['POST',local+'probe'],['POST',local+'chat'],['GET',b],['GET',a]]);
+});
+
+test('P0.2 • voltar a A antes da resposta preserva a edição e o erro fica em A', async () => {
+  const {nodes, fixtures, context, go, calls} = studio('');
+  await settle();
+  fixtures['/api/projects/a'] = chatFixture('a', 'sdk');
+  fixtures['/api/projects/b'] = chatFixture('b', 'other');
+  const local = '/api/providers/local-model/';
+  fixtures[local + 'probe'] = {models:['Fictício']};
+  let finish;
+  fixtures[local + 'chat'] = new Promise(resolve => { finish = resolve; });
+  context.confirm = () => true;
+  await go('#/project/a');
+  click(nodes['lia-chat-probe']);
+  await settle();
+  nodes['lia-chat-model'].value = 'Fictício';
+  nodes['lia-chat-model'].dispatchEvent(new Event('change'));
+  nodes['lia-chat-prompt'].value = 'Primeira';
+  nodes['lia-chat-prompt'].dispatchEvent(new Event('input'));
+  click(nodes['lia-chat-send']);
+  await go('#/project/b');
+  await go('#/project/a');
+  assert.match(nodes['lia-chat-status'].textContent, /Aguardando/);
+  const draft = nodes['lia-chat-prompt'];
+  draft.value = 'Revisão';
+  draft.dispatchEvent(new Event('input'));
+  finish(null);
+  await settle();
+  assert.equal(nodes['lia-chat-prompt'], draft);
+  assert.equal(draft.value, 'Revisão');
+  assert.match(nodes['lia-chat-status'].textContent, /Resposta indisponível/);
+  await go('#/project/b');
+  assert.doesNotMatch(nodes['lia-chat-status'].textContent, /Resposta indisponível/);
+  assert.equal(nodes['lia-chat-prompt'].value, '');
+  assert.deepEqual(calls.filter(([m]) => m !== 'GET'), [['POST',local+'probe'],['POST',local+'chat']]);
+});
+
+test('P0.2 • leitura atrasada não toma a seleção, e Geral não consulta agentes', async () => {
+  const {nodes, body, fixtures, calls, go} = studio('');
+  await settle();
+  let finish;
+  fixtures['/api/projects/a'] = new Promise(resolve => { finish = resolve; });
+  fixtures['/api/projects/b'] = chatFixture('b', 'research');
+  fixtures['/api/projects/b/agent-runtime'] = {enabled:true, agents:{codex:{model:'Fictício'}}};
+  const start = calls.length;
+  await go('#/project/a');
+  await go('#/project/b');
+  const draft = nodes['lia-chat-prompt'];
+  finish(chatFixture('a', 'game'));
+  await settle();
+  assert.equal(nodes['lia-chat-prompt'], draft);
+  assert.equal(nodes['shell-context'].textContent, 'Estudo b');
+  const {dialog, tabs} = inspectProject(body, nodes['v2-project-details'].children[0]);
+  assert.match(visibleText(dialog), /Estudo b/);
+  assert.deepEqual(calls.slice(start), [['GET','/api/projects/a'],['GET','/api/projects/b']]);
+  click(tabs[1]);
+  await settle();
+  assert.match(visibleText(dialog), /Fictício/);
+  assert.deepEqual(calls.slice(start+2), [['GET','/api/projects/b/agent-runtime']]);
+});
+
+test('P0.2 • arquivado só permite reabrir, sem envio nem consulta ao provedor', async () => {
+  const {nodes, fixtures, location, calls, go} = studio('');
+  await settle();
+  const path = '/api/projects/ab';
+  const start = calls.length;
+  await go('#/project/ab');
+  assert.match(nodes.view.innerHTML, /Reabrir projeto/);
+  assert.ok(!nodes['lia-chat-prompt'] && !nodes['lia-chat-send'] && !nodes['lia-chat-probe']);
+  assert.deepEqual(calls.slice(start), [['GET',path]]);
+  fixtures[path + '/reopen'] = {id:'ab'};
+  fixtures[path].entry.archived = false;
+  click(nodes['reopen-project']);
+  await settle();
+  assert.equal(location.hash, '#/project/ab');
+  assert.ok(nodes['lia-chat-prompt'] && !nodes['reopen-project']);
+  assert.deepEqual(calls.slice(start+1), [['POST',path+'/reopen'],['GET',path]]);
 });
 
 test('P0 • Ferramentas e Acompanhamento restauram as escolhas independentes após navegar e recarregar', async () => {
@@ -1261,7 +1439,7 @@ test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao vol
     ['#/home', '#/skills', '/static/animation.html', '#/recovery', '#/config/v2/general']);
   assert.equal(start.attrs['aria-current'], 'page');
   assert.equal(list.children[0].children[1].textContent, unsafe);
-  assert.equal(list.children[1].href, '#/project/ab/stage');
+  assert.equal(list.children[1].href, '#/project/ab');
   assert.equal(toggle.attrs['aria-expanded'], 'true');
   click(toggle);
   assert.equal(toggle.attrs['aria-expanded'], 'false');
@@ -1931,7 +2109,7 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   const iconPath = item => item.children[0].children[0].children[0].attrs.d;
   assert.equal(new Set(categories.children.map(iconPath)).size, 6);
   assert.deepEqual(grid.children.map(tile => tile.children[0].href),
-    ['first', 'second', 'a', 'b'].map(id => '#/project/' + id + '/stage'));
+    ['first', 'second', 'a', 'b'].map(id => '#/project/' + id));
   const [first, second] = grid.children.map(tile => tile.children[0]);
   assert.equal(iconPath(first), iconPath(categories.children[0]));
   assert.equal(first.children[1].children[0].textContent, unsafe);
@@ -1944,7 +2122,7 @@ test('Home V2 usa o índice atual, ícones locais e ações explícitas da lista
   assert.equal(all.attrs['aria-expanded'], 'true');
   assert.equal(full.children.length, entries.length);
   const [open, reopen, remove] = full.children[0].children;
-  assert.equal(open.href, '#/project/old/stage');
+  assert.equal(open.href, '#/project/old');
   assert.equal(reopen.textContent, 'Reabrir');
   click(remove); // confirmação negada
   click(all);
@@ -2133,7 +2311,7 @@ test('Cada categoria escolhe um tipo sem escrever nem alterar a rota, inclusive 
     await vm.runInContext(submit, context);
     assert.deepEqual(calls.filter(([m]) => m === 'POST'), [['POST','/api/projects']]);
     assert.deepEqual(payloads.at(-1), {name:'Atlas', location:'local', start_route:'brief', project_type:kind});
-    assert.equal(location.hash, '#/project/novo/bootstrap');
+    assert.equal(location.hash, '#/project/novo');
     await go(location.hash);
     fixtures['/api/projects'] = {projects: []};
     await go('#/home');
@@ -2323,6 +2501,10 @@ test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async ()
     await vm.runInContext(submit, context);
     assert.deepEqual(calls.slice(2), [['POST', '/api/projects']]);
     assert.deepEqual(payloads.at(-1), {name: 'Ilhas', start_route: route, project_type: 'game'});
-    assert.equal(location.hash, '#/project/criado/bootstrap');
+    assert.equal(location.hash, '#/project/criado');
+    fixtures['/api/projects/criado'] = {entry:{id:'criado', name:'Ilhas'}, stage_gate:{stage:'preparation'}};
+    await context.navigate();
+    assert.equal(nodes['lia-chat-prompt'].value, 'Ideia ainda em revisão');
+    assert.deepEqual(calls.slice(3), [['GET','/api/projects/criado']]);
   }
 });

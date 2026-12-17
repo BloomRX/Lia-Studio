@@ -253,6 +253,9 @@ body[data-space="recovery"] .topnav [data-nav="recovery"] { background: #542b48;
 .workspace-canvas .table-scroll table { min-width:620px; }
 .quick-link { display:block; font-size:12px; font-weight:700; text-decoration:none; }
 .lia-chat { border-top:1px solid var(--line); padding-top:1rem; font-size:.875rem; }
+.workspace-canvas > .lia-chat { border:0; padding:0; }
+.lia-chat > .chat-answer:empty { display:none; }
+.lia-chat summary { cursor:pointer; font-weight:600; }
 .lia-chat label { display:block; margin:10px 0 4px; }
 .lia-chat textarea { min-height:85px; }
 .lia-chat button { max-width:100%; white-space:normal; margin-top:6px; }

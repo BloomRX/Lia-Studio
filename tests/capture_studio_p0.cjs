@@ -4,13 +4,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {createHash} = require('node:crypto');
 const bundle = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
-const dest = path.resolve('evidencias');
+const dest = path.dirname(path.resolve(process.argv[2]));
 const origin = 'https://studio.invalid';
 const sha = data => createHash('sha256').update(data).digest('hex');
 const sizes = [[1920,1080], [1280,850], [1280,720], [1024,600], [800,600], [760,560]];
 const matrix = sizes.flatMap(([w,h]) => [100,125,150].flatMap(zoom =>
   ['dark','light'].map(theme => ({w,h,zoom,theme}))));
-const index = ['# Lia Studio · P0.0 e P0.1', '',
+const index = ['# Lia Studio · P0.0 a P0.2', '',
   'Simulação de espaço útil em Chromium, com dados fictícios e sem execução. Zoom real no WebView2 pendente.',
   'Base ' + bundle.base + ' · árvore local sobre ' + bundle.head + ' · ' + new Date().toISOString(), '',
   '| Captura | PNG (px) | SHA-256 PNG | SHA-256 JSON |',
@@ -20,6 +20,7 @@ const entries = ['Atlas', 'Estudo de composição e referências para uma coleç
     archived:i===2, revision:'a'.repeat(64), updated:'2026-12-01T12:00:00Z'}));
 
 function scenario(theme) {
+  let explicitTools = false;
   let projects = [], prefs = {theme, scale:100};
   const counts = {};
   const fixtures = {
@@ -32,6 +33,9 @@ function scenario(theme) {
     if (method === 'GET') {
       if (url === '/api/preferences') return prefs;
       if (url === '/api/projects') return {projects};
+      if (!explicitTools && (url === '/api/agent-accounts' || url.endsWith('/agent-runtime'))) {
+        throw Error('Consulta automática de agentes');
+      }
       if (fixtures[url]) return fixtures[url];
       for (const entry of projects) {
         const base = '/api/projects/' + entry.id;
@@ -45,13 +49,22 @@ function scenario(theme) {
       projects = [...projects, created];
       return created;
     }
+    if (method === 'POST' && url === '/api/example') {
+      const example = {...entries[0], id:'p4', name:'Exemplo'};
+      projects = [...projects, example];
+      return example;
+    }
+    if (method === 'POST' && url === '/api/projects/p2/reopen') {
+      projects = projects.map(p => p.id === 'p2' ? {...p, archived:false} : p);
+      return projects.find(p => p.id === 'p2');
+    }
     if (method === 'PUT' && url === '/api/preferences') {
       prefs = {theme:body.theme, scale:body.scale};
       return prefs;
     }
     throw Error('Rota fora da lista permitida');
   }
-  return {populate() { projects = entries; }, data, counts};
+  return {allowTools() { explicitTools = true; }, populate() { projects = entries; }, data, counts};
 }
 
 // Duas amostras iguais em quadros consecutivos. Nenhum scroll para enquadrar a captura.
@@ -59,8 +72,8 @@ async function measure() {
   await document.fonts.ready;
   const selectors = {
     header:'.topbar', title:'#shell-context', sidebar:'#v2-sidebar', main:'#view',
-    surface:'.v2-composer, .workspace-canvas', field:'#np-intent, #conversation-panel textarea, #b-idea',
-    action:'.v2-composer .v2-primary, #conversation-panel button[type=submit], #b-submit button',
+    surface:'.v2-composer, .workspace-canvas', field:'#np-intent, #conversation-panel textarea, #b-idea, .workspace-canvas > .lia-chat #lia-chat-prompt',
+    action:'.v2-composer .v2-primary, #conversation-panel button[type=submit], #b-submit button, .workspace-canvas > .lia-chat #lia-chat-send',
     form:'#newproj', dialog:'dialog[open]', dialogField:'dialog[open] input',
     log:'[role=log]', footer:'.foot', last:'[role=log] > :last-child'
   };
@@ -102,6 +115,7 @@ async function measure() {
 async function run(browser, revision, options) {
   const {w,h,zoom,theme} = options;
   const before = revision==='antes', files = bundle[revision], mock = scenario(theme);
+  if (before) mock.allowTools();
   const factor = zoom/100;
   const context = await browser.newContext({viewport:{width:Math.round(w/factor),height:Math.round(h/factor)},
     deviceScaleFactor:factor, locale:'pt-BR', timezoneId:'America/Sao_Paulo',
@@ -174,13 +188,31 @@ async function run(browser, revision, options) {
   async function scroll(step) {
     await page.evaluate(() => window.scrollTo({top:0,behavior:'instant'}));
     const top = await snap(step+'-topo');
-    await page.evaluate(() => window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'}));
+    await page.evaluate(() => {
+      const log = document.getElementById('lia-chat-log');
+      if (log) log.scrollTop = log.scrollHeight;
+      window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
+    });
     const bottom = await snap(step+'-fim');
     assert.ok(top.elements.field && bottom.elements.field);
     if (top.overflow[1]>1) assert.ok(bottom.scroll[1]>top.scroll[1]);
   }
-  async function focusField(next,step) {
-    await page.locator(next).press('Shift+Tab');
+  async function chat(id, archived=false) {
+    await visible('#v2-sidebar [data-project-id="'+id+'"][aria-current=location]');
+    await visible(archived ? '#reopen-project' : '#lia-chat-prompt');
+    assert.equal(new URL(page.url()).hash, '#/project/' + id);
+    assert.equal(await page.getByRole('heading',{name:'Chat',exact:true}).count(),1);
+    assert.equal(await button(/^Configurar projeto /).count(),1);
+    assert.equal(await page.locator('.stage-landing,.stage-pipeline,.project-support,#agent-panel,#conversation-panel,.project-tools[open]').count(),0);
+    if (archived) assert.equal(await page.locator('.lia-chat').count(),0);
+    else {
+      assert.ok(await page.locator('#lia-chat-prompt').isEditable());
+      assert.ok(await page.locator('#lia-chat-send').isDisabled());
+      assert.match(await page.locator('#lia-chat-status').innerText(),/indisponível/i);
+    }
+  }
+  async function focusField(next,step,key='Shift+Tab') {
+    await page.locator(next).press(key);
     const state = await snap(step);
     const field = state.elements.field;
     assert.ok(field.focused && field.outline.includes('solid'),step);
@@ -210,9 +242,11 @@ async function run(browser, revision, options) {
     if (before) assert.ok(creation.elements.form && !creation.elements.dialog);
     await page.getByRole('radio',{name:/Preparar o projeto comigo/}).check();
     await button('Criar e abrir').click();
-    await visible('#bootstrap-fields');
+    if (before) await visible('#bootstrap-fields');
+    else await chat('p3');
     const project = await snap('criado');
-    const projectFocus = await focusField('#b-origin','teclado-projeto');
+    const projectFocus = before ? await focusField('#b-origin','teclado-projeto') :
+      await focusField('.lia-chat summary','teclado-projeto','Tab');
     if (before) assert.equal(project.hash,'#/project/p3/bootstrap');
     else {
       if (focus!==projectFocus) issues.push('Foco diferente entre Início e projeto');
@@ -228,7 +262,8 @@ async function run(browser, revision, options) {
     await snap('mais-no-projeto');
     await button('Cancelar').click();
     await link(/^Abrir Atlas,/).click();
-    await visible('.stage-landing');
+    if (before) await visible('.stage-landing');
+    else await chat('p0');
     const recent = await snap('recente');
     if (before) assert.equal(recent.hash,'#/project/p0/stage');
     else {
@@ -236,8 +271,10 @@ async function run(browser, revision, options) {
       await visible('.project-areas');
       await snap('ferramentas');
       await page.locator('.project-tools > summary').press('Enter');
+      await page.locator('#lia-chat-prompt').fill('Linha fictícia\n'.repeat(7));
+      await snap('chat-multilinha');
     }
-    await button('Detalhes do projeto Atlas').click();
+    await button(before ? 'Detalhes do projeto Atlas' : 'Configurar projeto Atlas').click();
     await visible('dialog[open]');
     const dialog = await snap('geral');
     if (!before) {
@@ -248,17 +285,42 @@ async function run(browser, revision, options) {
     await page.keyboard.press('Escape');
     await link(/^Estudo de composição/).click();
     await page.waitForSelector('#v2-sidebar [data-project-id=p1][aria-current]');
-    await visible('.stage-landing');
+    if (before) await visible('.stage-landing');
+    else {
+      await chat('p1');
+      assert.equal(await page.locator('#lia-chat-prompt').inputValue(),'');
+    }
     const sidebar = await snap('lateral');
     if (before) assert.equal(sidebar.hash,'#/project/p1/stage');
     await link('Arquivo (arquivado)').click();
     await page.waitForSelector('#v2-sidebar [data-project-id=p2][aria-current]');
-    await visible('.stage-landing');
+    if (before) await visible('.stage-landing');
+    else await chat('p2',true);
     await snap('arquivado');
-    await direct('#/project/p0/conversa/production','#conversation-panel textarea');
-    await snap('conversa');
+    if (before) {
+      await direct('#/project/p0/conversa/production','#conversation-panel textarea');
+      await snap('conversa');
+    } else {
+      await button('Reabrir projeto').click();
+      await chat('p2');
+      await snap('reaberto');
+      await link('Início').click();
+      await button(/^Ver todos/).click();
+      await link(/^Abrir Atlas,/).click();
+      await chat('p0');
+      assert.equal(await page.locator('#lia-chat-prompt').inputValue(),'Linha fictícia\n'.repeat(7));
+      await snap('lista-completa');
+      await page.locator('#lia-chat-prompt').fill('');
+      await link('Início').click();
+      await button('Carregar exemplo local').click();
+      await chat('p4');
+      await snap('exemplo');
+      await direct('#/project/p0','#v2-sidebar [data-project-id=p0][aria-current]');
+      await chat('p0');
+      await snap('chat-direto');
+    }
     // Somente conteúdo sintético no log real. Nenhuma mensagem enviada, nenhuma conta habilitada.
-    await page.getByRole('log').evaluate(log => {
+    await page.locator(before ? '#conversation-panel [role=log]' : '#lia-chat-log').evaluate(log => {
       for (let i=1;i<=100;i++) {
         const turn=document.createElement('article');
         turn.className='card';
@@ -267,6 +329,11 @@ async function run(browser, revision, options) {
       }
     });
     await scroll('cem-turnos');
+    if (!before) {
+      mock.allowTools();
+      await direct('#/project/p0/conversa/production','#conversation-panel textarea');
+      await snap('conversa');
+    }
     await link('Biblioteca de Skills').click();
     await visible('.v2-library');
     await snap('biblioteca');
@@ -321,6 +388,9 @@ async function main() {
     for (const [name,content] of Object.entries(files)) if (name.endsWith('.js')) new (require('node:vm').Script)(content);
   }
   const mock = scenario('light');
+  mock.populate();
+  assert.throws(()=>mock.data('GET','/api/agent-accounts'));
+  assert.throws(()=>mock.data('GET','/api/projects/p0/agent-runtime'));
   assert.throws(()=>mock.data('GET','/api/projects/p0/export'));
   assert.throws(()=>mock.data('POST','/api/projects/p0/agent-runs'));
   assert.throws(()=>mock.data('POST','/api/providers/local-model/probe'));
@@ -343,6 +413,6 @@ async function main() {
     fs.writeFileSync(path.join(dest,'INDICE.md'),index.join('\n')+'\n');
   }
   assert.deepEqual(failures,[]);
-  console.log('Matriz concluída. Consulte evidencias/INDICE.md.');
+  console.log('Matriz concluída. Consulte o-ux-p02/INDICE.md.');
 }
 main().catch(error => { console.error(error.message.split('\n')[0]); process.exitCode=1; });
