@@ -321,12 +321,13 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
   const files = ['v2-components.js', 'v2-composer.js', 'v2-project-dialog.js', 'v2-settings.js', 'v2-library.js', 'v2-shell.js', 'app.js'];
   assert.deepEqual([...index.matchAll(/src="\/static\/([^"]+)"/g)].slice(-files.length).map(m => m[1]), files);
   assert.match(index, /<body class="shell-v2"/);
-  assert.doesNotMatch(index, /<nav id="v2-sidebar"[^>]* hidden>/);
+  assert.match(index, /<nav id="v2-sidebar"[^>]* hidden>/);
   const nodes = {};
   for (const id of ['view', 'toast', 'shell-context', 'switch-shell', 'v2-sidebar']) {
     nodes[id] = Object.assign(new Element('div'), {id});
   }
   const sidebar = nodes['v2-sidebar'];
+  sidebar.hidden = true;
   const button = nodes['switch-shell'];
   button.hidden = true;
   const body = new Element('body');
@@ -461,6 +462,16 @@ function descendants(node) {
   return [node, ...node.children.flatMap(descendants)];
 }
 const visibleText = node => node.hidden ? '' : [node.textContent, ...node.children.map(visibleText)].join(' ');
+
+test('A lateral começa oculta no HTML e só aparece ao iniciar a V2', async () => {
+  const v2 = studio('#/home');
+  await settle();
+  assert.equal(v2.sidebar.hidden, false);
+
+  const classic = classicStudio('#/home');
+  await settle();
+  assert.equal(classic.sidebar.hidden, true);
+});
 
 test('P0 • percurso pela raiz, criação e retomada com o roteador real', async t => {
   const app = studio('');
