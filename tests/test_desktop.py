@@ -51,9 +51,23 @@ class TestDesktopShell(unittest.TestCase):
         self.enterContext(mock.patch.object(server, "storage", Storage(Path(sandbox))))
 
 
+    def open_server(self, *args):
+        self.httpd = desktop.ThreadingHTTPServer(*args)
+        return self.httpd
+
+    def assert_closed(self, parts):
+        self.assertEqual(self.httpd.server_address, (parts.hostname, parts.port))
+        self.assertEqual(self.httpd.socket.fileno(), -1)
+        if "p05.sandbox" in sys.modules:
+            # Depois do close, uma conexão poderia atingir outro listener.
+            self.assertNotIn(parts.port, sys.modules["p05.sandbox"].PORTS)
+        else:
+            with socket.socket() as sock:
+                self.assertNotEqual(sock.connect_ex((parts.hostname, parts.port)), 0)
+
     def test_window_uses_existing_api_on_random_loopback_port_then_closes_it(self):
         view = FakeWebView()
-        desktop.run_window(view)
+        desktop.run_window(view, server_factory=self.open_server)
         self.assertEqual(view.gui, "edgechromium")
         title, url = view.window[0]
         self.assertEqual(title, "Lia Studio")
@@ -69,8 +83,7 @@ class TestDesktopShell(unittest.TestCase):
         self.assertIn("window.LiaV2Shell", view.shell_script)
         self.assertFalse(view.settings["ALLOW_FILE_URLS"])
         self.assertFalse(view.settings["ALLOW_DOWNLOADS"])
-        with socket.socket() as sock:
-            self.assertNotEqual(sock.connect_ex((parts.hostname, parts.port)), 0)
+        self.assert_closed(parts)
 
     def test_window_loads_the_same_owner_verifier_as_the_cli(self):
         from app import server
@@ -86,10 +99,9 @@ class TestDesktopShell(unittest.TestCase):
     def test_server_is_closed_even_when_webview_fails(self):
         view = FakeWebView(fail=True)
         with self.assertRaisesRegex(RuntimeError, "GUI não abriu"):
-            desktop.run_window(view)
+            desktop.run_window(view, server_factory=self.open_server)
         parts = urlsplit(view.window[0][1])
-        with socket.socket() as sock:
-            self.assertNotEqual(sock.connect_ex((parts.hostname, parts.port)), 0)
+        self.assert_closed(parts)
 
     def test_second_instance_points_to_open_window_and_data_folder(self):
         from app import server

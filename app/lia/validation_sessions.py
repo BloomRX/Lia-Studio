@@ -158,10 +158,11 @@ def _source(storage: Storage, project_id: str, path: str) -> bytes:
 
 def _start_parser():
     argv = [sys.executable, "-I", "-S", "-B", "-c", PARSER]
+    cwd = Path(os.environ["TEMP"]) if os.environ.get("LIA_TEST_SANDBOX") == "1" else None
     if os.name == "nt":
-        return engine_process.start(argv, Path(sys.executable).parent, stdin_pipe=True)
+        return engine_process.start(argv, cwd or Path(sys.executable).parent, stdin_pipe=True)
     # The fixed parser uses a stdin pipe and never launches subprocesses.
-    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _wait_parser(proc, data):

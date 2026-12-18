@@ -17,6 +17,9 @@ from pathlib import Path
 from typing import List, Optional
 
 ROOT = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(ROOT / "tests"))
+from p05 import bench
 
 # Partição explícita de todas as classes Test* e dos métodos HTTP do core.
 # Testes criam projetos temporários independentes e não compartilham estado.
@@ -53,6 +56,7 @@ CORE_PARTS = (
 
 # Mesmas chaves na suíte completa e nos blocos: nenhuma dependência de terceiros.
 CHECKS = {
+    "sandbox": ("Bancada isolada e controles negativos", [sys.executable, "tests/p05/test_sandbox.py"]),
     "permissions": ("Política efetiva mínima (sem executor)", [sys.executable, "tests/test_permissions.py"]),
     "registry": ("Tool Registry e preflight estático", [sys.executable, "tests/test_tool_registry.py"]),
     "runtime_policy": ("Grants locais aplicados às operações restritas", [sys.executable, "tests/test_runtime_policy.py"]),
@@ -135,7 +139,7 @@ CHECKS = {
 }
 
 PARTS = (
-    ("Core: armazenamento e preparação", ("core-1",)),
+    ("Core: armazenamento e preparação", ("sandbox", "core-1")),
     ("Core: plano, Sessions, handoff e evidências", ("core-2",)),
     ("Core: etapas, QA, Skills e catálogos", ("core-3",)),
     ("HTTP: origem, bloqueios e decisões", ("core-4",)),
@@ -150,27 +154,60 @@ PARTS = (
 
 def check(label: str, command: list[str]) -> bool:
     print(f"\n== {label} ==", flush=True)
+    try:
+        with bench.fresh() as (root, env):
+            if command[0] == sys.executable:
+                command = [*bench.BOOT, *command[1:]]
+            elif (command[0] != shutil.which("node", path=env["PATH"])
+                  or (["node", *command[1:]] not in [cmd for _, cmd in CHECKS.values()]
+                      and not bench.node_fixture(command))):
+                raise bench.Violation("comando externo ao verificador")
+            if os.name == "nt" and "p05.sandbox" not in sys.modules:
+                # O lançador permanece sem app e sem hooks globais entre
+                # checagens. O supervisor recebe só o ambiente descartável.
+                if "app" in sys.modules:
+                    raise bench.Violation("P05_EARLY_APP")
+                status = subprocess.run([*bench.BOOT, "--supervise", *command], env=env, cwd=ROOT,
+                                        stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
+                                        errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+                print(status.stdout, end="", flush=True)
+                print(status.stderr, end="", flush=True, file=sys.stderr)
+                passed = status.returncode == 0
+            else:
+                passed = _supervise(command, env)
+            return passed and not (root / ".violation").exists()
+    except bench.Violation as exc:
+        print(f"Falha de isolamento: {exc}", file=sys.stderr)
+        return False
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"Falha na supervisão da verificação ({type(error).__name__}).", file=sys.stderr)
+        return False
+
+
+def _supervise(command, env):
     if os.name != "nt":
-        return subprocess.run(command, cwd=ROOT, check=False).returncode == 0
+        return bench.run_group(command, env)
+    sandbox = sys.modules.get("p05.sandbox")
+    if not getattr(sandbox, "READY", False) or sandbox.ROOT != bench.validate(os.environ):
+        raise bench.Violation("supervisor sem isolamento")
     from app.lia import engine_process
 
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    # Individual supervisors own interaction handling. The enclosing test Job
+    # also contains the intentional offscreen dialog in the Windows regression.
+    process = engine_process.start(command, ROOT, env, unattended=False)
+    if command == [*bench.BOOT, "--negative", "N-4"] or bench.node_fixture(command):
+        # As duas provas exigem que check_job abaixo recuse o resultado.
+        process._expect_descendant = True
     try:
-        # Individual supervisors own interaction handling. The enclosing test Job
-        # also contains the intentional offscreen dialog in the Windows regression.
-        process = engine_process.start(command, ROOT, env, unattended=False)
-        try:
-            result = process.wait()
-        finally:
-            process.close()
-    except (OSError, ValueError, RuntimeError):
-        print("Falha na supervisão da verificação no Windows.", file=sys.stderr)
-        return False
+        result = process.wait()
+    finally:
+        process.close()
     for stream in ("stdout", "stderr"):
         if result[stream]:
             print(result[stream], end="", flush=True, file=getattr(sys, stream))
     if result["truncated"]:
         print("A saída desta verificação excedeu o limite de captura.", file=sys.stderr)
+    bench.check_job(process)
     return result["exit_code"] == 0
 
 

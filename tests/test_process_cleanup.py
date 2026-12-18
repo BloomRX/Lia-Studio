@@ -153,12 +153,14 @@ class TestProcessCleanup(unittest.TestCase):
 
     def test_parent_success_reaps_grandchild(self):
         process, parent, grandchild = self.start_tree()
+        process._expect_descendant = True
         (self.folder / "exit").touch()
         self.assertEqual(process.wait(5)["exit_code"], 0)
         self.assert_exited(parent, grandchild)
 
     def test_parent_failure_reaps_grandchild(self):
         process, parent, grandchild = self.start_tree(parent_exit=1)
+        process._expect_descendant = True
         (self.folder / "exit").touch()
         self.assertEqual(process.wait(5)["exit_code"], 1)
         self.assert_exited(parent, grandchild)
@@ -188,6 +190,7 @@ class TestProcessCleanup(unittest.TestCase):
 
     def test_parent_success_reaps_console_host(self):
         process, *tree = self.start_console_tree()
+        process._expect_descendant = True
         (self.folder / "exit").touch()
         self.assertEqual(process.wait(5)["exit_code"], 0)
         self.assert_exited(*tree)
@@ -195,6 +198,7 @@ class TestProcessCleanup(unittest.TestCase):
 
     def test_parent_failure_reaps_console_host(self):
         process, *tree = self.start_console_tree(parent_exit=1)
+        process._expect_descendant = True
         (self.folder / "exit").touch()
         self.assertEqual(process.wait(5)["exit_code"], 1)
         self.assert_exited(*tree)

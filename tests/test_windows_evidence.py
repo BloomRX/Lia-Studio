@@ -125,8 +125,8 @@ class WindowsEvidenceTests(unittest.TestCase):
         self.assertEqual(result.stdout.strip(), "['engine_process']")
 
     def test_save_is_new_and_stays_inside_repo(self):
-        with tempfile.TemporaryDirectory(dir=we.ROOT) as temp, \
-             patch.object(we, 'REPORTS', Path(temp)), patch.object(we, 'datetime') as clock:
+        with tempfile.TemporaryDirectory() as temp, patch.object(we, 'ROOT', Path(temp)), \
+             patch.object(we, 'REPORTS', Path(temp) / 'reports'), patch.object(we, 'datetime') as clock:
             clock.now.return_value = datetime(2026, 12, 6, 5, 0, 0, tzinfo=timezone.utc)
             path = we.save({'revision_tested':'a'*40, 'checks':[]})
             self.assertIn('windows-check-', path.name)
@@ -145,7 +145,7 @@ class WindowsEvidenceTests(unittest.TestCase):
                     we.save({'revision_tested':'a'*40}, outside)
 
     def test_publish_is_cancelled_without_exact_confirmation_and_stages_one_file(self):
-        with tempfile.TemporaryDirectory(dir=we.ROOT) as temp:
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             reports = root / 'docs' / 'windows-evidence'
             reports.mkdir(parents=True)

@@ -138,10 +138,21 @@ def _job_prompts(job):
     return found
 
 
+def _environment(keys):
+    env = {key: os.environ[key] for key in keys if os.environ.get(key)}
+    if os.environ.get("LIA_TEST_SANDBOX") == "1":
+        # Preserve inclusive a lista vazia de protocolos permitidos pelo Git.
+        sandbox_keys = ("LIA_TEST_SANDBOX", "LIA_TEST_ROOT", "LIA_TEST_LEASE", "LIA_PROJECTS_DIR",
+                        "LIA_AGENTHUB_ROOT", "HOME", "PATH", "GIT_CONFIG_GLOBAL",
+                        "GIT_CONFIG_NOSYSTEM", "GIT_CEILING_DIRECTORIES", "GIT_ALLOW_PROTOCOL")
+        env.update({key: os.environ[key] for key in sandbox_keys if key in os.environ})
+    return env
+
+
 def minimal_env() -> dict[str, str]:
     """Allow only OS discovery, temporary and user-data directories for Godot."""
     keys = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
-    return {key: os.environ[key] for key in keys if os.environ.get(key)}
+    return _environment(keys)
 
 
 def configure_headless_errors():
@@ -167,7 +178,7 @@ def build_env() -> dict[str, str]:
     necessário às ferramentas do compilador. Não é sandbox: o processo ainda lê o disco
     como o usuário.
     """
-    return {key: os.environ[key] for key in _BUILD_KEYS if os.environ.get(key)}
+    return _environment(_BUILD_KEYS)
 
 
 def _check_win32(success):
@@ -208,7 +219,11 @@ def _terminate_startup(process):
         _winapi.WaitForSingleObject(process, 5000)
 
 
-def _reap_job(job):
+# Set only by the isolated verifier, before launching any application jobs.
+_job_observer = None
+
+
+def _reap_job(job, process=None):
     accounting = _JobAccounting()
 
     def active():
@@ -216,8 +231,13 @@ def _reap_job(job):
                                                        ctypes.byref(accounting), ctypes.sizeof(accounting), None))
         return accounting.active_processes
 
-    if not active():
-        return accounting
+    if _job_observer is None:
+        if not active():
+            return accounting
+    else:
+        accounting.active_before_terminate = _job_observer.measure(process, active)
+        if not accounting.active_before_terminate:
+            return accounting
     _check_win32(_kernel.TerminateJobObject(job, CANCEL_EXIT_CODE))
     deadline = time.monotonic() + 5
     while active():
@@ -290,19 +310,24 @@ class EngineProcess:
             if self._job is None or _winapi.WaitForSingleObject(self._process, 0) != _winapi.WAIT_TIMEOUT:
                 return False
             _check_win32(_kernel.TerminateJobObject(self._job, CANCEL_EXIT_CODE))
+            if _job_observer is not None:
+                self._cancel_requested = True
             return True
 
     def _close_job(self):
         with self._job_lock:
             if self._job is not None:
                 try:
-                    accounting = _reap_job(self._job)
+                    accounting = _reap_job(self._job) if _job_observer is None else _reap_job(self._job, self)
                     self._resource_usage = {
                         "elapsed_ms": round((time.monotonic() - self._started) * 1000),
                         "job_cpu_ms": (accounting.user_time + accounting.kernel_time) // 10_000,
                         "job_process_count": accounting.total_processes,
                         "job_active_processes": accounting.active_processes,
                     }
+                    if _job_observer is not None:
+                        self._resource_usage["active_before_terminate"] = accounting.active_before_terminate
+                        _job_observer.check(self, self._resource_usage)
                     limits = _ExtendedLimits()
                     queried = _kernel.QueryInformationJobObject(
                         self._job, _JOB_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits), None,
@@ -458,6 +483,8 @@ class EngineProcess:
                 return self._result.copy()
             finally:
                 try:
+                    if _job_observer is not None:
+                        self.cancel()
                     self._close_job()
                 finally:
                     self._dispose()
@@ -474,6 +501,8 @@ def shutdown():
     errors = []
     for process in active:
         try:
+            if _job_observer is not None:
+                process.cancel()
             process._close_job()
         except OSError as exc:
             errors.append(exc)
@@ -628,4 +657,6 @@ def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str]
         raise subprocess.TimeoutExpired(argv, timeout, bytes(stdout), bytes(stderr)) from exc
     finally:
         process.close()
+    if _job_observer is not None:
+        _job_observer.check(process, process.resource_usage())
     return subprocess.CompletedProcess(argv, result["exit_code"], bytes(stdout), bytes(stderr))

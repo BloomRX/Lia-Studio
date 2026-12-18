@@ -2,7 +2,6 @@
 import ast
 import hashlib
 import io
-import json
 import os
 import re
 import shutil
@@ -115,6 +114,7 @@ class TestParts(unittest.TestCase):
         self.assertEqual(len(keys), len(set(keys)), "suíte repetida em várias partes")
         self.assertEqual(set(keys), set(verify_alpha.CHECKS), "suíte omitida das partes")
         files = {f"tests/{path.name}" for path in (ROOT / "tests").glob("test_*.py")}
+        files.update(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/p05").glob("test_*.py"))
         covered = {"tests/test_core.py"} | {command[1] for _, command in verify_alpha.CHECKS.values()
                                             if len(command) > 1 and command[1].startswith("tests/")
                                             and command[1].endswith(".py")}
@@ -147,16 +147,10 @@ class TestParts(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         pid_file = root / "child.txt"
         stop_file = root / "exit.txt"
-        script = f"""
-const fs = require('fs');
-const child = require('child_process').spawn(process.execPath, ['-e', 'setTimeout(() => {{}}, 30000)'],
-                                              {{ stdio: 'inherit', windowsHide: true }});
-fs.writeFileSync({json.dumps(str(pid_file))}, String(child.pid));
-setInterval(() => {{ if (fs.existsSync({json.dumps(str(stop_file))})) process.exit(7); }}, 20);
-setTimeout(() => process.exit(9), 10000);
-"""
-        with ThreadPoolExecutor(max_workers=1) as executor, redirect_stdout(io.StringIO()):
-            result = executor.submit(verify_alpha.check, "Node controlado", [shutil.which("node"), "-e", script])
+        with (ThreadPoolExecutor(max_workers=1) as executor, redirect_stdout(io.StringIO()),
+              redirect_stderr(io.StringIO()) as errors):
+            result = executor.submit(verify_alpha.check, "Node controlado",
+                                     [shutil.which("node"), "tests/p05/node_orphan.cjs", str(root)])
             deadline = time.monotonic() + 5
             pid = ""
             while time.monotonic() < deadline and not pid.isdecimal():
@@ -164,12 +158,15 @@ setTimeout(() => process.exit(9), 10000);
                     pid = pid_file.read_text(encoding="ascii")
                 time.sleep(.02)
             self.assertTrue(pid.isdecimal(), "o Node da fixture deve registrar o PID do descendente")
-            handle = _winapi.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+            # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
+            handle = _winapi.OpenProcess(0x00101000, False, int(pid))
             try:
                 self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_TIMEOUT)
                 stop_file.touch()
                 self.assertFalse(result.result(7))
+                self.assertIn("descendente vivo", errors.getvalue())
                 self.assertEqual(_winapi.WaitForSingleObject(handle, 5000), _winapi.WAIT_OBJECT_0)
+                self.assertEqual(_winapi.GetExitCodeProcess(handle), engine_process.CANCEL_EXIT_CODE)
             finally:
                 _winapi.CloseHandle(handle)
 

@@ -428,6 +428,7 @@ class TestEngineProcess(unittest.TestCase):
 
     def test_parent_exit_closes_job_and_stops_descendant(self):
         process = self.start(self.parent_program(keep_running=False))
+        process._expect_descendant = True
         with ThreadPoolExecutor(1) as pool:
             future = pool.submit(process.wait, 15)
             try:

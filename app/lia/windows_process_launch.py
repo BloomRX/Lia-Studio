@@ -6,6 +6,10 @@ from ctypes import wintypes as W
 from functools import lru_cache
 import subprocess
 
+# Set only by the offline test harness. The AppContainer uses this same
+# entry point, before any native process or attribute list is created.
+launch_policy = None
+
 _CREATE_SUSPENDED = 0x00000004
 _CREATE_UNICODE_ENVIRONMENT = 0x00000400
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
@@ -96,6 +100,8 @@ def elevated():
 
 
 def create_suspended(argv, cwd, env, *, job, window, stdio=None, security=()):
+    if launch_policy is not None:
+        argv, cwd, env = launch_policy(argv, cwd, env, contained=bool(security))
     if any("\0" in argument for argument in argv) or "\0" in str(cwd):
         raise ValueError("caractere nulo em argumento ou pasta do processo")
     api = _api()
