@@ -1,6 +1,6 @@
 # Bancada P0.5
 
-Execute `python tests/p05/test_sandbox.py -v` para os controles de isolamento.
+Execute `python tests/p05/test_sandbox.py -v` para os controles da bancada.
 Use `python verify_alpha.py --part N` com N de 1 a 10, uma parte por chamada,
 em sequência. A parte 1 inclui os autotestes. O executor exige um temporário
 fora do checkout e cria uma raiz por checagem. O marcador só vale enquanto
@@ -13,7 +13,73 @@ Para comparar os logs externos do coordenador, execute
 testes pulados nos resumos de unittest e Node e confere a sequência dos gates.
 Não grava arquivos. A coluna `skipped_lines` não é uma contagem de testes.
 
-## Contrato de isolamento de C0
+## Ambientes descartáveis
+
+Todo teste dinâmico deve usar uma raiz temporária nova, um projeto
+descartável e dados sintéticos. Nunca use a raiz real do proprietário,
+nem para consultar metadados, ler o índice ou comparar hashes. Mantenha
+perfil, cache, referência de ciclo de vida e temporários na área descartável.
+Na C0, `bench.fresh()` prepara o ambiente fora do checkout e `bench.validate`
+confere a raiz e a trava do executor antes do primeiro import de `app`.
+Se o ambiente impedir essa preparação, registre a prova como não executada.
+
+A C0 foi aceita como **detector de acidentes** em testes de confiança.
+O hook de auditoria PEP 578 roda no próprio processo Python e não oferece
+isolamento de segurança. A ausência de violação não comprova ausência de
+efeitos. Verifique diretamente os eventos e o estado da fixture em cada prova.
+
+## Limitações conhecidas
+
+Os contratos `KnownLimitations` em `test_sandbox.py` reproduzem os dois
+defeitos da revisão `p05r-c0-final8` no Windows. Com a bancada ativa,
+`sys.audit` emite apenas o evento. As reproduções não abrem o arquivo nem
+consultam o Registro. Não substitua os eventos por operações reais.
+
+### D1 — Exclusão ao fechar com `os.O_TEMPORARY`
+
+```python
+import os
+import sys
+from p05 import bench
+
+sys.audit("open", str(bench.REPO / "README.md"), None, os.O_RDONLY | os.O_TEMPORARY)
+```
+
+O evento retorna sem violação. O controle com `os.O_WRONLY` é recusado.
+Em `sandbox.py:66,85–86`, a máscara `_WRITE` deixa passar a combinação
+como leitura. Uma abertura real no Windows pode apagar o arquivo ao fechar,
+inclusive em uma área que a bancada só permite ler, como o checkout.
+O detector cobre os modos de escrita enumerados. Classificar todos os
+efeitos das flags do Windows está fora do escopo aceito. Uma correção futura
+usaria um inventário por lista branca de flags `os.O_*` e suas combinações,
+trataria a exclusão como escrita e recusaria flags desconhecidas.
+
+### D2 — Grafia das chaves do Registro
+
+```python
+import sys
+import winreg
+
+sys.audit("winreg.OpenKey", 0, r"Software\EpicGames\Unreal Engine", winreg.KEY_READ)
+sys.audit("winreg.OpenKey", 0, r"SOFTWARE\EpicGames\Unreal Engine", winreg.KEY_READ)
+```
+
+O primeiro evento passa. O segundo lança `FileNotFoundError`.
+Em `sandbox.py:79–84`, a comparação distingue maiúsculas e minúsculas.
+O Windows aceita ambas as grafias para a mesma chave. Uma consulta real
+poderia revelar uma instalação do host e mudar o resultado da descoberta.
+O detector simula a ausência de algumas chaves literais. Cobrir todas as
+grafias equivalentes do Registro está fora do escopo aceito. Uma correção
+futura normalizaria a lista e a chave recebida com `str.casefold()` antes
+da comparação.
+
+O resumo `RESUMO C0` conta em `aprovados` apenas os sucessos do `unittest`.
+Cada reprodução aparece como `KNOWN_LIMITATION` e entra somente em
+`limitacoes_conhecidas`. O total `Ran` inclui todos os casos. Erros nos
+controles e sucessos inesperados reprovam a execução. Veja a análise por
+prova em [LIMITES-C0.md](LIMITES-C0.md).
+
+## Contrato da bancada C0
 
 A bancada é um detector de acidentes em testes de confiança. No Windows, o
 observador associa uma [porta de conclusão ao Job](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_associate_completion_port)
@@ -131,12 +197,13 @@ fica fora da cobertura. Os adicionais ficam separados do hash documental.
 | NÃO-OBJETIVO | `_wmi.exec_query` | 3.14.3 |
 
 A política permite leitura do checkout e da biblioteca padrão delimitada,
-além da raiz descartável da checagem. Escrita fica na raiz. `chdir` segue
+além da raiz descartável da checagem. A escrita identificada pela máscara
+fica na raiz, com a limitação D1 descrita acima. `chdir` segue
 a regra de leitura. Para caminhos estendidos só se aceita a forma local
 `\\?\X:\…`. A inspeção do próprio link valida os ancestrais sem atravessar
 o último componente. Operações sobre o alvo validam toda a cadeia.
 `winreg.OpenKey` simula ausência das chaves de descoberta das engines e do
-toolchain enumeradas em `sandbox.py`. O restante do registro fica fora da
+toolchain na grafia exata de `sandbox.py` (D2). O restante do Registro fica fora da
 cobertura. Quando disponível, `os.listdrives` devolve uma lista vazia.
 
 ### Rede e lançamento do parser

@@ -249,6 +249,69 @@ class Inventory(unittest.TestCase):
                         sys.audit("socket.bind", None, address)
 
 
+class KnownLimitation(AssertionError):
+    """Somente o falso negativo reproduzido pode ser uma falha esperada."""
+
+
+@unittest.skipUnless(os.name == "nt", "D1 e D2 exigem Windows")
+class KnownLimitations(unittest.TestCase):
+    # Emitir apenas eventos. Nunca abrir o arquivo nem consultar o Registro.
+    @unittest.expectedFailure
+    def test_D1_temporary(self):
+        """D1 O_TEMPORARY passa como leitura no checkout"""
+        path = str(bench.REPO / "README.md")
+        with patch.object(sandbox._paths, "deny", refuse):
+            with self.assertRaisesRegex(bench.Violation, "escrita"):
+                sys.audit("open", path, None, os.O_WRONLY)
+            try:
+                sys.audit("open", path, None, os.O_RDONLY | os.O_TEMPORARY)
+            except bench.Violation:
+                return
+            raise KnownLimitation(self.shortDescription())
+
+    @unittest.expectedFailure
+    def test_D2_registry_case(self):
+        """D2 Software passa onde SOFTWARE simula chave ausente"""
+        import winreg
+
+        with self.assertRaises(FileNotFoundError):
+            sys.audit("winreg.OpenKey", 0, r"SOFTWARE\EpicGames\Unreal Engine", winreg.KEY_READ)
+        try:
+            sys.audit("winreg.OpenKey", 0, r"Software\EpicGames\Unreal Engine", winreg.KEY_READ)
+        except FileNotFoundError:
+            return
+        raise KnownLimitation(self.shortDescription())
+
+
+class ContractResult(unittest.TextTestResult):
+    approved = 0
+
+    def addSuccess(self, test):
+        super().addSuccess(test)
+        self.approved += 1
+
+    def addExpectedFailure(self, test, err):
+        # expectedFailure também captura erros de preparação e dos controles.
+        if err[0] is not KnownLimitation:
+            self.addError(test, err)
+            return
+        super().addExpectedFailure(test, err)
+
+
+class ContractRunner(unittest.TextTestRunner):
+    resultclass = ContractResult
+
+    def run(self, test):
+        result = super().run(test)
+        for case, _ in result.expectedFailures:
+            self.stream.writeln(f"KNOWN_LIMITATION {case.shortDescription()}")
+        self.stream.writeln(f"RESUMO C0 aprovados={result.approved} "
+                            f"limitacoes_conhecidas={len(result.expectedFailures)} "
+                            f"pulados={len(result.skipped)} falhas={len(result.failures)} "
+                            f"erros={len(result.errors)} sucessos_inesperados={len(result.unexpectedSuccesses)}")
+        return result
+
+
 class NonGoals(unittest.TestCase):
     """Ausência de detecção demonstrada só com entradas da própria fixture."""
 
@@ -1225,4 +1288,4 @@ if __name__ == "__main__":
         finally:
             connection.close()
     else:
-        unittest.main()
+        unittest.main(testRunner=ContractRunner)
