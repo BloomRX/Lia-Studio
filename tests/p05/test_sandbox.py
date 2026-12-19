@@ -13,7 +13,7 @@ if __name__ == "__main__" and "p05.sandbox" not in sys.modules:
 from p05 import sandbox
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
 from http.client import HTTPConnection, RemoteDisconnected
 import io
 import json
@@ -852,6 +852,52 @@ class Isolation(unittest.TestCase):
               self.assertRaisesRegex(bench.Violation, "incompleta")):
             jobs._members(12)
         query.assert_called_once()
+
+    @contextmanager
+    def _incomplete_job_list(self, active, console):
+        from p05 import jobs
+
+        # Na saída do Git o Windows ainda conta a raiz, mas só lista o console.
+        def incomplete(job, kind, buffer, *_):
+            self.assertEqual((job, kind), (12, jobs._JOB_BASIC_PROCESS_ID_LIST))
+            ids = buffer._obj
+            ids.assigned, ids.count, ids.pids[0] = 2, 1, 20
+            return True
+
+        process = Mock(pid=11, _process=10, _job=12)
+        events = [(jobs._NEW_PROCESS, pid) for pid in (11, *active)]
+        events.extend([(jobs._EXIT_PROCESS, 11), (jobs._STOP, None)])
+        with (patch.object(jobs, "_winapi") as win,
+              patch.object(jobs, "_receive", side_effect=events),
+              patch.object(jobs._overlapped, "PostQueuedCompletionStatus"),
+              patch.object(jobs, "_console_host", return_value=console),
+              patch.object(engine_process._kernel, "QueryInformationJobObject", side_effect=incomplete) as query,
+              patch.object(jobs, "_deny", refuse)):
+            win.OpenProcess.side_effect = lambda rights, inherit, pid: pid
+            yield process, query
+            self.assertCountEqual([args[0] for args, _ in win.CloseHandle.call_args_list], [11, *active])
+
+    def test_job_skips_list_when_empty_or_only_root_console_remains(self):
+        if os.name != "nt":
+            return
+        from p05 import jobs
+
+        for active in ((), (20,)):
+            with self.subTest(active=active), self._incomplete_job_list(active, 20) as (process, query):
+                self.assertEqual(jobs._observe(process, 42), (set(), 1 + len(active)))
+                query.assert_not_called()
+
+    def test_job_rejects_incomplete_list_with_live_child_or_unconfirmed_console(self):
+        if os.name != "nt":
+            return
+        from p05 import jobs
+
+        for active, console in (((20, 24), 20), ((24,), 20), ((20,), None)):
+            with (self.subTest(active=active, console=console),
+                  self._incomplete_job_list(active, console) as (process, query)):
+                with self.assertRaisesRegex(bench.Violation, "lista de processos do Job incompleta"):
+                    jobs._observe(process, 42)
+                query.assert_called_once()
 
     def _observe_child_after_parent_exit(self, release):
         import _winapi

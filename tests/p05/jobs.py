@@ -103,6 +103,15 @@ def _until_root_exit(process, port, active):
             if pid == process.pid:
                 break
 
+    # A lista pode ainda contar a raiz sem enumerá-la. Só precisamos dela
+    # se houver algum possível descendente a conferir na saída da raiz.
+    if not active:
+        return set(), entered
+    if len(active) == 1:
+        host = _console_host(process._process)
+        if host and host in active:
+            return set(), entered
+
     # Fixar a ordem mesmo se o leitor só rodar depois da saída do filho.
     # O marcador delimita o que já estava na fila, sem janela de tolerância.
     members = _members(process._job)
