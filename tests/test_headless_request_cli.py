@@ -78,6 +78,8 @@ class UnattendedCLITests(unittest.TestCase):
         self.game.mkdir()
         (self.game / "project.godot").write_text("config_version=5\n", encoding="utf-8")
         self.enterContext(patch.dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir)))
+        self.enterContext(patch.object(run.owner_guard, "_state", None))
+        run.resolve_root()
         self.enterContext(patch.object(engine_process, "_shutting_down", False))
 
     def test_unattended_preparation_reports_missing_project_without_skipping_next(self):
@@ -85,7 +87,7 @@ class UnattendedCLITests(unittest.TestCase):
         absent = str(self.game / "projeto ausente 漢")
         entry = Path(run.__file__).resolve()
         parent = dict(os.environ, USERPROFILE=str(self.store.projects_dir.parent), PYTHONIOENCODING="ascii")
-        env = run.coordinator_environment(parent, None, 8080)
+        env = run.coordinator_environment(parent, 8080)
         cli = engine_process.run_command([sys.executable, "-B", str(entry), "--prepare-unattended", absent, str(self.game)],
                                          cwd=entry.parent, env=env, timeout=20)
         self.assertEqual(cli.returncode, 0, cli.stderr)

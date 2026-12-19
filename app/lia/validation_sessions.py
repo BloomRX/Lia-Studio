@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, owner_guard
 from . import engine_process, planning, runtime_policy
 from .storage import Storage, StorageError
 
@@ -163,6 +163,7 @@ def _start_parser():
         return engine_process.start(argv, Path(sys.executable).parent,
                                     env_for(Profile.OS_MIN, os.environ), stdin_pipe=True)
     # The fixed parser uses a stdin pipe and never launches subprocesses.
+    owner_guard.reject(argv)
     return subprocess.Popen(argv, env=env_for(Profile.OS_MIN, os.environ),
                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 

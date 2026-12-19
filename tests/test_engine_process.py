@@ -119,7 +119,7 @@ class TestEngineProcess(unittest.TestCase):
         repo = Path(__file__).resolve().parents[1]
         program = (
             f"import sys; from pathlib import Path; sys.path.insert(0, {str(repo)!r}); "
-            "from app.lia import engine_process; engine_process.configure_headless_errors(); "
+            "from app.lia import engine_process, storage; storage.resolve_root(); engine_process.configure_headless_errors(); "
             "child = engine_process.start([sys.executable, '-I', '-S', '-B', '-c', "
             "'import ctypes; print(ctypes.windll.kernel32.GetErrorMode())'], Path.cwd(), engine_process.minimal_env()); "
             "print(child.wait(5)['stdout'].strip())"
@@ -282,7 +282,7 @@ class TestEngineProcess(unittest.TestCase):
         code = (
             "import os,sys,time\nfrom pathlib import Path\n"
             f"sys.path.insert(0, {repo!r})\n"
-            "from app.lia import engine_process\n"
+            "from app.lia import engine_process, storage\nstorage.resolve_root()\n"
             f"cmd = [sys.executable, '-I', '-S', '-B', '-c', {self.parent_program(keep_running=True)!r}]\n"
             "parent = engine_process.start(cmd, Path.cwd(), engine_process.minimal_env())\n"
             "Path('parent-pid.txt').write_text(str(parent.pid), encoding='ascii')\n"
@@ -312,7 +312,7 @@ class TestEngineProcess(unittest.TestCase):
         code = (
             "import os,sys,time\nfrom pathlib import Path\n"
             f"sys.path.insert(0, {repo!r})\n"
-            "from app.lia import engine_process, windows_process_launch\n"
+            "from app.lia import engine_process, storage, windows_process_launch\nstorage.resolve_root()\n"
             "create = windows_process_launch.create_suspended\n"
             "def crash_after_creation(*args, **kwargs):\n"
             "    _, _, pid, _ = create(*args, **kwargs)\n"

@@ -16,7 +16,7 @@ import threading
 import time
 import unicodedata
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, owner_guard
 from . import engine_process
 
 _REPORT_ENV = "LIA_HIGIENE_RELATORIO"
@@ -267,6 +267,7 @@ def _collect():
     settings = {"PATH": os.environ.get("PATH", "")}
     command = _hub_command(settings)
     overrides = {"PYTHONPATH": settings["PYTHONPATH"]} if "PYTHONPATH" in settings else {}
+    owner_guard.reject(command)
     process = subprocess.Popen(command, env=env_for(Profile.HUB, os.environ, overrides),
                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL,

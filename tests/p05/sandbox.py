@@ -265,6 +265,10 @@ READY = True
 
 
 def _main(target, *args):
+    if target.startswith("tests/") or target == "--negative":
+        # Somente após a instalação dos hooks e a validação da raiz descartável.
+        from app.lia.storage import resolve_root
+        resolve_root()
     if target == "--supervise":
         import verify_alpha
         command = list(args)

@@ -11,6 +11,9 @@ import re
 import sys
 from http.server import ThreadingHTTPServer
 
+from app.lia.env_contract import ContractError, emit_error
+from app.lia.storage import resolve_root
+
 
 class StudioAlreadyOpenError(Exception):
     """A pasta de dados já está em uso por outra instância."""
@@ -54,7 +57,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
 
 def _show_error(message: str) -> None:
     """Erros devem ser visíveis também num .exe sem console, sem incluir secrets."""
-    print(message, file=sys.stderr)
+    message = emit_error(message)
     if sys.platform == "win32":
         import ctypes
         ctypes.windll.user32.MessageBoxW(None, message, "Lia Studio — desktop", 0x10)
@@ -86,6 +89,11 @@ def webview2_available(registry=None) -> bool:
 
 
 def main() -> int:
+    try:
+        resolve_root()
+    except ContractError as error:
+        _show_error(str(error))
+        return 1
     if sys.platform != "win32":
         _show_error("O launcher desktop deste incremento requer Windows e WebView2. Use python run.py em outros sistemas.")
         return 2

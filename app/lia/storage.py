@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, NoReturn, Optional
 
+from .env_contract import ContractError, owner_guard, redact
+
 INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
 SCHEMA_VERSION = 2
@@ -86,11 +88,31 @@ def _slug(name: str) -> str:
     return base[:40]
 
 
+_ROOT_LOCK = threading.Lock()
+
+
+def resolve_root(projects_dir=None) -> Path:
+    """Seleciona a raiz antes de reservar arquivos, portas ou iniciar filhos."""
+    from .local_server import owner_verifier
+
+    with _ROOT_LOCK:
+        if owner_guard.root is not None:
+            if projects_dir is not None and Path(projects_dir) != owner_guard.root:
+                raise ContractError("a raiz configurada difere da raiz inicial")
+            return owner_guard.root
+        source = str(projects_dir) if projects_dir is not None else os.environ.get("LIA_PROJECTS_DIR", "")
+        try:
+            default = (Path.home() / "LiaStudioProjects").resolve()
+            selected = Path(source).expanduser().resolve() if source else default
+            verifiers = [owner_verifier(path) for path in {selected, default}]
+        except (OSError, StorageError, RuntimeError, ValueError):
+            raise ContractError("não foi possível validar a raiz do Studio") from None
+        owner_guard.arm(selected, verifiers, os.environ, source)
+        return selected
+
+
 def default_projects_dir() -> Path:
-    env = os.environ.get("LIA_PROJECTS_DIR")
-    if env:
-        return Path(env).expanduser()
-    return Path.home() / "LiaStudioProjects"
+    return owner_guard.root or resolve_root()
 
 
 def storage_id(path: Path) -> str:
@@ -741,6 +763,13 @@ class Storage:
                       expected: str | None = None) -> None:
         if not isinstance(content, str):
             raise StorageError("conteúdo deve ser texto")
+        safe = redact(content)
+        # Um caminho ou documento de conteúdo exato nunca pode ser reescrito
+        # silenciosamente, inclusive em recuperação e alterações assistidas.
+        if (redact(str(path)) != str(path) or
+                (safe != content and (newline == "" or path.name in _EXACT_FILES or path.suffix == ".bak"))):
+            raise StorageError("a gravação contém a credencial do proprietário")
+        content = safe
         try:
             encoded = content.encode("utf-8")
         except UnicodeError as exc:

@@ -13,6 +13,7 @@ from p05 import c1_mutants, fakes
 
 import atexit
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
+import ctypes
 import hashlib
 from http.client import HTTPConnection
 import io
@@ -26,7 +27,7 @@ import threading
 import time
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 
@@ -208,18 +209,22 @@ def exercise(case):
     raise AssertionError("caso desconhecido")
 
 
-G8 = {*(f"L{i}" for i in range(1, 10)), *(f"V{i}" for i in range(1, 18)), "H1"}
-if __name__ == "__main__" and sys.argv[1:2] == ["--child"] and sys.argv[2] not in G8:
+G8 = {*(f"L{i}" for i in range(1, 10)), *(f"V{i}" for i in range(1, 18)), "H1",
+      *(f"P{i}" for i in range(1, 8)), *(f"R{i}" for i in range(1, 8)), "K1", "O1", "U1", "D1",
+      "S1", "S2", "S3", "N1"}
+if (__name__ == "__main__" and sys.argv[1:2] == ["--child"]
+        and sys.argv[2] not in G8 and not sys.argv[2].startswith("refuse-")):
     raise SystemExit(exercise(sys.argv[2]))
 
-from p05.c1_inventory import INVENTORY_VERSION, LAUNCHES, PROCESS, READS_COORDINATOR, TEST_ONLY, audit_launches
+from p05.c1_inventory import (FACTORIES, INVENTORY_VERSION, LAUNCHES, PROCESS, READS_COORDINATOR,
+                              TEST_ONLY, UTILITY_CALLS, audit_launches)
 import desktop
 import run
 from app import server
 from app.lia import agent_accounts, agent_cli, assets, hygiene_report, resource_admission, resource_catalog
 from app.lia import agent_runtime, draft_jobs, engine_process, godot_runs, local_server, runtime_owner, windows_unattended
 from app.lia.storage import Storage, StorageError
-from app.lia import env_contract, project_source, windows_appcontainer
+from app.lia import env_contract, project_source, storage, unreal_build_execution, windows_appcontainer
 from app.lia.env_contract import Profile
 
 
@@ -232,7 +237,7 @@ def lia_keys(env):
 
 
 CONTRACT_HASH = "3b990af2492ebfebe44b2e093536b8bd49b253a435f0296b1b4098b6459948c7"
-TOKEN = "x" * 43
+TOKEN = "X" * 43
 VERIFIER = hashlib.sha256(TOKEN.encode("ascii")).hexdigest().encode("ascii")
 OWNER_MARKERS = tuple(value.lower().encode(encoding)
                       for value in (TOKEN, "LIA_OWNER_TOKEN", "OWNER_CREDENTIAL")
@@ -255,24 +260,50 @@ def check_environment(env, sink):
 
 def synthetic_parent(folder, root):
     return {
-        **dict.fromkeys(READS_COORDINATOR, str(folder)),
+        **dict.fromkeys(env_contract.CONTRACT[Profile.COORDINATOR].inherit, str(folder)),
         **dict.fromkeys(TEST_ONLY, "fixture"), **SYNTHETIC,
         "PATH": str(folder / "empty"), "GODOT_EXECUTABLE": str(folder / "outside" / "godot.exe"),
         "Godot_Executable": str(folder / "outside" / "godot.exe"),
         "LIA_RESOURCE_CATALOG_DB": str(folder / "catalog.sqlite"), "LIA_PROJECTS_DIR": str(root),
         "TEMP": str(folder), "TMP": str(folder), "HOME": str(folder), "USERPROFILE": str(folder),
-        "LANG": "C", "HTTP_PROXY": "http://proxy.invalid:8000", "HTTPS_PROXY": "http://a:b@proxy.invalid",
+        "LANG": "C", "HTTP_PROXY": "http://proxy.invalid:8000", "HTTPS_PROXY": "https://proxy.invalid:8443",
         "GIT_DIR": "foreign", "GIT_CONFIG_GLOBAL": "foreign", "CODEX_HOME": "foreign",
-        "LIA_OWNER_TOKEN": "obsolete", "OWNER_CREDENTIAL": "obsolete", "USERNAME": f"prefix{TOKEN}suffix",
-        TOKEN: "alias", "HOST": "external.invalid", "PORT": "8118",
+        "USERNAME": "fixture", "HOST": "127.0.0.1", "PORT": "8118",
     }
 
 
-def tainted_parent(folder, root):
-    parent = synthetic_parent(folder, root)
-    parent.update(LIA_OWNER_TOKEN=TOKEN, TEMP=str(folder / f"prefix{TOKEN}suffix"))
-    parent.pop("LIA_HIGIENE_RELATORIO")  # Exercitar o coletor, sem ler relatório externo.
-    return parent
+@contextmanager
+def fresh_process(parent):
+    # Simula outra entrada no mesmo intérprete. O produto não oferece reset.
+    with (patch.dict(os.environ, parent, clear=True),
+          patch.object(env_contract.owner_guard, "_state", None)):
+        yield
+
+
+def check_matrix(case, module):
+    make = getattr(module.env_for, "__wrapped__", module.env_for)
+    guard = module.OwnerGuard()
+    with patch.object(module, "owner_guard", guard):
+        for profile in module.Profile:
+            with case.assertRaises(module.ContractError):
+                make(profile, {})
+        with case.assertRaises(module.ContractError):
+            guard.arm(sandbox.ROOT, [VERIFIER], {"UNLISTED": TOKEN}, "")
+        guard.arm(sandbox.ROOT, [VERIFIER], {}, "")
+        with case.assertRaises(module.ContractError):
+            guard.arm(sandbox.ROOT, [], {}, "")
+        for profile, spec in module.CONTRACT.items():
+            for key in sorted(spec.inherit):
+                value = f"http://{TOKEN}.invalid" if key.endswith("_PROXY") else f"prefix{TOKEN}suffix"
+                with case.assertRaises(module.ContractError, msg=f"{profile.name} herança {key}"):
+                    make(profile, {key: value})
+            for key in sorted(spec.overrides):
+                with case.assertRaises(module.ContractError, msg=f"{profile.name} override {key}"):
+                    make(profile, {}, {key: f"prefix{TOKEN}suffix"})
+            with case.assertRaises(module.ContractError):
+                make(profile, {TOKEN: "alias"}, windows=True)
+            with case.assertRaises(module.ContractError):
+                make(profile, {"TEMP": TOKEN}, verifier=None)
 
 
 def check_contract(case, module):
@@ -281,19 +312,12 @@ def check_contract(case, module):
     case.assertEqual(set(module.CONTRACT), set(profiles))
     parent = synthetic_parent(sandbox.ROOT, sandbox.ROOT / "projects")
     original = parent.copy()
-    clean = module.scrub_owner(parent, VERIFIER)
-    case.assertEqual(parent.keys() - clean.keys(), {"LIA_OWNER_TOKEN", "OWNER_CREDENTIAL", "USERNAME", TOKEN})
-    case.assertEqual(parent.keys() - module.scrub_owner(parent, None).keys(), {"LIA_OWNER_TOKEN", "OWNER_CREDENTIAL"})
-    with case.assertRaises(module.ContractError):
-        make(profiles.COORDINATOR, {})
+    check_matrix(case, module)
     allowed = {key: f"fixture-{key}" for key in module.CONTRACT[profiles.COORDINATOR].inherit}
     allowed.update(HTTP_PROXY="http://proxy.invalid:8000", HTTPS_PROXY="https://proxy.invalid:8443")
     case.assertEqual(make(profiles.COORDINATOR, allowed, verifier=VERIFIER), allowed)
-    dirty = tainted_parent(sandbox.ROOT, sandbox.ROOT / "projects")
-    selected = make(profiles.COORDINATOR, dirty, {"HOST": f"prefix{TOKEN}"}, verifier=VERIFIER)
-    check_environment(selected, "COORDINATOR")
-    case.assertFalse({"USERNAME", "TEMP", "HOST"} & selected.keys())
-    case.assertEqual(make(profiles.COORDINATOR, selected, verifier=VERIFIER), selected)
+    with case.assertRaises(module.ContractError):
+        make(profiles.COORDINATOR, allowed, {"HOST": f"prefix{TOKEN}"}, verifier=VERIFIER)
     case.assertEqual(make(profiles.COORDINATOR, {"Godot_Executable": "fixture"}, windows=True, verifier=None),
                      {"GODOT_EXECUTABLE": "fixture"})
     case.assertFalse(make(profiles.COORDINATOR, {"Godot_Executable": "fixture"}, windows=False, verifier=None))
@@ -303,24 +327,22 @@ def check_contract(case, module):
                   "https://proxy.invalid?key=fixture", "http://[invalid"):
         case.assertNotIn("HTTP_PROXY", make(profiles.AGENT, {"HTTP_PROXY": proxy}))
     for profile in profiles:
-        coordinator = profile is profiles.COORDINATOR
-        options = {"verifier": VERIFIER} if coordinator else {}
-        env = make(profile, parent if coordinator else clean, **options)
+        env = make(profile, parent)
         case.assertIs(module.require_child_env(env), env)
         case.assertIs(env.profile, profile)
-        case.assertEqual(make(profile, env, **options), env)
+        case.assertEqual(make(profile, env), env)
         case.assertFalse(TEST_ONLY.intersection(env))
         case.assertNotIn("LIA_OTHER", env)
         case.assertNotIn("CODEX_HOME", env)
         case.assertFalse(any(k.startswith("GIT_") for k in env))
-        case.assertNotIn("HTTPS_PROXY", env)
+        case.assertEqual("HTTPS_PROXY" in env, profile in {profiles.AGENT, profiles.COORDINATOR})
         case.assertEqual("HTTP_PROXY" in env, profile in {profiles.AGENT, profiles.COORDINATOR})
         if profile == profiles.COORDINATOR:
             case.assertTrue(READS_COORDINATOR <= env.keys())
         else:
             case.assertFalse(lia_keys(env))
         with case.assertRaises(module.ContractError):
-            make(profile, clean, {"LIA_X": "forbidden"}, **options)
+            make(profile, parent, {"LIA_X": "forbidden"})
         with case.assertRaises(TypeError):
             env["X"] = "late"
         with case.assertRaises(AttributeError):
@@ -333,7 +355,7 @@ def check_contract(case, module):
 def startup(case, launcher, parent, root):
     observed = {}
     command = ["run.py", "--coordinator", "--coordinator-root", str(root)]
-    with (patch.dict(os.environ, parent, clear=True), patch.object(sys, "argv", command),
+    with (fresh_process(parent), patch.object(sys, "argv", command),
           patch.object(launcher, "default_projects_dir", side_effect=AssertionError("raiz implícita")),
           patch.object(engine_process, "configure_headless_errors"),
           patch.object(server, "run", side_effect=lambda **kw: observed.update(os.environ)) as serve):
@@ -347,11 +369,13 @@ def capture(case, parent, root, *, native, cli=False):
     class Intercepted(Exception):
         pass
 
-    with (patch.dict(os.environ, parent, clear=True),
+    with (fresh_process(parent),
           patch.object(run, "_service_port", return_value=8118),
           patch.object(run, "_instance", side_effect=[False, True]),
           patch.object(engine_process.windows_process_launch, "create_suspended", side_effect=Intercepted) as create,
           patch.object(subprocess, "Popen") as popen):
+        if not cli:
+            storage.resolve_root()
         if native:
             # O supervisor real chega à fronteira Win32 sem criar processo.
             with case.assertRaises(Intercepted):
@@ -373,7 +397,7 @@ def capture(case, parent, root, *, native, cli=False):
     return env
 
 
-def desktop_startup(parent, probe=None):
+def desktop_startup(parent, probe=None, *, verifier=VERIFIER):
     """Janela falsa, com o claim, o verificador e o servidor reais da fixture."""
     observed = {}
 
@@ -383,7 +407,8 @@ def desktop_startup(parent, probe=None):
         return httpd
 
     def start(**kwargs):
-        if httpd.owner_channel != "available" or httpd.owner_verifier != VERIFIER:
+        channel = "available" if verifier else "unconfigured"
+        if httpd.owner_channel != channel or httpd.owner_verifier != verifier:
             raise AssertionError("verificador sintético inativo")
         observed.update(os.environ)
         if probe:
@@ -391,8 +416,14 @@ def desktop_startup(parent, probe=None):
 
     httpd = None
     view = SimpleNamespace(settings={}, create_window=lambda *a, **kw: None, start=start)
-    with patch.dict(os.environ, parent, clear=True), patch.object(engine_process, "_shutting_down", False):
-        desktop.run_window(view, server_factory=factory)
+    run_window = desktop.run_window
+    with (fresh_process(parent), patch.object(engine_process, "_shutting_down", False),
+          patch.object(sys, "platform", "win32"), patch.dict(sys.modules, webview=view),
+          patch.object(desktop, "webview2_available", return_value=True),
+          patch.object(desktop, "_show_error", side_effect=AssertionError("desktop recusado")),
+          patch.object(desktop, "run_window", side_effect=lambda gui: run_window(gui, server_factory=factory))):
+        if desktop.main():
+            raise AssertionError("a janela não iniciou")
     return observed
 
 
@@ -410,7 +441,7 @@ def capture_logs():
         handler.close()
 
 
-def stage_receipt(store, pid, folder):
+def stage_receipt(store, pid, folder, license_text="fixture", writer=assets):
     """Materialização real de um membro ZIP com o catálogo em memória."""
     archive = folder / "fixture.zip"
     with zipfile.ZipFile(archive, "w") as stream:
@@ -418,11 +449,11 @@ def stage_receipt(store, pid, folder):
     info = archive.stat()
     member = resource_catalog.ArchiveMember("member", "archive", archive, "zip", info.st_size,
                                             info.st_mtime_ns, "fixture.svg", None, None, "confirmed", ())
-    link = {"resource": {"resource_id": "member", "revision": "1" * 64, "license": "fixture"}}
-    with (patch.object(assets, "_archive_link", return_value=link),
+    link = {"resource": {"resource_id": "member", "revision": "1" * 64, "license": license_text}}
+    with (patch.object(writer, "_archive_link", return_value=link),
           patch.object(resource_catalog, "archive_member", return_value=member),
           patch.object(resource_admission, "reserve", return_value=nullcontext())):
-        return assets.materialize_resource(store, pid, "1" * 12, {"confirm": True})
+        return writer.materialize_resource(store, pid, "1" * 12, {"confirm": True})
 
 
 @contextmanager
@@ -460,6 +491,8 @@ class Fixture(unittest.TestCase):
         self.root = self.folder / "root"
         self.root.mkdir()
         self.enterContext(patch.dict(os.environ, LIA_PROJECTS_DIR=str(self.root)))
+        self.enterContext(patch.object(env_contract.owner_guard, "_state", None))
+        storage.resolve_root()
         self.enterContext(patch.object(engine_process, "_shutting_down", False))
 
     def project(self, name="fixture"):
@@ -710,12 +743,205 @@ class Integrated(Fixture):
         self.assertFalse(local_server.active(self.root)[0])
 
 
+def snapshot(folder, *, busy=False):
+    files = {}
+    for path in folder.rglob("*"):
+        data = None
+        if path.is_file():
+            with path.open("rb") as stream:
+                if busy and path.name == local_server.LOCK_NAME:
+                    stream.seek(1)  # O Windows reserva o byte zero durante o claim.
+                data = stream.read()
+        files[path.relative_to(folder)] = data
+    return files
+
+
+def no_artifacts(folder):
+    for path, data in snapshot(folder).items():
+        assert_no_owner(str(path), "caminho persistido")
+        if data is not None:
+            assert_no_owner(data, "artefato")
+
+
+@contextmanager
+def message_box():
+    box = Mock()
+    user32 = SimpleNamespace(MessageBoxW=box)
+    with (patch.object(sys, "platform", "win32"),
+          patch.object(ctypes, "windll", SimpleNamespace(user32=user32), create=True)):
+        yield box
+
+
+def refused_entry(case, folder, entry, *, window=desktop, dirty=None, explicit=False, busy=False, process=False):
+    """Observar a recusa antes da primeira reserva ou chamada com efeitos."""
+    home = folder / "home"
+    home.mkdir(exist_ok=True)
+    default = home / "LiaStudioProjects"
+    selected = folder / ("selected" if dirty else f"selected-{TOKEN}")
+    selected.mkdir(exist_ok=True)
+    (selected / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
+    parent = synthetic_parent(home, selected)
+    parent.update(dirty or {})
+    args = {"R1": [], "R2": ["--ensure"], "R3": ["--coordinator"]}.get(entry, [])
+    if explicit:
+        args.extend(("--coordinator-root", str(selected)))
+        parent.pop("LIA_PROJECTS_DIR")
+    launched = Mock(return_value={"state": "ready"})
+    with (local_server.claim(selected, ("127.0.0.1", 9999)) if busy else nullcontext()):
+        before = snapshot(folder, busy=busy)
+        with (fresh_process(parent), patch.object(sys, "argv", ["run.py", *args]),
+              (nullcontext() if process else capture_logs()) as logs, message_box() as box,
+              patch.object(window, "webview2_available", return_value=True),
+              patch.dict(sys.modules, webview=Mock()),
+              (nullcontext() if busy else patch.object(window, "run_window", launched)),
+              patch.object(run, "ensure", launched), patch.object(engine_process, "configure_headless_errors"),
+              patch.object(server, "ThreadingHTTPServer", side_effect=AssertionError("reserva antes da recusa"))):
+            if entry == "R4":
+                code = window.main()
+            elif entry == "R5":
+                if process:
+                    server.run(port=0)  # Exceção sem captura deve resultar em saída não zero.
+                    return 0
+                with case.assertRaises(env_contract.ContractError) as refusal:
+                    server.run(port=0)
+                assert_no_owner(str(refusal.exception), "exceção do servidor")
+                code = None  # A exceção propaga até o chamador de server.run.
+            else:
+                with patch.object(server, "run", launched):
+                    code = run.main()
+            if process:
+                return code
+            if code is not None:
+                case.assertNotEqual(code, 0)
+            case.assertFalse(launched.called)
+            case.assertIsNone(env_contract.owner_guard.root)
+            assert_no_owner(logs.getvalue(), "saída de inicialização")
+            for call in box.call_args_list:
+                assert_no_owner(call.args[1], "MessageBox")
+        case.assertFalse(default.exists())
+        case.assertTrue(snapshot(folder, busy=busy) == before, "arquivos alterados durante a recusa")
+    return logs.getvalue()
+
+
+def check_roots(case, folder, module):
+    selected = folder / "selected"
+    selected.mkdir(exist_ok=True)
+    default = folder / "LiaStudioProjects"
+    default.mkdir(exist_ok=True)
+    other = "z" * 43
+    (selected / local_server.OWNER_VERIFIER).write_bytes(local_server._digest_owner_token(other))
+    (default / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
+    parent = synthetic_parent(folder, selected)
+    with fresh_process(parent):
+        case.assertEqual(module.resolve_root(), selected)
+        os.environ["LIA_PROJECTS_DIR"] = str(default)
+        case.assertEqual(module.default_projects_dir(), selected)
+        case.assertEqual(module.resolve_root(), selected)
+        with case.assertRaises(env_contract.ContractError):
+            module.resolve_root(default)
+        for value in (TOKEN, other):
+            with case.assertRaises(env_contract.ContractError):
+                env_contract.env_for(Profile.AGENT, {"TEMP": value})
+            case.assertFalse(value in env_contract.redact(value))
+    with fresh_process(dict(parent, UNLISTED=TOKEN)), case.assertRaises(env_contract.ContractError):
+        module.resolve_root()
+
+
+def check_named(case, folder, module):
+    parent = synthetic_parent(folder, folder)
+    parent.update(LIA_OWNER_TOKEN=TOKEN, OWNER_CREDENTIAL=TOKEN, SOME_OWNER_BEARER_OLD=TOKEN)
+    guard = module.OwnerGuard()
+    with fresh_process(parent), patch.object(module, "owner_guard", guard):
+        guard.arm(folder, [VERIFIER], os.environ, str(folder))
+        check_environment(os.environ, "processo")
+        check_environment(module.env_for(module.Profile.COORDINATOR, os.environ), "filho")
+
+
+def check_text(case, folder, *, window=desktop, launcher=run):
+    (folder / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
+    message = f"prefix{TOKEN}suffix / {TOKEN}{TOKEN}"
+    with fresh_process(synthetic_parent(folder, folder)), capture_logs() as logs, message_box() as box:
+        storage.resolve_root()
+        window._show_error(message)
+        case.assertEqual(box.call_count, 1)
+        assert_no_owner(box.call_args.args[1], "MessageBox")
+        with (patch.object(sys, "argv", ["run.py"]),
+              patch.object(server, "run", side_effect=StorageError(message))):
+            case.assertNotEqual(launcher.main(), 0)
+        with (patch.object(sys, "argv", ["run.py", "--ensure"]),
+              patch.object(launcher, "ensure", side_effect=ValueError(message))):
+            case.assertNotEqual(launcher.main(), 0)
+        assert_no_owner(logs.getvalue(), "stdout e stderr")
+    return logs.getvalue()
+
+
+def check_receipt(case, folder, writer=assets):
+    (folder / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
+    with fresh_process(synthetic_parent(folder, folder)), capture_logs() as logs:
+        store = Storage(storage.resolve_root())
+        pid = store.create_project("fixture")["id"]
+        record = stage_receipt(store, pid, folder, f"fixture-{TOKEN}", writer)
+        assert_no_owner(json.dumps(record), "recibo retornado")
+        case.assertTrue((Path(record["staged_path"]).parent / "receipt.json").is_file())
+        line = godot_runs._log(f"prefix{TOKEN}suffix")
+        assert_no_owner(line, "log da engine")
+        store._atomic_write(folder / "engine.log", f"prefix{TOKEN}suffix")
+        with case.assertRaises(StorageError):
+            store._atomic_write(folder / "JOURNAL.md", TOKEN)
+        assert_no_owner(logs.getvalue(), "logs")
+        no_artifacts(folder)
+
+
 class Unit(Fixture):
+    def test_root_and_environment_refused_before_startup(self):
+        for entry in ("R1", "R2", "R3", "R4", "R5"):
+            with self.subTest(entry=entry):
+                refused_entry(self, self.folder, entry)
+                for dirty in ({"UNKNOWN": TOKEN}, {TOKEN: "alias"}, {"USERNAME": TOKEN}, {"TEMP": TOKEN}):
+                    refused_entry(self, self.folder, entry, dirty=dirty)
+        refused_entry(self, self.folder, "R3", explicit=True)
+        refused_entry(self, self.folder, "R4", busy=True)
+
+    def test_entry_exit_codes(self):
+        home = self.root / "home"
+        home.mkdir()
+        selected = self.root / f"selected-{TOKEN}"
+        selected.mkdir()
+        (selected / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
+        before = snapshot(self.root)
+        for entry in ("R1", "R2", "R3", "R4", "R5"):
+            with self.subTest(entry=entry):
+                code, out, err = child("refuse-" + entry, self.root)
+                assert_no_owner(out + err, "processo de inicialização")
+                self.assertEqual(code, 1)
+                self.assertNotIn("AssertionError", err)
+                if entry == "R5":
+                    self.assertIn("ContractError", err)
+                self.assertTrue(snapshot(self.root) == before)
+                self.assertFalse((home / "LiaStudioProjects").exists())
+
+    def test_frozen_root_and_both_verifiers(self):
+        check_roots(self, self.folder, storage)
+
+    def test_named_owner_removed_without_refusal(self):
+        check_named(self, self.folder, env_contract)
+
+    def test_no_owner_in_output_receipt_logs_or_artifacts(self):
+        check_text(self, self.folder)
+        check_receipt(self, self.folder)
+
+    def test_error_presentation(self):
+        self.assertIn("raiz configurada", refused_entry(self, self.folder, "R1"))
+        self.assertIn("ambiente", refused_entry(self, self.folder, "R4", dirty={"TEMP": TOKEN}))
+        self.assertIn("prefix[credencial]suffix", check_text(self, self.folder))
+
     def test_g8_launch_inventory(self):
         repo = sandbox.bench.REPO
         paths = {p.relative_to(repo).as_posix() for p in (repo / "app").rglob("*")
                  if p.suffix.lower() in {".py", ".pyw"}} | {"run.py", "desktop.py"}
-        self.assertFalse(LAUNCHES.keys() - paths)
+        paths.update(UTILITY_CALLS)
+        self.assertFalse((LAUNCHES.keys() | FACTORIES.keys()) - paths)
+        self.assertEqual(sum(len(names.split()) for names in FACTORIES.values()), 37)
         reads = set()
         for path in sorted(paths):
             with self.subTest(path=path):
@@ -745,9 +971,63 @@ class Unit(Fixture):
         git = env_contract.env_for(Profile.GIT, {"GIT_DIR": "unsafe"}, {"GIT_ALLOW_PROTOCOL": ""})
         self.assertEqual(git, {"GIT_ALLOW_PROTOCOL": ""})
 
+    def test_normal_start_all_profiles_and_guard_at_receivers(self):
+        parent = synthetic_parent(self.folder, self.root)
+        seen = []
+
+        class Intercepted(Exception):
+            pass
+
+        def receive(argv, cwd=None, env=None, **kwargs):
+            assert_no_owner(json.dumps(argv), "argv")
+            check_environment(env, "receptor")
+            seen.append(env)
+            raise Intercepted
+
+        def launch(env, argument="fixture"):
+            argv = [sys.executable, argument]
+            if os.name == "nt" and env.profile is Profile.BUILD:
+                build = unreal_build_execution.UnrealBuildExecution(
+                    [*argv, "export"], self.folder / "plan.json", None, env=env,
+                    profile=SimpleNamespace(create_suspended=receive), memory_limit_bytes=128 * 1024**2)
+                build._run_stage("export", argv, self.folder, None)
+            elif os.name == "nt" and env.profile in {Profile.OS_MIN, Profile.AGENT, Profile.COORDINATOR}:
+                engine_process.start(argv, self.folder, env, handoff=env.profile is Profile.COORDINATOR)
+            else:
+                engine_process.run_command(argv, env=env, cwd=self.folder, timeout=1)
+
+        with (fresh_process(parent), patch.object(subprocess, "Popen", receive),
+              patch.object(engine_process.windows_process_launch, "create_suspended", receive)):
+            storage.resolve_root()
+            self.assertEqual(env_contract.owner_guard.verifiers(), frozenset())
+            for profile, spec in env_contract.CONTRACT.items():
+                with self.subTest(profile=profile):
+                    changes = {key: "explicit-" + key for key in spec.overrides}
+                    expected = {key: parent[key] for key in spec.inherit}
+                    expected.update(changes)
+                    env = env_contract.env_for(profile, os.environ, changes)
+                    self.assertIs(env.profile, profile)
+                    self.assertEqual(env, expected)
+                    with self.assertRaises(Intercepted):
+                        launch(env)
+                    self.assertIs(seen[-1], env)
+            self.assertEqual([env.profile for env in seen], list(Profile))
+        (self.root / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
+        with (fresh_process(parent), patch.object(subprocess, "Popen") as popen,
+              patch.object(engine_process.windows_process_launch, "create_suspended") as native):
+            storage.resolve_root()
+            for profile in Profile:
+                clean = env_contract.env_for(profile, os.environ)
+                with self.assertRaises(env_contract.ContractError):
+                    launch(clean, f"prefix{TOKEN}suffix")
+                with (patch.dict(os.environ, USERNAME=TOKEN, TEMP=TOKEN),
+                      self.assertRaises(env_contract.ContractError)):
+                    launch(env_contract.env_for(profile, os.environ))
+            native.assert_not_called()
+            popen.assert_not_called()
+
     def test_g8_coordinator_root_without_host_environment(self):
         _, pid, _ = self.project()
-        (self.root / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
         parent = synthetic_parent(self.folder, self.root)
         binary = Path(parent["GODOT_EXECUTABLE"])
         binary.parent.mkdir()
@@ -766,11 +1046,11 @@ class Unit(Fixture):
         finally:
             db.close()
         direct = startup(self, run, parent, self.root)
-        self.assertEqual(direct, run.coordinator_environment(parent, VERIFIER, 8118))
+        self.assertEqual(direct, run.coordinator_environment(parent, 8118))
         self.assertEqual((direct["HOST"], direct["PORT"]), ("127.0.0.1", "8118"))
         self.assertEqual({key: direct[key] for key in READS_COORDINATOR},
                          {key: parent[key] for key in READS_COORDINATOR})
-        self.assertFalse((TEST_ONLY | {"LIA_OTHER", "USERNAME", "LIA_OWNER_TOKEN"}) & direct.keys())
+        self.assertFalse((TEST_ONLY | {"LIA_OTHER", "LIA_OWNER_TOKEN"}) & direct.keys())
         self.assertFalse(any(TOKEN in k or TOKEN in v for k, v in direct.items()))
         for native in ((False, True) if os.name == "nt" else (False,)):
             launched = capture(self, parent, self.root, native=native)
@@ -778,32 +1058,39 @@ class Unit(Fixture):
             block = engine_process.windows_process_launch._environment(launched)
             self.assertEqual(dict(line.split("=", 1) for line in block[:].split("\0") if line), direct)
             self.assertEqual(startup(self, run, launched, self.root), direct)
+        inherited = env_contract.CONTRACT[Profile.COORDINATOR].inherit
+        self.assertEqual(len(inherited), 45)
         rows = []
-        for environment in (launched, direct):
-            with (patch.dict(os.environ, environment, clear=True),
-                  patch.object(engine_process, "_shutting_down", False),
-                  patch.object(project_source, "repository", return_value=None),
-                  server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as httpd,
-                  runtime_owner.owned_runtime(self.root, httpd, "server") as owner):
-                httpd.coordinator_only = True
-                httpd.coordinator_mutation = threading.Lock()
-                owner.start_http()
-                base = f"/api/projects/{pid}"
-                status, context = call(httpd.server_address, path=base + "/context")
-                self.assertEqual(status, 200, context)
-                self.assertEqual(context["engine"]["candidates"], [{"path": str(binary), "source": "GODOT_EXECUTABLE"}])
-                status, result = call(httpd.server_address, "POST", base + "/assets/resource-catalog/search",
-                                      '{"text":"Paisagem"}')
-                self.assertEqual(status, 200, result)
-                self.assertEqual([r["resource_id"] for r in result["items"]], ["file:1"])
-                rows.append(result["items"])
-        self.assertEqual(*rows)
+
+        def probe(address):
+            self.assertEqual({k: os.environ[k] for k in inherited}, {k: parent[k] for k in inherited})
+            base = f"/api/projects/{pid}"
+            status, context = call(address, path=base + "/context")
+            self.assertEqual(status, 200, context)
+            self.assertEqual(context["engine"]["candidates"], [{"path": str(binary), "source": "GODOT_EXECUTABLE"}])
+            status, result = call(address, "POST", base + "/assets/resource-catalog/search", '{"text":"Paisagem"}')
+            self.assertEqual(status, 200, result)
+            self.assertEqual([r["resource_id"] for r in result["items"]], ["file:1"])
+            rows.append(result["items"])
+
+        with (patch.object(project_source, "repository", return_value=None), capture_logs() as logs,
+              patch.object(server, "ROOT_DIR", self.folder),
+              patch.object(runtime_owner.Runtime, "wait", lambda owner: probe(owner.httpd.server_address))):
+            ensured = capture(self, parent, self.root, native=False, cli=True)
+            self.assertEqual(ensured, direct)
+            for environment in (ensured, direct, parent):
+                with fresh_process(environment), patch.object(engine_process, "_shutting_down", False):
+                    server.run(port=0, coordinator_only=environment is not parent)
+            desktop_startup(parent, probe, verifier=None)
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(rows, [rows[0]] * 4)
+        assert_no_owner(logs.getvalue(), "partida normal")
 
     def test_g8_coordinator_root_requires_coordinator_and_absolute_path(self):
         for args in (["--stop", "--coordinator-root", str(self.root)],
                      ["--coordinator", "--coordinator-root", "relative"]):
             with (self.subTest(args=args), patch.object(sys, "argv", ["run.py", *args]),
-                  patch.object(run, "_available_owner_verifier", side_effect=AssertionError("acesso à raiz")),
+                  patch.object(run, "resolve_root", side_effect=AssertionError("acesso à raiz")),
                   redirect_stderr(io.StringIO()) as err):
                 with self.assertRaises(SystemExit) as failure:
                     run.main()
@@ -812,7 +1099,9 @@ class Unit(Fixture):
 
     def test_g8_owner_scrub_at_receivers_and_persistence(self):
         store, pid, _ = self.project()
-        parent = tainted_parent(self.folder, self.root)
+        parent = synthetic_parent(self.folder, self.root)
+        parent.update(LIA_OWNER_TOKEN=TOKEN, OWNER_CREDENTIAL="obsolete")
+        del parent["LIA_HIGIENE_RELATORIO"]
         (self.root / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
         tools = Path(parent["PATH"])
         tools.mkdir()
@@ -857,7 +1146,7 @@ class Unit(Fixture):
                 check_environment(env, env.profile.name)
                 assert_no_owner(json.dumps(argv), "argumentos")
                 self.assertEqual(env["PATH"], parent["PATH"])
-                self.assertFalse({"TEMP", "USERNAME"} & env.keys())
+                self.assertEqual((env["TEMP"], env["USERNAME"]), (parent["TEMP"], parent["USERNAME"]))
             for (_, env), key in zip(captured[-2:], ("CODEX_HOME", "CLAUDE_CONFIG_DIR")):
                 self.assertEqual(env[key], str(self.folder / key))
 
@@ -871,7 +1160,7 @@ class Unit(Fixture):
                 check_environment(env, "coordenador")
                 with patch.dict(os.environ, env, clear=True):
                     probe()
-            with (patch.dict(os.environ, parent, clear=True), patch.object(server, "ROOT_DIR", self.folder),
+            with (fresh_process(parent), patch.object(server, "ROOT_DIR", self.folder),
                   patch.object(engine_process, "_shutting_down", False),
                   patch.object(runtime_owner.Runtime, "wait", lambda owner: probe(owner.httpd.server_address))):
                 server.run(port=0, projects_dir=self.root)
@@ -886,11 +1175,9 @@ class Unit(Fixture):
 
             observed = desktop_startup(parent, inspect_desktop)
             check_environment(observed, "desktop")
-            self.assertEqual({k: v for k, v in observed.items() if k not in PROCESS},
-                             {k: v for k, v in direct.items() if k not in PROCESS})
+            self.assertEqual({k: observed[k] for k in direct}, direct)
         assert_no_owner(logs.getvalue(), "logs")
-        self.assertIn('"state": "ready"', logs.getvalue())
-        self.assertIn("Lia Studio em http://127.0.0.1:", logs.getvalue())
+        self.assertTrue(logs.getvalue())
         files = set()
         for path in self.folder.rglob("*"):
             assert_no_owner(str(path.relative_to(self.folder)), "caminho persistido")
@@ -969,44 +1256,9 @@ def detect_g8(name):
     case = unittest.TestCase()
     path, source = c1_mutants.mutate(name)
     caller = c1_mutants.mutate(name, c1_mutants.CALLERS) if name in c1_mutants.CALLERS else None
-    root = Path(os.environ["LIA_PROJECTS_DIR"])
-    parent = synthetic_parent(root.parent, root)
-    if path == c1_mutants.ENV:
-        module = load_mutant(path, source)
-        if caller:
-            launcher = load_mutant(*caller)
-            launcher.env_for, launcher.Profile = module.env_for, module.Profile
-            try:
-                escaped = launcher.coordinator_environment(parent, VERIFIER, 8118)
-                case.assertIn("LIA_X", escaped)
-            except module.ContractError:
-                return 0
-        try:
-            check_contract(case, module)
-        except AssertionError:
-            return 4
-    elif name == "V14":
-        module = load_mutant(path, source)
-        module.storage = server.storage
-        with tempfile.TemporaryDirectory() as folder:
-            temp = Path(folder)
-            (temp / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
-            with patch.object(server, "configure_local_runtime", module.configure_local_runtime):
-                observed = desktop_startup(tainted_parent(temp, temp))
-            # Reproduzir a rev4 mesmo se a lista branca já eliminou LIA_OWNER_TOKEN.
-            if any(TOKEN in observed.get(key, "") for key in ("USERNAME", "TEMP")):
-                return 4
-    elif name in {"L9", "V8", "V16"}:
-        launcher = load_mutant(path, source)
-        with tempfile.TemporaryDirectory() as folder:
-            temp = Path(folder)
-            (temp / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
-            parent = synthetic_parent(temp, temp)
-            expected = run.coordinator_environment(parent, VERIFIER, 8118)
-            observed = startup(case, launcher, parent, temp)
-        if observed != expected:
-            return 4
-    else:
+    if name in {"M13", "M21"}:
+        raise AssertionError("B19 exige o ensaio de fechamento")
+    if path not in {c1_mutants.ENV, c1_mutants.STORAGE, "desktop.py", "app/lia/assets.py"} and name not in {"L9", "S2"}:
         for target in ([(path, source), caller] if caller else [(path, source)]):
             try:
                 audit_launches(*target)
@@ -1014,12 +1266,54 @@ def detect_g8(name):
                 continue
             return 0
         return 4
+
+    module = load_mutant(path, source)
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        parent = synthetic_parent(root, root)
+        if caller:  # V7 precisa comprovar que o chamador realmente introduz o override.
+            module.owner_guard.arm(root, [], {}, "")
+            launcher = load_mutant(*caller)
+            launcher.env_for, launcher.Profile = module.env_for, module.Profile
+            try:
+                escaped = launcher.coordinator_environment(parent, 8118)
+            except module.ContractError:
+                return 0
+            return 4 if "LIA_X" in escaped else 0
+        try:
+            if name == "N1":
+                check_named(case, root, module)
+            elif name == "U1":
+                check_matrix(case, module)
+            elif path == c1_mutants.ENV:
+                module.owner_guard.arm(root, [], {}, "")
+                check_contract(case, module)
+            elif name in {"R6", "R7"}:
+                check_roots(case, root, module)
+            elif path == c1_mutants.STORAGE:
+                entry = "R3" if name == "V16" else name
+                target = {"R4": desktop, "R5": server}.get(entry, run)
+                with patch.object(target, "resolve_root", module.resolve_root):
+                    refused_entry(case, root, entry, explicit=name == "V16")
+            elif name == "V14":
+                refused_entry(case, root, "R4", window=module, dirty={"TEMP": TOKEN})
+            elif name == "L9":
+                observed = startup(case, module, parent, root)
+                case.assertEqual(observed, run.coordinator_environment(parent, 8118))
+            elif name == "S1":
+                check_text(case, root, window=module)
+            elif name == "S2":
+                check_text(case, root, launcher=module)
+            elif name == "S3":
+                check_receipt(case, root, module)
+        except AssertionError:
+            return 4
     return 0
 
 
 class NegativeControls(Fixture):
     def test_g8_mutants(self):
-        self.assertEqual(INVENTORY_VERSION, 4)
+        self.assertEqual(INVENTORY_VERSION, 5)
         self.assertEqual(c1_mutants.VERSION, INVENTORY_VERSION)
         self.assertEqual(set(c1_mutants.CORPUS), {"M13", "M21"} | G8)
         for mutant in sorted(G8):
@@ -1048,5 +1342,8 @@ class NegativeControls(Fixture):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--child"]:
+        if sys.argv[2].startswith("refuse-"):
+            raise SystemExit(refused_entry(unittest.TestCase(), storage.default_projects_dir(),
+                                           sys.argv[2].removeprefix("refuse-"), process=True))
         raise SystemExit(detect_g8(sys.argv[2]))
     unittest.main()

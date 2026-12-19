@@ -39,24 +39,57 @@ com o observado na entrada do servidor por `--coordinator`. Em cada ambiente
 exercita as rotas de contexto e busca no catálogo em loopback, com a lista
 de rotas do coordenador ativa. A descoberta não executa o binário.
 
-A versão 1 de `app/lia/env_contract.py` define sete perfis. A seleção
-acontece antes do lançamento. Os receptores validam o tipo e preservam o
-ambiente congelado. `env_for(Profile.COORDINATOR, ..., verifier=...)` exige
-o verificador da raiz ou `None` explícito quando indisponível. Aplica
-`scrub_owner` à seleção final, inclusive aos valores de HOST e PORT.
-A remoção por nome independe do verificador. A detecção do valor embutido
-exige o verificador ativo. `run.coordinator_environment` fixa HOST em
-loopback e informa PORT. O processo iniciado reaplica a mesma função.
-O caminho absoluto em `--coordinator-root` mantém o vínculo com a raiz
-reservada.
+### Declaração do G8
 
-O desktop e o servidor aplicam o contrato em `configure_local_runtime`,
-sob a trava da raiz e antes da primeira requisição. A regressão G8 usa
-um verificador sintético na raiz descartável, com a credencial em
-`LIA_OWNER_TOKEN`, `USERNAME` e `TEMP`. Intercepta Git, Hub, transporte
-CLI e consultas de conta antes da criação dos processos. Confere os
-ambientes, argumentos, respostas, logs e um recibo de materialização
-de ZIP, depois percorre os nomes e bytes de todos os arquivos da fixture.
+O Studio recusa iniciar com ambiente contaminado e protege as quatro
+saídas abaixo. A garantia cobre a credencial exata e contígua de 43
+caracteres reconhecida por `contains_owner_token` para qualquer
+verificador da raiz selecionada ou da raiz padrão do usuário. O conjunto
+é fixado uma vez por processo. A ausência de verificadores é distinta da
+ausência de inicialização.
+
+- **E1** cobre nomes e valores herdados e explícitos no ambiente dos sete
+  perfis OS_MIN, TOOL, GIT, AGENT, HUB, BUILD e COORDINATOR.
+- **E2** cobre os argumentos passados pelo Studio ao processo filho.
+- **E3** cobre stdout, stderr e MessageBox do Studio.
+- **E4** cobre logs, recibos e artefatos gravados pelo Studio.
+
+`storage.resolve_root()` seleciona e congela a raiz absoluta. A fonte
+original em `LIA_PROJECTS_DIR` ou `--coordinator-root` e o caminho
+resolvido precisam passar pela validação. Uma coincidência interrompe
+a entrada com erro, sem revelar o valor ou recorrer à raiz padrão.
+Uma falha ao obter os verificadores também interrompe a partida.
+A única varredura inicial remove as variáveis cujo nome corresponde a
+`_OWNER_NAME`. Qualquer outra chave ou valor que contenha a credencial
+impede a inicialização, inclusive fora das listas de herança.
+
+O guard começa em **NÃO ARMADO** e só passa a **ARMADO** após a validação,
+com conjunto vazio ou com os verificadores disponíveis. A fábrica
+`env_for` exige o guard armado e rejeita coincidências com `ContractError`.
+O argumento `verifier` só acrescenta um verificador em testes. A tabela
+de perfis permanece na versão 1. Os receptores exigem `ChildEnv` imutável.
+`run.coordinator_environment` define HOST de loopback e PORT, tanto no
+`--ensure` quanto na partida direta do coordenador. A bancada inicializa
+a aplicação somente após validar a raiz descartável e instalar seus hooks.
+`emit_error` e `redact` substituem a credencial por `[credencial]` nas
+saídas de texto. A apresentação das mensagens tem testes próprios.
+
+#### Fora do escopo do G8
+
+1. Manipulação maliciosa de `os.environ` por proxy, getter ou subclasse,
+   monkeypatch, chamadas nativas como `SetEnvironmentVariable` via ctypes
+   ou edição de `env_contract`.
+2. Credencial transformada por Base64, URL, mudança de caixa,
+   truncamento ou divisão.
+3. Credencial de uma raiz fora do conjunto de verificadores armado.
+4. Credencial fornecida deliberadamente em arquivos de projeto, prompts
+   ou chat.
+5. Leitura do arquivo em disco pelo filho. ACL e AppContainer têm gate próprio.
+6. Herança fora do ambiente explícito do processo, incluindo handles,
+   PEB e timing. Filhos de bibliotecas como WebView2 contam apenas com a
+   validação do ambiente na partida.
+7. Rotação da credencial com o processo em execução.
+8. stdout e stderr dos filhos e corpos de respostas HTTP.
 
 ### Decisões sobre herança
 
@@ -96,16 +129,26 @@ A tabela da aplicação permanece intacta. Somente a fixture do worker
 pode fornecer `FIXTURE_LINK` e `FIXTURE_TARGET` à bancada. A política
 nativa continua validando executável, argumentos e pasta antes de preparar
 o bootstrap. O transporte experimental `agent_cli.run_bounded` recebe
-`overrides` do perfil AGENT. Os utilitários externos ao inventário também
+`overrides` do perfil AGENT. Os utilitários de verificação e captura também
 usam ambientes tipados. O supervisor do Forge indica a supervisão por
 argumento e a captura P0 recebe por argumentos os caminhos opcionais do Node
 e do navegador.
 Os testes de produção usam a fábrica original com valores sintéticos.
-O corpus fechado v4 exige saída 4 em um filho por mutante de L1 a L9,
-V1 a V17, H1, M13 e M21. V13 a V17 cobrem a retirada do filtro da
-fábrica, o desvio pelo desktop, a filtragem só por nome e a perda ou
-omissão do verificador. Erro de aplicação ou de compilação não vale
-como detecção. As sondas extras do scanner v2 continuam em memória.
+O inventário v5 fixa também as 37 chamadas de `env_for`, incluindo os
+utilitários de verificação e captura. A matriz exercita cada nome herdado
+e cada override em cada perfil, além das partidas limpas com interceptação
+no receptor. O controle da rev3 compara as 45 variáveis herdadas, a
+descoberta do Godot e as linhas do catálogo SQLite em `--ensure`,
+`--coordinator`, desktop com janela falsa e servidor direto.
+
+O corpus v5 exige saída 4 em um filho por mutante. Mantém os 29 controles
+de L1 a L9, V1 a V17, H1, M13 e M21, adaptados aos pontos equivalentes.
+Soma P1 a P7 para os perfis, K1 para chave, O1 para override, U1 para o
+estado inicial e D1 para a lista de chamadas. R1 a R5 cobrem as cinco
+entradas, R6 a raiz congelada e R7 o verificador da raiz padrão. S1 a S3
+cobrem janela, CLI e persistência. N1 exige a remoção por nome sem impedir
+a partida. Erro de aplicação ou compilação do mutante invalida a prova.
+As sondas extras do scanner v2 continuam em memória.
 
 ## Limitações conhecidas
 

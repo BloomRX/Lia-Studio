@@ -6,7 +6,7 @@ from ctypes import wintypes as W
 from functools import lru_cache
 import subprocess
 
-from .env_contract import require_child_env
+from .env_contract import owner_guard, require_child_env
 
 # Set only by the offline test harness. The AppContainer uses this same
 # entry point, before any native process or attribute list is created.
@@ -109,6 +109,7 @@ def create_suspended(argv, cwd, env, *, job, window, stdio=None, security=()):
         argv, cwd, prepared = launch_policy(argv, cwd, env, contained=bool(security))
     else:
         prepared = env
+    owner_guard.reject(argv)
     if any("\0" in argument for argument in argv) or "\0" in str(cwd):
         raise ValueError("caractere nulo em argumento ou pasta do processo")
     api = _api()

@@ -9,7 +9,7 @@ import tempfile
 from threading import Lock
 from time import monotonic
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, redact
 from . import engine_process, godot
 from .storage import StorageError
 
@@ -34,7 +34,7 @@ def firewall_states(programs, *, is_cancelled=None):
                   "firewall": [{"program": str(program)} for program in states]}
         with tempfile.TemporaryDirectory(prefix="lia-firewall-inspect-") as folder:
             manifest = Path(folder) / "inspect.json"
-            manifest.write_text(json.dumps(report, ensure_ascii=True), encoding="utf-8")
+            manifest.write_text(redact(json.dumps(report, ensure_ascii=True)), encoding="utf-8")
             result = engine_process.run_command([str(shell), "-NoLogo", "-NoProfile", "-NonInteractive",
                                                  "-File", str(SCRIPT), "-PlanFile", str(manifest)], timeout=40,
                                                 env=env_for(Profile.TOOL, os.environ),

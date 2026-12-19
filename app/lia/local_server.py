@@ -13,7 +13,7 @@ import stat
 import subprocess
 import tempfile
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, redact
 from .storage import StorageError
 
 LOCK_NAME = ".lia-server"
@@ -129,14 +129,17 @@ def owner_authorized(header, verifier):
 
 def contains_owner_token(value, verifier):
     """Recognize the current credential in inherited input without retaining it."""
+    return next(owner_token_spans(value, verifier), None) is not None
+
+
+def owner_token_spans(value, verifier):
     if not verifier:
-        return False
+        return
     for match in _OWNER_TOKEN_RUN.finditer(value):
         start, end = match.span()
         for offset in range(start, end - _OWNER_TOKEN_LENGTH + 1):
             if hmac.compare_digest(_digest_owner_token(value[offset:offset + _OWNER_TOKEN_LENGTH]), verifier):
-                return True
-    return False
+                yield offset, offset + _OWNER_TOKEN_LENGTH
 
 
 def source_revision(root):
@@ -235,7 +238,7 @@ def claim(root, address):
         try:
             host, port = address
             stream.seek(1)
-            stream.write(json.dumps({"host": host, "port": port}).encode("ascii"))
+            stream.write(redact(json.dumps({"host": host, "port": port})).encode("ascii"))
             stream.truncate()
             yield
         finally:

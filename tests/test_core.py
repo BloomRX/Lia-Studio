@@ -53,6 +53,9 @@ class Base(unittest.TestCase):
 
 
 class TestDefaultProjectsDir(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(storage.owner_guard, "_state", None))
+
     def test_new_install_uses_studio_directory(self):
         with tempfile.TemporaryDirectory(prefix="lia_home_") as home:
             with patch.object(Path, "home", return_value=Path(home)):

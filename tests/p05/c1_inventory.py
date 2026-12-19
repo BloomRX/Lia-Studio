@@ -6,7 +6,38 @@ import re
 from app.lia.env_contract import CONTRACT, Profile
 
 
-INVENTORY_VERSION = 4
+INVENTORY_VERSION = 5
+
+# Cada ocorrência conta, inclusive caminhos de descoberta sem lançamento.
+FACTORIES = {
+    "app/lia/agent_accounts.py": "_capture:TOOL _capture:AGENT _native:AGENT _codex_status:AGENT",
+    "app/lia/agent_cli.py": "_run_windows:AGENT run_bounded:AGENT",
+    "app/lia/agent_runtime.py": "_status_text:TOOL _git:GIT _run:AGENT _run:AGENT",
+    "app/lia/asset_gateway.py": "Gateway.from_host:GIT Gateway.run:HUB",
+    "app/lia/editor_runs.py": "launch:OS_MIN",
+    "app/lia/engine_process.py": "minimal_env:OS_MIN build_env:TOOL",
+    "app/lia/godot.py": "_probe:OS_MIN",
+    "app/lia/godot_runs.py": "launch:OS_MIN",
+    "app/lia/hygiene_report.py": "_collect:HUB",
+    "app/lia/local_server.py": "source_revision:GIT",
+    "app/lia/resource_archive.py": "_run_tar:OS_MIN",
+    "app/lia/snapshot_git.py": "command:GIT",
+    "app/lia/unreal_adapter.py": "_git:GIT _prepared_build_operation:BUILD run:TOOL run:OS_MIN run:OS_MIN",
+    "app/lia/unreal_tag_authoring.py": "_native_add:OS_MIN",
+    "app/lia/validation_sessions.py": "_start_parser:OS_MIN _start_parser:OS_MIN",
+    "app/lia/windows_appcontainer.py": "_workspace_acl:TOOL",
+    "app/lia/windows_unattended.py": "firewall_states:TOOL preparation:TOOL",
+    "run.py": "coordinator_environment:COORDINATOR",
+    "verify_alpha.py": "_supervise:TOOL",
+    "tools/verify_forge_v1_electron.py": "main:TOOL",
+    "tests/capture_studio_p0.py": "main:GIT main:TOOL",
+}
+UTILITY_CALLS = {
+    "verify_alpha.py": (("check", "subprocess.run"), ("_supervise", "engine_process.start")),
+    "tools/verify_forge_v1_electron.py": (("main", "engine_process.run_command"),),
+    "tests/capture_studio_p0.py": (("main.git", "engine_process.run_command"), ("main", "engine_process.run_command")),
+}
+
 # None identifica o repasse de um ChildEnv já validado ou a vinculação Win32.
 # Tuplas de perfis descrevem todas as atribuições nos ramos do mesmo escopo.
 LAUNCHES = {
@@ -203,6 +234,7 @@ class LaunchScan(ast.NodeVisitor):
         self.aliases = {}
         self.direct = set()
         self.calls = Counter()
+        self.factories = Counter()
         self.invalid = []
         self.receivers = set()
         self.reads = []
@@ -243,7 +275,7 @@ class LaunchScan(ast.NodeVisitor):
                     or any(self.name(n) == "os.environ" for n in ast.walk(node))):
                 self.invalid.append((node.lineno, "fábrica de ambiente"))
         if self.path == "run.py" and scope == "coordinator_environment":
-            expected = "return env_for(Profile.COORDINATOR, parent, {'HOST': '127.0.0.1', 'PORT': str(port)}, verifier=verifier)"
+            expected = "return env_for(Profile.COORDINATOR, parent, {'HOST': '127.0.0.1', 'PORT': str(port)})"
             if len(node.body) != 1 or ast.unparse(node.body[0]) != expected:
                 self.invalid.append((node.lineno, scope))
         if self.path == "app/lia/unreal_adapter.py" and scope == "_prepared_build_operation":
@@ -317,7 +349,7 @@ class LaunchScan(ast.NodeVisitor):
             self.invalid.append((node.lineno, "lançador dinâmico"))
         if isinstance(node.ctx, ast.Load) and node not in self.direct:
             name = self.name(node)
-            if is_launcher(name) or name in READ_METHODS:
+            if is_launcher(name) or name in READ_METHODS or name == "env_contract.env_for":
                 self.invalid.append((node.lineno, f"referência indireta a {name}"))
         self.generic_visit(node)
 
@@ -331,6 +363,9 @@ class LaunchScan(ast.NodeVisitor):
     def visit_Call(self, node):
         self.direct.add(node.func)
         name = self.name(node.func)
+        if name == "env_contract.env_for":
+            profile = self.profile(node)
+            self.factories[f"{self.scope()}:{profile.name if profile else '?'}"] += 1
         if name in READ_METHODS:
             if not node.args:
                 raise AssertionError("leitura de ambiente sem chave literal")
@@ -363,13 +398,14 @@ class LaunchScan(ast.NodeVisitor):
         if not isinstance(expr, ast.Call):
             return None
         if self.path == "run.py" and self.scope() == "ensure":
-            if ast.unparse(expr) == "coordinator_environment(os.environ, _available_owner_verifier(root), port)":
+            if ast.unparse(expr) == "coordinator_environment(os.environ, port)":
                 return Profile.COORDINATOR
         if (self.name(expr.func) != "env_contract.env_for" or len(expr.args) not in (2, 3)
                 or expr.keywords or not isinstance(expr.args[0], ast.Attribute)
                 or self.name(expr.args[0].value) != "env_contract.Profile"):
             return None
-        if ast.unparse(expr.args[1]) == "os.environ":
+        parent = {"run.py": "parent", "verify_alpha.py": "env"}.get(self.path, "os.environ")
+        if ast.unparse(expr.args[1]) == parent:
             return Profile.__members__.get(expr.args[0].attr)
         return None
 
@@ -405,6 +441,12 @@ class LaunchScan(ast.NodeVisitor):
         env = self.argument(call, name)
         if env is None:
             return False
+        if self.path in UTILITY_CALLS:
+            if self.path == "verify_alpha.py":
+                return (self.profile(env) is Profile.TOOL if self.scope() == "_supervise"
+                        else ast.unparse(env) == "env")
+            expected = "env" if self.path.startswith("tools/") else ("git_env" if self.scope() == "main.git" else "node_env")
+            return ast.unparse(env) == expected
         if self.scope() in RECEIVERS.get(self.path, ()):
             return ast.unparse(env) == "env"
         if self.path == "app/lia/unreal_build_execution.py" and self.scope() == "UnrealBuildExecution._run_stage":
@@ -418,6 +460,9 @@ def audit_launches(path, source):
     scan = LaunchScan(path)
     scan.visit(tree)
     expected = Counter((scope, call) for scope, calls in LAUNCHES.get(path, {}).items() for call, _ in calls)
+    expected.update(UTILITY_CALLS.get(path, ()))
+    if scan.factories != Counter(FACTORIES.get(path, "").split()):
+        raise AssertionError(f"ambiente inválido em {path}, fábricas {scan.factories}")
     if expected != scan.calls:
         raise AssertionError(f"inventário {path}: +{scan.calls - expected} -{expected - scan.calls}")
     if scan.receivers != RECEIVERS.get(path, set()) or re.search(r"\bchild_env\b", ast.unparse(tree)):
@@ -429,4 +474,4 @@ def audit_launches(path, source):
             raise AssertionError("ambiente inválido do build composto")
     if scan.invalid:
         raise AssertionError(f"ambiente inválido {path}: {scan.invalid}")
-    return environment_reads(tree, scan)
+    return set() if path in UTILITY_CALLS else environment_reads(tree, scan)

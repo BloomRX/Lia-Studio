@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, redact
 from . import engine_process, godot, planning, validation_sessions
 from .storage import StorageError
 
@@ -197,7 +197,7 @@ _ERROR = re.compile(r"(?im)^[ \t]*(?:script error|error|fatal)[ \t]*:")
 
 
 def _log(value):
-    value = value[:LOG_LIMIT]
+    value = redact(value[:LOG_LIMIT])
     return "\n".join("[linha sensível omitida]" if _SENSITIVE_LINE.search(line) else line
                      for line in value.split("\n"))[:LOG_LIMIT]
 

@@ -22,8 +22,8 @@ from urllib.parse import parse_qs, urlparse
 from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
 from .lia import hygiene_report, preferences
-from .lia.env_contract import Profile, env_for
-from .lia.storage import FieldError, PREFERENCES_FILE, Storage, StorageError, storage_id
+from .lia.env_contract import owner_guard, redact
+from .lia.storage import FieldError, PREFERENCES_FILE, Storage, StorageError, resolve_root, storage_id
 from .lia import resource_admission, runtime_owner
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -1115,16 +1115,11 @@ def configure_local_runtime(httpd, host):
         httpd.owner_channel = "available" if verifier and host == "127.0.0.1" else "unconfigured"
     httpd.owner_verifier = verifier if host == "127.0.0.1" else None
 
-    # Desktop e servidor compartilham a raiz já reservada. Filtrar antes do
-    # attach e da primeira requisição, inclusive quando o canal está desativado.
-    selected = env_for(Profile.COORDINATOR, os.environ,
-                       {"HOST": host, "PORT": str(httpd.server_address[1])}, verifier=verifier)
-    os.environ.clear()
-    os.environ.update(selected)
-
 
 def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False,
         projects_dir: Path | None = None) -> None:
+    root = resolve_root(projects_dir)
+    owner_guard.reject((host, port))
     if coordinator_only and host != "127.0.0.1":
         raise ValueError("o serviço do coordenador aceita apenas loopback")
     with ThreadingHTTPServer((host, port), Handler, bind_and_activate=False) as server:
@@ -1135,12 +1130,12 @@ def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = F
             server.allow_reuse_address = False
             server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         server.server_bind()
-        with runtime_owner.owned_runtime(projects_dir or storage.projects_dir, server, "server", host=host) as owner:
+        with runtime_owner.owned_runtime(root, server, "server", host=host) as owner:
             server.running_revision = local_server.source_revision(ROOT_DIR)
             server.server_activate()
             owner.start_http()
-            print(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)")
-            print(f"Projetos locais em: {storage.projects_dir}")
+            print(redact(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)"))
+            print(redact(f"Projetos locais em: {storage.projects_dir}"))
             try:
                 owner.wait()
             except KeyboardInterrupt:

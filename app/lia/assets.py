@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from . import evidence, godot, qa, resource_admission, resource_archive, resource_catalog
+from .env_contract import redact
 from .storage import Storage, StorageError
 
 NAME = "assets.json"
@@ -222,6 +223,9 @@ def materialize_resource(storage: Storage, project_id: str, link_id, data):
                   "member": source.member, "acquisition": source.acquisition, "license": resource["license"],
                   "verified_license_layers": list(source.verified_rights), "purpose": "private_local_review",
                   "engine_integrated": False}
+    if redact(leaf) != leaf:
+        raise StorageError("nome de recurso inválido")
+    provenance = json.loads(redact(json.dumps(provenance, ensure_ascii=False)))
     try:
         with storage.stage_lock:
             parent = _staging_parent(storage, project_id)
@@ -234,7 +238,7 @@ def materialize_resource(storage: Storage, project_id: str, link_id, data):
             result = resource_archive.copy_member(source, stage / leaf)
             record = {**provenance, **result}
             with (stage / "receipt.json").open("x", encoding="utf-8") as stream:
-                json.dump(record, stream, ensure_ascii=False, sort_keys=True)
+                stream.write(redact(json.dumps(record, ensure_ascii=False, sort_keys=True)))
             with storage.stage_lock:
                 if _archive_link(storage, project_id, link_id) != link:
                     raise StorageError("o vínculo do recurso mudou durante a preparação")

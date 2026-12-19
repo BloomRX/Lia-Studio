@@ -15,7 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import windows_process_launch
-from .env_contract import ChildEnv, Profile, env_for, require_child_env
+from .env_contract import ChildEnv, Profile, env_for, owner_guard, require_child_env
 
 if os.name == "nt":
     import _winapi
@@ -497,6 +497,7 @@ def shutdown():
 def _start(argv: list[str], cwd: Path, env: ChildEnv, *, console=False, stdin_pipe=False,
            memory_limit_bytes: int | None = None, handoff=False, appcontainer=None, unattended=None) -> EngineProcess:
     env = require_child_env(env)
+    owner_guard.reject(argv)
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
     if (not argv or not Path(argv[0]).is_absolute()
@@ -604,6 +605,7 @@ def path_executable(command, env):
 def run_command(argv: list[str], *, cwd: Path | None = None, env: ChildEnv,
                 timeout: float, on_windows_tick=None, input_data: bytes | None = None) -> subprocess.CompletedProcess:
     env = require_child_env(env)
+    owner_guard.reject(argv)
     if input_data is not None and len(input_data) > 4096:
         raise ValueError("entrada da ferramenta excede o limite do pipe supervisionado")
     if os.name != "nt":

@@ -277,7 +277,8 @@ sys.path.insert(0, {str(ROOT)!r})
 def report():
     Path('remaining-jobs').write_text(str(len(engine_process._active_jobs)), encoding='ascii')
 
-from app.lia import engine_process
+from app.lia import engine_process, storage
+storage.resolve_root()
 parent = engine_process.start([sys.executable, '-I', '-S', '-B', '-c', {PARENT!r}, '0'], Path.cwd(), engine_process.minimal_env())
 Path('parent.pid').write_text(str(parent.pid), encoding='ascii')
 deadline = time.monotonic() + 10

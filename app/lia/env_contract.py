@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from types import MappingProxyType
 from urllib.parse import urlsplit
 
@@ -65,7 +66,83 @@ class ContractError(ValueError):
 
 
 _ISSUER = object()
-_MISSING_VERIFIER = object()
+_OWNER_NAME = re.compile(r"(?:^|_)OWNER_(?:TOKEN|CREDENTIAL|BEARER)(?:_|$)", re.IGNORECASE)
+
+
+def _matches(value, verifiers):
+    if not verifiers:
+        return False
+    from .local_server import contains_owner_token
+
+    return any(contains_owner_token(value, v) for v in verifiers)
+
+
+class OwnerGuard:
+    """None até a validação completa. O conjunto armado pode estar vazio."""
+
+    def __init__(self):
+        self._state = None
+
+    @property
+    def root(self):
+        return self._state[0] if self._state is not None else None
+
+    def arm(self, root, verifiers, environ, source):
+        if self._state is not None:
+            raise ContractError("a raiz do Studio já foi definida")
+        active = frozenset(v for v in verifiers if v is not None)
+        if _matches(source, active) or _matches(str(root), active):
+            raise ContractError("a raiz configurada contém a credencial do proprietário")
+        remove = []
+        for key, value in environ.items():
+            if _OWNER_NAME.search(key):
+                remove.append(key)
+            elif _matches(key, active) or _matches(value, active):
+                raise ContractError("o ambiente contém a credencial do proprietário")
+        for key in remove:
+            del environ[key]
+        self._state = root, active
+
+    def verifiers(self):
+        if self._state is None:
+            raise ContractError("resolva a raiz do Studio antes de iniciar processos")
+        return self._state[1]
+
+    def reject(self, values):
+        active = self.verifiers()
+        if isinstance(values, (str, bytes)):
+            values = (values,)
+        if active and any(_matches(str(value), active) for value in values):
+            raise ContractError("credencial do proprietário nos argumentos do processo")
+
+
+owner_guard = OwnerGuard()
+
+
+def redact(text: str) -> str:
+    """Preserva a estrutura de texto e JSON, inclusive com ocorrências adjacentes."""
+    if owner_guard.root is None or not owner_guard.verifiers():
+        # Falhas de inicialização só emitem diagnósticos fixos.
+        return text
+    from .local_server import owner_token_spans
+
+    for verifier in owner_guard.verifiers():
+        end = 0
+        parts = []
+        for start, stop in owner_token_spans(text, verifier):
+            if start >= end:
+                parts.extend((text[end:start], "[credencial]"))
+            end = stop
+        if end:
+            text = "".join((*parts, text[end:]))
+    return text
+
+
+def emit_error(message: str, *, flush=False) -> str:
+    safe = redact(message)
+    if sys.stderr is not None:
+        print(safe, file=sys.stderr, flush=flush)
+    return safe
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -107,33 +184,26 @@ def _proxy_endpoint(value):
 
 
 def env_for(profile, parent, overrides=MappingProxyType({}), *, windows=os.name == "nt",
-            verifier=_MISSING_VERIFIER) -> ChildEnv:
+            verifier=None) -> ChildEnv:
     spec = CONTRACT[profile]
-    if profile is Profile.COORDINATOR and verifier is _MISSING_VERIFIER:
-        raise ContractError("informe o verificador da raiz do coordenador ou None se indisponível")
+    active = owner_guard.verifiers()
+    if verifier is not None:  # Injeção de teste aditiva, nunca substitui o guard.
+        active = active | {verifier}
     changes = dict(overrides)
     if changes.keys() - spec.overrides:
         raise ContractError("variável não autorizada para este perfil")
     data = {}
     for name in parent:
         key = name.upper() if windows else name
+        if _matches(name, active) or _matches(key, active):
+            raise ContractError("credencial do proprietário no nome de variável")
         if key in spec.inherit and (value := parent[name]):
+            if _matches(value, active):
+                raise ContractError("credencial do proprietário no ambiente herdado")
             if key in {"HTTP_PROXY", "HTTPS_PROXY"} and not _proxy_endpoint(value):
                 continue
             data[key] = value
     data.update(changes)
-    if profile is Profile.COORDINATOR:
-        # Conferir também os valores definidos pelo processo, antes de emitir o ChildEnv.
-        data = scrub_owner(data, verifier)
+    if any(_matches(k, active) or _matches(v, active) for k, v in data.items()):
+        raise ContractError("credencial do proprietário no ambiente do processo")
     return ChildEnv(profile, MappingProxyType(data), _ISSUER)
-
-
-_OWNER_NAME = re.compile(r"(?:^|_)OWNER_(?:TOKEN|CREDENTIAL|BEARER)(?:_|$)", re.IGNORECASE)
-
-
-def scrub_owner(parent, verifier):
-    from .local_server import contains_owner_token
-
-    return {key: value for key, value in parent.items()
-            if not (_OWNER_NAME.search(key) or contains_owner_token(key, verifier)
-                    or contains_owner_token(value, verifier))}

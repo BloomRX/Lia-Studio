@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.lia.engine_process import run_command
 from app.lia.env_contract import Profile, env_for
+from app.lia.storage import resolve_root
 
 BASE = "a66253cf2388bdc5cdfbf24ac252f6c306cb43e5"
 BASE_P06 = "231d79019574033c6b6c501961ed6d82d934f3f8"
@@ -19,6 +20,7 @@ LEGACY = "f058bfc464c6a07654d7edb4b6c38df556392ac0"
 
 
 def main():
+    resolve_root()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="Pasta exclusiva fora de worktrees")
     parser.add_argument("--legacy", action="store_true", help="Comparar com a interface anterior à P0.0")

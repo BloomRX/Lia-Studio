@@ -30,7 +30,7 @@ from copy import deepcopy
 from pathlib import Path
 from time import monotonic, sleep
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, redact
 from . import (agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, engine_process, godot,
                godot_runs, hub_skills, planning, resource_admission, snapshot_git, validation_sessions)
 from .storage import FieldError, StorageError
@@ -1040,6 +1040,9 @@ def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | 
     if stat.returncode or diff.returncode:
         raise StorageError("o Git não conseguiu registrar o diff do worktree")
     patch = diff.stdout[:MAX_DIFF]
+    text = patch.decode("utf-8", errors="replace")
+    if redact(text) != text:
+        raise StorageError("o diff contém a credencial do proprietário")
     folder = storage.project_path(pid) / "agent_diffs"
     folder.mkdir(exist_ok=True)
     (folder / f"{record['id']}.diff").write_bytes(patch)

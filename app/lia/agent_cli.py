@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, owner_guard
 from . import engine_process
 
 MAX_STDOUT = 256 * 1024
@@ -146,6 +146,7 @@ def run_bounded(command: Sequence[str], *, cwd: Path, overrides: Mapping[str, st
     proc = None
     threads = []
     try:
+        owner_guard.reject(command)
         proc = subprocess.Popen(list(command), cwd=cwd, env=env_for(Profile.AGENT, os.environ, overrides),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, shell=False)

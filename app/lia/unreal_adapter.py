@@ -25,7 +25,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, redact
 from . import editor_runs, engine_process, godot, godot_runs, snapshot_git, unreal_local_lfs, validation_sessions
 from .editor_runs import UNREAL_FIXTURE_MARKER as DISPOSABLE_MARKER
 from .storage import StorageError
@@ -843,7 +843,7 @@ def record_mcp_observation(storage, pid, mid, tid, uproject, engine_version, sta
         path = _mcp_report(root, action, rid)
         raw = json.dumps({"run_id": rid, "module_id": mid, "task_id": tid, "engine_version": engine_version,
                           **observation}, ensure_ascii=False, indent=2) + "\n"
-        payload = raw.encode("utf-8")
+        payload = redact(raw).encode("utf-8")
         if len(payload) > limit:
             raise StorageError("a evidência MCP excedeu o limite de armazenamento")
         result = godot_runs._result(code)

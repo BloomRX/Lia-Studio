@@ -1510,7 +1510,7 @@ class HeadlessTests(unittest.TestCase):
                 sandbox = sys.modules["p05.sandbox"]
                 self.enterContext(sandbox.port(port))
                 self.enterContext(sandbox.reserve_bind(second))
-        env = run.coordinator_environment(dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir)), None, port)
+        env = run.coordinator_environment(dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir)), port)
         launcher = str(Path(run.__file__).resolve())
         local_server.enroll_owner(self.store.projects_dir)
 

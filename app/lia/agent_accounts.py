@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 
-from .env_contract import Profile, env_for
+from .env_contract import Profile, env_for, owner_guard
 from . import engine_process, godot
 from .storage import FieldError, StorageError
 
@@ -477,6 +477,7 @@ def _capture(exe_and_args, cwd, overrides, *, timeout=15):
         return subprocess.CompletedProcess(exe_and_args, result["exit_code"],
                                            result["stdout"].encode("utf-8"), result["stderr"].encode("utf-8"))
     # Preserve subprocess capture on platforms without Win32 Jobs.
+    owner_guard.reject(exe_and_args)
     return subprocess.run(exe_and_args, cwd=cwd, env=env,
                           capture_output=True, stdin=subprocess.DEVNULL,
                           timeout=timeout, check=False)
@@ -700,6 +701,7 @@ def _codex_status(exe, cwd, overrides):
         finally:
             process.close()
     # Outside Windows, the metadata RPC uses the platform's stdio pipes.
+    owner_guard.reject(argv)
     with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:

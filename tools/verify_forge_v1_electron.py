@@ -9,9 +9,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.lia import engine_process
 from app.lia.env_contract import Profile, env_for
+from app.lia.storage import resolve_root
 
 
 def main():
+    resolve_root()
     node = shutil.which("node.exe" if os.name == "nt" else "node")
     if not node:
         print("Node.js indisponível no PATH.", file=sys.stderr)
