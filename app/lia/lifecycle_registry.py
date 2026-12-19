@@ -1,0 +1,710 @@
+"""Registro de ciclo de vida do Studio. O chamador detém o claim e L1.
+
+Não descobre projetos, não abre o índice e não adquire travas. A integração
+fornece o índice, o instante do claim (relógio de parede, ns) e, quando há
+chat, a operação idempotente que marca tentativas em aberto como incertas.
+Falhas de E/S propagam para o chamador. Antes de voltar a admitir efeitos,
+ele deve executar attach novamente.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import stat
+import tempfile
+from typing import Callable, Iterable, NamedTuple, Protocol
+import uuid
+
+
+class Index(Protocol):
+    def list_projects(self) -> list[dict]: ...
+    def update_entry(self, project_id: str, **fields) -> dict: ...
+
+
+class RegistryError(Exception):
+    """Estado não reconciliado ou operação incompatível com o ciclo de vida."""
+
+
+_PROJECTIONS = {
+    "open": {"archived": False, "status": "ativo"},
+    "archived": {"archived": True, "status": "arquivado"},
+}
+_TARGET = {"archive": "archived", "reopen": "open"}
+_STATES = {*_PROJECTIONS, "diverged", "deleted"}
+_SHA = re.compile("[a-f0-9]{64}")
+_LOG = logging.getLogger(__name__)
+
+
+def monotonic_updated(previous: str | None, now: str) -> str:
+    """Recebe o _now() do chamador. Preserva frações de entradas antigas."""
+    current = datetime.fromisoformat(now)
+    if previous:
+        current = max(current, datetime.fromisoformat(previous) + timedelta(seconds=1))
+    if current.tzinfo is None:
+        raise ValueError("updated sem fuso horário")
+    return current.astimezone(timezone.utc).isoformat()
+
+
+def reference_path(root: Path, local_app_data: Path) -> Path:
+    """D13. Mesma identidade de storage.storage_id, sem ler o conteúdo da raiz."""
+    normalized = os.path.normcase(str(root.resolve()))
+    storage_id = sha256(normalized.encode("utf-8")).hexdigest()
+    return local_app_data / "Lia" / "Studio" / "cache" / "lifecycle-ref" / f"{storage_id}.json"
+
+
+@dataclass(frozen=True)
+class Version:
+    seq: int
+    sha: str
+    # Na recuperação de P1, seq identifica a base confirmada. A seq física
+    # do journal v2 continua em data["seq"] para a guarda de escrita.
+    pending_base: str | None = None
+
+
+# None significa ausência. Uma sequência negativa nunca é válida no disco.
+CORRUPT = Version(-1, "")
+INVALID_PENDING = "invalid"
+
+
+@dataclass(frozen=True)
+class Recovery:
+    action: str
+    use_backup: bool = False
+    stale_reference: bool = False
+
+
+def decide_recovery(registry: Version | None, backup: Version | None,
+                    reference: Version | None) -> Recovery:
+    """Decisão total sobre as três versões, sem E/S, relógio ou geração de IDs."""
+    candidate = registry
+    restore = False
+    stale = False
+    if reference == CORRUPT:
+        action = "reject"
+    elif registry is None and backup is None and reference is None:
+        action = "create"
+    else:
+        if registry in (None, CORRUPT):
+            restore = (reference is not None and backup not in (None, CORRUPT)
+                       and backup.seq == reference.seq)
+            candidate = backup if restore else None
+        if candidate is None:
+            action = "diverge"
+        else:
+            committed_sha = candidate.pending_base or candidate.sha
+            stale = (reference is not None and candidate.seq > reference.seq + 1
+                     and candidate.pending_base != INVALID_PENDING)
+            if reference is not None and (
+                candidate.seq < reference.seq or
+                (candidate.seq == reference.seq and committed_sha != reference.sha)
+            ):
+                action = "regression"
+            elif candidate.pending_base == INVALID_PENDING:
+                action = "diverge"
+            elif candidate.pending_base is not None:
+                action = "finish"
+            elif reference is None or candidate.seq > reference.seq:
+                action = "refresh"
+            else:
+                action = "keep"
+    return Recovery(action, restore, stale)
+
+
+def collect_terminal(sources: Iterable[dict | None]) -> dict[str, dict]:
+    """União por PID das fontes validadas. Conserva a primeira evidência conhecida."""
+    terminal = {}
+    for source in sources:
+        if source is None:
+            continue
+        deleted = source.get("deleted", {})
+        pids = set(deleted)
+        for pid, project in source["projects"].items():
+            if project["state"] == "deleted" or project.get("was_deleted"):
+                pids.add(pid)
+        for pid, stone in source.get("tombstones", {}).items():
+            if stone["phase"] == "done":
+                pids.add(pid)
+        for pid in pids:
+            seq = deleted.get(pid, source)["seq"]
+            if pid not in terminal or seq < terminal[pid]["seq"]:
+                terminal[pid] = {"seq": seq}
+    return terminal
+
+
+class View(NamedTuple):
+    terminal: bool
+    base_state: str | None
+    indexed: str | None
+    pending_target: str | None = None
+
+
+class Outcome(NamedTuple):
+    state: str | None
+    projection_action: str | None
+    target: str | None
+
+
+def decide(op: str, view: View) -> Outcome:
+    """Decide a admissão, a projeção ou a retomada de um único projeto."""
+    terminal, state, indexed, pending = view
+    target = projection = None
+    if terminal or state == "deleted":
+        state = "deleted"
+    elif op == "attach":
+        # Na regressão, a referência impõe a reprojeção do estado confirmado.
+        if state == pending and state in _PROJECTIONS and indexed not in (None, state):
+            projection, target = "apply", state
+        elif state == "diverged" or (state is not None and state == indexed):
+            projection = "keep"
+        else:
+            state, projection = "diverged", "diverge"
+    elif op in _TARGET:
+        if state in _PROJECTIONS and indexed == state and state != _TARGET[op]:
+            target = _TARGET[op]
+    elif op == "accept-index":
+        if state == "diverged" and indexed in _PROJECTIONS:
+            target = indexed
+    elif op in ("finish-archive", "finish-reopen", "finish-accept"):
+        projection = "reject"
+        if op == "finish-accept":
+            if state == "diverged" and indexed in _PROJECTIONS and pending == indexed:
+                projection, target = "confirm", pending
+        elif (state in _PROJECTIONS and pending == _TARGET[op.removeprefix("finish-")]
+              and pending != state and indexed in (state, pending)):
+            projection, target = ("confirm" if indexed == pending else "apply"), pending
+        if target is not None:
+            state = target
+    return Outcome(state, projection, target)
+
+
+def decide_tombstone(phase: str, *, indexed: bool, original_exists: bool,
+                     staged_exists: bool, identity_matches: bool, safe_tree: bool) -> str:
+    """§5.8. C3c verifica sobreposição, reparse points e dev/ino e executa a ação."""
+    action = "blocked"
+    if phase == "done":
+        action = "done"
+    elif phase == "staged" and indexed:
+        if original_exists and not staged_exists:
+            action = "discard"
+        elif staged_exists and not original_exists and identity_matches and safe_tree:
+            action = "undo"
+    elif not indexed and not original_exists:
+        if phase == "staged" and staged_exists:
+            action = "index_removed"
+        elif phase == "index_removed":
+            if not staged_exists:
+                action = "done"
+            elif safe_tree and identity_matches:
+                action = "remove"
+    return action
+
+
+def token(project: dict) -> str:
+    return f"{project['lineage']}.{project['epoch']}"
+
+
+def _project(state: str, epoch: int = 0) -> dict:
+    return {"lineage": uuid.uuid4().hex, "epoch": epoch, "state": state}
+
+
+def _set_deleted(project: dict) -> None:
+    if project["state"] != "deleted":
+        project.update(state="deleted", epoch=project["epoch"] + 1)
+    project.pop("transition", None)
+    project.pop("was_deleted", None)
+
+
+def mark_deleted(data: dict, pid: str) -> dict:
+    """Devolve uma cópia com T5 na seq fornecida, sem tocar no índice ou nas pastas."""
+    result = deepcopy(data)
+    stone = result["tombstones"].get(pid)
+    if stone and stone["phase"] != "blocked":
+        stone["phase"] = "done"
+    result.setdefault("deleted", {}).setdefault(pid, {"seq": result["seq"]})
+    result["schema_version"] = 2
+    result["deleted"] = collect_terminal([result])
+    for other in result["deleted"]:
+        _set_deleted(result["projects"][other])
+    return result
+
+
+def _state(entry: dict) -> str:
+    for state, projection in _PROJECTIONS.items():
+        if (entry.get("archived") is projection["archived"]
+                and entry.get("status") == projection["status"]):
+            return state
+    return "diverged"
+
+
+def _entries(index: Index) -> dict[str, str]:
+    states = {}
+    for entry in index.list_projects():
+        pid = entry["id"]
+        if not isinstance(pid, str) or not pid or pid in states:
+            raise RegistryError("identidade de projeto inválida ou repetida")
+        states[pid] = _state(entry)
+    return states
+
+
+def _encode(data: dict) -> bytes:
+    return json.dumps(data, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def _digest(raw: bytes) -> str:
+    return sha256(raw).hexdigest()
+
+
+def _number(n) -> bool:
+    return type(n) is int and n >= 0
+
+
+def _require(condition) -> None:
+    if not condition:
+        raise ValueError("registro de ciclo de vida inválido")
+
+
+def _validate(data: dict, *, reference: bool) -> None:
+    _require(isinstance(data, dict) and _number(data["seq"]))
+    schema = data.get("schema_version", 1)
+    _require(_number(schema) and schema in (1, 2))
+    projects = data["projects"]
+    _require(isinstance(projects, dict))
+    deleted = data["deleted"] if schema == 2 else data.get("deleted", {})
+    _require(isinstance(deleted, dict))
+    for pid, fact in deleted.items():
+        _require(isinstance(fact, dict) and _number(fact["seq"]) and fact["seq"] <= data["seq"]
+                 and projects[pid]["state"] == "deleted" and "transition" not in projects[pid])
+    pending = 0
+    for pid, project in projects.items():
+        _require(pid and isinstance(project, dict) and project["state"] in _STATES)
+        _require(project.keys() <= {"lineage", "epoch", "state", "transition", "was_deleted"})
+        if "was_deleted" in project:
+            _require(schema == 1 and project["was_deleted"] is True and project["state"] == "diverged")
+        _require(isinstance(project["lineage"], str) and project["lineage"]
+                 and "." not in project["lineage"] and _number(project["epoch"]))
+        if "transition" in project:
+            pending += 1
+            t = project["transition"]
+            if schema == 2:
+                _require(_number(t["base_seq"]) and t["base_seq"] < data["seq"])
+            _require(not reference and pending == 1 and t["phase"] == "pending"
+                     and _SHA.fullmatch(data["sha_prev"]) and _SHA.fullmatch(t["sha256"])
+                     and t["pid"] == pid and t["from_token"] == token(project)
+                     and isinstance(t["request_id"], str) and t["request_id"])
+            if t["action"] == "accept-index":
+                _require(project["state"] == "diverged" and t["target"] in _PROJECTIONS
+                         and isinstance(t["lineage"], str) and t["lineage"]
+                         and t["lineage"] != project["lineage"] and "." not in t["lineage"])
+            else:
+                _require(project["state"] in _PROJECTIONS and t["target"] != project["state"]
+                         and _TARGET[t["action"]] == t["target"]
+                         and t["lineage"] == project["lineage"])
+    if reference:
+        _require(_SHA.fullmatch(data["sha256"]) and isinstance(data["ledgers"], dict))
+        for ledger in data["ledgers"].values():
+            _require(_number(ledger["seq"]) and _number(ledger["next_n"]) and _SHA.fullmatch(ledger["sha"]))
+    else:
+        _require(data["sha_prev"] is None or _SHA.fullmatch(data["sha_prev"]))
+        _require(isinstance(data["replay"], dict) and isinstance(data["tombstones"], dict))
+        seen = set()
+        for pid, records in data["replay"].items():
+            _require(pid in projects and isinstance(records, list) and len(records) <= 64)
+            for record in records:
+                _require(isinstance(record, dict) and record["pid"] == pid and
+                         all(isinstance(record[k], str) and record[k]
+                             for k in ("request_id", "action", "from_token", "to_token"))
+                         and "result" in record and record["request_id"] not in seen)
+                seen.add(record["request_id"])
+        for pid, stone in data["tombstones"].items():
+            _require(pid in projects and stone["pid"] == pid
+                     and stone["phase"] in ("staged", "index_removed", "blocked", "done")
+                     and _number(stone["dev"]) and _number(stone["ino"])
+                     and all(isinstance(stone[k], str) and stone[k] for k in ("original", "staged")))
+
+
+def _unique(pairs: list) -> dict:
+    mapping = dict(pairs)
+    _require(len(pairs) == len(mapping))
+    return mapping
+
+
+@dataclass(frozen=True)
+class _File:
+    version: Version | None
+    raw: bytes | None = None
+    data: dict | None = None
+
+
+def _plain_file(path: Path) -> os.stat_result:
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or
+            getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        raise RegistryError(f"arquivo irregular em {path.name}")
+    return info
+
+
+def _read(path: Path, *, reference: bool = False) -> _File:
+    try:
+        _plain_file(path)
+    except FileNotFoundError:
+        return _File(None)
+    raw = path.read_bytes()
+    try:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+        _validate(data, reference=reference)
+        base = None
+        seq = data["seq"]
+        for project in data["projects"].values():
+            if "transition" in project:
+                # sha_prev é dos bytes exatos de antes de P1. O checksum
+                # cobre a decisão inteira, inclusive request_id e sha_prev.
+                transition = project["transition"]
+                checksum = transition.pop("sha256")
+                matches = checksum == _digest(_encode(data))
+                transition["sha256"] = checksum
+                base = data["sha_prev"] if matches and raw == _encode(data) else INVALID_PENDING
+                if data.get("schema_version") == 2:
+                    seq = transition["base_seq"]
+        digest = data["sha256"] if reference else _digest(raw)
+        return _File(Version(seq, digest, base), raw, data)
+    except (ValueError, TypeError, KeyError, RecursionError):
+        return _File(CORRUPT, raw)
+
+
+def _atomic(path: Path, raw: bytes, *, exclusive_hook: Callable | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if exclusive_hook is None:
+            os.replace(tmp, path)
+        else:
+            exclusive_hook("before_rename")
+            # rename no POSIX sobrescreveria o vencedor de uma corrida.
+            install = os.rename if os.name == "nt" else os.link
+            install(tmp, path)
+            exclusive_hook("after_rename")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _clean_orphans(path: Path, claim_ns: int) -> None:
+    pattern = re.compile(rf"\.{re.escape(path.name)}\.[a-z0-9_]{{8}}\.tmp")
+    for tmp in path.parent.glob(f".{path.name}.*.tmp"):
+        if pattern.fullmatch(tmp.name) and _plain_file(tmp).st_mtime_ns < claim_ns:
+            tmp.unlink()
+
+
+_PHASE = {"staged": 0, "index_removed": 1, "done": 2, "blocked": 3}
+_FINISH = {"archive": "finish-archive", "reopen": "finish-reopen", "accept-index": "finish-accept"}
+
+
+def _stones(sources: Iterable[dict | None]) -> dict:
+    """Um bloqueio exige intervenção manual, mesmo se outra fonte avançou."""
+    stones = {}
+    for source in sources:
+        for pid, stone in (source or {}).get("tombstones", {}).items():
+            if pid not in stones or _PHASE[stone["phase"]] > _PHASE[stones[pid]["phase"]]:
+                stones[pid] = stone
+    return stones
+
+
+@dataclass(frozen=True)
+class _Facts:
+    registry: _File
+    backup: _File
+    reference: _File
+    terminal: dict
+    tombstones: dict
+    max_seq: int
+
+    @property
+    def next_seq(self) -> int:
+        return self.max_seq + 1
+
+
+class LifecycleRegistry:
+    """Persistência sem cache. Chamadas da mesma raiz são serializadas por L1."""
+
+    def __init__(self, root: Path, *, local_app_data: Path | None = None,
+                 hook: Callable[[str], None] = lambda name: None,
+                 mark_uncertain: Callable[[str], None] | None = None):
+        if local_app_data is None:
+            local_app_data = Path(os.environ["LOCALAPPDATA"])
+        if not root.is_absolute() or not local_app_data.is_absolute():
+            raise ValueError("raiz e LOCALAPPDATA devem ser absolutos")
+        self.path = root / "lia_lifecycle.json"
+        self.backup = root / "lia_lifecycle.json.bak"
+        self.reference = reference_path(root, local_app_data)
+        if self.reference.resolve().is_relative_to(root.resolve()):
+            raise RegistryError("a referência precisa ficar fora da raiz de projetos")
+        self.hook = hook
+        self.mark_uncertain = mark_uncertain
+
+    def _facts(self) -> _Facts:
+        registry = _read(self.path)
+        backup = _read(self.backup)
+        reference = _read(self.reference, reference=True)
+        sources = (registry.data, backup.data, reference.data)
+        terminal = collect_terminal(sources)
+        maximum = max((s["seq"] for s in sources if s is not None), default=-1)
+        return _Facts(registry, backup, reference, terminal, _stones(sources), maximum)
+
+    def _write_json(self, data: dict, facts: _Facts) -> _File:
+        previous = facts.registry
+        _validate(data, reference=False)
+        raw = _encode(data)
+        if previous.version is None:
+            _atomic(self.path, raw, exclusive_hook=self.hook)
+            _atomic(self.backup, raw)
+        elif previous.version == CORRUPT:
+            _atomic(self.path, raw)
+        else:
+            # Se só o .bak guarda um fato, não o substituir antes que a
+            # união esteja durável. Uma queda entre as trocas deve ser segura.
+            defer = (facts.backup.data is not None and
+                     (facts.backup.data["seq"] > previous.data["seq"]
+                      or facts.tombstones != previous.data["tombstones"]
+                      or facts.terminal != collect_terminal([previous.data])))
+            if not defer:
+                _atomic(self.backup, previous.raw)
+            _atomic(self.path, raw)
+            if defer:
+                _atomic(self.backup, previous.raw)
+        return _File(Version(data["seq"], _digest(raw)), raw, data)
+
+    def _publish(self, registry: _File) -> _File:
+        # O callback de incerteza pode ter avançado os livros-razão sob L1.
+        reference = _read(self.reference, reference=True)
+        data = registry.data
+        if reference.version == CORRUPT or (reference.version is not None and
+                data["seq"] <= reference.version.seq and registry.version != reference.version):
+            raise RegistryError("a referência mudou durante a recuperação")
+        deleted = collect_terminal([data, reference.data])
+        if deleted != data["deleted"]:
+            # Uma testemunha nova entre P3 e P4 também precisa entrar nos
+            # bytes cobertos pelo hash. Repetir só a gravação, sem repetir P2.
+            facts = self._facts()
+            corrected = {**deepcopy(data), "deleted": deleted, "seq": facts.next_seq,
+                         "sha_prev": registry.version.sha}
+            return self._commit(corrected, facts)
+        snapshot = {"schema_version": 2, "seq": data["seq"], "sha256": registry.version.sha,
+                    "projects": data["projects"], "deleted": deleted,
+                    "ledgers": (reference.data or {}).get("ledgers", {})}
+        _validate(snapshot, reference=True)
+        _atomic(self.reference, _encode(snapshot))
+        return registry
+
+    def _commit(self, data: dict | None, facts: _Facts, *, phase: str = "") -> _File:
+        """Única saída para o disco. Sem dados novos, só repõe cópias do confirmado."""
+        if facts.reference.version == CORRUPT:
+            raise RegistryError("referência corrompida")
+        current = facts.registry
+        if data is not None:
+            if data["seq"] != facts.max_seq + 1:
+                raise RegistryError("sequência diferente do máximo mais um")
+            data.pop("indexed_after_delete", None)
+            projects = data["projects"]
+            previous = (current.data or {}).get("deleted", {})
+            for pid in previous:
+                if (pid not in data.get("deleted", {}) or pid not in projects
+                        or projects[pid]["state"] != "deleted" or "transition" in projects[pid]):
+                    raise RegistryError("tentativa de remover exclusão terminal")
+            data["schema_version"] = 2
+            data["tombstones"] = _stones([data, {"tombstones": facts.tombstones}])
+            data["deleted"] = collect_terminal([data]) | facts.terminal
+            for pid in data["deleted"]:
+                if pid not in projects:
+                    projects[pid] = _project("deleted")
+                _set_deleted(projects[pid])
+            for pid in data["tombstones"].keys() - projects.keys():
+                projects[pid] = _project("diverged")
+            if phase == "P1":
+                pending = next(p["transition"] for p in projects.values() if "transition" in p)
+                pending["sha256"] = _digest(_encode(data))
+            current = self._write_json(data, facts)
+        elif current.data is None or current.data.get("deleted") != facts.terminal:
+            raise RegistryError("registro não reconciliado")
+        if phase in ("P1", "P3"):
+            self.hook(phase)
+        if phase not in ("P1", "keep"):
+            current = self._publish(current)
+            if phase == "P3":
+                self.hook("P4")
+        # Queda entre o rename exclusivo e o primeiro backup.
+        if not self.backup.exists():
+            _atomic(self.backup, current.raw)
+        return current
+
+    def _reset(self, index: Index, states: dict, facts: _Facts, action: str) -> _File:
+        ref = facts.reference.data or {}
+        trusted = ref.get("projects", {})
+        if action != "create" and self.mark_uncertain is not None:
+            for pid in sorted(trusted.keys() | ref.get("ledgers", {}).keys() | states.keys()):
+                self.mark_uncertain(pid)
+            # Conferir a referência antes da projeção, pois o callback pode
+            # ter publicado uma exclusão junto com os livros-razão.
+            latest = self._facts()
+            if latest.reference.version != facts.reference.version:
+                raise RegistryError("a referência mudou durante a recuperação")
+            facts = latest
+        projects = {}
+        for pid in sorted(trusted.keys() | states.keys() | facts.terminal.keys() | facts.tombstones.keys()):
+            prior = trusted.get(pid, {})
+            base = "diverged"
+            target = None
+            if action == "create":
+                base = states[pid]
+            elif action == "regression":
+                base = prior.get("state", "diverged")
+                if base in _PROJECTIONS:
+                    target = base
+            outcome = decide("attach", View(pid in facts.terminal, base, states.get(pid), target))
+            if outcome.projection_action == "apply":
+                self._project_index(index, pid, outcome.target)
+            projects[pid] = _project(outcome.state, prior.get("epoch", 0))
+        data = {"seq": facts.next_seq, "sha_prev": ref.get("sha256"), "projects": projects,
+                "deleted": facts.terminal.copy(), "replay": {}, "tombstones": facts.tombstones}
+        return self._commit(data, facts)
+
+    @staticmethod
+    def _project_index(index: Index, pid: str, target: str) -> None:
+        updated = index.update_entry(pid, **_PROJECTIONS[target])
+        if updated.get("id") != pid or _state(updated) != target:
+            raise RegistryError("índice não confirmou a projeção")
+
+    def _finish(self, index: Index, pid: str, pending: _File, facts: _Facts) -> _File:
+        if facts.reference.version == CORRUPT:
+            raise RegistryError("referência corrompida")
+        data = deepcopy(pending.data)
+        project = data["projects"][pid]
+        t = project["transition"]
+        states = _entries(index)
+        view = View(pid in facts.terminal, project["state"], states.get(pid), t["target"])
+        outcome = decide(_FINISH[t["action"]], view)
+        if outcome.state == "deleted":
+            # Uma pendência legada pode anteceder a descoberta de T5 no .bak.
+            # Não há P2 nem recibo de sucesso para essa operação.
+            return self._reconcile(pending, states, facts)
+        if outcome.target != t["target"] or pid in facts.tombstones:
+            raise RegistryError("índice incompatível com a transição pendente")
+        if outcome.projection_action == "apply":
+            self._project_index(index, pid, outcome.target)
+        self.hook("P2")
+        after = {"lineage": t["lineage"], "epoch": project["epoch"] + 1, "state": outcome.state}
+        result = {"pid": pid, "state": after["state"], "token": token(after)}
+        replay = {"pid": pid, "request_id": t["request_id"], "action": t["action"],
+                  "from_token": t["from_token"], "to_token": token(after), "result": result}
+        data["projects"][pid] = after
+        data["replay"][pid] = [*data["replay"].get(pid, []), replay][-64:]
+        data.update(seq=facts.next_seq, sha_prev=_digest(pending.raw))
+        return self._commit(data, facts, phase="P3")
+
+    @staticmethod
+    def _check_reference(registry: _File, facts: _Facts) -> None:
+        left = registry.data["projects"]
+        right = facts.reference.data["projects"]
+        for pid in (left.keys() | right.keys()) - facts.terminal.keys():
+            if left.get(pid) != right.get(pid):
+                raise RegistryError("projeção da referência inválida")
+
+    def attach(self, index: Index, *, claim_ns: int) -> dict:
+        """Repara sob o claim. A anomalia do índice é transitória e não vai ao disco."""
+        for path in (self.path, self.backup, self.reference):
+            _clean_orphans(path, claim_ns)
+        facts = self._facts()
+        registry, backup, reference = facts.registry, facts.backup, facts.reference
+        plan = decide_recovery(registry.version, backup.version, reference.version)
+        if plan.action == "reject":
+            raise RegistryError("referência corrompida")
+        states = _entries(index)
+        if plan.action in ("create", "regression", "diverge"):
+            registry = self._reset(index, states, facts, plan.action)
+        else:
+            if plan.use_backup:
+                registry = backup
+            if plan.stale_reference:
+                _LOG.warning("Referência de ciclo de vida antiga, seq %d → %d",
+                             reference.version.seq, registry.version.seq)
+            if plan.action == "finish":
+                pid = next(pid for pid, p in registry.data["projects"].items() if "transition" in p)
+                self._finish(index, pid, registry, facts)
+                facts = self._facts()
+                registry = facts.registry
+                states = _entries(index)
+            elif plan.action == "keep":
+                self._check_reference(registry, facts)
+            registry = self._reconcile(registry, states, facts, refresh=plan.action == "refresh")
+        data = registry.data
+        indexed = sorted(data["deleted"].keys() & states.keys())
+        return {**data, "indexed_after_delete": indexed} if indexed else data
+
+    def _reconcile(self, registry: _File, states: dict, facts: _Facts, *, refresh: bool = False) -> _File:
+        data = deepcopy(registry.data)
+        projects = data["projects"]
+        for pid in sorted(projects.keys() | states.keys() | facts.terminal.keys() | facts.tombstones.keys()):
+            project = projects.get(pid)
+            base = project["state"] if project else None
+            outcome = decide("attach", View(pid in facts.terminal, base, states.get(pid)))
+            if project is None:
+                projects[pid] = _project(outcome.state)
+            elif outcome.state != base:
+                project.update(state=outcome.state, epoch=project["epoch"] + 1)
+        if (registry is not facts.registry or data["seq"] < facts.max_seq
+                or data.get("schema_version") != 2 or data.get("deleted") != facts.terminal
+                or data["tombstones"] != facts.tombstones or data != registry.data):
+            data.update(seq=facts.next_seq, sha_prev=_digest(registry.raw))
+            return self._commit(data, facts)
+        ref = facts.reference.data or {}
+        if (refresh or ref.get("deleted") != facts.terminal or ref.get("schema_version") != 2
+                or ref.get("projects") != projects):
+            return self._commit(None, facts)
+        if facts.backup.version is None:
+            return self._commit(None, facts, phase="keep")
+        return registry
+
+    def transition(self, index: Index, pid: str, action: str, from_token: str,
+                   request_id: str) -> dict:
+        """CAS já admitido pelo kernel. Persiste a decisão e o resultado para replay."""
+        facts = self._facts()
+        registry, reference = facts.registry, facts.reference
+        if decide_recovery(registry.version, None, reference.version).action != "keep":
+            raise RegistryError("reconciliação necessária")
+        self._check_reference(registry, facts)
+        data = deepcopy(registry.data)
+        for records in data["replay"].values():
+            for record in records:
+                if record["request_id"] == request_id:
+                    if (record["pid"], record["action"], record["from_token"]) != (pid, action, from_token):
+                        raise RegistryError("idempotency_conflict")
+                    return record
+        project = data["projects"].get(pid)
+        if not project or token(project) != from_token:
+            raise RegistryError("lifecycle_stale")
+        view = View(pid in facts.terminal, project["state"], _entries(index).get(pid))
+        target = decide(action, view).target
+        if target is None or action not in _FINISH or pid in facts.tombstones:
+            raise RegistryError("transição incompatível")
+        lineage = uuid.uuid4().hex if action == "accept-index" else project["lineage"]
+        data["sha_prev"] = registry.version.sha
+        project["transition"] = {"phase": "pending", "request_id": request_id, "pid": pid,
+                                 "action": action, "from_token": from_token,
+                                 "base_seq": data["seq"], "target": target, "lineage": lineage}
+        data["seq"] = facts.next_seq
+        pending = self._commit(data, facts, phase="P1")
+        committed = self._finish(index, pid, pending, self._facts())
+        if pid in committed.data["deleted"]:
+            raise RegistryError("transição incompatível")
+        return committed.data["replay"][pid][-1]
