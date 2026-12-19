@@ -13,6 +13,183 @@ Para comparar os logs externos do coordenador, execute
 testes pulados nos resumos de unittest e Node e confere a sequência dos gates.
 Não grava arquivos. A coluna `skipped_lines` não é uma contagem de testes.
 
+## Contrato de isolamento de C0
+
+A bancada é um detector de acidentes em testes de confiança. A cada saída da
+raiz no Windows, o observador lê uma única [lista de PIDs do Job](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_process_id_list).
+Exclui o PID da raiz e o do console identificado pelo próprio handle da raiz.
+Qualquer outro PID caracteriza órfão, mesmo que saia antes da limpeza. Lista
+incompleta falha. A contabilidade posterior confirma zero processos ativos e
+não pode apagar a observação. Só as provas negativas explícitas esperam órfãos.
+
+### Inventário do CPython no Windows
+
+O gate oficial usa CPython 3.11.0 final. A bancada também aceita CPython
+3.14.3 final. `inventory.py` escolhe uma tabela por implementação e versão
+completa antes de instalar o hook. Outra versão interrompe o bootstrap.
+Um evento desconhecido deixa a marca de violação mesmo se o teste capturar
+a exceção. O diagnóstico não inclui os argumentos.
+
+Para conferir as tabelas de [3.11](https://docs.python.org/3.11/library/audit_events.html)
+e [3.14](https://docs.python.org/3.14/library/audit_events.html), use o
+`Doc/html/library/audit_events.html` da distribuição exata. Extraia o texto
+da primeira célula `td` de cada linha das duas tabelas, inclusive os eventos
+internos. Ordene os nomes, una com LF sem LF final e calcule SHA-256 em ASCII.
+As duas impressões independentes estão em `CATALOGS`. O contrato confere ambas,
+a classificação única, os ramos do hook, as listas abaixo e as funções públicas
+chamáveis de `os` e `os.path` da versão em execução.
+
+| CPython | Documentados | Adicionais observados | Total |
+| --- | ---: | ---: | ---: |
+| 3.11.0 | 184 | 0 | 184 |
+| 3.14.3 | 192 | 3 | 195 |
+
+A classificação segue o efeito de cada grupo de operações.
+
+- **TRATADO** cobre abertura e alteração de arquivos, enumeração e mudança
+  de pasta, criação de processos, rede e as chaves de descoberta de engines.
+  O hook valida caminhos, comando, endereço ou chave antes da operação.
+- **PERMITIDO** inclui operações internas do interpretador, introspecção,
+  threads, relógio, ambiente da fixture e objetos em memória. Nos eventos de
+  alto nível de HTTP, FTP, correio, NNTP, Telnet e URL, a conexão passa pelo
+  socket. Criar o socket por si só não estabelece conexão. Nos de busca,
+  cópia, arquivos temporários, abertura de navegador e instalação, as guardas
+  se aplicam aos acessos e lançamentos subjacentes. `os.startfile` já é
+  recusado antes do segundo evento `os.startfile/2`. A classificação não
+  autoriza usar rede externa nem instalar software.
+- **NÃO-OBJETIVO** abrange APIs ausentes no Windows, extensões nativas
+  (incluindo ctypes, SQLite, mmap e WMI), descritores, volumes, sinais,
+  controle nativo de processos, consultas locais de nome e serviço e o
+  restante do Registro. O hook não mede os efeitos internos dessas APIs.
+
+As linhas comuns aparecem uma vez. Cada tabela inclui somente as linhas
+marcadas para sua versão e as marcadas como comuns.
+
+| Classificação | Eventos documentados | CPython |
+| --- | --- | --- |
+| TRATADO | `open os.chdir os.chmod os.exec os.link os.listdir os.mkdir os.posix_spawn os.remove os.rename` | ambas |
+| TRATADO | `os.rmdir os.scandir os.spawn os.startfile os.symlink os.system os.truncate os.utime socket.bind` | ambas |
+| TRATADO | `socket.connect socket.getaddrinfo socket.gethostbyaddr socket.gethostbyname socket.getnameinfo` | ambas |
+| TRATADO | `socket.sendmsg socket.sendto subprocess.Popen winreg.OpenKey` | ambas |
+| PERMITIDO | `array.__new__ builtins.breakpoint builtins.id builtins.input builtins.input/result code.__new__` | ambas |
+| PERMITIDO | `compile cpython.PyInterpreterState_Clear cpython.PyInterpreterState_New` | ambas |
+| PERMITIDO | `cpython._PySys_ClearAuditHooks cpython.run_command cpython.run_file cpython.run_interactivehook` | ambas |
+| PERMITIDO | `cpython.run_module cpython.run_startup cpython.run_stdin ensurepip.bootstrap exec` | ambas |
+| PERMITIDO | `ftplib.connect ftplib.sendcmd function.__new__ gc.get_objects gc.get_referents gc.get_referrers` | ambas |
+| PERMITIDO | `glob.glob glob.glob/2 http.client.connect http.client.send imaplib.open imaplib.send import` | ambas |
+| PERMITIDO | `marshal.dumps marshal.load marshal.loads object.__delattr__ object.__getattr__` | ambas |
+| PERMITIDO | `object.__setattr__ os.putenv os.startfile/2 os.unsetenv os.walk pathlib.Path.glob` | ambas |
+| PERMITIDO | `pathlib.Path.rglob pdb.Pdb pickle.find_class poplib.connect poplib.putline setopencodehook` | ambas |
+| PERMITIDO | `shutil.chown shutil.copyfile shutil.copymode shutil.copystat shutil.copytree` | ambas |
+| PERMITIDO | `shutil.make_archive shutil.move shutil.rmtree shutil.unpack_archive smtplib.connect` | ambas |
+| PERMITIDO | `smtplib.send socket.__new__ sys._current_exceptions sys._current_frames sys._getframe` | ambas |
+| PERMITIDO | `sys.addaudithook sys.excepthook sys.set_asyncgen_hooks_finalizer` | ambas |
+| PERMITIDO | `sys.set_asyncgen_hooks_firstiter sys.setprofile sys.settrace sys.unraisablehook` | ambas |
+| PERMITIDO | `tempfile.mkdtemp tempfile.mkstemp urllib.Request webbrowser.open` | ambas |
+| NÃO-OBJETIVO | `ctypes.addressof ctypes.call_function ctypes.cdata ctypes.cdata/buffer` | ambas |
+| NÃO-OBJETIVO | `ctypes.create_string_buffer ctypes.create_unicode_buffer ctypes.dlopen ctypes.dlsym` | ambas |
+| NÃO-OBJETIVO | `ctypes.dlsym/handle ctypes.get_errno ctypes.get_last_error ctypes.set_errno` | ambas |
+| NÃO-OBJETIVO | `ctypes.set_last_error ctypes.string_at ctypes.wstring_at fcntl.fcntl fcntl.flock fcntl.ioctl` | ambas |
+| NÃO-OBJETIVO | `fcntl.lockf mmap.__new__ msvcrt.get_osfhandle msvcrt.locking msvcrt.open_osfhandle` | ambas |
+| NÃO-OBJETIVO | `os.add_dll_directory os.chflags os.chown os.fork os.forkpty os.fwalk os.getxattr os.kill` | ambas |
+| NÃO-OBJETIVO | `os.killpg os.listxattr os.lockf os.removexattr os.setxattr pty.spawn resource.prlimit` | ambas |
+| NÃO-OBJETIVO | `resource.setrlimit signal.pthread_kill socket.gethostname socket.getservbyname` | ambas |
+| NÃO-OBJETIVO | `socket.getservbyport socket.sethostname sqlite3.connect sqlite3.connect/handle` | ambas |
+| NÃO-OBJETIVO | `sqlite3.enable_load_extension sqlite3.load_extension syslog.closelog syslog.openlog` | ambas |
+| NÃO-OBJETIVO | `syslog.setlogmask syslog.syslog winreg.ConnectRegistry winreg.CreateKey winreg.DeleteKey` | ambas |
+| NÃO-OBJETIVO | `winreg.DeleteValue winreg.DisableReflectionKey winreg.EnableReflectionKey winreg.EnumKey` | ambas |
+| NÃO-OBJETIVO | `winreg.EnumValue winreg.ExpandEnvironmentStrings winreg.LoadKey winreg.OpenKey/result` | ambas |
+| NÃO-OBJETIVO | `winreg.PyHKEY.Detach winreg.QueryInfoKey winreg.QueryReflectionKey winreg.QueryValue` | ambas |
+| NÃO-OBJETIVO | `winreg.SaveKey winreg.SetValue _winapi.CreateFile _winapi.CreateJunction` | ambas |
+| NÃO-OBJETIVO | `_winapi.CreateNamedPipe _winapi.CreatePipe _winapi.CreateProcess _winapi.OpenProcess` | ambas |
+| NÃO-OBJETIVO | `_winapi.TerminateProcess ctypes.PyObj_FromPtr` | ambas |
+| PERMITIDO | `nntplib.connect nntplib.putline telnetlib.Telnet.open telnetlib.Telnet.write` | 3.11.0 |
+| NÃO-OBJETIVO | `ctypes.seh_exception` | 3.11.0 |
+| PERMITIDO | `_thread.start_new_thread cpython.PyConfig_Set cpython.remote_debugger_script os.listdrives` | 3.14.3 |
+| PERMITIDO | `sys._getframemodulename sys.monitoring.register_callback sys.remote_exec time.sleep` | 3.14.3 |
+| NÃO-OBJETIVO | `ctypes.memoryview_at ctypes.set_exception os.listmounts os.listvolumes` | 3.14.3 |
+| NÃO-OBJETIVO | `_posixsubprocess.fork_exec` | 3.14.3 |
+
+Os três adicionais foram observados no Windows 3.14.3 com
+`threading.Thread.start`, `shutil.copy2` e `platform.system`. A thread
+permanece no processo auditado. A cópia nativa exige verificar origem e destino
+porque dispensa `open`. No 3.11.0 a cópia usa `open`. A consulta nativa de WMI
+fica fora da cobertura. Os adicionais ficam separados do hash documental.
+
+| Classificação | Eventos observados | CPython |
+| --- | --- | --- |
+| PERMITIDO | `_thread.start_joinable_thread` | 3.14.3 |
+| TRATADO | `_winapi.CopyFile2` | 3.14.3 |
+| NÃO-OBJETIVO | `_wmi.exec_query` | 3.14.3 |
+
+A política permite leitura do checkout e da biblioteca padrão delimitada,
+além da raiz descartável da checagem. Escrita fica na raiz. `chdir` segue
+a regra de leitura. Para caminhos estendidos só se aceita a forma local
+`\\?\X:\…`. A inspeção do próprio link valida os ancestrais sem atravessar
+o último componente. Operações sobre o alvo validam toda a cadeia.
+`winreg.OpenKey` simula ausência das chaves de descoberta das engines e do
+toolchain enumeradas em `sandbox.py`. O restante do registro fica fora da
+cobertura. Quando disponível, `os.listdrives` devolve uma lista vazia.
+
+### Rede e lançamento do parser
+
+O bind normal exige `127.0.0.1` e porta zero. Em `test_headless` e
+`test_headless_request_cli`, o launcher e a sondagem de ocupação em
+`run._headless_status` reutilizam portas efêmeras já registradas. A prova
+de exclusividade de armazenamento também reserva o segundo socket efêmero
+com `reserve_bind`. Só o segundo launcher com `--port` nessa porta pode
+repetir o bind. A reserva não dá permissão de conexão.
+Conexão, `sendto` e `sendmsg` exigem `127.0.0.1` e uma
+porta registrada e ainda ativa. A resolução aceita esse literal ou host
+ausente. O teste de `sendmsg` no Windows emite o evento com `sys.audit`
+sem transmitir dados.
+
+`test_app_discovery` e `test_external_engine_inspection` precisam receber
+HTTP 403 ao consultar por loopback um servidor vinculado a um host não local.
+Só durante o bind do próprio `ThreadingHTTPServer` dessas duas suítes o hook
+aceita e registra `0.0.0.0` com porta zero. O sistema escolhe a porta e a
+bancada a registra da ativação até o fechamento. A fixture dispensa a consulta
+DNS do nome da máquina e só atende clientes de `127.0.0.1`. Porta fixa no
+curinga, IPv6 e endereços específicos fora do loopback continuam recusados.
+O bind é real e pode expor a escuta TCP nas demais interfaces durante a prova.
+O filtro de clientes atua após o aceite TCP e não substitui o firewall.
+
+O parser fixo e seus substitutos de cancelamento e timeout usam o temporário
+privado como diretório de trabalho. Só o comando original dispensa o bootstrap.
+Os substitutos de `test_validation_sessions` passam por `--fixture`, inclusive
+quando o interpretador pertence a um ambiente virtual externo ao checkout.
+
+### Funções verificadas antes do acesso
+
+O contrato compara os nomes públicos chamáveis em `os` e `os.path` com
+listas fechadas e confere os wrappers instalados. A tabela inclui funções
+sem evento próprio e as duas enumerações que também emitem eventos
+(`listdir` e `scandir`). Consultas por `pathlib` usam essas mesmas guardas.
+
+| Módulo | Funções com guarda | CPython |
+| --- | --- | --- |
+| os | `stat lstat scandir listdir access readlink` | ambas |
+| os.path | `exists lexists isfile isdir islink realpath ismount` | ambas |
+| os.path | `isjunction isdevdrive` | 3.14.3 |
+
+No Windows 3.11.0 a prova de montagem chama `os.path.ismount` diretamente,
+pois `WindowsPath.is_mount` lança `NotImplementedError`. A prova de junction
+confere a tag de reparse devolvida por `lstat`.
+
+### NÃO-OBJETIVOS
+
+Cada limite tem um teste em `NonGoals` no arquivo `test_sandbox.py`.
+As provas usam apenas dados sintéticos da própria checagem.
+
+| Limite | O que o teste demonstra |
+| --- | --- |
+| Chamadas nativas diretas | `test_native_calls_are_not_intercepted` usa ctypes, _winapi e funções da extensão C nt, incluindo nt._*, sem interposição geral. |
+| Troca concorrente de link (TOCTOU) | `test_link_swap_after_check_is_not_detected` intercala a troca entre inspeção e abertura. A próxima inspeção detecta o novo destino. |
+| Nomes 8.3 e fluxos NTFS (ADS) | `test_short_names_and_streams_are_not_resolved` trata o nome curto literalmente. A rejeição lexical de dois-pontos extras não detecta aliases ou acessos nativos a streams. |
+| Interior de processos filhos | `test_child_compile_is_not_visible_in_parent` executa o parser fixo. O hook do pai não observa o trabalho interno. Valem a política de lançamento e o Job. Filhos com bootstrap próprio têm seu próprio hook. |
+| Canais laterais e DNS interno do SO | `test_side_channel_and_system_dns_are_not_detected` cobre relógio e eventos locais sem tentar observar o resolvedor do SO nem emitir consultas externas. |
+| Interpretador diferente do fixado | `test_unpinned_python_is_refused_by_contract_not_detected_by_hook` verifica que a versão divergente reprova o contrato. O hook não infere operações de outros intérpretes. |
+
 ## Contrato dos controles históricos de CA-1
 
 `python tests/p05/history.py` executa os sete casos em ambas as revisões.

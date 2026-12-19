@@ -1,10 +1,23 @@
 """Contabilidade adicional exclusiva da bancada Windows."""
-import _winapi
-import time
+import ctypes
+from ctypes import wintypes
 
+from app.lia import engine_process
 from . import bench
 
-_QUIESCENCE_TIMEOUT = .25
+_JOB_BASIC_PROCESS_ID_LIST = 3
+_PROCESS_CONSOLE_HOST_PROCESS = 49
+_query_process = engine_process.windows_process_launch.bind(
+    ctypes.WinDLL("ntdll", winmode=0x800), "NtQueryInformationProcess",
+    wintypes.LONG, wintypes.HANDLE, wintypes.ULONG, ctypes.POINTER(ctypes.c_size_t),
+    wintypes.ULONG, ctypes.POINTER(wintypes.ULONG),
+)
+
+
+class _ProcessIds(ctypes.Structure):
+    # Uma só consulta. Se a lista não couber, falhar sem pedir outra amostra.
+    _fields_ = [("assigned", wintypes.DWORD), ("count", wintypes.DWORD),
+                ("pids", ctypes.c_size_t * 4096)]
 
 
 def install(deny):
@@ -12,24 +25,30 @@ def install(deny):
     _deny = deny
 
 
-def measure(process, active):
-    remaining = active()
-    if not remaining or (getattr(process, "_cancel_requested", False) is not True
-                         and _winapi.WaitForSingleObject(process._process, 0) != _winapi.WAIT_OBJECT_0):
-        return remaining
+def _members(job):
+    ids = _ProcessIds()
+    ok = engine_process._kernel.QueryInformationJobObject(
+        job, _JOB_BASIC_PROCESS_ID_LIST, ctypes.byref(ids), ctypes.sizeof(ids), None)
+    if not ok or ids.assigned != ids.count or ids.count > len(ids.pids):
+        _deny("lista de processos do Job incompleta")
+    return set(ids.pids[:ids.count])
 
-    # Após a saída do pai, o PID do conhost pode desaparecer entre a leitura
-    # do contador e a consulta da lista de membros. Só o contador zero confirma
-    # o fim da árvore. Preservar o último valor positivo se esgotar o prazo.
-    deadline = time.monotonic() + _QUIESCENCE_TIMEOUT
-    delay = .001
-    while time.monotonic() < deadline:
-        remaining = active()
-        if not remaining:
-            break
-        time.sleep(min(delay, max(0, deadline - time.monotonic())))
-        delay = min(delay * 2, .01)
-    return remaining
+
+def _console_host(handle):
+    # O handle da raiz ainda está aberto. O Windows identifica seu próprio
+    # conhost mesmo depois da saída, sem consultar PIDs que já podem ter saído.
+    host = ctypes.c_size_t()
+    status = _query_process(handle, _PROCESS_CONSOLE_HOST_PROCESS,
+                            ctypes.byref(host), ctypes.sizeof(host), None)
+    return host.value & ~3 if status == 0 else None  # dois bits de flags
+
+
+def measure(process):
+    members = _members(process._job)
+    members.discard(process.pid)
+    if members:
+        members.discard(_console_host(process._process))
+    return len(members)
 
 
 def check(process, usage):

@@ -41,7 +41,9 @@ def serve_forge_inspection(bind="127.0.0.1"):
     with tempfile.TemporaryDirectory() as root:
         st = storage.Storage(Path(root))
         with patch.object(server, "storage", st):
-            http = ThreadingHTTPServer((bind, 0), server.Handler)
+            http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+            # Simular o endereço observado pelo handler sem expor a fixture na rede.
+            http.server_address = (bind, http.server_port)
             thread = threading.Thread(target=http.serve_forever, daemon=True)
             thread.start()
             try:

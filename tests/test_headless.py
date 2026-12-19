@@ -1506,8 +1506,10 @@ class HeadlessTests(unittest.TestCase):
             first.bind(("127.0.0.1", 0))
             second.bind(("127.0.0.1", 0))
             port, alternate = first.getsockname()[1], second.getsockname()[1]
-        if "p05.sandbox" in sys.modules:
-            self.enterContext(sys.modules["p05.sandbox"].port(port))
+            if "p05.sandbox" in sys.modules:
+                sandbox = sys.modules["p05.sandbox"]
+                self.enterContext(sandbox.port(port))
+                self.enterContext(sandbox.reserve_bind(second))
         env = dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir), HOST="127.0.0.1")
         launcher = str(Path(run.__file__).resolve())
         local_server.enroll_owner(self.store.projects_dir)

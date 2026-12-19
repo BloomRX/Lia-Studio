@@ -40,7 +40,8 @@ from importlib.machinery import PathFinder
 import socketserver
 import tempfile
 from contextlib import contextmanager
-from p05 import launch, lockdep, metadata
+from contextvars import ContextVar
+from p05 import inventory, launch, lockdep, metadata
 
 sys.dont_write_bytecode = True
 tempfile.tempdir = os.environ["TEMP"]
@@ -60,6 +61,8 @@ class _Ports(Set):
 
 
 PORTS = _Ports()
+_HOST_REJECTION = {"test_app_discovery", "test_external_engine_inspection"}
+_wildcard_socket = ContextVar("wildcard_socket", default=None)
 _WRITE = os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_CREAT | os.O_APPEND
 
 
@@ -71,6 +74,8 @@ def deny(event):
 
 
 def _audit(event, args):
+    if event not in inventory.EVENTS:
+        deny("evento de auditoria sem classificação")
     if event == "winreg.OpenKey" and args[1] in (
         r"SOFTWARE\Epic Games\Unreal Engine\Builds", r"SOFTWARE\EpicGames\Unreal Engine",
         r"SOFTWARE\Microsoft\VisualStudio\SxS\VS7", r"SOFTWARE\Microsoft\Windows Kits\Installed Roots",
@@ -79,7 +84,11 @@ def _audit(event, args):
         raise FileNotFoundError
     if event == "open":
         _path(args[0], bool(args[2] & _WRITE))
-    elif event in ("os.listdir", "os.scandir"):
+    elif event == "_winapi.CopyFile2":
+        # shutil.copy2 usa o atalho nativo no Windows, sem emitir open.
+        _path(args[0])
+        _path(args[1], True)
+    elif event in ("os.chdir", "os.listdir", "os.scandir"):
         _path(args[0] if args and args[0] is not None else ".")
     elif event in ("os.remove", "os.rmdir"):
         name, directory = args
@@ -98,12 +107,56 @@ def _audit(event, args):
         policy.audit(*args)
     elif event in ("os.system", "os.startfile", "os.spawn", "os.exec", "os.posix_spawn"):
         deny(event)
-    elif event == "socket.connect":
+    elif event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
         address = args[1]
-        if not isinstance(address, tuple) or address[0] != "127.0.0.1" or address[1] not in PORTS:
+        if (not isinstance(address, tuple) or len(address) < 2
+                or address[0] != "127.0.0.1" or address[1] not in PORTS):
             deny(event)
-    elif event == "socket.getaddrinfo" and args[0] not in ("127.0.0.1", None):
-        deny(event)
+    elif event == "socket.bind":
+        sock, address = args
+        if not isinstance(address, tuple) or len(address) != 2 or type(address[1]) is not int:
+            deny(event)
+        host, number = address
+        if host == "127.0.0.1":
+            # run._headless_status testa a ocupação da porta com bind.
+            if number != 0 and not _reserved_bind(number):
+                deny(event)
+        elif (address == ("0.0.0.0", 0) and SUITE in _HOST_REJECTION
+              and sock is not None and sock is _wildcard_socket.get()):
+            print("P05 socket.bind curinga efêmero para teste de rejeição", file=sys.stderr, flush=True)
+        else:
+            deny(event)
+    elif event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr", "socket.getnameinfo"):
+        host = args[0]
+        if event == "socket.getnameinfo":
+            if not isinstance(host, tuple) or len(host) < 2:
+                deny(event)
+            host = host[0]
+        if host not in ("127.0.0.1", None):
+            deny(event)
+
+
+def _reserved_bind(number):
+    if SUITE not in ("test_headless", "test_headless_request_cli"):
+        return False
+    if number in PORTS:
+        return True
+    return (SUITE == "test_headless" and sys.argv[1:] == ["--port", str(number)]
+            and (ROOT / f".bind-{number}").is_file())
+
+
+@contextmanager
+def reserve_bind(sock):
+    """Permitir ao segundo launcher repetir o bind, sem autorizar conexão."""
+    host, number = sock.getsockname()
+    if host != "127.0.0.1" or not number:
+        raise ValueError("socket sem porta local")
+    record = ROOT / f".bind-{number}"
+    record.touch(exist_ok=False)
+    try:
+        yield
+    finally:
+        record.unlink()
 
 
 @contextmanager
@@ -123,10 +176,30 @@ def _observe_servers():
     activate = socketserver.TCPServer.server_activate
     close = socketserver.TCPServer.server_close
 
+    if SUITE in _HOST_REJECTION:
+        from http.server import ThreadingHTTPServer
+        bind = ThreadingHTTPServer.server_bind
+
+        def bind_fixture(server):
+            if server.server_address != ("0.0.0.0", 0):
+                return bind(server)
+            # Fazer o bind real, sem o getfqdn do HTTPServer que consultaria
+            # o nome da máquina. Só aceitar clientes locais nesta fixture.
+            token = _wildcard_socket.set(server.socket)
+            try:
+                socketserver.TCPServer.server_bind(server)
+            finally:
+                _wildcard_socket.reset(token)
+            server.server_name, server.server_port = server.server_address
+            verify = server.verify_request
+            server.verify_request = lambda request, addr: addr[0] == "127.0.0.1" and verify(request, addr)
+
+        ThreadingHTTPServer.server_bind = bind_fixture
+
     def start(server):
         activate(server)
         host, number = server.server_address[:2]
-        if host in ("127.0.0.1", "0.0.0.0"):
+        if host == "127.0.0.1" or (host == "0.0.0.0" and SUITE in _HOST_REJECTION):
             server._p05_registration = port(number)
             server._p05_registration.__enter__()
 
@@ -146,7 +219,7 @@ class _InstallPolicy:
     """Preservar a ordem real dos imports e dos handlers atexit das fixtures."""
     @staticmethod
     def find_spec(fullname, path, target=None):
-        if fullname not in ("app.lia.windows_process_launch", "app.lia.validation_sessions",
+        if fullname not in ("app.lia.windows_process_launch", "app.lia.validation_sessions", "app.lia.hygiene_report",
                             "app.lia.engine_process", "app.lia.godot"):
             return None
         spec = PathFinder.find_spec(fullname, path)
@@ -163,10 +236,16 @@ class _InstallPolicy:
                 module.launch_policy = policy.prepare
             elif fullname == "app.lia.validation_sessions":
                 policy.parser = ["-I", "-S", "-B", "-c", module.PARSER]
-            elif os.name == "nt":
-                from p05 import jobs
-                jobs.install(deny)
-                module._job_observer = jobs
+            elif fullname == "app.lia.hygiene_report":
+                module._hub_source = policy.hub_source
+                module._hub_command = policy.hub_command(module._hub_command)
+            elif fullname == "app.lia.engine_process":
+                module.minimal_env = policy.environment(module.minimal_env)
+                module.build_env = policy.environment(module.build_env)
+                if os.name == "nt":
+                    from p05 import jobs
+                    jobs.install(deny)
+                    module._job_observer = jobs
         spec.loader.exec_module = load
         return spec
 

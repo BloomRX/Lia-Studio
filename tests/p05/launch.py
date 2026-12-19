@@ -1,6 +1,7 @@
 """Lista de lançamentos da bancada, compartilhada por Popen e pelo launcher nativo."""
 from __future__ import annotations
 
+import functools
 import os
 from pathlib import Path
 import re
@@ -40,6 +41,36 @@ class LaunchPolicy:
         from .git_policy import prepare
         return prepare(self, args, cwd, env)
 
+    def environment(self, make_env):
+        @functools.wraps(make_env)
+        def isolated():
+            env = make_env()
+            # Preservar os diretórios escolhidos pelo teste e o protocolo Git vazio.
+            env.update({key: os.environ[key] for key in self.env if key in os.environ})
+            return env
+        return isolated
+
+    def hub_source(self):
+        configured = os.environ.get("LIA_AGENTHUB_ROOT")
+        if configured and inside(configured, self.root):
+            source = Path(configured) / "src"
+            if (source / "lia_agenthub/__main__.py").is_file():
+                return source
+        return None
+
+    def hub_command(self, discover):
+        @functools.wraps(discover)
+        def isolated(env):
+            command = discover(env)
+            if env.get("LIA_TEST_SANDBOX") == "1":
+                if command[0] == sys.executable:
+                    if "-E" in command or not env.get("PYTHONPATH") or not inside(env["PYTHONPATH"], self.root):
+                        raise FileNotFoundError
+                elif Path(command[0]).parent != self.root / "bin":
+                    raise FileNotFoundError
+            return command
+        return isolated
+
     def _python(self, args, cwd, env):
         if args == self.parser and inside(cwd, self.root):
             return [sys.executable, *args]
@@ -73,6 +104,14 @@ class LaunchPolicy:
             self.deny("argv")
         exe, *args = map(os.fsdecode, argv)
         cwd = Path(os.path.abspath(cwd or os.getcwd()))
+        # A suíte troca PARSER para exercitar cancelamento e timeout. Só o
+        # original pode passar sem bootstrap em _python, mas as duas formas
+        # precisam sair do diretório do interpretador antes de validar o cwd.
+        parser_fixture = (self.suite == "test_validation_sessions" and self.parser is not None
+                          and args[:-1] == self.parser[:-1])
+        if (exe == sys.executable and (args == self.parser or parser_fixture)
+                and cwd in (REPO, Path(exe).parent)):
+            cwd = self.root / "tmp"
         if (self.suite == "test_agent_accounts" and exe == sys.executable
                 and args == ["--version"] and cwd == Path(exe).parent):
             cwd = self.root

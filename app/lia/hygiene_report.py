@@ -233,13 +233,7 @@ def _hub_source():
     root = Path(__file__).resolve().parents[2]
     configured = os.environ.get("LIA_AGENTHUB_ROOT")
     candidates = [Path(configured)] if configured else []
-    if os.environ.get("LIA_TEST_SANDBOX") == "1":
-        sandbox = Path(os.environ["LIA_TEST_ROOT"])
-        if (not configured or not Path(os.path.abspath(configured)).is_relative_to(sandbox)
-                or not Path(configured).resolve().is_relative_to(sandbox)):
-            return None
-    else:
-        candidates.extend(parent / "Lia-AgentHub" for parent in root.parents)
+    candidates.extend(parent / "Lia-AgentHub" for parent in root.parents)
     for candidate in candidates:
         src = candidate / "src"
         if src.is_absolute() and (src / _HUB_MODULE / "__main__.py").is_file():
@@ -253,16 +247,11 @@ def _hub_command(env):
     else:
         launcher = shutil.which(_HUB_CLI, path=env.get("PATH", ""))
     if launcher and Path(launcher).is_absolute():
-        if env.get("LIA_TEST_SANDBOX") == "1" and Path(launcher).parent != Path(env["LIA_TEST_ROOT"]) / "bin":
-            raise FileNotFoundError
         return [str(launcher), *_HUB_ARGS]
     if sys.executable and not getattr(sys, "frozen", False):
         flags = ["-E", "-P", "-B", "-X", "utf8"]
         installed = PathFinder.find_spec(_HUB_MODULE, [path for path in sys.path if Path(path).is_absolute()])
-        source = _hub_source() if installed is None else None
-        if env.get("LIA_TEST_SANDBOX") == "1" and source is None:
-            raise FileNotFoundError
-        if source:
+        if installed is None and (source := _hub_source()):
             env["PYTHONPATH"] = str(source)
             flags.remove("-E")
         return [sys.executable, *flags, "-m", _HUB_MODULE, *_HUB_ARGS]

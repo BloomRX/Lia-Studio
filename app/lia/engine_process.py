@@ -138,21 +138,10 @@ def _job_prompts(job):
     return found
 
 
-def _environment(keys):
-    env = {key: os.environ[key] for key in keys if os.environ.get(key)}
-    if os.environ.get("LIA_TEST_SANDBOX") == "1":
-        # Preserve inclusive a lista vazia de protocolos permitidos pelo Git.
-        sandbox_keys = ("LIA_TEST_SANDBOX", "LIA_TEST_ROOT", "LIA_TEST_LEASE", "LIA_PROJECTS_DIR",
-                        "LIA_AGENTHUB_ROOT", "HOME", "PATH", "GIT_CONFIG_GLOBAL",
-                        "GIT_CONFIG_NOSYSTEM", "GIT_CEILING_DIRECTORIES", "GIT_ALLOW_PROTOCOL")
-        env.update({key: os.environ[key] for key in sandbox_keys if key in os.environ})
-    return env
-
-
 def minimal_env() -> dict[str, str]:
     """Allow only OS discovery, temporary and user-data directories for Godot."""
     keys = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
-    return _environment(keys)
+    return {key: os.environ[key] for key in keys if os.environ.get(key)}
 
 
 def configure_headless_errors():
@@ -178,7 +167,7 @@ def build_env() -> dict[str, str]:
     necessário às ferramentas do compilador. Não é sandbox: o processo ainda lê o disco
     como o usuário.
     """
-    return _environment(_BUILD_KEYS)
+    return {key: os.environ[key] for key in _BUILD_KEYS if os.environ.get(key)}
 
 
 def _check_win32(success):
@@ -231,13 +220,10 @@ def _reap_job(job, process=None):
                                                        ctypes.byref(accounting), ctypes.sizeof(accounting), None))
         return accounting.active_processes
 
-    if _job_observer is None:
-        if not active():
-            return accounting
-    else:
-        accounting.active_before_terminate = _job_observer.measure(process, active)
-        if not accounting.active_before_terminate:
-            return accounting
+    if _job_observer is not None:
+        accounting.active_before_terminate = _job_observer.measure(process)
+    if not active():
+        return accounting
     _check_win32(_kernel.TerminateJobObject(job, CANCEL_EXIT_CODE))
     deadline = time.monotonic() + 5
     while active():
@@ -310,8 +296,6 @@ class EngineProcess:
             if self._job is None or _winapi.WaitForSingleObject(self._process, 0) != _winapi.WAIT_TIMEOUT:
                 return False
             _check_win32(_kernel.TerminateJobObject(self._job, CANCEL_EXIT_CODE))
-            if _job_observer is not None:
-                self._cancel_requested = True
             return True
 
     def _close_job(self):

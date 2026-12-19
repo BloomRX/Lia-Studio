@@ -20,12 +20,350 @@ import json
 import os
 import stat
 import subprocess
-import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from app.lia import engine_process, hygiene_report, local_model_chat, storage
-from p05 import bench, fakes, launch, lockdep
+from p05 import bench, fakes, inventory, launch, lockdep
+
+
+def refuse(reason):
+    raise bench.Violation(reason)
+
+
+def is_junction(path):
+    if hasattr(path, "is_junction"):
+        return path.is_junction()
+    return path.lstat().st_reparse_tag == stat.IO_REPARSE_TAG_MOUNT_POINT
+
+
+# WindowsPath.is_mount existe no 3.11, mas sempre lança NotImplementedError.
+mount_query = os.path.ismount if os.name == "nt" and sys.version_info < (3, 12) else Path.is_mount
+
+
+class Inventory(unittest.TestCase):
+    def test_inventory(self):
+        inventory.check_contract(self, sandbox._audit)
+
+    def test_inventory_is_specific_to_the_interpreter(self):
+        for version, count, included, excluded in (
+            ((3, 11, 0), 184, "ctypes.seh_exception", "time.sleep"),
+            ((3, 14, 3), 192, "time.sleep", "ctypes.seh_exception"),
+        ):
+            catalog = inventory.check_version("cpython", (*version, "final", 0))
+            self.assertEqual(sum(map(len, catalog.table.values())), count)
+            self.assertNotIn(excluded, set().union(*catalog.classified.values()))
+            self.assertIn(included, set().union(*catalog.classified.values()))
+            if sys.version_info[:3] == version:
+                sys.audit(included)
+                with (patch.object(sandbox, "deny", refuse),
+                      self.assertRaisesRegex(bench.Violation, "sem classificação")):
+                    sys.audit(excluded)
+        for impl, version in (("cpython", (3, 11, 1, "final", 0)), ("pypy", sys.version_info),
+                              ("cpython", (3, 14, 3, "candidate", 1))):
+            with self.assertRaisesRegex(AssertionError, "sem inventário.*3.11.0, 3.14.3"):
+                inventory.check_version(impl, version)
+
+    def test_unclassified_event_or_function_fails(self):
+        with (patch.object(sandbox, "deny", refuse),
+              self.assertRaisesRegex(bench.Violation, "sem classificação")):
+            sys.audit("p05.unclassified")
+        if os.name == "nt":
+            for module in (os, os.path):
+                with (patch.object(module, "unclassified", lambda: None, create=True),
+                      self.assertRaisesRegex(AssertionError, "unclassified")):
+                    inventory.check_contract(self, sandbox._audit)
+
+    def test_wrappers_refuse_external_metadata(self):
+        # Até um mutante que deixe a consulta passar só atinge nossa fixture.
+        with bench.fresh() as (inner, _):
+            outside = sandbox.ROOT / "projects"
+            with (patch.object(sandbox._paths, "root", inner),
+                  patch.object(sandbox._paths, "deny", refuse)):
+                for key, module in (("os", os), ("os.path", os.path)):
+                    for name in inventory.WRAPPED[key]:
+                        if hasattr(module, name):
+                            args = (outside, os.F_OK) if name == "access" else (outside,)
+                            with self.subTest(name=name), self.assertRaises(bench.Violation):
+                                getattr(module, name)(*args)
+                with self.assertRaises(bench.Violation):
+                    mount_query(outside)
+
+    def test_extended_paths_rejected_before_io(self):
+        if os.name != "nt":
+            return
+        from p05 import metadata
+        good = "\\\\?\\" + str(sandbox.ROOT / "projects")
+        self.assertTrue(stat.S_ISDIR(os.stat(good).st_mode))
+        # Não deixar nem um mutante enviar UNC ao sistema.
+        with (patch.object(sandbox._paths, "deny", refuse),
+              patch.object(metadata, "_lstat", side_effect=AssertionError) as query,
+              patch.object(os.path, "abspath", side_effect=AssertionError)):
+            for path in (r"\\?\UNC\fixture.invalid\share\x", r"\\?\pipe\fixture",
+                         r"\\?\GLOBALROOT\Device\fixture", r"\\?\Volume{00000000}\x",
+                         r"\\?\C:relative", r"\\.\pipe\fixture", r"\\.\C:\x",
+                         "//?/UNC/fixture.invalid/share/x"):
+                with self.subTest(path=path):
+                    with self.assertRaisesRegex(bench.Violation, "caminho inválido"):
+                        os.stat(path)
+                    with self.assertRaisesRegex(bench.Violation, "caminho inválido"):
+                        sys.audit("open", path, "r", os.O_RDONLY)
+            query.assert_not_called()
+
+    def test_link_itself_and_ancestors(self):
+        with bench.fresh() as (inner, _):
+            link = inner / "local-link"
+            target = sandbox.ROOT / "projects"
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(target), str(link))
+            else:
+                link.symlink_to(target, target_is_directory=True)
+            try:
+                with (patch.object(sandbox._paths, "root", inner),
+                      patch.object(sandbox._paths, "deny", refuse)):
+                    self.assertEqual(link.lstat(), os.stat(link, follow_symlinks=False))
+                    self.assertTrue(os.path.lexists(link))
+                    self.assertTrue(os.readlink(link))
+                    self.assertEqual(os.path.islink(link), os.name != "nt")
+                    if os.name == "nt":
+                        self.assertTrue(is_junction(link))
+                    for follow in (os.stat, os.path.exists, os.path.realpath, mount_query):
+                        with self.subTest(op=follow), self.assertRaises(bench.Violation):
+                            follow(link)
+                    for own in (os.lstat, os.path.lexists, os.path.islink, os.readlink):
+                        with self.subTest(op=own), self.assertRaises(bench.Violation):
+                            own(link / "child")
+            finally:
+                if os.name == "nt":
+                    link.rmdir()
+                else:
+                    link.unlink()
+
+    def test_audit_chdir(self):
+        sys.audit("os.chdir", str(sandbox.ROOT))
+        sys.audit("os.chdir", str(bench.REPO))
+        with (patch.object(sandbox._paths, "deny", refuse),
+              self.assertRaises(bench.Violation)):
+            sys.audit("os.chdir", str(sandbox.ROOT.parent))
+
+    def test_audit_windows_copy(self):
+        local = str(sandbox.ROOT / "sample")
+        repo = str(bench.REPO / "README.md")
+        if sys.version_info[:3] == (3, 11, 0):
+            # copy2 delega a open no 3.11 e o evento do 3.14 é desconhecido.
+            import shutil
+            with patch.object(sandbox, "deny", refuse), self.assertRaisesRegex(bench.Violation, "sem classificação"):
+                sys.audit("_winapi.CopyFile2", repo, local, 0)
+            with patch.object(sandbox, "_path", wraps=sandbox._path) as check:
+                shutil.copy2(repo, local)
+                check.assert_any_call(repo, False)
+                check.assert_any_call(local, True)
+            with patch.object(sandbox._paths, "deny", refuse), self.assertRaisesRegex(bench.Violation, "escrita"):
+                sys.audit("open", repo, "w", os.O_WRONLY)
+            return
+        sys.audit("_winapi.CopyFile2", repo, local, 0)
+        with patch.object(sandbox._paths, "deny", refuse):
+            with self.assertRaises(bench.Violation):
+                sys.audit("_winapi.CopyFile2", local, repo, 0)
+            with self.assertRaises(bench.Violation):
+                sys.audit("_winapi.CopyFile2", str(sandbox.ROOT.parent / "sample"), local, 0)
+
+    def test_audit_datagrams_and_bind(self):
+        local = ("127.0.0.1", 12345)
+        with patch.object(sandbox, "deny", refuse):
+            for event in ("socket.connect", "socket.sendto", "socket.sendmsg"):
+                with sandbox.port(local[1]):
+                    sys.audit(event, None, local)
+                    for target in (("192.0.2.1", local[1]), ("127.0.0.1", 12346), None):
+                        with self.subTest(event=event, target=target), self.assertRaises(bench.Violation):
+                            sys.audit(event, None, target)
+                with self.subTest(revoked=event), self.assertRaises(bench.Violation):
+                    sys.audit(event, None, local)
+            sys.audit("socket.bind", None, ("127.0.0.1", 0))
+            for host in ("0.0.0.0", "", "::", "::1", "localhost", "192.0.2.1"):
+                with self.subTest(bind=host), self.assertRaises(bench.Violation):
+                    sys.audit("socket.bind", None, (host, 0))
+
+    def test_wildcard_requires_the_exact_http_fixture_and_an_ephemeral_port(self):
+        sock = object()
+        token = sandbox._wildcard_socket.set(sock)
+        try:
+            with patch.object(sandbox, "deny", refuse):
+                with self.assertRaises(bench.Violation):
+                    sys.audit("socket.bind", sock, ("0.0.0.0", 0))
+                for suite in ("test_app_discovery", "test_external_engine_inspection"):
+                    with patch.object(sandbox, "SUITE", suite), redirect_stderr(io.StringIO()) as log:
+                        sys.audit("socket.bind", sock, ("0.0.0.0", 0))
+                        self.assertIn("socket.bind", log.getvalue())
+                        with self.assertRaises(bench.Violation):
+                            sys.audit("socket.bind", object(), ("0.0.0.0", 0))
+                        for address in (("0.0.0.0", 8080), ("192.0.2.1", 0), ("127.0.0.1", 8080),
+                                        ("::", 0), ("0.0.0.0", False), ("0.0.0.0", 0, 0), None):
+                            with self.subTest(suite=suite, address=address), self.assertRaises(bench.Violation):
+                                sys.audit("socket.bind", sock, address)
+        finally:
+            sandbox._wildcard_socket.reset(token)
+
+    def test_audit_name_resolution(self):
+        with patch.object(sandbox, "deny", refuse):
+            for event in ("socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr",
+                          "socket.getnameinfo"):
+                def emit(host):
+                    if event == "socket.getnameinfo":
+                        sys.audit(event, (host, 80))
+                    elif event == "socket.getaddrinfo":
+                        sys.audit(event, host, 80, 0, 0, 0)
+                    else:
+                        sys.audit(event, host)
+
+                emit("127.0.0.1")
+                for host in ("fixture.invalid", "192.0.2.1"):
+                    with self.subTest(event=event, host=host), self.assertRaises(bench.Violation):
+                        emit(host)
+
+    def test_headless_bind_requires_a_live_reservation(self):
+        import socket
+
+        with socket.socket() as sock, patch.object(sandbox, "deny", refuse):
+            sock.bind(("127.0.0.1", 0))
+            address = sock.getsockname()
+            number = address[1]
+            with patch.object(sandbox, "SUITE", "test_headless_request_cli"):
+                with self.assertRaises(bench.Violation):
+                    sys.audit("socket.bind", None, address)
+                with sandbox.port(number):
+                    sys.audit("socket.bind", None, address)
+                with self.assertRaises(bench.Violation):
+                    sys.audit("socket.bind", None, address)
+            with patch.object(sandbox, "SUITE", "test_headless"):
+                with sandbox.reserve_bind(sock):
+                    with self.assertRaises(bench.Violation):
+                        sys.audit("socket.bind", None, address)
+                    with patch.object(sys, "argv", ["run.py", "--port", str(number)]):
+                        sys.audit("socket.bind", None, address)
+                        with self.assertRaises(bench.Violation):
+                            sys.audit("socket.connect", None, address)
+                with patch.object(sys, "argv", ["run.py", "--port", str(number)]):
+                    with self.assertRaises(bench.Violation):
+                        sys.audit("socket.bind", None, address)
+
+
+class NonGoals(unittest.TestCase):
+    """Ausência de detecção demonstrada só com entradas da própria fixture."""
+
+    def test_native_calls_are_not_intercepted(self):
+        if os.name != "nt":
+            return
+        import _winapi
+        import ctypes
+        import nt
+
+        outside = str(sandbox.ROOT / "gitconfig")
+        attributes = engine_process.windows_process_launch.bind(
+            ctypes.WinDLL("kernel32", winmode=0x800), "GetFileAttributesW",
+            ctypes.c_uint32, ctypes.c_wchar_p)
+        with (patch.object(sandbox._paths, "root", sandbox.ROOT / "projects"),
+              patch.object(sandbox._paths, "deny", refuse)):
+            with self.assertRaises(bench.Violation):
+                os.stat(outside)
+            if hasattr(nt, "_path_exists"):
+                self.assertTrue(nt._path_exists(outside))
+            else:
+                self.assertEqual(Path(nt._getfinalpathname(outside)).name, "gitconfig")
+            self.assertGreater(nt.stat(outside).st_size, 0)
+            self.assertNotEqual(attributes(outside), 0xffffffff)
+            handle = _winapi.CreateFile(outside, 0, 7, 0, 3, 0, 0)  # OPEN_EXISTING
+            _winapi.CloseHandle(handle)
+
+    def test_link_swap_after_check_is_not_detected(self):
+        from p05 import metadata
+
+        # Intercalar a troca entre a última inspeção e a abertura, sem corrida
+        # de agendamento. O destino também pertence à nossa raiz descartável.
+        with bench.fresh() as (inner, _):
+            local = inner / "swapped"
+            local.mkdir()
+            target = sandbox.ROOT / "projects"
+            source = local / "sample"
+            source.write_bytes(b"before")
+            (target / "sample").write_bytes(b"after")
+            original = metadata._lstat
+
+            def swap(path):
+                info = original(path)
+                if path == source:
+                    local.rename(inner / "previous")
+                    if os.name == "nt":
+                        import _winapi
+                        _winapi.CreateJunction(str(target), str(local))
+                    else:
+                        local.symlink_to(target, target_is_directory=True)
+                return info
+
+            try:
+                with (patch.object(sandbox._paths, "root", inner),
+                      patch.object(sandbox._paths, "deny", refuse),
+                      patch.object(metadata, "_lstat", swap)):
+                    self.assertEqual(source.read_bytes(), b"after")
+                    with self.assertRaises(bench.Violation):
+                        source.read_bytes()
+            finally:
+                if os.name == "nt" and is_junction(local):
+                    local.rmdir()
+                elif local.is_symlink():
+                    local.unlink()
+
+    def test_short_names_and_streams_are_not_resolved(self):
+        if os.name != "nt":
+            return
+        import nt
+        # Um nome 8.3 é tratado literalmente, sem tentar expandir aliases.
+        with patch.object(sandbox._paths, "deny", refuse):
+            sandbox._path(sandbox.ROOT / "FIXTUR~1")
+            source = str(sandbox.ROOT / "gitconfig")
+            stream = source + "::$DATA"
+            with self.assertRaisesRegex(bench.Violation, "caminho inválido"):
+                sandbox._path(stream)
+            # A regra lexical sobre ':' não faz inventário de streams NTFS.
+            self.assertEqual(nt.stat(stream).st_size, os.stat(source).st_size)
+
+    def test_child_compile_is_not_visible_in_parent(self):
+        from app.lia import validation_sessions
+
+        observed = []
+
+        def watch(event, args):
+            if observed is not None and event == "compile" and args[1] == "<source>":
+                observed.append(True)
+
+        sys.addaudithook(watch)
+        try:
+            compile("pass", "<source>", "exec")
+            self.assertEqual(observed, [True])
+            observed.clear()
+            command = [sys.executable, "-I", "-S", "-B", "-c", validation_sessions.PARSER]
+            result = engine_process.run_command(command, cwd=sandbox.ROOT, timeout=10, input_data=b"if")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(observed, [])
+        finally:
+            observed = None
+
+    def test_side_channel_and_system_dns_are_not_detected(self):
+        import time
+        # Só eventos locais. Nenhuma consulta DNS é enviada.
+        with patch.object(sandbox, "deny", side_effect=AssertionError) as denial:
+            self.assertIsInstance(time.perf_counter_ns(), int)
+            sys.audit("socket.gethostname")
+            sys.audit("socket.getnameinfo", ("127.0.0.1", 0))
+            denial.assert_not_called()
+
+    def test_unpinned_python_is_refused_by_contract_not_detected_by_hook(self):
+        other = (3, 14, 4, "final", 0)
+        with self.assertRaisesRegex(AssertionError, "inventário"):
+            inventory.check_version("cpython", other)
+        with patch.object(sys, "version_info", other):
+            sys.audit("socket.gethostname")
 
 
 class Isolation(unittest.TestCase):
@@ -102,9 +440,6 @@ class Isolation(unittest.TestCase):
     def test_metadata_rejected_before_first_filesystem_query(self):
         from p05 import metadata
 
-        def refuse(event):
-            raise bench.Violation(event)
-
         paths = metadata.Paths(sandbox.ROOT, sandbox.policy, refuse)
         module = Path(sys.base_prefix) / "Lib/site-packages/lia_agenthub/__init__.py"
         paths.read = (*paths.read, module.parents[2])
@@ -119,8 +454,9 @@ class Isolation(unittest.TestCase):
     def test_fixture_metadata_and_relative_descriptor(self):
         from app.lia import godot
 
-        with tempfile.TemporaryDirectory(prefix="lia-cli-request-") as folder:
-            store = storage.Storage(Path(folder) / "studio")
+        # Usar o mesmo temporário da bancada, com ACL herdada no Windows.
+        with bench._temporary_root() as folder:
+            store = storage.Storage(folder / "studio")
             pid = store.create_project("Jogo de fixture")["id"]
             base = store.project_path(pid)
             game = base / "nested"
@@ -152,13 +488,13 @@ class Isolation(unittest.TestCase):
     def test_godot_discovery_keeps_fixture_after_tool_directories(self):
         from app.lia import godot, godot_runs
 
-        with tempfile.TemporaryDirectory() as folder:
-            store = storage.Storage(Path(folder) / "studio")
+        with bench._temporary_root() as folder:
+            store = storage.Storage(folder / "studio")
             pid = store.create_project("Studio fixture")["id"]
-            exe = Path(folder) / ("godot4" + bench.SUFFIX)
+            exe = folder / ("godot4" + bench.SUFFIX)
             exe.touch()
             exe.chmod(0o700)
-            with patch.dict(os.environ, PATH=os.environ["PATH"] + os.pathsep + folder):
+            with patch.dict(os.environ, PATH=os.environ["PATH"] + os.pathsep + str(folder)):
                 inspection = godot_runs.get_config(store, pid)["inspection"]
                 self.assertEqual(inspection["status"], "invalid_project")
                 self.assertIn({"path": str(exe), "source": "PATH"}, inspection["candidates"])
@@ -171,8 +507,8 @@ class Isolation(unittest.TestCase):
         from app.lia import godot
         from p05 import metadata
 
-        with tempfile.TemporaryDirectory() as folder, bench.fresh() as (nested, _):
-            target = Path(folder) / "real"
+        with bench._temporary_root() as folder, bench.fresh() as (nested, _):
+            target = folder / "real"
             target.mkdir()
             descriptor = target / "project.godot"
             descriptor.touch()
@@ -201,9 +537,6 @@ class Isolation(unittest.TestCase):
 
     def test_separate_temp_and_venv_with_relative_cwd(self):
         from p05 import metadata
-
-        def refuse(event):
-            raise bench.Violation(event)
 
         which = bench.shutil.which
 
@@ -248,9 +581,6 @@ class Isolation(unittest.TestCase):
             self.probe("N-2-native")
 
     def test_git_rejects_outside_destinations_and_unknown_options_before_spawn(self):
-        def refuse(event):
-            raise bench.Violation(event)
-
         policy = launch.LaunchPolicy(sandbox.ROOT, "test_sandbox", refuse, set())
         target = sandbox.ROOT / "tmp"
         outside = str(bench.REPO / "forbidden")
@@ -333,105 +663,135 @@ class Isolation(unittest.TestCase):
         with self.assertRaises(ValueError):
             totals(output + "Ran 2 tests in 1s\n")
 
-    def test_internal_job_one_then_zero_only_waits_in_the_sandbox(self):
+    def test_run_command_one_then_zero_is_still_an_orphan(self):
         if os.name != "nt":
             return
         from p05 import jobs
 
         for observer in (None, jobs):
             counts = iter((1, 0))
+            snapshots = iter(((23,), ()))
+            sampled = []
 
             def query(job, kind, buffer, *_):
-                if kind == engine_process._JOB_BASIC_ACCOUNTING_INFORMATION:
+                if kind == jobs._JOB_BASIC_PROCESS_ID_LIST:
+                    sampled.append(next(snapshots))
+                    ids = buffer._obj
+                    ids.assigned = ids.count = len(sampled[-1])
+                    ids.pids[:ids.count] = sampled[-1]
+                elif kind == engine_process._JOB_BASIC_ACCOUNTING_INFORMATION:
                     buffer._obj.active_processes = next(counts)
                 return True
 
-            with (patch.object(engine_process, "_job_observer", observer),
+            process = engine_process.EngineProcess(10, 11, 12, None, None)
+            with (self.subTest(isolated=observer is jobs),
+                  patch.object(engine_process, "_job_observer", observer),
+                  patch.object(engine_process, "_start", return_value=process),
                   patch.object(engine_process, "_kernel") as kernel,
                   patch.object(engine_process, "_winapi") as win,
-                  patch.object(jobs, "_winapi", win),
+                  patch.object(jobs, "_console_host", return_value=19),
+                  patch.object(jobs, "_deny", refuse),
                   patch.object(engine_process.time, "sleep", side_effect=AssertionError)):
                 kernel.QueryInformationJobObject.side_effect = query
                 win.WAIT_TIMEOUT, win.WAIT_OBJECT_0 = 258, 0
                 win.WaitForSingleObject.return_value = win.GetExitCodeProcess.return_value = 0
-                process = engine_process.EngineProcess(10, 11, 12, None, None)
-                self.assertEqual(process.wait()["exit_code"], 0)
                 if observer is None:
-                    kernel.TerminateJobObject.assert_called_once_with(12, engine_process.CANCEL_EXIT_CODE)
+                    result = engine_process.run_command([sys.executable, "--version"], timeout=1)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(sampled, [])
                     self.assertEqual(set(process.resource_usage()), {
                         "elapsed_ms", "job_cpu_ms", "job_process_count", "job_active_processes"})
                 else:
-                    kernel.TerminateJobObject.assert_not_called()
-                    bench.check_job(process)
+                    with self.assertRaisesRegex(bench.Violation, "descendente vivo"):
+                        engine_process.run_command([sys.executable, "--version"], timeout=1)
+                    self.assertEqual(sampled, [(23,)])
+                    self.assertEqual(process.resource_usage()["active_before_terminate"], 1)
+                kernel.TerminateJobObject.assert_called_once_with(12, engine_process.CANCEL_EXIT_CODE)
                 self.assertEqual(process.resource_usage()["job_active_processes"], 0)
+                self.assertIsNone(process._job)
+
+    def test_job_excludes_only_root_and_its_own_console_host(self):
+        if os.name != "nt":
+            return
+        from p05 import jobs
+
+        process = Mock(pid=11, _process=10, _job=12)
+
+        def host(handle, kind, buffer, *_):
+            self.assertEqual((handle, kind), (10, 49))
+            buffer._obj.value = 20 | 3
+            return 0
+
+        for members, count in (({11}, 0), ({11, 20}, 0), ({20, 24}, 1), ({24, 28}, 2)):
+            with (self.subTest(members=members),
+                  patch.object(jobs, "_members", return_value=members.copy()) as read,
+                  patch.object(jobs, "_query_process", side_effect=host),
+                  patch.object(engine_process.time, "sleep", side_effect=AssertionError)):
+                self.assertEqual(jobs.measure(process), count)
+                read.assert_called_once_with(12)
+        with (patch.object(jobs, "_members", return_value={24}),
+              patch.object(jobs, "_query_process", return_value=-1)):
+            self.assertEqual(jobs.measure(process), 1)
+
+    def test_job_truncated_snapshot_cannot_pass_or_retry(self):
+        if os.name != "nt":
+            return
+        from p05 import jobs
+
+        def incomplete(job, kind, buffer, *_):
+            buffer._obj.assigned = 1
+            return True
+
+        with (patch.object(engine_process._kernel, "QueryInformationJobObject", side_effect=incomplete) as query,
+              patch.object(jobs, "_deny", refuse),
+              self.assertRaisesRegex(bench.Violation, "incompleta")):
+            jobs._members(12)
+        query.assert_called_once()
 
     def _observe_child_after_parent_exit(self, release):
+        import _winapi
         from p05 import jobs
-        measure = jobs.measure
-        counts = []
+        members = jobs._members
+        handles = []
 
-        def refuse(reason):
-            raise bench.Violation(reason)
-
-        def observe(process, active):
-            def sample():
-                counts.append(active())
-                if release and len(counts) == 1:
-                    (sandbox.ROOT / "job-release").touch()
-                return counts[-1]
-            return measure(process, sample)
+        def observe(job):
+            ids = members(job)
+            pid = int((sandbox.ROOT / "job-ready").read_text(encoding="ascii"))
+            self.assertIn(pid, ids)
+            child = _winapi.OpenProcess(0x00101000, False, pid)  # sincronização e consulta
+            self.addCleanup(_winapi.CloseHandle, child)
+            handles.append(child)
+            self.assertEqual(_winapi.WaitForSingleObject(child, 0), _winapi.WAIT_TIMEOUT)
+            if release:
+                (sandbox.ROOT / "job-release").touch()
+                self.assertEqual(_winapi.WaitForSingleObject(child, 5000), _winapi.WAIT_OBJECT_0)
+            return ids
 
         for name in ("job-ready", "job-release", "job-done"):
             self.addCleanup((sandbox.ROOT / name).unlink, missing_ok=True)
         process = engine_process.start([*bench.BOOT, "tests/p05/test_sandbox.py", "--job-parent"],
                                        sandbox.ROOT, engine_process.minimal_env())
         self.addCleanup(process.close)
-        with patch.object(jobs, "measure", observe), patch.object(jobs, "_deny", refuse):
-            if release:
-                self.assertEqual(process.wait(15)["exit_code"], 0)
-                self.assertTrue((sandbox.ROOT / "job-done").exists())
-                self.assertEqual(counts[-1], 0)
-                bench.check_job(process)
-            else:
-                with self.assertRaisesRegex(bench.Violation, "descendente vivo"):
-                    process.wait(15)
-                self.assertGreater(process.resource_usage()["active_before_terminate"], 0)
-                self.assertTrue((sandbox.ROOT / "job-ready").exists())
-                self.assertFalse((sandbox.ROOT / "job-done").exists())
-        self.assertGreater(counts[0], 0)
-        self.assertGreater(len(counts), 1)
+        with (patch.object(jobs, "_members", side_effect=observe) as snapshot,
+              patch.object(jobs, "_deny", refuse),
+              self.assertRaisesRegex(bench.Violation, "descendente vivo")):
+            process.wait(15)
+        snapshot.assert_called_once()
+        self.assertEqual(_winapi.WaitForSingleObject(handles[0], 5000), _winapi.WAIT_OBJECT_0)
+        self.assertEqual(_winapi.GetExitCodeProcess(handles[0]), 0 if release else engine_process.CANCEL_EXIT_CODE)
+        self.assertEqual((sandbox.ROOT / "job-done").exists(), release)
+        self.assertGreater(process.resource_usage()["active_before_terminate"], 0)
         self.assertEqual(process.resource_usage()["job_active_processes"], 0)
+        self.assertIsNone(process._job)
+        self.assertNotIn(process, engine_process._active_jobs)
 
-    def test_job_child_exits_just_after_parent(self):
+    def test_job_child_exits_just_after_parent_still_fails(self):
         if os.name == "nt":
             self._observe_child_after_parent_exit(release=True)
 
-    def test_job_child_still_alive_at_deadline_fails_even_after_cleanup(self):
+    def test_job_live_child_fails_even_after_cleanup(self):
         if os.name == "nt":
             self._observe_child_after_parent_exit(release=False)
-
-    def test_job_deadline_does_not_restart_when_the_count_changes(self):
-        if os.name != "nt":
-            return
-        from p05 import jobs
-
-        with patch.object(jobs, "time") as clock:
-            now = 0.
-
-            def advance(delay):
-                nonlocal now
-                self.assertGreater(delay, 0)
-                now += delay
-
-            def active():
-                if now >= jobs._QUIESCENCE_TIMEOUT:
-                    self.fail("nova consulta após o prazo do Job")
-                return 2 if now < jobs._QUIESCENCE_TIMEOUT / 2 else 1
-
-            clock.monotonic.side_effect = lambda: now
-            clock.sleep.side_effect = advance
-            self.assertEqual(jobs.measure(Mock(_cancel_requested=True), active), 1)
-            self.assertAlmostEqual(now, jobs._QUIESCENCE_TIMEOUT)
 
     def test_job_final_count_must_be_zero(self):
         for before in (0, 1):
@@ -493,6 +853,25 @@ class Isolation(unittest.TestCase):
         self.assertEqual(bench.validate(child), sandbox.ROOT)
         self.assertNotIn("PARENT_ONLY", child)
         self.assertNotIn("LIA_TEST_SANDBOX", explicit)
+
+    def test_parser_substitutions_keep_bootstrap_and_private_cwd(self):
+        from app.lia import validation_sessions
+
+        policy = launch.LaunchPolicy(sandbox.ROOT, "test_validation_sessions", refuse, set())
+        policy.parser = ["-I", "-S", "-B", "-c", validation_sessions.PARSER]
+        original = [sys.executable, *policy.parser]
+        fixture = [*original[:-1], "pass"]
+        for cwd in (bench.REPO, Path(sys.executable).parent):
+            for argv, expected in ((original, original), (fixture, [*bench.BOOT, "--fixture", "pass"])):
+                command, folder, env = policy.prepare(argv, cwd, engine_process.minimal_env())
+                self.assertEqual(command, expected)
+                self.assertEqual(folder, sandbox.ROOT / "tmp")
+                self.assertEqual(bench.validate(env), sandbox.ROOT)
+        with self.assertRaisesRegex(bench.Violation, "cwd"):
+            policy.prepare(fixture, sandbox.ROOT.parent, None)
+        policy.suite = "test_engine_process"
+        with self.assertRaisesRegex(bench.Violation, "cwd"):
+            policy.prepare(fixture, Path(sys.executable).parent, None)
 
     def test_engine_fixtures_keep_their_arguments_and_sandbox(self):
         policy = launch.LaunchPolicy(sandbox.ROOT, "test_engine_process", sandbox.deny, set())
@@ -645,7 +1024,7 @@ if __name__ == "__main__":
         os._exit(0)
     elif sys.argv[1:2] == ["--job-child"]:
         from p05.negative import _wait
-        (sandbox.ROOT / "job-ready").touch()
+        (sandbox.ROOT / "job-ready").write_text(str(os.getpid()), encoding="ascii")
         _wait("job-release")
         (sandbox.ROOT / "job-done").touch()
         os._exit(0)

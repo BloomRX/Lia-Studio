@@ -3,6 +3,7 @@ import ctypes  # sysconfig resolve a instalação do interpretador na importaç�
 import functools
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
@@ -58,11 +59,14 @@ class Paths:
                 yield value, source
         return candidates
 
-    def check(self, name, writing=False, *, unlink=False, metadata=False, depth=0):
+    def check(self, name, writing=False, *, unlink=False, metadata=False, follow_symlinks=True, depth=0):
         if isinstance(name, int) or name is None or name == os.devnull:
             return
         raw = os.fsdecode(name)
-        if os.name == "nt" and raw.startswith("\\\\?\\"):
+        if os.name == "nt" and raw.replace("/", "\\").startswith("\\\\"):
+            # Não transformar UNC, dispositivos ou caminhos NT em nomes relativos ao cwd.
+            if not re.match(r"^\\\\\?\\[A-Za-z]:\\", raw):
+                self.deny("caminho inválido")
             raw = raw[4:]
         path = Path(os.path.abspath(raw))
         if depth > 32 or (os.name == "nt" and (":" in str(path)[2:] or path.drive.startswith("\\\\"))):
@@ -84,6 +88,10 @@ class Paths:
         # de cada link/junction antes de seguir o próximo componente.
         current = base
         parts = path.parts[len(base.parts):]
+        if not follow_symlinks:
+            # Verificar a cadeia até o pai. O último componente é o objeto
+            # consultado, mesmo se apontar para fora da bancada.
+            parts = parts[:-1]
         for index, part in enumerate(parts):
             current = current / part
             try:
@@ -171,7 +179,9 @@ class Paths:
                 if attr == "realpath" and Path(os.fsdecode(checked)) == self.system:
                     # O launcher de icacls normaliza o cwd antes de substituí-lo.
                     return os.fspath(path)
-                self.check(checked if checked is not None else ".", metadata=True)
+                follow = (attr not in ("lstat", "islink", "isjunction", "lexists", "readlink")
+                          and kwargs.get("follow_symlinks", True))
+                self.check(checked if checked is not None else ".", metadata=True, follow_symlinks=follow)
                 return original(path, *args, **kwargs)
             return call
 
@@ -179,6 +189,7 @@ class Paths:
         # pathlib. No POSIX, os.path já delega para os.stat/os.lstat.
         for attr in ("stat", "lstat", "scandir", "listdir", "access", "readlink"):
             setattr(os, attr, guarded(getattr(os, attr), attr))
-        for attr in ("exists", "lexists", "isfile", "isdir", "islink", "isjunction", "realpath"):
+        for attr in ("exists", "lexists", "isfile", "isdir", "islink", "isjunction", "realpath",
+                     "ismount", "isdevdrive"):
             if hasattr(os.path, attr):
                 setattr(os.path, attr, guarded(getattr(os.path, attr), attr))
