@@ -125,6 +125,8 @@ def _load(storage):
 
 
 def _save(storage, data):
+    # Writers take stage_lock before _LOCK, as development_policy does.
+    # The structured write reenters stage_lock while both are held.
     validate(data)
     try:
         storage.write_structured_global(NAME, data)
@@ -422,7 +424,7 @@ def create(storage, body):
     if (not isinstance(body, dict) or set(body) != {"agent", "name"}
         or not isinstance(body["agent"], str) or body["agent"] not in AGENTS):
         raise StorageError("escolha o agente e informe o nome da conta")
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         data = _load(storage)
         key = uuid.uuid4().hex
         row = {"agent": body["agent"], "profile": uuid.uuid4().hex, "identity": None, "name": _name(body["name"]),
@@ -437,7 +439,7 @@ def update(storage, account_id, body):
         or any(type(body[k]) is not bool for k in _OPTIONS - {"name"})
         or body["default"] and not body["enabled"]):
         raise StorageError("informe nome, estado, preferência e condição de cobrança da conta")
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         data = _load(storage)
         row = _row(data, account_id)
         if _busy(_key(storage, account_id)):
@@ -498,15 +500,17 @@ def _wait_console(key, agent, action, process):
 
 
 def _launch_console(key, agent, action, argv, cwd, env):
-    with _LOCK:
-        process = _native(argv, cwd, env)
-        try:
+    # operate keeps the account reserved in _IN_USE until this handoff ends.
+    process = _native(argv, cwd, env)
+    try:
+        with _LOCK:
             _LIVE[key] = action
-            threading.Thread(target=_wait_console, args=(key, agent, action, process), daemon=True).start()
-        except BaseException:
+        threading.Thread(target=_wait_console, args=(key, agent, action, process), daemon=True).start()
+    except BaseException:
+        with _LOCK:
             _LIVE.pop(key, None)
-            process.close()
-            raise
+        process.close()
+        raise
 
 
 class _Rpc:
@@ -768,16 +772,20 @@ def operate(storage, account_id, action, body, candidates):
             if not row["enabled"]:
                 raise StorageError("habilite a conta antes de abrir a autenticação")
             # Keep older sessions and credentials out of a reauthentication that may choose a different identity.
-            previous = profile_path(storage, row["profile"])
-            if previous.is_dir():
+            previous_profile = row["profile"]
+            previous = profile_path(storage, previous_profile)
+            rotate_profile = previous.is_dir()  # The CLI may remove the directory on logout.
+            if rotate_profile:
                 if row["agent"] == "claude" and probe(storage, row, exe)["state"] == "unavailable":
                     raise StorageError("o Claude Code não confirmou o diretório de autenticação deste perfil")
                 if _capture(_command(row["agent"], exe, "logout"), previous, profile_env(storage, row)).returncode != 0:
                     raise StorageError("o CLI não confirmou a desconexão do perfil anterior")
-            with _LOCK:
+            with storage.stage_lock, _LOCK:
                 data = _load(storage)
                 row = _row(data, account_id)
-                if previous.is_dir():
+                if row["profile"] != previous_profile or row["agent"] != agent:
+                    raise StorageError("o perfil da conta mudou durante a autenticação")
+                if rotate_profile:
                     row["profile"] = uuid.uuid4().hex
                 row["identity"] = None
                 row["subscription_only"] = False
@@ -808,7 +816,7 @@ def operate(storage, account_id, action, body, candidates):
             if path.is_dir() and (not exe or _capture(_command(row["agent"], exe, "logout"), path,
                                                        profile_env(storage, row)).returncode != 0):
                 raise StorageError("o CLI não confirmou a desconexão desta conta")
-            with _LOCK:
+            with storage.stage_lock, _LOCK:
                 data = _load(storage)
                 row = _row(data, account_id)
                 row.update(profile=uuid.uuid4().hex, identity=None, subscription_only=False)
@@ -819,7 +827,7 @@ def operate(storage, account_id, action, body, candidates):
             path = profile_path(storage, row["profile"])
             if path.is_dir() and (not exe or probe(storage, row, exe)["state"] != "disconnected"):
                 raise StorageError("desconecte a conta pelo CLI oficial antes de remover o cadastro")
-            with _LOCK:
+            with storage.stage_lock, _LOCK:
                 data = _load(storage)
                 del data["accounts"][account_id]
                 _save(storage, data)
@@ -936,7 +944,7 @@ def check_execution(storage, account_id, row, exe):
 
 
 def _remember_identity(storage, account_id, status, *, enroll=True):
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         data = _load(storage)
         row = _row(data, account_id)
         observed = status.get("_identity")

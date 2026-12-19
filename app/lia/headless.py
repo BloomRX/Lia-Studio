@@ -965,17 +965,27 @@ def validate_edit(storage, pid, rid, body):
 
         from . import worker_engine
         refresh_lock = threading.Lock()
+        # _ReviewedBuild also checks cancellation from inside stage_lock.
+        # Only external pollers may queue on refresh_lock before taking L1.
+        owns_stage = getattr(storage.stage_lock, "held_by_me", None) or storage.stage_lock._is_owned
         next_check = 0.0
         revoked = False
 
-        def is_cancelled():
+        def refresh_locked():
             nonlocal next_check, revoked
-            with refresh_lock:
-                if not revoked and monotonic() >= next_check:
-                    current = approval_status(storage, pid, approval["id"])
-                    revoked = current["state"] != "approved" or not current.get("contract_matches")
-                    next_check = monotonic() + 1
+            if not revoked and monotonic() >= next_check:
+                current = approval_status(storage, pid, approval["id"])
+                revoked = current["state"] != "approved" or not current.get("contract_matches")
+                next_check = monotonic() + 1
+            return revoked
+
+        def is_cancelled():
+            if revoked or monotonic() < next_check:
                 return revoked
+            if owns_stage():
+                return refresh_locked()
+            with refresh_lock, storage.stage_lock:
+                return refresh_locked()
 
         def authorize():
             with storage.stage_lock:
