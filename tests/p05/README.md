@@ -28,6 +28,128 @@ O hook de auditoria PEP 578 roda no próprio processo Python e não oferece
 isolamento de segurança. A ausência de violação não comprova ausência de
 efeitos. Verifique diretamente os eventos e o estado da fixture em cada prova.
 
+## C1 — Dono da raiz e ambiente dos processos
+
+Execute `python -B tests/p05/test_runtime_owner.py -v` para B19, G7 e G8.
+A parte 1 do verificador mantém essa suíte e os controles da bancada.
+O ensaio cria um descritor Godot, um executável vazio fora do PATH e uma
+base SQLite v3 com FTS5. Ele intercepta a criação do coordenador em
+`Popen` e, no Windows, também em `create_suspended`. Compara os ambientes
+com o observado na entrada do servidor por `--coordinator`. Em cada ambiente
+exercita as rotas de contexto e busca no catálogo em loopback, com a lista
+de rotas do coordenador ativa. A descoberta não executa o binário.
+
+### Declaração do G8
+
+O Studio recusa iniciar com ambiente contaminado e protege as quatro
+saídas abaixo. A garantia cobre a credencial exata e contígua de 43
+caracteres reconhecida por `contains_owner_token` para qualquer
+verificador da raiz selecionada ou da raiz padrão do usuário. O conjunto
+é fixado uma vez por processo. A ausência de verificadores é distinta da
+ausência de inicialização.
+
+- **E1** cobre nomes e valores herdados e explícitos no ambiente dos sete
+  perfis OS_MIN, TOOL, GIT, AGENT, HUB, BUILD e COORDINATOR.
+- **E2** cobre os argumentos passados pelo Studio ao processo filho.
+- **E3** cobre stdout, stderr e MessageBox do Studio.
+- **E4** cobre logs, recibos e artefatos gravados pelo Studio.
+
+`storage.resolve_root()` seleciona e congela a raiz absoluta. A fonte
+original em `LIA_PROJECTS_DIR` ou `--coordinator-root` e o caminho
+resolvido precisam passar pela validação. Uma coincidência interrompe
+a entrada com erro, sem revelar o valor ou recorrer à raiz padrão.
+Uma falha ao obter os verificadores também interrompe a partida.
+A única varredura inicial remove as variáveis cujo nome corresponde a
+`_OWNER_NAME`. Qualquer outra chave ou valor que contenha a credencial
+impede a inicialização, inclusive fora das listas de herança.
+
+O guard começa em **NÃO ARMADO** e só passa a **ARMADO** após a validação,
+com conjunto vazio ou com os verificadores disponíveis. A fábrica
+`env_for` exige o guard armado e rejeita coincidências com `ContractError`.
+O argumento `verifier` só acrescenta um verificador em testes. A tabela
+de perfis permanece na versão 1. Os receptores exigem `ChildEnv` imutável.
+`run.coordinator_environment` define HOST de loopback e PORT, tanto no
+`--ensure` quanto na partida direta do coordenador. A bancada inicializa
+a aplicação somente após validar a raiz descartável e instalar seus hooks.
+`emit_error` e `redact` substituem a credencial por `[credencial]` nas
+saídas de texto. A apresentação das mensagens tem testes próprios.
+
+#### Fora do escopo do G8
+
+1. Manipulação maliciosa de `os.environ` por proxy, getter ou subclasse,
+   monkeypatch, chamadas nativas como `SetEnvironmentVariable` via ctypes
+   ou edição de `env_contract`.
+2. Credencial transformada por Base64, URL, mudança de caixa,
+   truncamento ou divisão.
+3. Credencial de uma raiz fora do conjunto de verificadores armado.
+4. Credencial fornecida deliberadamente em arquivos de projeto, prompts
+   ou chat.
+5. Leitura do arquivo em disco pelo filho. ACL e AppContainer têm gate próprio.
+6. Herança fora do ambiente explícito do processo, incluindo handles,
+   PEB e timing. Filhos de bibliotecas como WebView2 contam apenas com a
+   validação do ambiente na partida.
+7. Rotação da credencial com o processo em execução.
+8. stdout e stderr dos filhos e corpos de respostas HTTP.
+
+### Decisões sobre herança
+
+- **Hub.** Nas revisões `c2676a9` (fixada em `desktop/hub-skills.lock.json`) e
+  `00613b8` (checkout consultado) do Lia-AgentHub, os fontes não leem
+  `LIA_AGENTHUB_ROOT`. No Studio, `hygiene_report._hub_source` usa essa
+  variável para localizar o checkout. Ela pertence ao coordenador.
+  HUB herda as mesmas chaves de TOOL e admite apenas o PYTHONPATH definido
+  pela descoberta do módulo local. O Asset Bank passa o home por argumento.
+- **Unreal.** Somente `run._prepare` chama `windows_unattended.preparation`
+  pelo modo exclusivo `--prepare-unattended`. A preparação do diagnóstico
+  UBA consulta `LIA_TEST_UNREAL_CONTAINMENT_ROOT` e `LIA_TEST_UNREAL_WINDOWS_KITS`.
+  Não há essa operação em `headless.coordinator_route`. Essas duas chaves,
+  `LIA_TEST_UNREAL_ROOT` e qualquer outra chave de teste ficam fora da herança
+  de produção. `LIA_OTHER` não identifica configuração do Studio.
+- **Rede.** As chamadas de agentes recebem os parâmetros de rede por AGENT.
+  O coordenador precisa preservá-los para essas chamadas. Os demais perfis
+  não recebem NET. HTTP_PROXY e HTTPS_PROXY só passam como endereço de proxy
+  HTTP(S) ou host com porta, sem credenciais, caminho privado, consulta ou
+  fragmento. Um valor recusado é omitido por inteiro e nunca registrado.
+  NO_PROXY, SSL_CERT_FILE e NODE_EXTRA_CA_CERTS são herdados nesses dois perfis.
+
+### Revisão do contrato
+
+`c1_inventory.py` mantém os 42 lançamentos e uma vinculação Win32.
+Perfis múltiplos representam ramos. O repasse pelo supervisor mantém o
+perfil recebido. O transporte Codex exige AGENT e a execução composta usa
+o BUILD congelado na preparação. O inventário de leituras distingue
+configuração herdada, diagnóstico de teste e HOST/PORT definidos pelo
+processo. Uma leitura dinâmica sem chave resolvível falha. Ao mudar o
+contrato, revise as leituras e lançamentos e confira a versão e o hash
+fixado em `test_runtime_owner.py`.
+
+A bancada decora somente `env_for` para repor os diretórios descartáveis,
+a identificação do bootstrap, os controles do Git e as opções das fixtures.
+A tabela da aplicação permanece intacta. Somente a fixture do worker
+pode fornecer `FIXTURE_LINK` e `FIXTURE_TARGET` à bancada. A política
+nativa continua validando executável, argumentos e pasta antes de preparar
+o bootstrap. O transporte experimental `agent_cli.run_bounded` recebe
+`overrides` do perfil AGENT. Os utilitários de verificação e captura também
+usam ambientes tipados. O supervisor do Forge indica a supervisão por
+argumento e a captura P0 recebe por argumentos os caminhos opcionais do Node
+e do navegador.
+Os testes de produção usam a fábrica original com valores sintéticos.
+O inventário v5 fixa também as 37 chamadas de `env_for`, incluindo os
+utilitários de verificação e captura. A matriz exercita cada nome herdado
+e cada override em cada perfil, além das partidas limpas com interceptação
+no receptor. O controle da rev3 compara as 45 variáveis herdadas, a
+descoberta do Godot e as linhas do catálogo SQLite em `--ensure`,
+`--coordinator`, desktop com janela falsa e servidor direto.
+
+O corpus v5 exige saída 4 em um filho por mutante. Mantém os 29 controles
+de L1 a L9, V1 a V17, H1, M13 e M21, adaptados aos pontos equivalentes.
+Soma P1 a P7 para os perfis, K1 para chave, O1 para override, U1 para o
+estado inicial e D1 para a lista de chamadas. R1 a R5 cobrem as cinco
+entradas, R6 a raiz congelada e R7 o verificador da raiz padrão. S1 a S3
+cobrem janela, CLI e persistência. N1 exige a remoção por nome sem impedir
+a partida. Erro de aplicação ou compilação do mutante invalida a prova.
+As sondas extras do scanner v2 continuam em memória.
+
 ## Limitações conhecidas
 
 Os contratos `KnownLimitations` em `test_sandbox.py` reproduzem os dois

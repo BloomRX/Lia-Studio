@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 
+from .env_contract import Profile, env_for
 from . import engine_process
 from .storage import StorageError
 
@@ -13,10 +14,10 @@ _FILTER_KEY = re.compile(r"filter\.([A-Za-z0-9_.-]{1,80})\.(?:clean|smudge|proce
 
 
 def command(cwd, *args, index=None, timeout=60):
-    env = {**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
-           "GIT_ALLOW_PROTOCOL": ""}
+    overrides = {"GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
     if index is not None:
-        env["GIT_INDEX_FILE"] = str(index)
+        overrides["GIT_INDEX_FILE"] = str(index)
+    env = env_for(Profile.GIT, os.environ, overrides)
     git = ["git", "-C", str(cwd), "-c", "core.fsmonitor=false", "-c", f"core.hooksPath={os.devnull}",
            "-c", "submodule.recurse=false", "-c", "protocol.allow=never"]
     try:

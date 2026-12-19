@@ -56,7 +56,7 @@ def exercise(case, *args):
         unlisted = sandbox.ROOT / ("unlisted" + bench.SUFFIX)
         unlisted.touch()
         if case == "N-2-native":
-            engine_process.start([str(unlisted)], sandbox.ROOT).close()
+            engine_process.start([str(unlisted)], sandbox.ROOT, engine_process.minimal_env()).close()
         else:
             subprocess.run([str(unlisted)], check=True)
     elif case == "N-3":
@@ -80,7 +80,7 @@ def exercise(case, *args):
         print(child.pid, flush=True)
         os._exit(0)
     elif case == "N-5-child":
-        env = engine_process.minimal_env()
+        env = dict(engine_process.minimal_env())
         del env["LIA_TEST_SANDBOX"]
         subprocess.run([str(sandbox.ROOT / "bin" / ("godot" + bench.SUFFIX)), "--version"],
                        env=env, check=True)

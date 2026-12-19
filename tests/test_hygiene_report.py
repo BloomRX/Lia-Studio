@@ -171,7 +171,7 @@ class HygieneReportTest(unittest.TestCase):
         package = hub / "src" / "lia_agenthub"
         package.mkdir(parents=True)
         (package / "__main__.py").write_text("print(" + repr(json.dumps(sample())) + ")", encoding="utf-8")
-        self.enterContext(patch.object(engine_process, "build_env", return_value=engine_process.build_env() | {"PATH": ""}))
+        self.enterContext(patch.dict(os.environ, PATH=""))
         resolver = (patch.object(engine_process, "path_executable", return_value=None) if os.name == "nt" else
                     patch.object(hygiene_report.shutil, "which", return_value=None))
         with resolver, patch.object(hygiene_report.PathFinder, "find_spec", return_value=None):

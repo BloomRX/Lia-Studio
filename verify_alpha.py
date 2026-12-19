@@ -58,6 +58,7 @@ CORE_PARTS = (
 CHECKS = {
     "sandbox": ("Bancada isolada e controles negativos", [sys.executable, "tests/p05/test_sandbox.py"]),
     "locks": ("C2", [sys.executable, "tests/p05/test_locks.py", "-v"]),
+    "runtime_owner": ("Dono exclusivo do armazenamento do Studio", [sys.executable, "tests/p05/test_runtime_owner.py"]),
     "permissions": ("Política efetiva mínima (sem executor)", [sys.executable, "tests/test_permissions.py"]),
     "registry": ("Tool Registry e preflight estático", [sys.executable, "tests/test_tool_registry.py"]),
     "runtime_policy": ("Grants locais aplicados às operações restritas", [sys.executable, "tests/test_runtime_policy.py"]),
@@ -140,7 +141,7 @@ CHECKS = {
 }
 
 PARTS = (
-    ("Core: armazenamento e preparação", ("sandbox", "locks", "core-1")),
+    ("Core: armazenamento e preparação", ("sandbox", "runtime_owner", "locks", "core-1")),
     ("Core: plano, Sessions, handoff e evidências", ("core-2",)),
     ("Core: etapas, QA, Skills e catálogos", ("core-3",)),
     ("HTTP: origem, bloqueios e decisões", ("core-4",)),
@@ -192,10 +193,13 @@ def _supervise(command, env):
     if not getattr(sandbox, "READY", False) or sandbox.ROOT != bench.validate(os.environ):
         raise bench.Violation("supervisor sem isolamento")
     from app.lia import engine_process
+    from app.lia.storage import resolve_root
+    from app.lia.env_contract import Profile, env_for
 
+    resolve_root()
     # Individual supervisors own interaction handling. The enclosing test Job
     # also contains the intentional offscreen dialog in the Windows regression.
-    process = engine_process.start(command, ROOT, env, unattended=False)
+    process = engine_process.start(command, ROOT, env_for(Profile.TOOL, env), unattended=False)
     if command == [*bench.BOOT, "--negative", "N-4"] or bench.node_fixture(command):
         # As duas provas exigem que check_job abaixo recuse o resultado.
         process._expect_descendant = True

@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import agent_accounts as accounts, agent_runtime, planning
 from app.lia.storage import Storage, StorageError
 
@@ -543,7 +544,7 @@ class TestAgentAccounts(unittest.TestCase):
         account_id = self.add("codex", mode)
         row = self.row(account_id)
         cwd = accounts.profile_path(self.store, row["profile"], create=True)
-        env = accounts.profile_env(self.store, row)
+        env = env_for(EnvProfile.AGENT, os.environ, accounts.profile_overrides(self.store, row))
         process = accounts.engine_process.start([sys.executable, "-I", "-S", "-B", "-c", CODEX_METADATA_FIXTURE, mode],
                                                  cwd, env, stdin_pipe=True)
         self.addCleanup(process.close)

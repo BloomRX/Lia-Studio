@@ -103,7 +103,7 @@ async function verifyForge(output, forge) {
 async function orchestrate() {
   const { values } = parseArgs({ options: {
     electron: { type: "string" }, forge: { type: "string" }, output: { type: "string" },
-    python: { type: "string", default: "python" },
+    python: { type: "string", default: "python" }, supervised: { type: "boolean" },
   } });
   if (!values.electron || !values.forge || !values.output) {
     throw Error("Use --electron <electron.exe> --forge <checkout> --output <novo diretório> [--python <executável>]");
@@ -308,7 +308,7 @@ if (process.versions.electron) {
     () => app.exit(0),
     error => { console.error(error); app.exit(1); },
   );
-} else if (process.platform === "win32" && process.env.LIA_STUDIO_FORGE_GATE !== "1") {
+} else if (process.platform === "win32" && process.argv[2] !== "--supervised") {
   console.error("No Windows, execute python tools/verify_forge_v1_electron.py.");
   process.exitCode = 1;
 } else {

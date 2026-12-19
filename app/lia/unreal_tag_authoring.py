@@ -12,6 +12,7 @@ import stat
 import tempfile
 import time
 
+from .env_contract import Profile, env_for
 from . import editor_runs, engine_process, godot, godot_runs, resource_admission, unreal_adapter, unreal_mcp, unreal_plugins
 from .storage import StorageError
 
@@ -228,7 +229,8 @@ def _native_add(root, engine, tag, authorize, is_cancelled):
         authorize()
         argv = [str(exe), str(descriptor), *editor_runs.UNATTENDED_UNREAL, f"-UserDir={project}", "-NoSourceControl"]
         with ThreadPoolExecutor(max_workers=1) as supervisor:
-            process = engine_process.start(argv, project, engine_process.minimal_env(), unattended=True,
+            process = engine_process.start(argv, project, env_for(Profile.OS_MIN, os.environ),
+                                           unattended=True,
                                            memory_limit_bytes=reservation.memory_budget_bytes)
             try:
                 deadline = time.monotonic() + 120

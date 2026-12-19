@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from .env_contract import Profile, env_for, owner_guard
 from . import engine_process, godot
 from .storage import FieldError, StorageError
 
@@ -175,9 +176,9 @@ def profile_path(storage, profile, *, create=False):
     return path
 
 
-def profile_env(storage, row, *, create=False):
-    return {**engine_process.build_env(), AGENTS[row["agent"]]["profile_env"]:
-            str(profile_path(storage, row["profile"], create=create))}
+def profile_overrides(storage, row, *, create=False):
+    key = AGENTS[row["agent"]]["profile_env"]
+    return {key: str(profile_path(storage, row["profile"], create=create))}
 
 
 def overlaps_profiles(path):
@@ -213,7 +214,7 @@ def _cli_version(executable, stamp):
     if stamp is None:
         return None
     try:
-        done = _capture([executable, "--version"], Path(executable).parent, engine_process.build_env(), timeout=3)
+        done = _capture([executable, "--version"], Path(executable).parent, None, timeout=3)
     except (OSError, subprocess.SubprocessError):
         return None
     match = _CLI_VERSION.search(done.stdout[:512].decode("utf-8", errors="replace")) if done.returncode == 0 else None
@@ -464,7 +465,11 @@ def _command(agent, exe, action):
     return [exe, "auth", action]
 
 
-def _capture(exe_and_args, cwd, env, *, timeout=15):
+def _capture(exe_and_args, cwd, overrides, *, timeout=15):
+    if overrides is None:  # --version não usa a conta
+        env = env_for(Profile.TOOL, os.environ)
+    else:
+        env = env_for(Profile.AGENT, os.environ, overrides)
     if os.name == "nt":
         process = engine_process.start(exe_and_args, cwd, env)
         try:
@@ -474,11 +479,14 @@ def _capture(exe_and_args, cwd, env, *, timeout=15):
         return subprocess.CompletedProcess(exe_and_args, result["exit_code"],
                                            result["stdout"].encode("utf-8"), result["stderr"].encode("utf-8"))
     # Preserve subprocess capture on platforms without Win32 Jobs.
-    return subprocess.run(exe_and_args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
+    owner_guard.reject(exe_and_args)
+    return subprocess.run(exe_and_args, cwd=cwd, env=env,
+                          capture_output=True, stdin=subprocess.DEVNULL,
                           timeout=timeout, check=False)
 
 
-def _native(argv, cwd, env):
+def _native(argv, cwd, overrides):
+    env = env_for(Profile.AGENT, os.environ, overrides)
     if os.name != "nt":
         raise StorageError("a abertura do terminal oficial requer Windows")
     return engine_process.start(argv, cwd, env, console=True)
@@ -687,7 +695,8 @@ def _read_codex_status(rpc):
     return status
 
 
-def _codex_status(exe, cwd, env):
+def _codex_status(exe, cwd, overrides):
+    env = env_for(Profile.AGENT, os.environ, overrides)
     argv = [exe, *codex_config(), "app-server", "--listen", "stdio://"]
     if os.name == "nt":
         process = engine_process.start(argv, cwd, env, stdin_pipe=True)
@@ -696,8 +705,9 @@ def _codex_status(exe, cwd, env):
         finally:
             process.close()
     # Outside Windows, the metadata RPC uses the platform's stdio pipes.
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
+    owner_guard.reject(argv)
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
             return _read_codex_status(_Rpc(process))
         finally:
@@ -730,7 +740,7 @@ def probe(storage, row, exe):
     try:
         read = _codex_status if row["agent"] == "codex" else _claude_status
         stamp = _executable_stamp(exe)
-        status = read(exe, path, profile_env(storage, row))
+        status = read(exe, path, profile_overrides(storage, row))
         if stamp is not None:
             status["_cli_stamp"] = stamp
         subject = status.pop("_subject", None)
@@ -778,7 +788,7 @@ def operate(storage, account_id, action, body, candidates):
             if rotate_profile:
                 if row["agent"] == "claude" and probe(storage, row, exe)["state"] == "unavailable":
                     raise StorageError("o Claude Code não confirmou o diretório de autenticação deste perfil")
-                if _capture(_command(row["agent"], exe, "logout"), previous, profile_env(storage, row)).returncode != 0:
+                if _capture(_command(row["agent"], exe, "logout"), previous, profile_overrides(storage, row)).returncode != 0:
                     raise StorageError("o CLI não confirmou a desconexão do perfil anterior")
             with storage.stage_lock, _LOCK:
                 data = _load(storage)
@@ -795,7 +805,7 @@ def operate(storage, account_id, action, body, candidates):
             path = profile_path(storage, row["profile"], create=True)
             if row["agent"] == "claude" and probe(storage, row, exe)["state"] != "disconnected":
                 raise StorageError("o Claude Code não confirmou um perfil de autenticação independente")
-            _launch_console(key, agent, "login", _command(agent, exe, "login"), path, profile_env(storage, row))
+            _launch_console(key, agent, "login", _command(agent, exe, "login"), path, profile_overrides(storage, row))
             launched = True
         elif action == "inspect":
             if not exe:
@@ -807,14 +817,14 @@ def operate(storage, account_id, action, body, candidates):
             settings = {"disableAllHooks": True, "promptSuggestionEnabled": False, "autoContinueAtUsageLimit": False}
             argv = [exe, "--restricted", "--strict-mcp-config", "--tools", "", "--disallowedTools", "mcp__*",
                     "--settings", json.dumps(settings), "--permission-mode", "plan"]
-            _launch_console(key, agent, "inspect", argv, path, profile_env(storage, row))
+            _launch_console(key, agent, "inspect", argv, path, profile_overrides(storage, row))
             return {"opened": True}
         elif action == "logout":
             path = profile_path(storage, row["profile"])
             if path.is_dir() and row["agent"] == "claude" and exe and probe(storage, row, exe)["state"] == "unavailable":
                 raise StorageError("o Claude Code não confirmou o diretório de autenticação deste perfil")
             if path.is_dir() and (not exe or _capture(_command(row["agent"], exe, "logout"), path,
-                                                       profile_env(storage, row)).returncode != 0):
+                                                       profile_overrides(storage, row)).returncode != 0):
                 raise StorageError("o CLI não confirmou a desconexão desta conta")
             with storage.stage_lock, _LOCK:
                 data = _load(storage)

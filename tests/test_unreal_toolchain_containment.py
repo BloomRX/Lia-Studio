@@ -14,6 +14,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import engine_process, godot, resource_admission, unreal_adapter
 from test_unreal_pie import PROJECT, create_fixture
 
@@ -76,7 +77,7 @@ def _command_output(argv, cwd, environment, *, appcontainer=None):
 
 def _permissions(path, *arguments):
     icacls = Path(os.environ["SystemRoot"]) / "System32/icacls.exe"
-    completed = engine_process.run_command([str(icacls), str(path), *arguments], timeout=30)
+    completed = engine_process.run_command([str(icacls), str(path), *arguments], env=engine_process.build_env(), timeout=30)
     if completed.returncode != 0:
         raise OSError(f"não foi possível preparar a ACL da fixture (icacls {completed.returncode})")
 
@@ -110,15 +111,17 @@ class UnrealToolchainContainmentTest(unittest.TestCase):
         self.ubt = self.engine / _UBT / "UnrealBuildTool.dll"
         self.home = self.work / "home"
         self.home.mkdir()
-        self.env = engine_process.build_env()
-        self.env.update({name: str(self.home) for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")})
-        self.env.update({"HOMEDRIVE": self.home.drive, "HOMEPATH": str(self.home)[len(self.home.drive):],
-                         "PATH": str(self.dotnet.parent) + os.pathsep + str(Path(os.environ["SystemRoot"]) / "System32"),
-                         "DOTNET_ROOT": str(self.dotnet.parent), "DOTNET_CLI_HOME": str(self.home),
-                         "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1"})
+        self.overrides = dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(self.home))
+        self.overrides.update({
+            "HOMEDRIVE": self.home.drive, "HOMEPATH": str(self.home)[len(self.home.drive):],
+            "PATH": str(self.dotnet.parent) + os.pathsep + str(Path(os.environ["SystemRoot"]) / "System32"),
+            "DOTNET_ROOT": str(self.dotnet.parent), "DOTNET_CLI_HOME": str(self.home),
+            "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+        })
 
     def _run(self, arguments, profile=None):
-        output = _command_output([self.dotnet, *arguments], self.work, self.env, appcontainer=profile)
+        env = env_for(EnvProfile.BUILD, os.environ, self.overrides)
+        output = _command_output([self.dotnet, *arguments], self.work, env, appcontainer=profile)
         # Report only the bounded console of the disposable copy on an operational failure.
         self.assertEqual(output["exit_code"], 0, output["stdout"][-4000:] + output["stderr"][-4000:])
         return output["stdout"] + output["stderr"]
@@ -204,9 +207,9 @@ class UnrealToolchainContainmentTest(unittest.TestCase):
             self.assertEqual(home, work / rid)
             home.mkdir(parents=True)
             _prepare_private_package_temp(home, profile)
-            self.env.update(dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "DOTNET_CLI_HOME"),
+            self.overrides.update(dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "DOTNET_CLI_HOME"),
                                           str(home)))
-            self.env.update(HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
+            self.overrides.update(HOMEDRIVE=home.drive, HOMEPATH=str(home)[len(home.drive):])
         pressure = resource_admission.status()
         free, reserve = pressure["memory_available_bytes"], pressure["memory_headroom_bytes"]
         if free is None or reserve is None or free - reserve < 128 * 1024**2:
@@ -215,7 +218,8 @@ class UnrealToolchainContainmentTest(unittest.TestCase):
         command = [self.dotnet, self.ubt, "-Quiet", "-Mode=WriteMetadata",
                    f"-Input={target_info}", "-Version=4", f"-Log={self.work / 'WriteMetadata.log'}"]
         self.assertFalse(manifest.exists())
-        process = engine_process.start([str(part) for part in command], self.work, self.env,
+        env = env_for(EnvProfile.BUILD, os.environ, self.overrides)
+        process = engine_process.start([str(part) for part in command], self.work, env,
                                        memory_limit_bytes=budget, appcontainer=profile)
         try:
             result = process.wait(25)

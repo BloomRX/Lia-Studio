@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.lia import godot
+from app.lia import engine_process, godot
 from app.lia.storage import Storage, StorageError
 
 
@@ -119,7 +119,7 @@ class GodotTest(unittest.TestCase):
             wait = start.return_value.wait
             wait.return_value = result
             self.assertEqual(godot._probe(self.bin), "4.5.1")
-            start.assert_called_once_with([str(self.bin), "--version"], self.bin.parent)
+            start.assert_called_once_with([str(self.bin), "--version"], self.bin.parent, engine_process.minimal_env())
             wait.assert_called_once_with(timeout=godot.TIMEOUT)
             for old, expected in (("3.5.0.stable", "3.5.0"), ("2.1.stable", "2.1"),
                                   ("5.0.dev1", "5.0")):

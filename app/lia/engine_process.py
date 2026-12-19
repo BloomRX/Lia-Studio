@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import windows_process_launch
+from .env_contract import ChildEnv, Profile, env_for, owner_guard, require_child_env
 
 if os.name == "nt":
     import _winapi
@@ -138,10 +139,8 @@ def _job_prompts(job):
     return found
 
 
-def minimal_env() -> dict[str, str]:
-    """Allow only OS discovery, temporary and user-data directories for Godot."""
-    keys = ("SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA")
-    return {key: os.environ[key] for key in keys if os.environ.get(key)}
+def minimal_env() -> ChildEnv:
+    return env_for(Profile.OS_MIN, os.environ)
 
 
 def configure_headless_errors():
@@ -153,21 +152,8 @@ def configure_headless_errors():
         kernel.SetErrorMode(kernel.GetErrorMode() | 0x0001 | 0x8000)
 
 
-_BUILD_KEYS = ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "USERPROFILE", "APPDATA",
-               "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432",
-               "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)", "ALLUSERSPROFILE", "PUBLIC",
-               "USERNAME", "USERDOMAIN", "HOMEDRIVE", "HOMEPATH", "COMPUTERNAME", "COMSPEC",
-               "PATHEXT", "PATH", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS")
-
-
-def build_env() -> dict[str, str]:
-    """Ambiente para UBT/MSVC: caminhos do sistema e do usuário, sem variáveis arbitrárias.
-
-    Não repassa chaves de API, tokens nem o restante do ambiente do Studio; o PATH é
-    necessário às ferramentas do compilador. Não é sandbox: o processo ainda lê o disco
-    como o usuário.
-    """
-    return {key: os.environ[key] for key in _BUILD_KEYS if os.environ.get(key)}
+def build_env() -> ChildEnv:
+    return env_for(Profile.TOOL, os.environ)
 
 
 def _check_win32(success):
@@ -508,9 +494,10 @@ def shutdown():
         raise errors[0]
 
 
-def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, console=False, stdin_pipe=False,
+def _start(argv: list[str], cwd: Path, env: ChildEnv, *, console=False, stdin_pipe=False,
            memory_limit_bytes: int | None = None, handoff=False, appcontainer=None, unattended=None) -> EngineProcess:
-    """Start an absolute executable, with no shell and no unsupervised fallback."""
+    env = require_child_env(env)
+    owner_guard.reject(argv)
     if os.name != "nt":
         raise OSError("execução supervisionada de engine disponível somente no Windows")
     if (not argv or not Path(argv[0]).is_absolute()
@@ -525,7 +512,7 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
         raise ValueError("execução não assistida exige supervisão contínua e console fechado")
     if handoff and (console or stdin_pipe or memory_limit_bytes is not None):
         raise ValueError("o bootstrap persistente usa execução headless sem pipes ou limite de Job")
-    if appcontainer is not None and (console or handoff or env is None):
+    if appcontainer is not None and (console or handoff):
         raise ValueError("o AppContainer exige processo headless supervisionado e ambiente explícito")
     if memory_limit_bytes is not None and (type(memory_limit_bytes) is not int
                                            or not 0 < memory_limit_bytes <= ctypes.c_size_t(-1).value):
@@ -578,11 +565,11 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
                 stdio = (stdin, child_stdout, child_stderr)
                 window = subprocess.CREATE_NO_WINDOW
             if appcontainer is not None:
-                process, thread, pid, _ = appcontainer.create_suspended(argv, cwd, env, stdin=stdin,
-                                                                         stdout=child_stdout, stderr=child_stderr, job=job)
+                process, thread, pid, _ = appcontainer.create_suspended(
+                    argv, cwd, env, stdin=stdin, stdout=child_stdout, stderr=child_stderr, job=job)
             else:
                 process, thread, pid, _ = windows_process_launch.create_suspended(
-                    argv, cwd, minimal_env() if env is None else env, job=job, window=window, stdio=stdio,
+                    argv, cwd, env, job=job, window=window, stdio=stdio,
                 )
             temporary.callback(_winapi.CloseHandle, thread)
             failure.callback(_winapi.CloseHandle, process)
@@ -615,9 +602,10 @@ def path_executable(command, env):
     return next((folder / name for folder in entries if folder.is_absolute() and (folder / name).is_file()), None)
 
 
-def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
+def run_command(argv: list[str], *, cwd: Path | None = None, env: ChildEnv,
                 timeout: float, on_windows_tick=None, input_data: bytes | None = None) -> subprocess.CompletedProcess:
-    """Run an existing one-shot tool contract, returning its exact output bytes."""
+    env = require_child_env(env)
+    owner_guard.reject(argv)
     if input_data is not None and len(input_data) > 4096:
         raise ValueError("entrada da ferramenta excede o limite do pipe supervisionado")
     if os.name != "nt":
@@ -627,19 +615,18 @@ def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str]
                               timeout=timeout, check=False)
 
     directory = Path.cwd() if cwd is None else cwd.resolve()
-    environment = dict(os.environ) if env is None else env
     executable = Path(argv[0])
     if not executable.is_absolute():
         if executable.name != argv[0]:
             raise ValueError("informe uma ferramenta do PATH ou o caminho absoluto do executável")
-        executable = path_executable(executable.name, environment)
+        executable = path_executable(executable.name, env)
         if executable is None:
             raise FileNotFoundError("executável da ferramenta indisponível no PATH autorizado")
     if executable.suffix.casefold() != ".exe":
         raise OSError("a ferramenta supervisionada deve ser um executável .exe")
 
     stdout, stderr = bytearray(), bytearray()
-    process = _start([str(executable), *argv[1:]], directory, environment, stdin_pipe=input_data is not None)
+    process = _start([str(executable), *argv[1:]], directory, env, stdin_pipe=input_data is not None)
     try:
         if input_data is not None:
             if input_data:

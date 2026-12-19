@@ -30,6 +30,7 @@ from copy import deepcopy
 from pathlib import Path
 from time import monotonic, sleep
 
+from .env_contract import Profile, env_for, redact
 from . import (agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, engine_process, godot,
                godot_runs, hub_skills, planning, resource_admission, snapshot_git, validation_sessions)
 from .storage import FieldError, StorageError
@@ -228,7 +229,7 @@ def set_parallel_edits(storage, pid, data):
 # ------------------------------------------------- autenticação e cobrança
 def _status_text(exe: str, *args: str) -> str:
     try:
-        done = engine_process.run_command([exe, *args], timeout=30, env=engine_process.build_env())
+        done = engine_process.run_command([exe, *args], timeout=30, env=env_for(Profile.TOOL, os.environ))
     except (OSError, subprocess.SubprocessError):
         return ""
     return (done.stdout + b"\n" + done.stderr).decode("utf-8", errors="replace")
@@ -238,7 +239,7 @@ def classify_auth(agent: str, exe: str) -> dict:
     """Classifica a forma de cobrança SEM ler/persistir credenciais, e-mail ou organização.
 
     Só o rótulo do modo de login do próprio CLI é usado. O ambiente repassado ao CLI não
-    contém chaves de API nem URL base (``build_env``), logo o CLI não pode cair em API paga
+    contém chaves de API nem URL base (perfil TOOL), logo o CLI não pode cair em API paga
     por variável de ambiente do Studio.
     """
     mode, plan, basis = "unknown", None, f"{agent} login status"
@@ -274,9 +275,10 @@ def billing_record(auth: dict) -> dict:
 # --------------------------------------------------------------------- Git
 def _git(cwd: Path, *args: str, timeout=60) -> subprocess.CompletedProcess:
     try:
-        return engine_process.run_command(["git", "-C", str(cwd), "-c", "core.fsmonitor=false", *args], timeout=timeout,
-                                          env={**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0",
-                                               "GCM_INTERACTIVE": "Never", "SSH_ASKPASS_REQUIRE": "never"})
+        env = env_for(Profile.GIT, os.environ, {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never",
+                                               "SSH_ASKPASS_REQUIRE": "never"})
+        return engine_process.run_command(["git", "-C", str(cwd), "-c", "core.fsmonitor=false", *args],
+                                          timeout=timeout, env=env)
     except (OSError, subprocess.SubprocessError) as exc:
         raise StorageError("git indisponível ou excedeu o tempo") from exc
 
@@ -1038,6 +1040,9 @@ def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | 
     if stat.returncode or diff.returncode:
         raise StorageError("o Git não conseguiu registrar o diff do worktree")
     patch = diff.stdout[:MAX_DIFF]
+    text = patch.decode("utf-8", errors="replace")
+    if redact(text) != text:
+        raise StorageError("o diff contém a credencial do proprietário")
     folder = storage.project_path(pid) / "agent_diffs"
     folder.mkdir(exist_ok=True)
     (folder / f"{record['id']}.diff").write_bytes(patch)
@@ -1469,7 +1474,6 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             if waiting:
                 return enqueue()
 
-    env = engine_process.build_env()
     if account:
         if unattended and agent == "claude":
             raise agent_accounts.ExecutionBlocked("interactive_client_required",
@@ -1496,8 +1500,9 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         elif agent == "claude" and effort == "minimal":
             raise StorageError("esforço não suportado pelo Claude Code")
         auth = {"mode": "subscription", "plan": status.get("plan")}
-        env = agent_accounts.profile_env(storage, account)
+        env = env_for(Profile.AGENT, os.environ, agent_accounts.profile_overrides(storage, account))
     else:
+        env = env_for(Profile.AGENT, os.environ)
         model = agent_cfg["model"] or (agent_brief.TIER_MODEL[tier] if agent == "claude" else "")
         effort = agent_brief.TIER_EFFORT[tier]
         auth = classify_auth(agent, str(exe))
@@ -1617,7 +1622,10 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                                                 reserve_tokens=reserve_tokens, dynamic_tools=dynamic_tools,
                                                 tool_handler=live_engine, resume_dynamic_tools=prior_tools)
             else:
-                process = engine_process.start(argv, cwd, env, console=True) if native_session else engine_process.start(argv, cwd, env)
+                if native_session:
+                    process = engine_process.start(argv, cwd, env, console=True)
+                else:
+                    process = engine_process.start(argv, cwd, env)
         except (OSError, RuntimeError, StorageError) as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             _update(storage, pid, rid, state="failed", result={"code": code},

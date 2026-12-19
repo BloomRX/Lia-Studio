@@ -556,6 +556,10 @@ async function main() {
   assert.throws(()=>mock.data('POST','/api/projects/p0/agent-runs'));
   assert.throws(()=>mock.data('POST','/api/providers/local-model/probe'));
   if (process.argv.includes('--check')) return console.log('Estáticos, matriz e bloqueios verificados. Sem navegador.');
+  const [, , , nodePath, browsers] = process.argv;
+  if (browsers) process.env.PLAYWRIGHT_BROWSERS_PATH = browsers;
+  const modules = nodePath ? nodePath.split(path.delimiter).filter(Boolean) : [];
+  module.paths.push(...modules);
   const {chromium} = require('playwright-core');
   const browser = await chromium.launch({headless:true,channel:'chrome'});
   const failures = [];

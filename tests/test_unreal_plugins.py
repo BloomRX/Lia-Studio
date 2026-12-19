@@ -313,7 +313,7 @@ class UnrealPluginTargetsTest(unittest.TestCase):
             export = root / "targets" / (config + ".target.json")
             argv = [str(base / unreal_adapter.UBT_REL), "-Mode=JsonExport", target, "Win64", config,
                     f"-Project={project}", f"-OutputFile={export}", f"-Log={root / ('ubt-' + config + '.log')}", "-NoHotReloadFromIDE"]
-            process = engine_process.start(argv, project.parent)
+            process = engine_process.start(argv, project.parent, engine_process.minimal_env())
             deadline = time.monotonic() + 90
             try:
                 while process.is_running() and time.monotonic() < deadline:

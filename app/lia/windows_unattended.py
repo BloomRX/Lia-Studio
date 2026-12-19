@@ -9,6 +9,7 @@ import tempfile
 from threading import Lock
 from time import monotonic
 
+from .env_contract import Profile, env_for, redact
 from . import engine_process, godot
 from .storage import StorageError
 
@@ -33,9 +34,10 @@ def firewall_states(programs, *, is_cancelled=None):
                   "firewall": [{"program": str(program)} for program in states]}
         with tempfile.TemporaryDirectory(prefix="lia-firewall-inspect-") as folder:
             manifest = Path(folder) / "inspect.json"
-            manifest.write_text(json.dumps(report, ensure_ascii=True), encoding="utf-8")
+            manifest.write_text(redact(json.dumps(report, ensure_ascii=True)), encoding="utf-8")
             result = engine_process.run_command([str(shell), "-NoLogo", "-NoProfile", "-NonInteractive",
                                                  "-File", str(SCRIPT), "-PlanFile", str(manifest)], timeout=40,
+                                                env=env_for(Profile.TOOL, os.environ),
                                                 on_windows_tick=check_cancelled if is_cancelled else None)
         rows = json.loads(result.stdout.decode("utf-8-sig")) if not result.returncode else []
         if isinstance(rows, list) and len(rows) == len(states):
@@ -158,7 +160,7 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
     windows = os.name == "nt"
     launch = ("unsupported_platform" if not windows else
               "unelevated_session_required" if engine_process.windows_process_launch.elevated() else "available")
-    has_git = windows and engine_process.path_executable("git", engine_process.build_env()) is not None
+    has_git = windows and engine_process.path_executable("git", env_for(Profile.TOOL, os.environ)) is not None
     projects, programs, diagnostics = [], set(), []
     for path in project_paths:
         if is_cancelled():

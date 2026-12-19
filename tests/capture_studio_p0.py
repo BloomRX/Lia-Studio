@@ -11,6 +11,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.lia.engine_process import run_command
+from app.lia.env_contract import Profile, env_for
+from app.lia.storage import resolve_root
 
 BASE = "a66253cf2388bdc5cdfbf24ac252f6c306cb43e5"
 BASE_P06 = "231d79019574033c6b6c501961ed6d82d934f3f8"
@@ -18,6 +20,7 @@ LEGACY = "f058bfc464c6a07654d7edb4b6c38df556392ac0"
 
 
 def main():
+    resolve_root()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, help="Pasta exclusiva fora de worktrees")
     parser.add_argument("--legacy", action="store_true", help="Comparar com a interface anterior à P0.0")
@@ -30,13 +33,11 @@ def main():
     if dest and any((parent / ".git").exists() for parent in (dest, *dest.parents)):
         parser.error("Não grave evidências em uma árvore Git.")
     # Inclui somente o ambiente de ferramentas locais. O Job supervisiona também o Chromium.
-    env = {key: os.environ[key] for key in (
-        "PATH", "SystemRoot", "ComSpec", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)",
-        "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME", "NODE_PATH",
-        "PLAYWRIGHT_BROWSERS_PATH") if key in os.environ}
+    git_env = env_for(Profile.GIT, os.environ, {"GIT_TERMINAL_PROMPT": "0"})
+    node_env = env_for(Profile.TOOL, os.environ)
 
     def git(*args):
-        result = run_command([shutil.which("git"), *args], cwd=ROOT, timeout=30, env=env)
+        result = run_command([shutil.which("git"), *args], cwd=ROOT, timeout=30, env=git_env)
         result.check_returncode()
         return result.stdout.decode("utf-8")
 
@@ -57,7 +58,8 @@ def main():
         json.dump(bundle, temp)
     try:
         result = run_command([shutil.which("node"), "tests/capture_studio_p0.cjs", temp.name,
-                              *(["--check"] if args.check else [])], cwd=ROOT, timeout=2400, env=env)
+                              os.environ.get("NODE_PATH", ""), os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+                              *(["--check"] if args.check else [])], cwd=ROOT, timeout=2400, env=node_env)
         sys.stdout.buffer.write(result.stdout + result.stderr)
         return result.returncode
     finally:

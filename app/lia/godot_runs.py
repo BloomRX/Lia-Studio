@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .env_contract import Profile, env_for, redact
 from . import engine_process, godot, planning, validation_sessions
 from .storage import StorageError
 
@@ -195,7 +197,7 @@ _ERROR = re.compile(r"(?im)^[ \t]*(?:script error|error|fatal)[ \t]*:")
 
 
 def _log(value):
-    value = value[:LOG_LIMIT]
+    value = redact(value[:LOG_LIMIT])
     return "\n".join("[linha sensível omitida]" if _SENSITIVE_LINE.search(line) else line
                      for line in value.split("\n"))[:LOG_LIMIT]
 
@@ -301,7 +303,9 @@ def launch(storage, pid, data):
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
-            process = engine_process.start(argv, Path(prepared["project_dir"]), unattended=data.get("unattended", False))
+            process = engine_process.start(argv, Path(prepared["project_dir"]),
+                                           env_for(Profile.OS_MIN, os.environ),
+                                           unattended=data.get("unattended", False))
         except (OSError, StorageError) as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             return public_run(storage, pid, _finish(storage, pid, rid, None, code))

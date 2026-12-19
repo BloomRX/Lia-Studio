@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import engine_process, godot, unreal_adapter, windows_appcontainer, windows_unattended
 from test_unreal_toolchain_containment import _command_output, _permissions, _prepare_private_package_temp
 
@@ -57,10 +58,10 @@ class WindowsMsvcContainmentTest(unittest.TestCase):
             acl(output, "/grant", f"*{profile.sid}:(OI)(CI)M")
             acl(output, "/setintegritylevel", "(OI)(CI)L")
             acl(outside, "/deny", f"*{profile.sid}:(OI)(CI)F")
-            env = engine_process.build_env()
-            env.update(PATH=os.pathsep.join(map(str, (compiler, system))), VSLANG=language.parent.name)
-            for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEPATH", "TEMP", "TMP"):
-                env[key] = str(output)
+            keys = ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEPATH", "TEMP", "TMP")
+            overrides = dict.fromkeys(keys, str(output))
+            overrides["PATH"] = os.pathsep.join(map(str, (compiler, system)))
+            env = env_for(EnvProfile.BUILD, os.environ, overrides)
             check_missing_temp = mode == "appcontainer" and version_root.name == "14.44.35207"
             if not check_missing_temp:
                 _prepare_private_package_temp(output, profile)
@@ -148,9 +149,9 @@ class WindowsResourceCompilerContainmentTest(unittest.TestCase):
             shutil.copyfile(godot._local_path(sdk / filename), self.tools / filename)
         self.source = self.inputs / "fixture.rc"
         self.source.write_text('1 RCDATA\nBEGIN\n    "LIA_FIXTURE_RCDATA"\nEND\n', encoding="ascii")
-        self.env = engine_process.build_env()
-        self.env.update(dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(self.output)))
-        self.env["PATH"] = os.pathsep.join((str(self.tools), str(Path(os.environ["SystemRoot"]) / "System32")))
+        overrides = dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(self.output))
+        overrides["PATH"] = os.pathsep.join((str(self.tools), str(Path(os.environ["SystemRoot"]) / "System32")))
+        self.env = env_for(EnvProfile.BUILD, os.environ, overrides)
 
     def _appcontainer(self):
         profile = self.enterContext(windows_appcontainer.Profile(least_privileged=False))

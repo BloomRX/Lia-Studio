@@ -14,6 +14,7 @@ try:
 except ImportError:  # Other Studio workflows also support Python 3.9/3.10.
     tomllib = None
 
+from .env_contract import Profile, require_child_env
 from . import agent_accounts, agent_observation, engine_process, godot
 from .storage import StorageError
 
@@ -173,6 +174,9 @@ def check_local_config(workspace: Path, cwd: Path, profile: Path):
 
 def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="", resume=None, remaining=None,
           reserve_tokens=0, dynamic_tools=None, tool_handler=None, resume_dynamic_tools=None):
+    env = require_child_env(env)
+    if env.profile is not Profile.AGENT:
+        raise TypeError("o transporte exige ambiente de agente")
     profile = Path(env["CODEX_HOME"])
     port = check_local_config(workspace, cwd, profile)
     specs = _dynamic_configuration(dynamic_tools, tool_handler, resume, resume_dynamic_tools)

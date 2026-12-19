@@ -41,14 +41,43 @@ class LaunchPolicy:
         from .git_policy import prepare
         return prepare(self, args, cwd, env)
 
-    def environment(self, make_env):
-        @functools.wraps(make_env)
-        def isolated():
-            env = make_env()
-            # Preservar os diretórios escolhidos pelo teste e o protocolo Git vazio.
-            env.update({key: os.environ[key] for key in self.env if key in os.environ})
-            return env
+    def environment(self, module):
+        # Mesma fábrica com tabela privada da bancada. Nunca alterar CONTRACT
+        # global nem reabrir um ChildEnv depois de emitido.
+        from types import FunctionType
+
+        make = module.env_for
+        keys = frozenset(self.env) | {"LIA_TEST_SUITE", "GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT",
+                                      "PYTHONIOENCODING", "NODEFAULTCURRENTDIRECTORYINEXEPATH", "NO_PROXY"}
+        fixtures = {"FIXTURE_LINK", "FIXTURE_TARGET"} if self.suite == "test_worker_engine" else set()
+        table = {p: module.Spec(spec.inherit | keys, spec.overrides | fixtures | {"GIT_ALLOW_PROTOCOL"})
+                 for p, spec in module.CONTRACT.items()}
+        issue = FunctionType(make.__code__, {**vars(module), "CONTRACT": table}, make.__name__, make.__defaults__)
+        issue.__kwdefaults__ = make.__kwdefaults__
+
+        @functools.wraps(make)
+        def isolated(profile, parent, overrides=None, **options):
+            if "LIA_TEST_ROOT" not in parent:
+                return make(profile, parent, overrides or {}, **options)
+            changes = dict(overrides or {})
+            if "GIT_ALLOW_PROTOCOL" in parent:
+                changes.setdefault("GIT_ALLOW_PROTOCOL", parent["GIT_ALLOW_PROTOCOL"])
+            return issue(profile, parent, changes, **options)
         return isolated
+
+    def native(self, argv, cwd, env, *, contained):
+        from app.lia.env_contract import env_for, CONTRACT, Profile
+
+        command, directory, data = self.prepare(argv, cwd, env, contained=contained)
+        keys = CONTRACT[env.profile].overrides
+        if self.suite == "test_worker_engine":
+            keys = keys | {"FIXTURE_LINK", "FIXTURE_TARGET"}
+        overrides = {k: data[k] for k in keys if k in data}
+        if env.profile is Profile.COORDINATOR:
+            root = Path(data["LIA_PROJECTS_DIR"])
+            if not inside(root, self.root):
+                self.deny("raiz do coordenador")
+        return command, directory, env_for(env.profile, data, overrides)
 
     def hub_source(self):
         configured = os.environ.get("LIA_AGENTHUB_ROOT")
@@ -62,7 +91,7 @@ class LaunchPolicy:
         @functools.wraps(discover)
         def isolated(env):
             command = discover(env)
-            if env.get("LIA_TEST_SANDBOX") == "1":
+            if "PATH" in env or env.get("LIA_TEST_SANDBOX") == "1":
                 if command[0] == sys.executable:
                     if "-E" in command or not env.get("PYTHONPATH") or not inside(env["PYTHONPATH"], self.root):
                         raise FileNotFoundError
@@ -132,10 +161,10 @@ class LaunchPolicy:
         # O transporte resolve o caminho do Python (inclusive junctions da
         # venv). Só a fixture -c com ambiente explícito mínimo recebe a bancada.
         if (self.suite == "test_agent_cli" and len(args) == 2 and args[0] == "-c"
-                and Path(exe) in (Path(sys.executable), Path(sys.executable).resolve())
-                and {k.upper() for k in env} <= {"SYSTEMROOT", "WINDIR"}):
+                and Path(exe) in (Path(sys.executable), Path(sys.executable).resolve())):
             exe = sys.executable
-            env.update(self.env)
+            if {k.upper() for k in env} <= {"SYSTEMROOT", "WINDIR"}:
+                env.update(self.env)
         if (os.environ.get("LIA_TEST_SANDBOX") != "1" or env.get("LIA_TEST_ROOT") != str(self.root)
                 or env.get("LIA_TEST_SANDBOX") != "1"):
             self.deny("sandbox do filho")
@@ -214,9 +243,10 @@ class LaunchPolicy:
             args = args[1:]
         if args[:2] != ["-NoProfile", "-NonInteractive"]:
             return False
-        if args[2:] == ["-Command", "New-Item -ItemType Junction -Path $env:LIA_FIXTURE_LINK "
-                         "-Target $env:LIA_FIXTURE_TARGET -ErrorAction Stop | Out-Null"]:
-            return all(inside(env[k], self.root) for k in ("LIA_FIXTURE_LINK", "LIA_FIXTURE_TARGET"))
+        prefix = "FIXTURE_" if self.suite == "test_worker_engine" else "LIA_FIXTURE_"
+        if args[2:] == ["-Command", f"New-Item -ItemType Junction -Path $env:{prefix}LINK "
+                         f"-Target $env:{prefix}TARGET -ErrorAction Stop | Out-Null"]:
+            return all(inside(env[prefix + key], self.root) for key in ("LINK", "TARGET"))
         if len(args) < 4 or args[2] != "-File":
             return False
         script, rest = Path(args[3]), args[4:]

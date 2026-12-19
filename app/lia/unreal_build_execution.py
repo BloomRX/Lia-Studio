@@ -13,6 +13,7 @@ import re
 from threading import Lock
 import time
 
+from .env_contract import ChildEnv, Profile as EnvProfile, require_child_env
 from . import engine_process, godot
 from .storage import StorageError
 from .unreal_build_plan import _BuildPlanScope, _prepare_replay, _read_instructions, _writable_output
@@ -67,9 +68,10 @@ class UnrealBuildExecution:
     """A one-shot EngineProcess-like handle without a background worker of its own."""
 
     def __init__(self, export_argv: list[str], plan_path: Path, scope: _BuildPlanScope, *,
-                 profile: Profile, env: dict[str, str], memory_limit_bytes: int,
+                 profile: Profile, env: ChildEnv, memory_limit_bytes: int,
                  target_query: TargetQuery | None = None):
-        if profile is None or not isinstance(env, dict) or type(memory_limit_bytes) is not int or memory_limit_bytes <= 0:
+        env = require_child_env(env)
+        if profile is None or env.profile is not EnvProfile.BUILD or type(memory_limit_bytes) is not int or memory_limit_bytes <= 0:
             raise ValueError("o build composto exige perfil, ambiente explícito e limite de memória")
         if len(export_argv) < 3 or any(type(arg) is not str or "\x00" in arg for arg in export_argv):
             raise ValueError("informe os argumentos da exportação oficial do UBT")
@@ -77,7 +79,7 @@ class UnrealBuildExecution:
         self._plan = plan_path
         self._scope = scope
         self._profile = profile
-        self._env = env.copy()
+        self._env = env
         self._memory_limit_bytes = memory_limit_bytes
         self._target_query = target_query
         self._lock = Lock()
@@ -196,7 +198,8 @@ class UnrealBuildExecution:
                 return engine_process.CANCEL_EXIT_CODE
             _remaining(deadline)
             self._stdout.append(f"\n[Unreal {name}]\n".encode("ascii"))
-            child = engine_process.start(list(argv), directory, self._env.copy(), appcontainer=self._profile,
+            child = engine_process.start(list(argv), directory, self._env,
+                                         appcontainer=self._profile,
                                          memory_limit_bytes=self._memory_limit_bytes)
             self._child = child
         try:

@@ -120,7 +120,7 @@ class TestProcessCleanup(unittest.TestCase):
         argv = [*PYTHON, PARENT, str(parent_exit)]
         if own_console:
             argv.append("--own-console")
-        process = engine_process.start(argv, folder)
+        process = engine_process.start(argv, folder, engine_process.minimal_env())
         self.addCleanup(process.close)
         parent = self.open_fixture(process.pid)
         query = PROCESS_QUERY_INFORMATION if own_console else PROCESS_QUERY_LIMITED_INFORMATION
@@ -243,7 +243,7 @@ class TestProcessCleanup(unittest.TestCase):
                 self.assertNotIn(second, engine_process._active_jobs)
                 self.assertIsNone(unrelated.poll())
                 with self.assertRaisesRegex(OSError, "Studio está encerrando"):
-                    unexpected = engine_process.start([*PYTHON, "pass"], self.folder)
+                    unexpected = engine_process.start([*PYTHON, "pass"], self.folder, engine_process.minimal_env())
                     self.addCleanup(unexpected.close)
                 engine_process.shutdown()
             finally:
@@ -277,14 +277,15 @@ sys.path.insert(0, {str(ROOT)!r})
 def report():
     Path('remaining-jobs').write_text(str(len(engine_process._active_jobs)), encoding='ascii')
 
-from app.lia import engine_process
-parent = engine_process.start([sys.executable, '-I', '-S', '-B', '-c', {PARENT!r}, '0'], Path.cwd())
+from app.lia import engine_process, storage
+storage.resolve_root()
+parent = engine_process.start([sys.executable, '-I', '-S', '-B', '-c', {PARENT!r}, '0'], Path.cwd(), engine_process.minimal_env())
 Path('parent.pid').write_text(str(parent.pid), encoding='ascii')
 deadline = time.monotonic() + 10
 while time.monotonic() < deadline and not Path('shutdown').exists():
     time.sleep(.02)
 """
-        supervisor = engine_process.start([*PYTHON, program], self.folder)
+        supervisor = engine_process.start([*PYTHON, program], self.folder, engine_process.minimal_env())
         self.addCleanup(supervisor.close)
         parent = self.open_fixture(self.read_pid(self.folder, "parent.pid"))
         grandchild = self.open_fixture(self.read_pid(self.folder, "grandchild.pid"))

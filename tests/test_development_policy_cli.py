@@ -13,7 +13,7 @@ import warnings
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import app
 import run
-from app.lia import agent_accounts
+from app.lia import agent_accounts, local_server
 
 
 TOKEN = "a" * 43
@@ -146,7 +146,8 @@ class DevelopmentPolicyCLI(unittest.TestCase):
         self.assertIn("resposta inválida", self.err.getvalue())
 
     def test_credential_arguments_are_rejected_without_echo(self):
-        with patch.object(run, "owner_verifier", return_value=VERIFIER):
+        with (patch.object(local_server, "owner_verifier", return_value=VERIFIER),
+              patch.object(run.owner_guard, "_state", None)):
             for argv in (["--owner-token", TOKEN], ["--port", TOKEN], ["--account", TOKEN]):
                 with self.assertRaises(SystemExit) as rejected:
                     self.cli(argv)
@@ -206,20 +207,29 @@ class DevelopmentPolicyCLI(unittest.TestCase):
 class OwnerProcessEnvironment(unittest.TestCase):
     def setUp(self):
         self.root = Path("fixture-store").absolute()
-        self.enterContext(patch.object(run, "default_projects_dir", return_value=self.root))
-        self.enterContext(patch.object(run, "owner_verifier", return_value=VERIFIER))
+        self.enterContext(patch.object(run.owner_guard, "_state", None))
+        self.enterContext(patch.object(local_server, "owner_verifier", return_value=VERIFIER))
         self.enterContext(patch.dict(os.environ, {
             "LIA_OWNER_TOKEN": TOKEN,
             "LIA_OWNER_CREDENTIAL": "obsolete",
-            "FIXTURE_ALIAS": f"prefix{TOKEN}suffix",
-            "TEMP": f"Bearer {TOKEN}",  # TEMP is in both engine environment allowlists.
             "LIA_FIXTURE_KEEP": "preserved",
         }))
 
     def assert_clean_process(self, call):
         self.assertFalse(TOKEN in repr(call), "credencial no argv/env do processo filho")
 
-    def test_bootstrap_environment_excludes_named_and_aliased_credentials(self):
+    def test_bootstrap_refuses_aliased_credentials_before_launch(self):
+        for mode in ("--ensure", "--coordinator"):
+            for key in ("TEMP", "FIXTURE_ALIAS"):
+                with (self.subTest(mode=mode, key=key), patch.dict(os.environ, {key: f"prefix{TOKEN}suffix"}),
+                      patch.object(sys, "argv", ["run.py", mode]), redirect_stderr(io.StringIO()) as errors,
+                      patch.object(run, "ensure") as ensure, patch.object(app, "server", create=True) as server):
+                    self.assertNotEqual(run.main(), 0)
+                    self.assertFalse(TOKEN in errors.getvalue())
+                    ensure.assert_not_called()
+                    server.run.assert_not_called()
+
+    def test_bootstrap_environment_excludes_named_credentials(self):
         launcher = Mock()
         with (patch.object(run, "_service_port", return_value=8118),
               patch.object(run, "_instance", side_effect=[False, True]),
@@ -236,18 +246,19 @@ class OwnerProcessEnvironment(unittest.TestCase):
             start_job.assert_not_called()
         self.assert_clean_process(call)
         self.assertNotIn("LIA_OWNER_CREDENTIAL", env)
-        self.assertEqual(env["LIA_FIXTURE_KEEP"], "preserved")
+        self.assertNotIn("LIA_FIXTURE_KEEP", env)
+        self.assertEqual(os.environ["LIA_FIXTURE_KEEP"], "preserved")
 
     def test_agent_and_engine_processes_derive_clean_environments_at_startup(self):
         def start_server(**_):
             executable = self.root / "codex.exe"
             with patch.object(agent_accounts, "profile_path", return_value=self.root / "profile"):
-                env = agent_accounts.profile_env(None, {"agent": "codex", "profile": "fixture"})
+                env = agent_accounts.profile_overrides(None, {"agent": "codex", "profile": "fixture"})
             self.assertEqual(env["CODEX_HOME"], str(self.root / "profile"))
             agent_accounts._capture([str(executable), "auth", "status"], self.root, env)
             run.engine_process.start(["engine-fixture"], self.root, run.engine_process.minimal_env())
             self.assertNotIn("LIA_OWNER_CREDENTIAL", os.environ)
-            self.assertEqual(os.environ["LIA_FIXTURE_KEEP"], "preserved")
+            self.assertNotIn("LIA_FIXTURE_KEEP", os.environ)
 
         process = Mock()
         process.wait.return_value = {"exit_code": 0, "stdout": "", "stderr": ""}

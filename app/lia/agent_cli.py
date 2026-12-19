@@ -1,7 +1,7 @@
 """Preparação de adapter CLI: transporte local com eventos limitados, SEM Agent Runtime conectado.
 
 Não é chamada pela API, não usa gateway/modelo e não registra Session de Task.
-Um processo de teste pode ser executado com argv/env explícitos para exercitar
+Um processo de teste pode receber argumentos e ajustes de perfil explícitos para exercitar
 JSONL, timeout e falha. Executar CLI de Agent real só após contrato verificável
 de custos, ferramentas, credenciais, persistência e isolamento; --allowedTools
 NÃO é sandbox. O stream bruto permanece apenas em memória durante esta fatia.
@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Sequence
 
+from .env_contract import Profile, env_for, owner_guard
 from . import engine_process
 
 MAX_STDOUT = 256 * 1024
@@ -87,7 +88,8 @@ def parse_agent_stream(raw: bytes, exit_code: int) -> Dict[str, Any]:
             "verified_result":False}
 
 
-def _run_windows(command, cwd, env, timeout):
+def _run_windows(command, cwd, overrides, timeout):
+    env = env_for(Profile.AGENT, os.environ, overrides)
     exe = shutil.which(command[0], path=env.get("PATH"))
     if not exe:
         raise TransportError("não foi possível iniciar o CLI")
@@ -120,22 +122,22 @@ def _run_windows(command, cwd, env, timeout):
     return parse_agent_stream(bytes(stdout), result["exit_code"])
 
 
-def run_bounded(command: Sequence[str], *, cwd: Path, env: Mapping[str, str],
+def run_bounded(command: Sequence[str], *, cwd: Path, overrides: Mapping[str, str],
                 timeout: float = 10) -> Dict[str, Any]:
     """Transporte para testes com executável falso; NÃO aceita CLI via HTTP/UI.
 
-    Env é EXPLÍCITO, não herdado. O caller deve provar antes de chamar que
-    command/cwd são autorizados; esta função NÃO é uma fronteira de segurança.
+    Só aceita ajustes do perfil AGENT. Quem chama deve confirmar a autorização
+    do comando e da pasta de trabalho.
     """
     if (not isinstance(command, (tuple, list)) or not command
         or any(type(a) is not str or not a or "\x00" in a for a in command)
         or not isinstance(cwd, Path) or not cwd.is_dir() or cwd.is_symlink()
-        or not isinstance(env, dict) or any(type(k) is not str or type(v) is not str
-                                         or "\x00" in k + v for k, v in env.items())
+        or not isinstance(overrides, Mapping) or any(type(k) is not str or type(v) is not str
+                                         or "\x00" in k + v for k, v in overrides.items())
         or type(timeout) not in (int, float) or not 0 < timeout <= MAX_TIMEOUT):
         raise TransportError("parâmetros de transporte inválidos")
     if os.name == "nt":
-        return _run_windows(command, cwd, env, timeout)
+        return _run_windows(command, cwd, overrides, timeout)
     # Fallback fora do Windows, onde o supervisor Win32 não está disponível.
     # As duas pipes são drenadas em paralelo. communicate() poderia acumular
     # bytes ilimitados antes de retornar e travar o servidor com stdout hostil.
@@ -144,7 +146,8 @@ def run_bounded(command: Sequence[str], *, cwd: Path, env: Mapping[str, str],
     proc = None
     threads = []
     try:
-        proc = subprocess.Popen(list(command), cwd=cwd, env=dict(env),
+        owner_guard.reject(command)
+        proc = subprocess.Popen(list(command), cwd=cwd, env=env_for(Profile.AGENT, os.environ, overrides),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, shell=False)
         def drain(stream, data, limit):

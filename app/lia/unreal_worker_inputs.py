@@ -17,6 +17,7 @@ from time import monotonic, sleep
 from uuid import uuid4
 
 from . import godot, local_server, unreal_adapter, unreal_plugins
+from .env_contract import redact
 from .storage import FieldError, StorageError
 from .unreal_build_plan import _BuildPlanScope
 
@@ -614,7 +615,7 @@ def _record_staging(lease, stage=None):
         info = _entry(stage)
         receipt = {"stage": stage.name, "device": info.st_dev, "inode": info.st_ino,
                    "created": _creation_time_ns(info)}
-        lease.write(json.dumps(receipt).encode("ascii"))
+        lease.write(redact(json.dumps(receipt)).encode("ascii"))
     os.fsync(lease.fileno())
 
 
@@ -839,7 +840,7 @@ class WorkerInputs:
                         entries = dict(copied)
                     if self._identity(is_cancelled, plugins) != identity:
                         raise StorageError("a instalação Unreal ou o compilador mudou durante a preparação")
-                    manifest = json.dumps({"identity": identity, "files": entries}).encode("utf-8")
+                    manifest = redact(json.dumps({"identity": identity, "files": entries})).encode("utf-8")
                     if len(manifest) > _MAX_MANIFEST:
                         raise StorageError("manifesto dos insumos Unreal acima do limite de preparação local")
                     (staging / _MANIFEST).write_bytes(manifest)

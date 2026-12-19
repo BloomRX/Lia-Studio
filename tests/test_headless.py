@@ -1133,7 +1133,7 @@ class HeadlessTests(unittest.TestCase):
             protocol = "manual" if not launches else "complete"
             launches.append((options["resume"], env["CODEX_HOME"], cwd))
             process = engine_process.start([sys.executable, "-I", "-S", "-B", "-c",
-                                            SERVER, str(cwd), protocol], cwd, stdin_pipe=True)
+                                            SERVER, str(cwd), protocol], cwd, engine_process.minimal_env(), stdin_pipe=True)
             session = codex_transport.Session(process, cwd, mode, prompt, **options)
             transports.append(session)
             return session
@@ -1510,7 +1510,7 @@ class HeadlessTests(unittest.TestCase):
                 sandbox = sys.modules["p05.sandbox"]
                 self.enterContext(sandbox.port(port))
                 self.enterContext(sandbox.reserve_bind(second))
-        env = dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir), HOST="127.0.0.1")
+        env = run.coordinator_environment(dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir)), port)
         launcher = str(Path(run.__file__).resolve())
         local_server.enroll_owner(self.store.projects_dir)
 
@@ -1522,14 +1522,15 @@ class HeadlessTests(unittest.TestCase):
         if os.name == "nt":
             # Hold a separate Job around the persistent handoff while this disposable test owns it.
             driver = (
-                "import runpy,sys\n"
+                "import os,runpy,sys\n"
+                "os.environ['LIA_PROJECTS_DIR'] = sys.argv.pop(1)\n"
                 "try:\n"
                 "    runpy.run_path(sys.argv.pop(1), run_name='__main__')\n"
                 "except SystemExit as result:\n"
                 "    if result.code: raise\n"
                 "sys.stdin.read()\n"
             )
-            bootstrap = run.engine_process.start([sys.executable, "-u", "-c", driver, launcher,
+            bootstrap = run.engine_process.start([sys.executable, "-u", "-c", driver, str(self.store.projects_dir), launcher,
                                                    "--ensure", "--port", str(port)], Path(launcher).parent, env,
                                                   stdin_pipe=True)
             self.addCleanup(bootstrap.close)

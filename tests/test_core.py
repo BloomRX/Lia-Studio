@@ -53,6 +53,9 @@ class Base(unittest.TestCase):
 
 
 class TestDefaultProjectsDir(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(storage.owner_guard, "_state", None))
+
     def test_new_install_uses_studio_directory(self):
         with tempfile.TemporaryDirectory(prefix="lia_home_") as home:
             with patch.object(Path, "home", return_value=Path(home)):
@@ -1623,9 +1626,7 @@ class TestHttpApi(Base):
         # A importação inicial do servidor não deve criar dados no home do Dev.
         with patch.dict(os.environ, {"LIA_PROJECTS_DIR": self.tmp}):
             server = importlib.import_module("app.server")
-        storage_patch = patch.object(server, "storage", self.store)
-        storage_patch.start()
-        self.addCleanup(storage_patch.stop)
+        self.enterContext(server.storage.bind(self.store))
         self.http = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
         thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         thread.start()

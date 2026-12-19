@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import engine_process, unreal_build_execution as build
 from app.lia.unreal_build_plan import _BuildPlanScope
 
@@ -76,7 +77,8 @@ class UnrealBuildExecutionTests(unittest.TestCase):
         self.plan_path = work / "Actions.json"
         self.export_argv = [str(dotnet), str(ubt), "FixtureEditor", f"-WriteOutdatedActions={self.plan_path}"]
         self.profile = object()
-        self.env = {"PATH": str(sdk), "TEMP": str(work)}
+        self.overrides = {"PATH": str(sdk), "TEMP": str(work)}
+        self.env = env_for(EnvProfile.BUILD, os.environ, self.overrides)
         self.memory = 64 * 1024 * 1024
         self.execution = self._execution()
 
@@ -129,8 +131,8 @@ class UnrealBuildExecutionTests(unittest.TestCase):
         return self.enterContext(patch.object(engine_process, "start", side_effect=launch))
 
     def test_validates_export_then_runs_graph_in_order_in_same_profile(self):
-        expected_env = self.env.copy()
-        self.env["PATH"] = "late mutation"
+        expected_env = dict(self.env)
+        self.overrides["PATH"] = "late mutation"
         self.export_argv[2] = "late mutation"
         children = [_Child(line, usage={"job_cpu_ms": cpu, "job_process_count": count, "job_peak_memory_bytes": peak},
                            on_wait=self._write_plan if cpu == 5 else None)
