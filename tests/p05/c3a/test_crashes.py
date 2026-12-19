@@ -73,8 +73,8 @@ def exercise(step, point):
         check.assertEqual(initial["seq"], 0)
     else:
         current = read(path)
-        check.assertEqual(current["seq"], int(point in ("P3", "P4")))
-        check.assertEqual(read(ref)["seq"], int(point == "P4"))
+        check.assertEqual(current["seq"], 2 if point in ("P3", "P4") else 1)
+        check.assertEqual(read(ref)["seq"], 2 if point == "P4" else 0)
         check.assertEqual("transition" in current["projects"]["a"], point in ("P1", "P2"))
         check.assertEqual("transition" in read(backup)["projects"]["a"], point in ("P3", "P4"))
         check.assertEqual(current["sha_prev"] if point in ("P3", "P4") else read(ref)["sha256"],
@@ -84,7 +84,8 @@ def exercise(step, point):
     recovered = registry.attach(index, claim_ns=claim_ns)
     check.assertEqual(list(root.glob("*.tmp")), [])
     check.assertEqual(read(path), recovered)
-    check.assertEqual(read(ref), {"seq": recovered["seq"], "sha256": sha256(path.read_bytes()).hexdigest(),
+    check.assertEqual(read(ref), {"schema_version": 2, "deleted": {},
+                                  "seq": recovered["seq"], "sha256": sha256(path.read_bytes()).hexdigest(),
                                   "projects": recovered["projects"], "ledgers": {}})
     a, b = index.list_projects()
     check.assertEqual(b, {"id": "b", "archived": False, "status": "ativo", "updated": NOW})
@@ -101,7 +102,7 @@ def exercise(step, point):
     else:
         check.assertEqual(a, {"id": "a", "archived": True, "status": "arquivado",
                               "updated": "2026-01-01T00:00:01+00:00"})
-        check.assertEqual(recovered["seq"], 1)
+        check.assertEqual(recovered["seq"], 2)
         lineage = initial["projects"]["a"]["lineage"]
         check.assertEqual(recovered["projects"]["a"], {"lineage": lineage, "epoch": 1, "state": "archived"})
         check.assertEqual(recovered["sha_prev"], sha256(backup.read_bytes()).hexdigest())
