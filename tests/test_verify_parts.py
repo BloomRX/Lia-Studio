@@ -114,7 +114,8 @@ class TestParts(unittest.TestCase):
         self.assertEqual(len(keys), len(set(keys)), "suíte repetida em várias partes")
         self.assertEqual(set(keys), set(verify_alpha.CHECKS), "suíte omitida das partes")
         files = {f"tests/{path.name}" for path in (ROOT / "tests").glob("test_*.py")}
-        files.update(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/p05").glob("test_*.py"))
+        files.update(path.relative_to(ROOT).as_posix() for path in (ROOT / "tests/p05").rglob("test_*.py"))
+        files.add("tests/p05/c3a/mutants.py")
         covered = {"tests/test_core.py"} | {command[1] for _, command in verify_alpha.CHECKS.values()
                                             if len(command) > 1 and command[1].startswith("tests/")
                                             and command[1].endswith(".py")}

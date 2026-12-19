@@ -59,6 +59,9 @@ CHECKS = {
     "sandbox": ("Bancada isolada e controles negativos", [sys.executable, "tests/p05/test_sandbox.py"]),
     "locks": ("C2", [sys.executable, "tests/p05/test_locks.py", "-v"]),
     "runtime_owner": ("Dono exclusivo do armazenamento do Studio", [sys.executable, "tests/p05/test_runtime_owner.py"]),
+    "c3a_registry": ("C3a | B11u, B12u, B12v", [sys.executable, "tests/p05/c3a/test_registry.py", "-v"]),
+    "c3a_crashes": ("C3a | Recuperação após queda", [sys.executable, "tests/p05/c3a/test_crashes.py"]),
+    "c3a_mutants": ("Mutantes C3a v4", [sys.executable, "tests/p05/c3a/mutants.py"]),
     "permissions": ("Política efetiva mínima (sem executor)", [sys.executable, "tests/test_permissions.py"]),
     "registry": ("Tool Registry e preflight estático", [sys.executable, "tests/test_tool_registry.py"]),
     "runtime_policy": ("Grants locais aplicados às operações restritas", [sys.executable, "tests/test_runtime_policy.py"]),
@@ -141,7 +144,7 @@ CHECKS = {
 }
 
 PARTS = (
-    ("Core: armazenamento e preparação", ("sandbox", "runtime_owner", "locks", "core-1")),
+    ("Core: armazenamento e preparação", ("sandbox", "runtime_owner", "locks", "c3a_registry", "c3a_crashes", "c3a_mutants", "core-1")),
     ("Core: plano, Sessions, handoff e evidências", ("core-2",)),
     ("Core: etapas, QA, Skills e catálogos", ("core-3",)),
     ("HTTP: origem, bloqueios e decisões", ("core-4",)),
@@ -157,6 +160,19 @@ PARTS = (
 def check(label: str, command: list[str]) -> bool:
     print(f"\n== {label} ==", flush=True)
     try:
+        # O lançador permanece sem app e sem hooks globais entre checagens.
+        external_supervisor = os.name == "nt" and "p05.sandbox" not in sys.modules
+        if external_supervisor and "app" in sys.modules:
+            raise bench.Violation("P05_EARLY_APP")
+        if command == CHECKS["c3a_crashes"][1]:
+            # Cada queda e sua recuperação usam dois processos sob a mesma raiz da C0.
+            from p05.c3a import test_crashes
+            try:
+                test_crashes.run()
+            except SystemExit as exc:
+                print(exc, file=sys.stderr)
+                return False
+            return True
         with bench.fresh() as (root, env):
             if command[0] == sys.executable:
                 command = [*bench.BOOT, *command[1:]]
@@ -164,11 +180,8 @@ def check(label: str, command: list[str]) -> bool:
                   or (["node", *command[1:]] not in [cmd for _, cmd in CHECKS.values()]
                       and not bench.node_fixture(command))):
                 raise bench.Violation("comando externo ao verificador")
-            if os.name == "nt" and "p05.sandbox" not in sys.modules:
-                # O lançador permanece sem app e sem hooks globais entre
-                # checagens. O supervisor recebe só o ambiente descartável.
-                if "app" in sys.modules:
-                    raise bench.Violation("P05_EARLY_APP")
+            if external_supervisor:
+                # O supervisor recebe só o ambiente descartável.
                 status = subprocess.run([*bench.BOOT, "--supervise", *command], env=env, cwd=ROOT,
                                         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                                         errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
@@ -181,7 +194,7 @@ def check(label: str, command: list[str]) -> bool:
     except bench.Violation as exc:
         print(f"Falha de isolamento: {exc}", file=sys.stderr)
         return False
-    except (OSError, ValueError, RuntimeError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
         print(f"Falha na supervisão da verificação ({type(error).__name__}).", file=sys.stderr)
         return False
 

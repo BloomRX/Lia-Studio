@@ -23,6 +23,7 @@ import uuid
 from p05 import fakes, lockdep
 from app.lia import agent_accounts as accounts, engine_process, headless, local_server
 from app.lia import godot, storage, windows_appcontainer, worker_engine
+from app.lia.env_contract import Profile, env_for, require_child_env
 
 SEED = 20261218
 ITERATIONS = 1000
@@ -142,7 +143,8 @@ class CallbackTests(unittest.TestCase):
             waiting.set()
             return acquire(*args, **kwargs)
 
-        def command(argv, *, on_windows_tick, **kwargs):
+        def command(argv, *, env, on_windows_tick, **kwargs):
+            self.assertIs(require_child_env(env).profile, Profile.TOOL)
             # A checagem síncrona de _workspace_acl acabou. Forçar nova leitura
             # no tick e descartar as arestas da checagem anterior.
             self.clock.advance(2)
@@ -195,9 +197,10 @@ class AccountUnitTests(unittest.TestCase):
                 previous = Mock()
                 previous.is_dir.return_value = True
 
-                def logout(cmd, cwd, env):
+                def logout(cmd, cwd, overrides):
                     self.assertEqual(cmd[-1], "logout")
                     self.assertIs(cwd, previous)
+                    self.assertEqual(overrides, {"CODEX_HOME": str(previous)})
                     previous.is_dir.return_value = False
                     if replaced:
                         row["profile"] = "3" * 32
@@ -205,7 +208,6 @@ class AccountUnitTests(unittest.TestCase):
 
                 with (patch.object(accounts, "find_executable", return_value="codex.exe"),
                       patch.object(accounts, "profile_path", return_value=previous),
-                      patch.object(accounts, "profile_env", return_value={}),
                       patch.object(accounts, "_capture", side_effect=logout) as capture,
                       patch.object(accounts, "_launch_console") as launch,
                       patch.object(accounts, "_SIGN_INS", set())):
@@ -582,11 +584,41 @@ def create_deadlock(result):
 
 def run_b20(*args):
     command = [*sandbox.bench.BOOT, "tests/p05/test_locks.py", "--worker", *args]
-    return engine_process.run_command(command, cwd=sandbox.ROOT, timeout=180)
+    return engine_process.run_command(command, cwd=sandbox.ROOT, env=env_for(Profile.TOOL, os.environ), timeout=180)
+
+
+MISSING_ENV = rb"^TypeError: .*missing .*argument: 'env'$"
+B20_MUTANTS = {
+    "worker-git": ("run_b20", "Profile.TOOL", "Profile.GIT", rb"^AssertionError: .*B20 esperava TOOL$"),
+    "git-tool": ("exercise", "Profile.GIT", "Profile.TOOL", rb"^AssertionError: .*B20 esperava GIT$"),
+    "worker-no-env": ("run_b20", "env=env_for(Profile.TOOL, os.environ), ", "", MISSING_ENV),
+    "git-no-env": ("exercise", "env=env_for(Profile.GIT, os.environ),", "", MISSING_ENV),
+}
 
 
 class BarrierTests(unittest.TestCase):
+    def check_b20_profiles(self):
+        # Interromper no receptor antes do spawn e da corrida. A bancada
+        # pode emitir as mesmas chaves para TOOL e GIT. Preservar a assinatura.
+        class Captured(Exception):
+            pass
+
+        with patch.object(engine_process, "run_command", autospec=True, side_effect=Captured) as command:
+            for launch, expected in ((run_b20, Profile.TOOL), (lambda: exercise(False), Profile.GIT)):
+                with self.assertRaises(Captured):
+                    launch()
+                env = require_child_env(command.call_args.kwargs["env"])
+                self.assertIs(env.profile, expected, f"B20 esperava {expected.name}")
+
     def test_b20_policy_and_accounts(self):
+        self.check_b20_profiles()
+        for name, (_, _, _, reason) in B20_MUTANTS.items():
+            with self.subTest(mutant=name):
+                probe = run_b20("--env-mutant", name)
+                self.assertEqual(probe.returncode, 1, probe.stderr)
+                error = probe.stderr.strip().splitlines()[-1]
+                self.assertRegex(error, reason)
+                print(f"B20 {name} rc={probe.returncode} {error.decode()}", flush=True)
         result = run_b20()
         if create_deadlock(result):
             self.fail("B20 watchdog 30s: development_policy holds L1, create holds _LOCK")
@@ -602,7 +634,8 @@ class BarrierTests(unittest.TestCase):
 def exercise(invert):
     project = sandbox.ROOT / uuid.uuid4().hex
     project.mkdir()
-    engine_process.run_command(["git", "init", "-q"], cwd=project, timeout=5).check_returncode()
+    engine_process.run_command(["git", "init", "-q"], cwd=project, env=env_for(Profile.GIT, os.environ),
+                               timeout=5).check_returncode()
     descriptor = project / "project.godot"
     descriptor.write_text("config_version=5\n", encoding="utf-8")
     exe = sandbox.ROOT / "bin" / "codex.exe"
@@ -733,7 +766,11 @@ def race(descriptor, exe, pair, rounds):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] in (["--worker"], ["--worker", "--m12"]):
+    if sys.argv[1:3] == ["--worker", "--env-mutant"]:
+        name, old, new, _ = B20_MUTANTS[sys.argv[3]]
+        with mutant(sys.modules[__name__], name, old, new):
+            BarrierTests().check_b20_profiles()
+    elif sys.argv[1:] in (["--worker"], ["--worker", "--m12"]):
         with patch.object(accounts, "_native", side_effect=ConsoleIntercepted):
             exercise(sys.argv[2:] == ["--m12"])
     else:
