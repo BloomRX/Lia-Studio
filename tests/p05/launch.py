@@ -66,13 +66,20 @@ class LaunchPolicy:
         return isolated
 
     def native(self, argv, cwd, env, *, contained):
-        from app.lia.env_contract import env_for, CONTRACT
+        from app.lia.env_contract import env_for, CONTRACT, Profile
 
         command, directory, data = self.prepare(argv, cwd, env, contained=contained)
         keys = CONTRACT[env.profile].overrides
         if self.suite == "test_worker_engine":
             keys = keys | {"FIXTURE_LINK", "FIXTURE_TARGET"}
         overrides = {k: data[k] for k in keys if k in data}
+        if env.profile is Profile.COORDINATOR:
+            from app.lia.local_server import owner_verifier
+
+            root = Path(data["LIA_PROJECTS_DIR"])
+            if not inside(root, self.root):
+                self.deny("raiz do coordenador")
+            return command, directory, env_for(env.profile, data, overrides, verifier=owner_verifier(root))
         return command, directory, env_for(env.profile, data, overrides)
 
     def hub_source(self):

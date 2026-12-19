@@ -40,7 +40,7 @@ def _available_owner_verifier(root):
 
 
 def coordinator_environment(parent, verifier, port):
-    return env_for(Profile.COORDINATOR, scrub_owner(parent, verifier), {"HOST": "127.0.0.1", "PORT": str(port)})
+    return env_for(Profile.COORDINATOR, parent, {"HOST": "127.0.0.1", "PORT": str(port)}, verifier=verifier)
 
 
 def _headless_status(port, expected_store):

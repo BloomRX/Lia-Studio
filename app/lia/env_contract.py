@@ -65,6 +65,7 @@ class ContractError(ValueError):
 
 
 _ISSUER = object()
+_MISSING_VERIFIER = object()
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -105,8 +106,11 @@ def _proxy_endpoint(value):
         return False
 
 
-def env_for(profile, parent, overrides=MappingProxyType({}), *, windows=os.name == "nt") -> ChildEnv:
+def env_for(profile, parent, overrides=MappingProxyType({}), *, windows=os.name == "nt",
+            verifier=_MISSING_VERIFIER) -> ChildEnv:
     spec = CONTRACT[profile]
+    if profile is Profile.COORDINATOR and verifier is _MISSING_VERIFIER:
+        raise ContractError("informe o verificador da raiz do coordenador ou None se indisponível")
     changes = dict(overrides)
     if changes.keys() - spec.overrides:
         raise ContractError("variável não autorizada para este perfil")
@@ -118,6 +122,9 @@ def env_for(profile, parent, overrides=MappingProxyType({}), *, windows=os.name 
                 continue
             data[key] = value
     data.update(changes)
+    if profile is Profile.COORDINATOR:
+        # Conferir também os valores definidos pelo processo, antes de emitir o ChildEnv.
+        data = scrub_owner(data, verifier)
     return ChildEnv(profile, MappingProxyType(data), _ISSUER)
 
 

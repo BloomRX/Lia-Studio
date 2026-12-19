@@ -41,10 +41,22 @@ de rotas do coordenador ativa. A descoberta não executa o binário.
 
 A versão 1 de `app/lia/env_contract.py` define sete perfis. A seleção
 acontece antes do lançamento. Os receptores validam o tipo e preservam o
-ambiente congelado. `run.coordinator_environment` remove a credencial do
-proprietário por nome e por valor antes da seleção, fixa HOST em loopback
-e informa PORT. O processo iniciado reaplica a mesma função. O caminho
-absoluto em `--coordinator-root` mantém o vínculo com a raiz reservada.
+ambiente congelado. `env_for(Profile.COORDINATOR, ..., verifier=...)` exige
+o verificador da raiz ou `None` explícito quando indisponível. Aplica
+`scrub_owner` à seleção final, inclusive aos valores de HOST e PORT.
+A remoção por nome independe do verificador. A detecção do valor embutido
+exige o verificador ativo. `run.coordinator_environment` fixa HOST em
+loopback e informa PORT. O processo iniciado reaplica a mesma função.
+O caminho absoluto em `--coordinator-root` mantém o vínculo com a raiz
+reservada.
+
+O desktop e o servidor aplicam o contrato em `configure_local_runtime`,
+sob a trava da raiz e antes da primeira requisição. A regressão G8 usa
+um verificador sintético na raiz descartável, com a credencial em
+`LIA_OWNER_TOKEN`, `USERNAME` e `TEMP`. Intercepta Git, Hub, transporte
+CLI e consultas de conta antes da criação dos processos. Confere os
+ambientes, argumentos, respostas, logs e um recibo de materialização
+de ZIP, depois percorre os nomes e bytes de todos os arquivos da fixture.
 
 ### Decisões sobre herança
 
@@ -89,8 +101,10 @@ usam ambientes tipados. O supervisor do Forge indica a supervisão por
 argumento e a captura P0 recebe por argumentos os caminhos opcionais do Node
 e do navegador.
 Os testes de produção usam a fábrica original com valores sintéticos.
-O corpus fechado v3 exige saída 4 em um filho por mutante de L1 a L9,
-V1 a V12, H1, M13 e M21. Erro de aplicação ou de compilação não vale
+O corpus fechado v4 exige saída 4 em um filho por mutante de L1 a L9,
+V1 a V17, H1, M13 e M21. V13 a V17 cobrem a retirada do filtro da
+fábrica, o desvio pelo desktop, a filtragem só por nome e a perda ou
+omissão do verificador. Erro de aplicação ou de compilação não vale
 como detecção. As sondas extras do scanner v2 continuam em memória.
 
 ## Limitações conhecidas

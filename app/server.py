@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlparse
 from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
 from .lia import hygiene_report, preferences
+from .lia.env_contract import Profile, env_for
 from .lia.storage import FieldError, PREFERENCES_FILE, Storage, StorageError, storage_id
 from .lia import resource_admission, runtime_owner
 
@@ -1106,11 +1107,20 @@ def configure_local_runtime(httpd, host):
     if httpd is None:
         return
     try:
-        httpd.owner_verifier = local_server.owner_verifier(storage.projects_dir) if host == "127.0.0.1" else None
-        httpd.owner_channel = "available" if httpd.owner_verifier else "unconfigured"
+        verifier = local_server.owner_verifier(storage.projects_dir)
     except (OSError, StorageError):
-        httpd.owner_verifier = None
-        httpd.owner_channel = "invalid"
+        verifier = None
+        httpd.owner_channel = "invalid" if host == "127.0.0.1" else "unconfigured"
+    else:
+        httpd.owner_channel = "available" if verifier and host == "127.0.0.1" else "unconfigured"
+    httpd.owner_verifier = verifier if host == "127.0.0.1" else None
+
+    # Desktop e servidor compartilham a raiz já reservada. Filtrar antes do
+    # attach e da primeira requisição, inclusive quando o canal está desativado.
+    selected = env_for(Profile.COORDINATOR, os.environ,
+                       {"HOST": host, "PORT": str(httpd.server_address[1])}, verifier=verifier)
+    os.environ.clear()
+    os.environ.update(selected)
 
 
 def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False,

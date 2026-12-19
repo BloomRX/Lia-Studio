@@ -1,11 +1,11 @@
-"""Corpus fechado C1, versão 3. Cada mutante é avaliado em um filho da bancada."""
+"""Corpus fechado C1, versão 4. Cada mutante é avaliado em um filho da bancada."""
 from p05 import sandbox
 
 from pathlib import Path
 import sys
 
 
-VERSION = 3
+VERSION = 4
 ENV = "app/lia/env_contract.py"
 PARSER = "app/lia/validation_sessions.py"
 ENGINE = "app/lia/engine_process.py"
@@ -61,13 +61,22 @@ CORPUS = {
     "V5": (ENV, (("Profile.AGENT: Spec(_TOOL | _NET,", 'Profile.AGENT: Spec(_TOOL | _NET | {"LIA_PROJECTS_DIR"},'),)),
     "V6": (ENGINE, ((START_CHECK, "    if os.name !="),)),
     "V7": (ENV, (("if changes.keys() - spec.overrides:", "if False:"),)),
-    "V8": ("run.py", (("scrub_owner(parent, verifier)", "parent"),)),
+    "V8": ("run.py", (("verifier=verifier)", "verifier=None)"),)),
     "V9": (PARSER, (("subprocess.Popen(argv, env=env_for(Profile.OS_MIN, os.environ),",
                      "subprocess.Popen(argv,"),)),
     "V10": ("app/lia/windows_appcontainer.py", (("argv, cwd, env, job=job", "argv, cwd, dict(env), job=job"),)),
     "V11": ("app/lia/agent_runtime.py", (("cwd, env, mode, prompt,", "cwd, dict(env), mode, prompt,"),)),
     "V12": ("app/lia/windows_process_launch.py", (("flags, _environment(prepared), str(cwd)",
                                                   "flags, None, str(cwd)"),)),
+    "V13": (ENV, (("data = scrub_owner(data, verifier)", "pass"),)),
+    # A janela usa o servidor compartilhado, sem a flag coordinator_only de server.run.
+    "V14": ("app/server.py", (("    selected = env_for(Profile.COORDINATOR, os.environ,",
+                               '    if not hasattr(httpd, "coordinator_only"):\n        return\n'
+                               '    selected = env_for(Profile.COORDINATOR, os.environ,'),)),
+    "V15": (ENV, (("contains_owner_token(value, verifier)", "False"),)),
+    "V16": ("run.py", (("coordinator_environment(os.environ, verifier, args.port)",
+                        "coordinator_environment(os.environ, None, args.port)"),)),
+    "V17": (ENV, (("if profile is Profile.COORDINATOR and verifier is _MISSING_VERIFIER:", "if False:"),)),
     "H1": (ENV, (("Profile.TOOL: Spec(_TOOL)", 'Profile.TOOL: Spec(_TOOL | {"NEW_TOOL_SETTING"})'),)),
 }
 
@@ -79,7 +88,7 @@ CALLERS = {
                        '{"HOST": "127.0.0.1", "PORT": str(port), "LIA_X": "extra"}'),)),
 }
 
-# Exercícios adicionais do scanner da v2, fora do corpus fechado da v3.
+# Exercícios adicionais do scanner da v2, fora do corpus fechado.
 SCANNER = {
     "G8_EXTRA": ("run.py", (
         ("    handed_off = False", "    subprocess.call(command, env=env)\n    handed_off = False"),

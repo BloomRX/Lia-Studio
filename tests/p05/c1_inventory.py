@@ -6,7 +6,7 @@ import re
 from app.lia.env_contract import CONTRACT, Profile
 
 
-INVENTORY_VERSION = 3
+INVENTORY_VERSION = 4
 # None identifica o repasse de um ChildEnv já validado ou a vinculação Win32.
 # Tuplas de perfis descrevem todas as atribuições nos ramos do mesmo escopo.
 LAUNCHES = {
@@ -243,7 +243,7 @@ class LaunchScan(ast.NodeVisitor):
                     or any(self.name(n) == "os.environ" for n in ast.walk(node))):
                 self.invalid.append((node.lineno, "fábrica de ambiente"))
         if self.path == "run.py" and scope == "coordinator_environment":
-            expected = "return env_for(Profile.COORDINATOR, scrub_owner(parent, verifier), {'HOST': '127.0.0.1', 'PORT': str(port)})"
+            expected = "return env_for(Profile.COORDINATOR, parent, {'HOST': '127.0.0.1', 'PORT': str(port)}, verifier=verifier)"
             if len(node.body) != 1 or ast.unparse(node.body[0]) != expected:
                 self.invalid.append((node.lineno, scope))
         if self.path == "app/lia/unreal_adapter.py" and scope == "_prepared_build_operation":
