@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from . import windows_process_launch
+from .windows_process_launch import child_env
 
 if os.name == "nt":
     import _winapi
@@ -578,11 +579,11 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
                 stdio = (stdin, child_stdout, child_stderr)
                 window = subprocess.CREATE_NO_WINDOW
             if appcontainer is not None:
-                process, thread, pid, _ = appcontainer.create_suspended(argv, cwd, env, stdin=stdin,
-                                                                         stdout=child_stdout, stderr=child_stderr, job=job)
+                process, thread, pid, _ = appcontainer.create_suspended(
+                    argv, cwd, child_env(env), stdin=stdin, stdout=child_stdout, stderr=child_stderr, job=job)
             else:
                 process, thread, pid, _ = windows_process_launch.create_suspended(
-                    argv, cwd, minimal_env() if env is None else env, job=job, window=window, stdio=stdio,
+                    argv, cwd, child_env(minimal_env() if env is None else env), job=job, window=window, stdio=stdio,
                 )
             temporary.callback(_winapi.CloseHandle, thread)
             failure.callback(_winapi.CloseHandle, process)
@@ -620,14 +621,14 @@ def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str]
     """Run an existing one-shot tool contract, returning its exact output bytes."""
     if input_data is not None and len(input_data) > 4096:
         raise ValueError("entrada da ferramenta excede o limite do pipe supervisionado")
+    environment = build_env() if env is None else env
     if os.name != "nt":
         # The Win32 supervisor is unavailable here. Preserve native byte capture.
         stdin = {"stdin": subprocess.DEVNULL} if input_data is None else {"input": input_data}
-        return subprocess.run(argv, cwd=cwd, env=env, capture_output=True, **stdin,
+        return subprocess.run(argv, cwd=cwd, env=child_env(environment), capture_output=True, **stdin,
                               timeout=timeout, check=False)
 
     directory = Path.cwd() if cwd is None else cwd.resolve()
-    environment = dict(os.environ) if env is None else env
     executable = Path(argv[0])
     if not executable.is_absolute():
         if executable.name != argv[0]:
@@ -639,7 +640,7 @@ def run_command(argv: list[str], *, cwd: Path | None = None, env: dict[str, str]
         raise OSError("a ferramenta supervisionada deve ser um executável .exe")
 
     stdout, stderr = bytearray(), bytearray()
-    process = _start([str(executable), *argv[1:]], directory, environment, stdin_pipe=input_data is not None)
+    process = _start([str(executable), *argv[1:]], directory, child_env(environment), stdin_pipe=input_data is not None)
     try:
         if input_data is not None:
             if input_data:

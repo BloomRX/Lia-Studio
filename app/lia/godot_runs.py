@@ -301,7 +301,9 @@ def launch(storage, pid, data):
         validate_entries(records)
         storage.write_history(pid, NAME, records)
         try:
-            process = engine_process.start(argv, Path(prepared["project_dir"]), unattended=data.get("unattended", False))
+            process = engine_process.start(argv, Path(prepared["project_dir"]),
+                                           engine_process.child_env(engine_process.minimal_env()),
+                                           unattended=data.get("unattended", False))
         except (OSError, StorageError) as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             return public_run(storage, pid, _finish(storage, pid, rid, None, code))

@@ -106,7 +106,8 @@ def _run_windows(command, cwd, env, timeout):
             raise TransportError("saída de CLI excedeu o limite")
 
     try:
-        process = engine_process.start([str(Path(exe).resolve()), *command[1:]], cwd.resolve(), env)
+        process = engine_process.start([str(Path(exe).resolve()), *command[1:]], cwd.resolve(),
+                                       engine_process.child_env(env))
         try:
             result = process.wait(timeout, on_stdout=receive_stdout, on_stderr=receive_stderr)
         finally:
@@ -144,7 +145,7 @@ def run_bounded(command: Sequence[str], *, cwd: Path, env: Mapping[str, str],
     proc = None
     threads = []
     try:
-        proc = subprocess.Popen(list(command), cwd=cwd, env=dict(env),
+        proc = subprocess.Popen(list(command), cwd=cwd, env=engine_process.child_env(env),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, shell=False)
         def drain(stream, data, limit):

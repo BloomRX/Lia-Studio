@@ -236,7 +236,8 @@ class OwnerProcessEnvironment(unittest.TestCase):
             start_job.assert_not_called()
         self.assert_clean_process(call)
         self.assertNotIn("LIA_OWNER_CREDENTIAL", env)
-        self.assertEqual(env["LIA_FIXTURE_KEEP"], "preserved")
+        self.assertNotIn("LIA_FIXTURE_KEEP", env)
+        self.assertEqual(os.environ["LIA_FIXTURE_KEEP"], "preserved")
 
     def test_agent_and_engine_processes_derive_clean_environments_at_startup(self):
         def start_server(**_):

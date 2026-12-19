@@ -21,7 +21,7 @@ def command(cwd, *args, index=None, timeout=60):
            "-c", "submodule.recurse=false", "-c", "protocol.allow=never"]
     try:
         result = engine_process.run_command([*git, "config", "--null", "--name-only", "--get-regexp", r"^filter\."],
-                                            env=env, timeout=15)
+                                            env=engine_process.child_env(env), timeout=15)
         if result.returncode not in (0, 1) or len(result.stdout) > 32_768:
             raise StorageError("não foi possível verificar os filtros Git do snapshot")
         names = set()
@@ -33,7 +33,7 @@ def command(cwd, *args, index=None, timeout=60):
         for name in sorted(names):
             for option, value in (("clean", ""), ("smudge", ""), ("process", ""), ("required", "false")):
                 git.extend(("-c", f"filter.{name}.{option}={value}"))
-        return engine_process.run_command([*git, *args], env=env, timeout=timeout)
+        return engine_process.run_command([*git, *args], env=engine_process.child_env(env), timeout=timeout)
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError) as exc:
         raise StorageError("não foi possível executar o Git controlado do snapshot") from exc
 

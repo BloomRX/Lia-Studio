@@ -10,6 +10,12 @@ import subprocess
 # entry point, before any native process or attribute list is created.
 launch_policy = None
 
+
+def child_env(source):
+    """Copia a seleção do chamador sem repassar configurações do Studio."""
+    return {name: source[name] for name in source if not name.upper().startswith("LIA_")}
+
+
 _CREATE_SUSPENDED = 0x00000004
 _CREATE_UNICODE_ENVIRONMENT = 0x00000400
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
@@ -100,6 +106,7 @@ def elevated():
 
 
 def create_suspended(argv, cwd, env, *, job, window, stdio=None, security=()):
+    env = child_env(env)
     if launch_policy is not None:
         argv, cwd, env = launch_policy(argv, cwd, env, contained=bool(security))
     if any("\0" in argument for argument in argv) or "\0" in str(cwd):

@@ -403,7 +403,8 @@ def _workspace_acl(path, operation, value, *, entries, is_cancelled=None):
         check_cancelled()
     try:
         result = engine_process.run_command([str(icacls), str(godot._local_path(path)), operation, value, "/L"],
-                                            cwd=icacls.parent, env=engine_process.build_env(), timeout=timeout,
+                                            cwd=icacls.parent, env=engine_process.child_env(engine_process.build_env()),
+                                            timeout=timeout,
                                             on_windows_tick=check_cancelled if is_cancelled else None)
     except subprocess.TimeoutExpired as exc:
         raise TimeoutError(f"icacls {operation} em {path} excedeu o prazo de {timeout} s") from exc
@@ -644,7 +645,9 @@ class Profile:
         with self._lock:
             if self._sid is None:
                 raise RuntimeError("o perfil AppContainer não foi aberto")
-            return self._create_suspended(argv, cwd, env, stdin, stdout, stderr, job)
+            if env is None:
+                raise ValueError("informe explicitamente o ambiente do AppContainer")
+            return self._create_suspended(argv, cwd, windows_process_launch.child_env(env), stdin, stdout, stderr, job)
 
     def _create_suspended(self, argv, cwd, env, stdin, stdout, stderr, job):
         api = _api()
@@ -652,10 +655,9 @@ class Profile:
         if self.least_privileged:
             attributes.append((_PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
                                W.DWORD(_PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT)))
-        if env is None:
-            raise ValueError("informe explicitamente o ambiente do AppContainer")
         process, thread, pid, tid = windows_process_launch.create_suspended(
-            argv, cwd, env, job=job, window=_CREATE_NO_WINDOW, stdio=(stdin, stdout, stderr), security=attributes,
+            argv, cwd, windows_process_launch.child_env(env), job=job, window=_CREATE_NO_WINDOW,
+            stdio=(stdin, stdout, stderr), security=attributes,
         )
         try:
             _verify_token(api, process, self._sid, self.sid, self.least_privileged)

@@ -36,6 +36,7 @@ def firewall_states(programs, *, is_cancelled=None):
             manifest.write_text(json.dumps(report, ensure_ascii=True), encoding="utf-8")
             result = engine_process.run_command([str(shell), "-NoLogo", "-NoProfile", "-NonInteractive",
                                                  "-File", str(SCRIPT), "-PlanFile", str(manifest)], timeout=40,
+                                                env=engine_process.child_env(engine_process.build_env()),
                                                 on_windows_tick=check_cancelled if is_cancelled else None)
         rows = json.loads(result.stdout.decode("utf-8-sig")) if not result.returncode else []
         if isinstance(rows, list) and len(rows) == len(states):

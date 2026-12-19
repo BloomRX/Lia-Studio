@@ -106,14 +106,16 @@ def ensure(port):
     if _instance(port, expected_store):
         return {"url": f"http://127.0.0.1:{port}", "state": "reused"}
     excluded = set(_owner_environment_keys(_available_owner_verifier(root)))
-    env = {name: value for name, value in os.environ.items() if name not in excluded}
+    env = {name: value for name, value in engine_process.build_env().items() if name not in excluded}
     env.update(HOST="127.0.0.1", PORT=str(port))
     script = Path(__file__).resolve()
-    command = [sys.executable, str(script), "--coordinator"]
-    bootstrap = engine_process.start(command, script.parent, env, handoff=True) if os.name == "nt" else None
-    launcher = None if bootstrap else subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
-                                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                        start_new_session=True)
+    # O filho deve reservar a mesma raiz mesmo sem herdar LIA_PROJECTS_DIR.
+    command = [sys.executable, str(script), "--coordinator", "--coordinator-root", str(root)]
+    bootstrap = (engine_process.start(command, script.parent, engine_process.child_env(env), handoff=True)
+                 if os.name == "nt" else None)
+    launcher = None if bootstrap else subprocess.Popen(
+        command, env=engine_process.child_env(env), stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     handed_off = False
     try:
         deadline = time.monotonic() + 12
@@ -165,7 +167,8 @@ def stop(port):
             return payload, 1
     finally:
         connection.close()
-    deadline = time.monotonic() + 6
+    from app.lia.runtime_owner import SHUTDOWN_SECONDS
+    deadline = time.monotonic() + SHUTDOWN_SECONDS + 1
     while time.monotonic() < deadline:
         busy, _ = active(root)
         if not busy:
@@ -313,6 +316,28 @@ def _run_request(args):
     return code
 
 
+def _prepare(owner, paths, **options):
+    from app.lia.headless_request_cli import _linked_project
+    from app.lia.windows_unattended import preparation
+
+    # Validar o lote inteiro antes de iniciar uma preparação com efeitos.
+    # Pastas ausentes continuam sendo erros individuais, sem nova tentativa.
+    eligible, blocked = [], []
+    for index, path in enumerate(paths):
+        try:
+            pid = _linked_project(owner.storage, path)
+        except (OSError, StorageError, ValueError) as exc:
+            reason = "descritor ou vínculo local inacessível" if isinstance(exc, OSError) else str(exc)
+            blocked.append((index, {"project": path, "status": "blocked", "reason": reason}))
+            continue
+        owner.kernel.check_preparation(pid)
+        eligible.append(path)
+    report = preparation(owner.storage, eligible, **options)
+    for index, row in blocked:
+        report["projects"].insert(index, row)
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Servidor local do Lia Studio", exit_on_error=False)
     modes = parser.add_mutually_exclusive_group()
@@ -321,6 +346,7 @@ def main() -> int:
     parser.add_argument("--prepare-toolchain", action="store_true",
                         help="prepara a cópia privada da Unreal antes dos turnos de agente")
     modes.add_argument("--coordinator", action="store_true", help="roda somente a API do coordenador em primeiro plano")
+    parser.add_argument("--coordinator-root", type=Path, help=argparse.SUPPRESS)
     modes.add_argument("--stop", action="store_true", help="encerra o serviço do coordenador quando ocioso")
     modes.add_argument("--init-owner", action="store_true", help="gera a credencial local do proprietário antes de iniciar o serviço")
     modes.add_argument("--reset-owner", action="store_true", help="redefine a credencial local com confirmação e Windows Hello")
@@ -342,7 +368,9 @@ def main() -> int:
         parser.error("argumentos inválidos; consulte --help")
     if unknown:
         parser.error("argumentos inválidos; consulte --help")
-    verifier = _available_owner_verifier(default_projects_dir())
+    if args.coordinator_root is not None and (not args.coordinator or not args.coordinator_root.is_absolute()):
+        parser.error("a raiz do coordenador exige --coordinator e caminho absoluto")
+    verifier = _available_owner_verifier(args.coordinator_root or default_projects_dir())
     if any(contains_owner_token(argument, verifier) for argument in sys.argv[1:]):
         parser.error("a credencial local deve ser digitada no terminal privado")
     # Downstream helpers and agents derive their own environments in this process.
@@ -384,8 +412,7 @@ def main() -> int:
         import signal
         from threading import Event
         from app.lia.engine_process import configure_headless_errors
-        from app.lia.storage import Storage
-        from app.lia.windows_unattended import preparation
+        from app.lia.runtime_owner import owned_runtime
         configure_headless_errors()
         cancelled = Event()
         last_stage = None
@@ -401,8 +428,9 @@ def main() -> int:
             root = default_projects_dir()
             if not root.is_dir():
                 raise StorageError("vincule o projeto ao Studio antes de conferir suas dependências")
-            report = preparation(Storage(root), args.prepare_unattended, warm_toolchain=args.prepare_toolchain,
-                                 is_cancelled=cancelled.is_set, progress=progress)
+            with owned_runtime(root, None, "cli") as owner:
+                report = _prepare(owner, args.prepare_unattended, warm_toolchain=args.prepare_toolchain,
+                                  is_cancelled=cancelled.is_set, progress=progress)
             print(json.dumps(report, ensure_ascii=True, indent=2))
             return 130 if cancelled.is_set() else 0
         except (OSError, ValueError, StorageError) as error:
@@ -441,7 +469,8 @@ def main() -> int:
         configure_headless_errors()
     from app import server
     try:
-        server.run(host=os.environ.get("HOST", "127.0.0.1"), port=args.port, coordinator_only=args.coordinator)
+        server.run(host=os.environ.get("HOST", "127.0.0.1"), port=args.port, coordinator_only=args.coordinator,
+                   projects_dir=args.coordinator_root)
     except (OSError, StorageError, ValueError) as error:
         print(json.dumps({"error": str(error)}), file=sys.stderr)
         return 1

@@ -48,10 +48,10 @@ class Gateway:
             if pinned is None or not python.is_file() or not (home / "config" / "asset-bank.json").is_file():
                 raise ValueError
             lock, _ = pinned
-            commit = engine_process.run_command([*git, "rev-parse", "HEAD"], env=env, timeout=5)
+            commit = engine_process.run_command([*git, "rev-parse", "HEAD"], env=engine_process.child_env(env), timeout=5)
             status = engine_process.run_command(
                 [*git, "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", "src"],
-                env=env, timeout=5,
+                env=engine_process.child_env(env), timeout=5,
             )
             if (commit.returncode or commit.stdout.strip().decode("ascii") != lock["hubCommit"]
                     or status.returncode or status.stdout or not lock["hubFiles"]
@@ -71,7 +71,7 @@ class Gateway:
     def run(self, args, payload, *, timeout):
         try:
             process = engine_process.run_command(
-                [*self.command, *args], cwd=self.cwd, env=self.env, timeout=timeout,
+                [*self.command, *args], cwd=self.cwd, env=engine_process.child_env(self.env), timeout=timeout,
                 input_data=json.dumps(payload, separators=(",", ":")).encode("ascii"),
             )
             reply = json.loads(process.stdout)

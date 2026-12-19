@@ -228,7 +228,7 @@ def set_parallel_edits(storage, pid, data):
 # ------------------------------------------------- autenticação e cobrança
 def _status_text(exe: str, *args: str) -> str:
     try:
-        done = engine_process.run_command([exe, *args], timeout=30, env=engine_process.build_env())
+        done = engine_process.run_command([exe, *args], timeout=30, env=engine_process.child_env(engine_process.build_env()))
     except (OSError, subprocess.SubprocessError):
         return ""
     return (done.stdout + b"\n" + done.stderr).decode("utf-8", errors="replace")
@@ -274,9 +274,10 @@ def billing_record(auth: dict) -> dict:
 # --------------------------------------------------------------------- Git
 def _git(cwd: Path, *args: str, timeout=60) -> subprocess.CompletedProcess:
     try:
-        return engine_process.run_command(["git", "-C", str(cwd), "-c", "core.fsmonitor=false", *args], timeout=timeout,
-                                          env={**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0",
-                                               "GCM_INTERACTIVE": "Never", "SSH_ASKPASS_REQUIRE": "never"})
+        env = {**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0",
+               "GCM_INTERACTIVE": "Never", "SSH_ASKPASS_REQUIRE": "never"}
+        return engine_process.run_command(["git", "-C", str(cwd), "-c", "core.fsmonitor=false", *args],
+                                          timeout=timeout, env=engine_process.child_env(env))
     except (OSError, subprocess.SubprocessError) as exc:
         raise StorageError("git indisponível ou excedeu o tempo") from exc
 
@@ -1612,12 +1613,15 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             if app_server:
                 live_engine = (worker_engine.WorkerEngine(storage, pid, record, authority, authorize_start,
                                                           prepared_inputs=prepared_inputs) if dynamic_tools else None)
-                process = codex_transport.start(str(exe), workspace, cwd, env, mode, prompt,
+                process = codex_transport.start(str(exe), workspace, cwd, engine_process.child_env(env), mode, prompt,
                                                 model=model, effort=effort, resume=resume, remaining=remaining,
                                                 reserve_tokens=reserve_tokens, dynamic_tools=dynamic_tools,
                                                 tool_handler=live_engine, resume_dynamic_tools=prior_tools)
             else:
-                process = engine_process.start(argv, cwd, env, console=True) if native_session else engine_process.start(argv, cwd, env)
+                if native_session:
+                    process = engine_process.start(argv, cwd, engine_process.child_env(env), console=True)
+                else:
+                    process = engine_process.start(argv, cwd, engine_process.child_env(env))
         except (OSError, RuntimeError, StorageError) as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             _update(storage, pid, rid, state="failed", result={"code": code},

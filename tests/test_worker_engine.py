@@ -616,10 +616,10 @@ class WorkerEngineTest(unittest.TestCase):
         outside.mkdir()
         powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         engine_process.run_command([str(powershell), "-NoProfile", "-NonInteractive", "-Command",
-                                    "New-Item -ItemType Junction -Path $env:LIA_FIXTURE_LINK "
-                                    "-Target $env:LIA_FIXTURE_TARGET -ErrorAction Stop | Out-Null"], cwd=worker.cwd,
-                                   env={**engine_process.build_env(), "LIA_FIXTURE_LINK": str(worker.snapshot_root.parent),
-                                        "LIA_FIXTURE_TARGET": str(outside)}, timeout=10).check_returncode()
+                                    "New-Item -ItemType Junction -Path $env:FIXTURE_LINK "
+                                    "-Target $env:FIXTURE_TARGET -ErrorAction Stop | Out-Null"], cwd=worker.cwd,
+                                   env={**engine_process.build_env(), "FIXTURE_LINK": str(worker.snapshot_root.parent),
+                                        "FIXTURE_TARGET": str(outside)}, timeout=10).check_returncode()
         with (patch.object(agent_runtime, "_matching_worktree", return_value=True),
               patch.object(worker_engine, "_tree", return_value="a" * 40),
               patch.object(agent_runtime, "_git_out") as git):

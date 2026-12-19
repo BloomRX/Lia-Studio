@@ -196,7 +196,8 @@ class UnrealBuildExecution:
                 return engine_process.CANCEL_EXIT_CODE
             _remaining(deadline)
             self._stdout.append(f"\n[Unreal {name}]\n".encode("ascii"))
-            child = engine_process.start(list(argv), directory, self._env.copy(), appcontainer=self._profile,
+            child = engine_process.start(list(argv), directory, engine_process.child_env(self._env),
+                                         appcontainer=self._profile,
                                          memory_limit_bytes=self._memory_limit_bytes)
             self._child = child
         try:

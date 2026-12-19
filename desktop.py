@@ -9,9 +9,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from contextlib import ExitStack
 from http.server import ThreadingHTTPServer
-from threading import Thread
 
 
 class StudioAlreadyOpenError(Exception):
@@ -22,27 +20,15 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     """Abre a janela em loopback e fecha o servidor mesmo se a GUI falhar."""
     # Só inicializar Storage depois de validar a plataforma e a dependência GUI.
     from app import server
-    from app.lia import engine_process
+    from app.lia import runtime_owner
     from app.lia.storage import StorageError
 
     projects_dir = server.storage.projects_dir
     httpd = server_factory(("127.0.0.1", 0), server.Handler)
     httpd.daemon_threads = True
-    worker = Thread(target=httpd.serve_forever, name="lia-studio-local-api", daemon=True)
-    with ExitStack() as claim:
-        try:
-            try:
-                claim.enter_context(server.local_server.claim(projects_dir, httpd.server_address))
-            except StorageError as exc:
-                if str(exc) != "já existe um Studio ativo para este armazenamento":
-                    raise
-                raise StudioAlreadyOpenError(
-                    "Já existe um Lia Studio aberto com esta pasta de dados. "
-                    "Use a janela aberta ou feche-a antes de tentar novamente.\n\n"
-                    f"Pasta de dados: {projects_dir}"
-                ) from None
-            server.configure_local_runtime(httpd, httpd.server_address[0])
-            worker.start()
+    try:
+        with runtime_owner.owned_runtime(projects_dir, httpd, "desktop") as owner:
+            owner.start_http()
             port = httpd.server_address[1]
             # Nunca incluir dados do Dev na URL ou abrir endereço público.
             webview.settings["ALLOW_FILE_URLS"] = False
@@ -54,16 +40,16 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
                                   zoomable=True)  # pywebview desabilita zoom por padrão
             # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
             webview.start(gui="edgechromium")
-        finally:
-            try:
-                if worker.is_alive():
-                    httpd.shutdown()
-                    worker.join(timeout=10)
-            finally:
-                try:
-                    engine_process.shutdown()
-                finally:
-                    httpd.server_close()
+    except StorageError as exc:
+        if str(exc) != "já existe um Studio ativo para este armazenamento":
+            raise
+        raise StudioAlreadyOpenError(
+            "Já existe um Lia Studio aberto com esta pasta de dados. "
+            "Use a janela aberta ou feche-a antes de tentar novamente.\n\n"
+            f"Pasta de dados: {projects_dir}"
+        ) from None
+    finally:
+        httpd.server_close()
 
 
 def _show_error(message: str) -> None:

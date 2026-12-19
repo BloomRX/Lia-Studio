@@ -160,8 +160,9 @@ def _git(cwd: Path, *args: str, guarded=False) -> str | None:
         if guarded:
             out = snapshot_git.command(cwd, "--no-optional-locks", *args, timeout=15)
         else:
-            out = engine_process.run_command(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
-                                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=15)
+            out = engine_process.run_command(
+                ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
+                env=engine_process.child_env({**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0"}), timeout=15)
     except (OSError, subprocess.SubprocessError, StorageError):
         return None
     return out.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").strip() if out.returncode == 0 else None
@@ -1532,7 +1533,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                 process = _prepared_build_operation(prepared_build, profile, home, uproject, target,
                                                     reservation.memory_budget_bytes, cache_targets=worker_editor_evidence)
             else:
-                process = engine_process.start(argv, cwd, env, **launch_options)
+                process = engine_process.start(argv, cwd, engine_process.child_env(env), **launch_options)
         except (OSError, ValueError) as exc:
             failure = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             if prepared is not None:

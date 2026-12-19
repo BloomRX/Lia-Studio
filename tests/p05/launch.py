@@ -50,6 +50,19 @@ class LaunchPolicy:
             return env
         return isolated
 
+    def child_environment(self, make_env):
+        # Só a bancada conhece a exceção de bootstrap. Repor apenas os
+        # campos da raiz já selecionados pelo chamador (inclusive em testes
+        # aninhados). prepare continua validando o destino antes do spawn.
+        keys = {key for key in self.env if key.startswith("LIA_")}
+
+        @functools.wraps(make_env)
+        def isolated(source):
+            env = make_env(source)
+            env.update({key: source[key] for key in keys if key in source})
+            return env
+        return isolated
+
     def hub_source(self):
         configured = os.environ.get("LIA_AGENTHUB_ROOT")
         if configured and inside(configured, self.root):
@@ -214,9 +227,10 @@ class LaunchPolicy:
             args = args[1:]
         if args[:2] != ["-NoProfile", "-NonInteractive"]:
             return False
-        if args[2:] == ["-Command", "New-Item -ItemType Junction -Path $env:LIA_FIXTURE_LINK "
-                         "-Target $env:LIA_FIXTURE_TARGET -ErrorAction Stop | Out-Null"]:
-            return all(inside(env[k], self.root) for k in ("LIA_FIXTURE_LINK", "LIA_FIXTURE_TARGET"))
+        prefix = "FIXTURE_" if self.suite == "test_worker_engine" else "LIA_FIXTURE_"
+        if args[2:] == ["-Command", f"New-Item -ItemType Junction -Path $env:{prefix}LINK "
+                         f"-Target $env:{prefix}TARGET -ErrorAction Stop | Out-Null"]:
+            return all(inside(env[prefix + key], self.root) for key in ("LINK", "TARGET"))
         if len(args) < 4 or args[2] != "-File":
             return False
         script, rest = Path(args[3]), args[4:]

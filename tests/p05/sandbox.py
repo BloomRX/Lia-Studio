@@ -233,6 +233,8 @@ class _InstallPolicy:
                 if SUITE == "--history":
                     # Os dois snapshots são anteriores ao hook de lançamento.
                     module.create_suspended = lambda *a, **kw: deny("launcher histórico")
+                else:
+                    module.child_env = policy.child_environment(module.child_env)
                 module.launch_policy = policy.prepare
             elif fullname == "app.lia.validation_sessions":
                 policy.parser = ["-I", "-S", "-B", "-c", module.PARSER]

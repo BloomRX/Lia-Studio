@@ -171,7 +171,8 @@ def _probe(path: Path) -> str:
 
     # Usa o supervisor de engine, inclusive para o executável selecionado em --version.
     try:
-        process = engine_process.start([str(path), "--version"], path.parent)
+        process = engine_process.start([str(path), "--version"], path.parent,
+                                       engine_process.child_env(engine_process.minimal_env()))
         result = process.wait(timeout=TIMEOUT)
     except (OSError, TimeoutError) as exc:
         raise StorageError("não foi possível verificar a versão do Godot selecionado") from exc

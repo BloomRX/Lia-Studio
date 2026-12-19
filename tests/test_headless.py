@@ -1522,14 +1522,15 @@ class HeadlessTests(unittest.TestCase):
         if os.name == "nt":
             # Hold a separate Job around the persistent handoff while this disposable test owns it.
             driver = (
-                "import runpy,sys\n"
+                "import os,runpy,sys\n"
+                "os.environ['LIA_PROJECTS_DIR'] = sys.argv.pop(1)\n"
                 "try:\n"
                 "    runpy.run_path(sys.argv.pop(1), run_name='__main__')\n"
                 "except SystemExit as result:\n"
                 "    if result.code: raise\n"
                 "sys.stdin.read()\n"
             )
-            bootstrap = run.engine_process.start([sys.executable, "-u", "-c", driver, launcher,
+            bootstrap = run.engine_process.start([sys.executable, "-u", "-c", driver, str(self.store.projects_dir), launcher,
                                                    "--ensure", "--port", str(port)], Path(launcher).parent, env,
                                                   stdin_pipe=True)
             self.addCleanup(bootstrap.close)

@@ -327,7 +327,8 @@ def launch(storage, pid, engine, data):
         try:
             if data.get("unattended"):
                 argv.extend(UNATTENDED_UNREAL if engine == "unreal" else ("-batchmode", "-nographics", "-quit", "-logFile", "-"))
-            process = engine_process.start(argv, cwd, unattended=data.get("unattended", False))
+            process = engine_process.start(argv, cwd, engine_process.child_env(engine_process.minimal_env()),
+                                           unattended=data.get("unattended", False))
         except OSError as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             return public_run(storage, pid, _finish(storage, pid, rid, None, code))

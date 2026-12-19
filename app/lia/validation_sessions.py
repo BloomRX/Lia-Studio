@@ -159,9 +159,11 @@ def _source(storage: Storage, project_id: str, path: str) -> bytes:
 def _start_parser():
     argv = [sys.executable, "-I", "-S", "-B", "-c", PARSER]
     if os.name == "nt":
-        return engine_process.start(argv, Path(sys.executable).parent, stdin_pipe=True)
+        return engine_process.start(argv, Path(sys.executable).parent,
+                                    engine_process.child_env(engine_process.minimal_env()), stdin_pipe=True)
     # The fixed parser uses a stdin pipe and never launches subprocesses.
-    return subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return subprocess.Popen(argv, env=engine_process.child_env(engine_process.minimal_env()),
+                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def _wait_parser(proc, data):

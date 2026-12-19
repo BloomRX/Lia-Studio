@@ -464,7 +464,7 @@ def _command(agent, exe, action):
 
 def _capture(exe_and_args, cwd, env, *, timeout=15):
     if os.name == "nt":
-        process = engine_process.start(exe_and_args, cwd, env)
+        process = engine_process.start(exe_and_args, cwd, engine_process.child_env(env))
         try:
             result = process.wait(timeout)
         finally:
@@ -472,14 +472,15 @@ def _capture(exe_and_args, cwd, env, *, timeout=15):
         return subprocess.CompletedProcess(exe_and_args, result["exit_code"],
                                            result["stdout"].encode("utf-8"), result["stderr"].encode("utf-8"))
     # Preserve subprocess capture on platforms without Win32 Jobs.
-    return subprocess.run(exe_and_args, cwd=cwd, env=env, capture_output=True, stdin=subprocess.DEVNULL,
+    return subprocess.run(exe_and_args, cwd=cwd, env=engine_process.child_env(env),
+                          capture_output=True, stdin=subprocess.DEVNULL,
                           timeout=timeout, check=False)
 
 
 def _native(argv, cwd, env):
     if os.name != "nt":
         raise StorageError("a abertura do terminal oficial requer Windows")
-    return engine_process.start(argv, cwd, env, console=True)
+    return engine_process.start(argv, cwd, engine_process.child_env(env), console=True)
 
 
 def _wait_console(key, agent, action, process):
@@ -686,14 +687,14 @@ def _read_codex_status(rpc):
 def _codex_status(exe, cwd, env):
     argv = [exe, *codex_config(), "app-server", "--listen", "stdio://"]
     if os.name == "nt":
-        process = engine_process.start(argv, cwd, env, stdin_pipe=True)
+        process = engine_process.start(argv, cwd, engine_process.child_env(env), stdin_pipe=True)
         try:
             return _read_codex_status(_Rpc(process, supervised=True))
         finally:
             process.close()
     # Outside Windows, the metadata RPC uses the platform's stdio pipes.
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL) as process:
+    with subprocess.Popen(argv, cwd=cwd, env=engine_process.child_env(env), stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
             return _read_codex_status(_Rpc(process))
         finally:

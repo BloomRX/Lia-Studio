@@ -185,7 +185,7 @@ def start(executable, workspace, cwd, env, mode, prompt, *, model="", effort="",
             "-c", "sandbox_workspace_write.network_access=false"]
     if port:
         argv.extend(["-c", f'mcp_servers.unreal-mcp={{url="http://127.0.0.1:{port}/mcp",enabled=false}}'])
-    process = engine_process.start(argv, profile, env, stdin_pipe=True)
+    process = engine_process.start(argv, profile, engine_process.child_env(env), stdin_pipe=True)
     try:
         session = Session(process, cwd, mode, prompt, model=model, effort=effort, resume=resume, remaining=remaining,
                        reserve_tokens=reserve_tokens, dynamic_tools=specs, tool_handler=tool_handler,

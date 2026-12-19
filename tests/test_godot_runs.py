@@ -113,7 +113,8 @@ class TestGodotRuns(unittest.TestCase):
                     self.launch(config, **overrides)
             start.assert_not_called()
             rid = self.launch(config)["id"]
-            start.assert_called_once_with([str(self.fake_exe), "--path", str(self.game)], self.game, unattended=False)
+            start.assert_called_once_with([str(self.fake_exe), "--path", str(self.game)], self.game,
+                                          engine_process.minimal_env(), unattended=False)
             detail = run_history.run_detail(self.store, self.pid, rid)
             self.assertIsNone(detail["run"]["result"])
             self.assertIn("game started", detail["run"]["live"]["stdout"])

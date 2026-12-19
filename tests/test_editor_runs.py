@@ -150,7 +150,7 @@ class EditorRunsTest(unittest.TestCase):
                 start.assert_not_called()
                 launched = editor_runs.launch(self.store, self.pid, engine, self.payload(configs[engine]))
                 rid = launched['id']
-                start.assert_called_once_with(argv, self.game, unattended=False)
+                start.assert_called_once_with(argv, self.game, engine_process.minimal_env(), unattended=False)
                 self.assertEqual(launched['kind'], engine)
                 self.assertIsNone(launched['result'])
                 with self.assertRaises(StorageError):

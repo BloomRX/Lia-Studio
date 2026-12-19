@@ -23,7 +23,7 @@ from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary,
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
 from .lia import hygiene_report, preferences
 from .lia.storage import FieldError, PREFERENCES_FILE, Storage, StorageError, storage_id
-from .lia import resource_admission
+from .lia import resource_admission, runtime_owner
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -51,7 +51,9 @@ class _ServerStorage(Storage):
                     resource_admission.learn(self, run["action"], usage.get("job_peak_memory_bytes"))
 
 
-storage = _ServerStorage()
+storage = runtime_owner.StorageProxy()
+# Instâncias avulsas de Handler usadas pelas fixtures HTTP também contam GETs.
+_standalone = runtime_owner.Admissions(accepting=True)
 
 # ---------- helpers ----------
 
@@ -1002,6 +1004,15 @@ class Handler(BaseHTTPRequestHandler):
             return {"error": "falha interna; revise integridade e logs locais sem repetir a ação às cegas"}, 500
 
     def _route(self):
+        admissions = getattr(self.server, "runtime_owner", _standalone)
+        with admissions.request() as admitted:
+            if not admitted:
+                self.close_connection = True
+                _send_json(self, {"error": "serviço em encerramento", "code": "shutting_down"}, 503)
+                return
+            self._route_admitted()
+
+    def _route_admitted(self):
         # No modo local, recusar Host externo evita acesso por DNS rebinding.
         # HOST=0.0.0.0 é opt-in para preview/rede confiável.
         host = self.headers.get("Host", "").split(":")[0].lower()
@@ -1054,8 +1065,11 @@ class Handler(BaseHTTPRequestHandler):
                     _send_json(self, payload, status)
                 finally:
                     if stopping:
-                        # ThreadingHTTPServer already runs this handler outside serve_forever.
-                        self.server.shutdown()
+                        owner = getattr(self.server, "runtime_owner", None)
+                        if owner is None:
+                            self.server.shutdown()
+                        else:
+                            owner.close_admissions()
             return
 
         # arquivos estáticos
@@ -1089,6 +1103,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def configure_local_runtime(httpd, host):
     resource_admission.configure(storage)
+    if httpd is None:
+        return
     try:
         httpd.owner_verifier = local_server.owner_verifier(storage.projects_dir) if host == "127.0.0.1" else None
         httpd.owner_channel = "available" if httpd.owner_verifier else "unconfigured"
@@ -1097,24 +1113,25 @@ def configure_local_runtime(httpd, host):
         httpd.owner_channel = "invalid"
 
 
-def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False) -> None:
+def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False,
+        projects_dir: Path | None = None) -> None:
     if coordinator_only and host != "127.0.0.1":
         raise ValueError("o serviço do coordenador aceita apenas loopback")
     with ThreadingHTTPServer((host, port), Handler, bind_and_activate=False) as server:
         server.coordinator_only = coordinator_only
         server.coordinator_mutation = Lock()
         server.coordinator_stopping = False
-        server.running_revision = local_server.source_revision(ROOT_DIR)
         if os.name == "nt":
             server.allow_reuse_address = False
             server.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         server.server_bind()
-        with local_server.claim(storage.projects_dir, server.server_address):
-            configure_local_runtime(server, host)
+        with runtime_owner.owned_runtime(projects_dir or storage.projects_dir, server, "server", host=host) as owner:
+            server.running_revision = local_server.source_revision(ROOT_DIR)
             server.server_activate()
+            owner.start_http()
             print(f"Lia Studio em http://{host}:{server.server_port}  (Ctrl+C para parar)")
             print(f"Projetos locais em: {storage.projects_dir}")
             try:
-                server.serve_forever()
+                owner.wait()
             except KeyboardInterrupt:
                 pass

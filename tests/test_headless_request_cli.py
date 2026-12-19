@@ -65,12 +65,26 @@ class HeadlessRequestBodyTests(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == "nt", "o Agent Runtime exige Windows")
-class HeadlessRequestCLITests(unittest.TestCase):
+class UnattendedCLITests(unittest.TestCase):
+    """A preparação offline precisa de uma raiz sem coordenador ativo."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # Mesmo sem o bootstrap da bancada, o filho filtrado deve resolver
+        # o diretório padrão dentro do perfil descartável.
+        self.store = Storage(root / "LiaStudioProjects")
+        self.game = root / "fixture"
+        self.game.mkdir()
+        (self.game / "project.godot").write_text("config_version=5\n", encoding="utf-8")
+        self.enterContext(patch.dict(os.environ, LIA_PROJECTS_DIR=str(self.store.projects_dir)))
+        self.enterContext(patch.object(engine_process, "_shutting_down", False))
+
     def test_unattended_preparation_reports_missing_project_without_skipping_next(self):
         pid = project_source.link(self.store, {"path": str(self.game)})["project_id"]
         absent = str(self.game / "projeto ausente 漢")
         entry = Path(run.__file__).resolve()
-        env = {**engine_process.build_env(), "LIA_PROJECTS_DIR": str(self.store.projects_dir), "PYTHONIOENCODING": "ascii"}
+        env = {**engine_process.build_env(), "USERPROFILE": str(self.store.projects_dir.parent),
+               "LIA_PROJECTS_DIR": str(self.store.projects_dir), "PYTHONIOENCODING": "ascii"}
         cli = engine_process.run_command([sys.executable, "-B", str(entry), "--prepare-unattended", absent, str(self.game)],
                                          cwd=entry.parent, env=env, timeout=20)
         self.assertEqual(cli.returncode, 0, cli.stderr)
@@ -86,6 +100,25 @@ class HeadlessRequestCLITests(unittest.TestCase):
         self.assertEqual(result["host"], {"git_for_edits": "available", "worker_launch": host_launch})
         self.assertEqual([item["id"] for item in self.store.list_projects()], [pid])
 
+    def test_interrupting_inspection_returns_a_report_and_restores_the_signal_handler(self):
+        project_source.link(self.store, {"path": str(self.game)})
+        original = signal.getsignal(signal.SIGINT)
+
+        def interrupted(_storage, _paths, *, warm_toolchain, is_cancelled, progress):
+            self.assertFalse(warm_toolchain)
+            signal.raise_signal(signal.SIGINT)
+            return {"cancelled": is_cancelled()}
+
+        with (patch.object(sys, "argv", ["run.py", "--prepare-unattended", str(self.game)]),
+              patch.object(windows_unattended, "preparation", side_effect=interrupted),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(run.main(), 130)
+        self.assertEqual(json.loads(output.getvalue()), {"cancelled": True})
+        self.assertEqual(signal.getsignal(signal.SIGINT), original)
+
+
+@unittest.skipUnless(os.name == "nt", "o Agent Runtime exige Windows")
+class HeadlessRequestCLITests(unittest.TestCase):
     def test_preparation_classifies_interactive_clients_and_missing_dependencies_without_launching(self):
         project_source.link(self.store, {"path": str(self.game)})
         contract = {"enabled": True, "agents": {
@@ -124,21 +157,6 @@ class HeadlessRequestCLITests(unittest.TestCase):
             self.assertEqual(accounts(), [])
             probe.assert_not_called()
             profiles.assert_not_called()
-
-    def test_interrupting_inspection_returns_a_report_and_restores_the_signal_handler(self):
-        original = signal.getsignal(signal.SIGINT)
-
-        def interrupted(_storage, _paths, *, warm_toolchain, is_cancelled, progress):
-            self.assertFalse(warm_toolchain)
-            signal.raise_signal(signal.SIGINT)
-            return {"cancelled": is_cancelled()}
-
-        with (patch.object(sys, "argv", ["run.py", "--prepare-unattended", str(self.game)]),
-              patch.object(windows_unattended, "preparation", side_effect=interrupted),
-              redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(run.main(), 130)
-        self.assertEqual(json.loads(output.getvalue()), {"cancelled": True})
-        self.assertEqual(signal.getsignal(signal.SIGINT), original)
 
     def test_engine_preparation_checks_the_selected_descriptor_and_executable_without_opening_an_editor(self):
         for kind, relative, content, exe in (

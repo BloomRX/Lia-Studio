@@ -56,7 +56,8 @@ class TestGodotProbe(unittest.TestCase):
             checked = engine_probe.version("godot4", str(self.binary), True)
             self.assertEqual(checked["version"], "4.4.1")
             self.assertNotIn("private-info", str(checked))
-            run.assert_called_once_with([str(self.binary), "--version"], self.binary.parent)
+            run.assert_called_once_with([str(self.binary), "--version"], self.binary.parent,
+                                        engine_process.minimal_env())
             run.return_value.wait.assert_called_once_with(timeout=engine_probe.TIMEOUT)
 
     def test_timeout_nonzero_and_overlong_fail_without_leaking_output(self):

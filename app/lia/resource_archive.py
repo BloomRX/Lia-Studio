@@ -95,7 +95,8 @@ def _system_tar() -> Path:
 def _run_tar(executable, mode, source, member, cwd, *, write=None):
     argv = [str(executable), mode, "--no-recursion", "-f", str(source.archive), "--", str(member)]
     try:
-        process = engine_process.start(argv, cwd, memory_limit_bytes=_EXTRACT_MEMORY)
+        process = engine_process.start(argv, cwd, engine_process.child_env(engine_process.minimal_env()),
+                                       memory_limit_bytes=_EXTRACT_MEMORY)
         result = process.wait(timeout=45, on_stdout=write)
     except (OSError, TimeoutError) as exc:
         raise StorageError("leitura do pacote RAR ou 7Z falhou ou excedeu o prazo") from exc

@@ -264,7 +264,7 @@ def _collect(env):
     if _pending is not None and _pending.is_alive():
         raise subprocess.TimeoutExpired(_HUB_CLI, _TIMEOUT)
     command = _hub_command(env)
-    process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    process = subprocess.Popen(command, env=engine_process.child_env(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL,
                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     result = []
