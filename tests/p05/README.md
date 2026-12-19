@@ -15,12 +15,20 @@ Não grava arquivos. A coluna `skipped_lines` não é uma contagem de testes.
 
 ## Contrato de isolamento de C0
 
-A bancada é um detector de acidentes em testes de confiança. A cada saída da
-raiz no Windows, o observador lê uma única [lista de PIDs do Job](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_process_id_list).
-Exclui o PID da raiz e o do console identificado pelo próprio handle da raiz.
-Qualquer outro PID caracteriza órfão, mesmo que saia antes da limpeza. Lista
-incompleta falha. A contabilidade posterior confirma zero processos ativos e
-não pode apagar a observação. Só as provas negativas explícitas esperam órfãos.
+A bancada é um detector de acidentes em testes de confiança. No Windows, o
+observador associa uma [porta de conclusão ao Job](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_associate_completion_port)
+ainda vazio. Um leitor acompanha as entradas e saídas por PID. Na saída normal
+ou anormal da raiz, qualquer outro PID ainda ativo caracteriza órfão, exceto o
+console identificado pelo handle da raiz. A ordem dos eventos preserva até
+saídas ocorridas antes de o supervisor voltar a consultar o processo.
+
+O cancelamento em bloco de um Job aninhado pode omitir saídas individuais.
+O leitor confere uma única [lista de PIDs](https://learn.microsoft.com/windows/win32/api/winnt/ns-winnt-jobobject_basic_process_id_list)
+e as saídas já enfileiradas. Para descontar um PID ausente de ambos, exige
+que o [horário de saída do handle original](https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)
+seja anterior ao da raiz. Lista incompleta falha. Para aprovar, a contabilidade
+final deve confirmar todas as entradas e zero processos ativos. Só as provas
+negativas explícitas esperam órfãos.
 
 ### Inventário do CPython no Windows
 

@@ -324,9 +324,13 @@ class EngineProcess:
 
     def _release_job(self):
         # The caller holds both the per-process lock and the registry lock.
-        _winapi.CloseHandle(self._job)
-        self._job = None
-        _active_jobs.discard(self)
+        try:
+            if _job_observer is not None:
+                self._job_events.close()
+        finally:
+            _winapi.CloseHandle(self._job)
+            self._job = None
+            _active_jobs.discard(self)
 
     def resource_usage(self) -> dict[str, int] | None:
         """Return final Windows job accounting, where available."""
@@ -534,6 +538,9 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
             raise OSError("o Studio está encerrando a supervisão de processos")
         job = _new_job(memory_limit_bytes)
         failure.callback(_winapi.CloseHandle, job)
+        if _job_observer is not None:
+            events = _job_observer.attach(job)
+            failure.callback(events.close)
         with ExitStack() as child_handles:
             if console:
                 stdout = stderr = None
@@ -585,6 +592,9 @@ def _start(argv: list[str], cwd: Path, env: dict[str, str] | None = None, *, con
         if not member.value:
             raise OSError("o processo não foi associado ao Job antes da execução")
         result = EngineProcess(process, pid, job, stdout, stderr, stdin_writer, handoff=handoff, unattended=unattended)
+        if _job_observer is not None:
+            result._job_events = events
+            events.start(result)
         resume_count = _kernel.ResumeThread(thread)
         _check_win32(resume_count != 0xFFFFFFFF)
         if resume_count != 1:

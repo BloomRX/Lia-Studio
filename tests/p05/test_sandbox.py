@@ -13,7 +13,7 @@ if __name__ == "__main__" and "p05.sandbox" not in sys.modules:
 from p05 import sandbox
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from http.client import HTTPConnection, RemoteDisconnected
 import io
 import json
@@ -681,14 +681,22 @@ class Isolation(unittest.TestCase):
                     ids.pids[:ids.count] = sampled[-1]
                 elif kind == engine_process._JOB_BASIC_ACCOUNTING_INFORMATION:
                     buffer._obj.active_processes = next(counts)
+                    buffer._obj.total_processes = 2
                 return True
 
             process = engine_process.EngineProcess(10, 11, 12, None, None)
+            process._job_events = Mock(entered=2)
+            process._job_events.result.side_effect = lambda: jobs._observe(process, 42)[0]
+            events = [(jobs._NEW_PROCESS, 11), (jobs._NEW_PROCESS, 23),
+                      (jobs._EXIT_PROCESS, 11), (jobs._STOP, None)]
             with (self.subTest(isolated=observer is jobs),
                   patch.object(engine_process, "_job_observer", observer),
                   patch.object(engine_process, "_start", return_value=process),
                   patch.object(engine_process, "_kernel") as kernel,
                   patch.object(engine_process, "_winapi") as win,
+                  patch.object(jobs, "_winapi", win),
+                  patch.object(jobs, "_receive", side_effect=events),
+                  patch.object(jobs._overlapped, "PostQueuedCompletionStatus"),
                   patch.object(jobs, "_console_host", return_value=19),
                   patch.object(jobs, "_deny", refuse),
                   patch.object(engine_process.time, "sleep", side_effect=AssertionError)):
@@ -710,6 +718,40 @@ class Isolation(unittest.TestCase):
                 self.assertEqual(process.resource_usage()["job_active_processes"], 0)
                 self.assertIsNone(process._job)
 
+    def test_job_exit_order_survives_a_delayed_reader_and_nested_cancellation(self):
+        if os.name != "nt":
+            return
+        from p05 import jobs
+
+        process = Mock(pid=11, _process=11, _job=12)
+        for exit_message in (jobs._EXIT_PROCESS, jobs._ABNORMAL_EXIT_PROCESS):
+            # 21 saiu antes, 22 depois. O cancelamento dos Jobs aninhados
+            # de 23 e 24 deixou só os horários de saída nos handles.
+            events = [(jobs._NEW_PROCESS, pid) for pid in (11, 21, 22, 23, 24)]
+            events.extend([(exit_message, 21), (exit_message, 11), (exit_message, 22),
+                           (jobs._ACTIVE_PROCESS_ZERO, None)])
+            with (self.subTest(exit_message=exit_message),
+                  patch.object(jobs, "_winapi") as win,
+                  patch.object(jobs, "_members", return_value=set()) as snapshot,
+                  patch.object(jobs, "_receive", side_effect=events),
+                  patch.object(jobs._overlapped, "PostQueuedCompletionStatus"),
+                  patch.object(jobs, "_exit_time", side_effect={11: 100, 23: 99, 24: 101}.__getitem__)):
+                win.OpenProcess.side_effect = lambda rights, inherit, pid: pid
+                win.WaitForSingleObject.return_value = win.WAIT_OBJECT_0
+                self.assertEqual(jobs._observe(process, 42), ({22, 24}, 5))
+                snapshot.assert_called_once_with(12)
+                self.assertCountEqual([args[0] for args, _ in win.CloseHandle.call_args_list],
+                                      [11, 21, 22, 23, 24])
+
+    def test_job_zero_requires_every_entry_notification(self):
+        if os.name == "nt":
+            from p05 import jobs
+            process = Mock(_expect_descendant=False)
+            process._job_events.entered = 1
+            usage = {"job_process_count": 2, "active_before_terminate": 0, "job_active_processes": 0}
+            with patch.object(jobs, "_deny", refuse), self.assertRaisesRegex(bench.Violation, "entradas"):
+                jobs.check(process, usage)
+
     def test_job_excludes_only_root_and_its_own_console_host(self):
         if os.name != "nt":
             return
@@ -724,12 +766,12 @@ class Isolation(unittest.TestCase):
 
         for members, count in (({11}, 0), ({11, 20}, 0), ({20, 24}, 1), ({24, 28}, 2)):
             with (self.subTest(members=members),
-                  patch.object(jobs, "_members", return_value=members.copy()) as read,
+                  patch.object(process._job_events, "result", return_value=members) as read,
                   patch.object(jobs, "_query_process", side_effect=host),
                   patch.object(engine_process.time, "sleep", side_effect=AssertionError)):
                 self.assertEqual(jobs.measure(process), count)
-                read.assert_called_once_with(12)
-        with (patch.object(jobs, "_members", return_value={24}),
+                read.assert_called_once_with()
+        with (patch.object(process._job_events, "result", return_value={24}),
               patch.object(jobs, "_query_process", return_value=-1)):
             self.assertEqual(jobs.measure(process), 1)
 
@@ -792,6 +834,120 @@ class Isolation(unittest.TestCase):
     def test_job_live_child_fails_even_after_cleanup(self):
         if os.name == "nt":
             self._observe_child_after_parent_exit(release=False)
+
+    def _job_exit_order(self, order):
+        import _winapi
+        import ctypes
+        from p05 import jobs
+
+        command = [*bench.BOOT, "tests/p05/test_sandbox.py", "--job-order", order]
+        process = engine_process.start(command, sandbox.ROOT, engine_process.minimal_env(), stdin_pipe=True)
+        ready = bytearray()
+        verified = False
+
+        def release_root(block):
+            nonlocal verified
+            ready.extend(block)
+            if b"\n" not in ready:
+                return
+            with ExitStack() as stack:
+                # Incluir também os launchers do venv e seus consoles na barreira.
+                handles = {}
+                for pid in jobs._members(process._job):
+                    handles[pid] = _winapi.OpenProcess(0x00101000, False, pid)
+                    stack.callback(_winapi.CloseHandle, handles[pid])
+                child = handles[int(ready)]
+                member = ctypes.wintypes.BOOL()
+                self.assertTrue(engine_process._kernel.IsProcessInJob(child, process._job, ctypes.byref(member)))
+                self.assertTrue(member.value)
+                self.assertTrue(process.is_running())
+                self.assertEqual(_winapi.WaitForSingleObject(child, 0), _winapi.WAIT_TIMEOUT)
+                process.write_stdin(b"go\n")
+                # O laço de produção só volta a consultar a raiz com o Job já vazio.
+                self.assertEqual(_winapi.WaitForMultipleObjects(list(handles.values()), True, 5000),
+                                 _winapi.WAIT_OBJECT_0)
+                self.assertEqual(_winapi.GetExitCodeProcess(child), 0)
+                self.assertEqual(_winapi.GetExitCodeProcess(process._process), 0)
+                self.assertEqual(jobs._members(process._job), set())
+                verified = True
+
+        with patch.object(jobs, "_deny", refuse):
+            try:
+                # No venv, o PID do launcher pode diferir do PID do interpretador.
+                process.write_stdin(f"{process.pid}\n".encode("ascii"))
+                if order == "after":
+                    with self.assertRaisesRegex(bench.Violation, "descendente vivo"):
+                        process.wait(15, on_stdout=release_root)
+                    self.assertGreater(process.resource_usage()["active_before_terminate"], 0)
+                    with self.assertRaisesRegex(bench.Violation, "descendente vivo"):
+                        bench.check_job(process)
+                else:
+                    result = process.wait(15, on_stdout=release_root)
+                    self.assertEqual(result["exit_code"], 0, result["stderr"])
+                    bench.check_job(process)
+            finally:
+                process.close()
+        self.assertTrue(verified, process.snapshot()["stderr"])
+        self.assertEqual(process.resource_usage()["job_active_processes"], 0)
+        self.assertFalse(process._job_events.thread.is_alive())
+        self.assertNotIn(process, engine_process._active_jobs)
+
+    def test_job_child_exits_two_ms_after_root(self):
+        if os.name == "nt":
+            for attempt in range(20):
+                with self.subTest(attempt=attempt + 1):
+                    self._job_exit_order("after")
+
+    def test_job_child_exits_before_root(self):
+        if os.name == "nt":
+            self._job_exit_order("before")
+
+    def test_parser_writer_failure_with_and_without_a_previous_job(self):
+        if os.name != "nt":
+            return
+        from app.lia import validation_sessions
+        from test_validation_sessions import TestLocalSyntaxValidation
+
+        # Mesmo observador da parte 7, inclusive com um descendente já recolhido.
+        # Executar o caso original da parte 8 também sem essa preparação.
+        for previous in (False, True):
+            with self.subTest(previous_job=previous):
+                if previous:
+                    self._job_exit_order("before")
+                case = TestLocalSyntaxValidation("test_writer_start_failure_reaps_the_started_parser")
+                wait_parser = validation_sessions._wait_parser
+                with patch.object(validation_sessions, "_wait_parser", wraps=wait_parser) as wait:
+                    result = case.run()
+                for _, detail in result.errors + result.failures + result.skipped:
+                    self.fail(detail)
+                wait.assert_called_once()
+                parser = wait.call_args.args[0]
+                bench.check_job(parser)
+                self.assertFalse(parser._job_events.thread.is_alive())
+                self.assertNotIn(parser, engine_process._active_jobs)
+
+    def test_job_reader_start_failure_reaps_parser_before_resume(self):
+        if os.name != "nt":
+            return
+        import _winapi
+        from app.lia import validation_sessions
+        from p05 import jobs
+
+        terminate = engine_process._terminate_startup
+        kernel = engine_process._kernel
+
+        def reap(handle):
+            terminate(handle)
+            self.assertEqual(_winapi.WaitForSingleObject(handle, 0), _winapi.WAIT_OBJECT_0)
+
+        with (patch.object(jobs, "_start_reader", side_effect=RuntimeError("leitor IOCP")),
+              patch.object(kernel, "ResumeThread", wraps=kernel.ResumeThread) as resume,
+              patch.object(engine_process, "_terminate_startup", side_effect=reap) as abort):
+            with self.assertRaisesRegex(RuntimeError, "leitor IOCP"):
+                parser = validation_sessions._start_parser()
+                self.addCleanup(parser.close)
+        resume.assert_not_called()
+        abort.assert_called_once()
 
     def test_job_final_count_must_be_zero(self):
         for before in (0, 1):
@@ -1016,7 +1172,33 @@ class Isolation(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--job-parent"]:
+    if sys.argv[1:2] == ["--job-order"]:
+        root_pid = sys.stdin.readline().strip()
+        child = subprocess.Popen([*bench.BOOT, "tests/p05/test_sandbox.py", "--job-order-child",
+                                  sys.argv[2], root_pid], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        print(int(child.stdout.readline()), flush=True)
+        if sys.stdin.readline().strip() != "go":
+            raise AssertionError("filho sem confirmação")
+        if sys.argv[2] == "before":
+            child.stdin.close()
+            raise SystemExit(child.wait(5))
+        os._exit(0)
+    elif sys.argv[1:2] == ["--job-order-child"]:
+        import _winapi
+        import time
+        root = _winapi.OpenProcess(0x00100000, False, int(sys.argv[3]))
+        print(os.getpid(), flush=True)
+        if sys.argv[2] == "after":
+            if _winapi.WaitForSingleObject(root, 5000) != _winapi.WAIT_OBJECT_0:
+                os._exit(1)
+            time.sleep(.002)
+        else:
+            sys.stdin.read()
+            if _winapi.WaitForSingleObject(root, 0) != _winapi.WAIT_TIMEOUT:
+                os._exit(1)
+        _winapi.CloseHandle(root)
+        os._exit(0)
+    elif sys.argv[1:2] == ["--job-parent"]:
         from p05.negative import _wait
         child = subprocess.Popen([*bench.BOOT, "tests/p05/test_sandbox.py", "--job-child"],
                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
