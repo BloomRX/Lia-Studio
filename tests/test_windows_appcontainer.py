@@ -13,6 +13,7 @@ from unittest.mock import patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import engine_process, godot, windows_appcontainer
 from app.lia.storage import StorageError
 
@@ -365,7 +366,7 @@ class WindowsAppContainerTests(unittest.TestCase):
         self._acl(self.aap_only, "/grant:r", "*S-1-15-2-1:(OI)(CI)RX")
 
     def _system_command(self, exe, *args):
-        result = engine_process.run_command([str(self.tools / exe), *args], cwd=self.root, timeout=10)
+        result = engine_process.run_command([str(self.tools / exe), *args], env=engine_process.build_env(), cwd=self.root, timeout=10)
         result.check_returncode()
         return result
 
@@ -379,10 +380,9 @@ class WindowsAppContainerTests(unittest.TestCase):
         return profile
 
     def _launch(self, profile, exe, *args, home=None):
-        environ = engine_process.build_env()
-        for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEPATH", "TEMP", "TMP"):
-            environ[key] = str(home or self.output)
-        environ["PATH"] = str(self.tools)
+        keys = ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOMEPATH", "TEMP", "TMP")
+        overrides = dict.fromkeys(keys, str(home or self.output))
+        environ = env_for(EnvProfile.BUILD, os.environ, dict(overrides, PATH=str(self.tools)))
         supervised = engine_process.start([str(self.tools / exe), *args], self.root, environ,
                                           appcontainer=profile, stdin_pipe=True)
         self.stack.callback(supervised.close)

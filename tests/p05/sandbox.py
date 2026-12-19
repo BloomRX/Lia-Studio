@@ -220,7 +220,7 @@ class _InstallPolicy:
     @staticmethod
     def find_spec(fullname, path, target=None):
         if fullname not in ("app.lia.windows_process_launch", "app.lia.validation_sessions", "app.lia.hygiene_report",
-                            "app.lia.engine_process", "app.lia.godot"):
+                            "app.lia.engine_process", "app.lia.env_contract", "app.lia.godot"):
             return None
         spec = PathFinder.find_spec(fullname, path)
         execute = spec.loader.exec_module
@@ -233,17 +233,15 @@ class _InstallPolicy:
                 if SUITE == "--history":
                     # Os dois snapshots são anteriores ao hook de lançamento.
                     module.create_suspended = lambda *a, **kw: deny("launcher histórico")
-                else:
-                    module.child_env = policy.child_environment(module.child_env)
-                module.launch_policy = policy.prepare
+                module.launch_policy = policy.native
+            elif fullname == "app.lia.env_contract":
+                module.env_for = policy.environment(module)
             elif fullname == "app.lia.validation_sessions":
                 policy.parser = ["-I", "-S", "-B", "-c", module.PARSER]
             elif fullname == "app.lia.hygiene_report":
                 module._hub_source = policy.hub_source
                 module._hub_command = policy.hub_command(module._hub_command)
             elif fullname == "app.lia.engine_process":
-                module.minimal_env = policy.environment(module.minimal_env)
-                module.build_env = policy.environment(module.build_env)
                 if os.name == "nt":
                     from p05 import jobs
                     jobs.install(deny)

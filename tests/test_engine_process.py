@@ -23,7 +23,7 @@ class TestEngineProcess(unittest.TestCase):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
 
     def start(self, code):
-        return engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.folder)
+        return engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.folder, engine_process.minimal_env())
 
     def test_firewall_preparation_checks_only_dedicated_binary_and_preserves_existing_files(self):
         source = self.folder / "engine"
@@ -47,12 +47,12 @@ class TestEngineProcess(unittest.TestCase):
         shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
         command = [str(shell), "-NoProfile", "-NonInteractive", "-File"]
         fixture = Path(__file__).parent / "fixtures/firewall_policy.ps1"
-        result = engine_process.run_command([*command, str(fixture), str(windows_unattended.SCRIPT)], timeout=15)
+        result = engine_process.run_command([*command, str(fixture), str(windows_unattended.SCRIPT)], env=engine_process.build_env(), timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(b"fixture verified", result.stdout)
         report = self.folder / "report.json"
         report.write_text(json.dumps({"schema": 1, "coordinator_bind": "127.0.0.1", "firewall": []}), encoding="utf-8-sig")
-        result = engine_process.run_command([*command, str(windows_unattended.SCRIPT), "-PlanFile", str(report)], timeout=15)
+        result = engine_process.run_command([*command, str(windows_unattended.SCRIPT), "-PlanFile", str(report)], env=engine_process.build_env(), timeout=15)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [])
 
@@ -81,13 +81,13 @@ class TestEngineProcess(unittest.TestCase):
         for action in ("Apply", "Remove"):
             result = engine_process.run_command([str(shell), "-NoProfile", "-NonInteractive", "-File",
                                                  str(windows_unattended.SCRIPT), "-Program", str(program),
-                                                 "-Action", action], timeout=40)
+                                                 "-Action", action], env=engine_process.build_env(), timeout=40)
             self.assertNotEqual(result.returncode, 0, action)
             self.assertIn(b"administrativo", result.stderr)
         self.assertEqual(windows_unattended.firewall_state(program), "missing")
         native_fixture = Path(__file__).parent / "fixtures/firewall_policy_native.ps1"
         refused = engine_process.run_command([str(shell), "-NoProfile", "-NonInteractive", "-File",
-                                              str(native_fixture)], timeout=10)
+                                              str(native_fixture)], env=engine_process.build_env(), timeout=10)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn(b"terminal administrativo", refused.stderr)
 
@@ -121,7 +121,7 @@ class TestEngineProcess(unittest.TestCase):
             f"import sys; from pathlib import Path; sys.path.insert(0, {str(repo)!r}); "
             "from app.lia import engine_process; engine_process.configure_headless_errors(); "
             "child = engine_process.start([sys.executable, '-I', '-S', '-B', '-c', "
-            "'import ctypes; print(ctypes.windll.kernel32.GetErrorMode())'], Path.cwd()); "
+            "'import ctypes; print(ctypes.windll.kernel32.GetErrorMode())'], Path.cwd(), engine_process.minimal_env()); "
             "print(child.wait(5)['stdout'].strip())"
         )
         result = self.start(program).wait(10)
@@ -165,14 +165,14 @@ class TestEngineProcess(unittest.TestCase):
         parent = ("import subprocess,sys; print('started',flush=True); "
                   f"subprocess.run([sys.executable,'-I','-S','-B','-c',{dialog!r}],"
                   "creationflags=subprocess.CREATE_NO_WINDOW)")
-        blocked = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", parent], self.folder, unattended=True)
+        blocked = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", parent], self.folder, engine_process.minimal_env(), unattended=True)
         self.addCleanup(blocked.close)
         deadline = time.monotonic() + 8
         while not (self.folder / "checkpoint").exists() and time.monotonic() < deadline:
             time.sleep(.02)
         self.assertTrue((self.folder / "checkpoint").exists())
         independent = engine_process.start([sys.executable, "-c", "import time;time.sleep(1.4)"],
-                                           self.folder, unattended=True)
+                                           self.folder, engine_process.minimal_env(), unattended=True)
         self.addCleanup(independent.close)
         self.assertEqual(independent.wait(5)["exit_code"], 0)
         with self.child_handle(self.read_child_pid()) as child:
@@ -207,7 +207,10 @@ class TestEngineProcess(unittest.TestCase):
 
     def test_contained_launch_rejects_interactive_handoff_and_implicit_environment(self):
         argv = [sys.executable, "-I", "-S", "-B", "-c", "pass"]
-        for options in ({"env": None}, {"env": {}, "console": True}, {"env": {}, "handoff": True}):
+        with self.assertRaises(TypeError):
+            engine_process.start(argv, self.folder, appcontainer=object(), env=None)
+        for options in ({"env": engine_process.minimal_env(), "console": True},
+                        {"env": engine_process.minimal_env(), "handoff": True}):
             with self.subTest(options=options), self.assertRaisesRegex(ValueError, "AppContainer"):
                 engine_process.start(argv, self.folder, appcontainer=object(), **options)
 
@@ -234,7 +237,7 @@ class TestEngineProcess(unittest.TestCase):
         argv = [sys.executable, "-I", "-S", "-B", "-c", "pass"]
         with patch.object(launcher, "create_suspended", side_effect=OSError("fixture interception")) as requested:
             with self.assertRaisesRegex(OSError, "fixture interception"):
-                engine_process.start(argv, self.folder, console=True)
+                engine_process.start(argv, self.folder, engine_process.minimal_env(), console=True)
         self.assertEqual(requested.call_args.kwargs["window"], subprocess.CREATE_NEW_CONSOLE)
         self.assertIsNone(requested.call_args.kwargs["stdio"])
 
@@ -281,7 +284,7 @@ class TestEngineProcess(unittest.TestCase):
             f"sys.path.insert(0, {repo!r})\n"
             "from app.lia import engine_process\n"
             f"cmd = [sys.executable, '-I', '-S', '-B', '-c', {self.parent_program(keep_running=True)!r}]\n"
-            "parent = engine_process.start(cmd, Path.cwd())\n"
+            "parent = engine_process.start(cmd, Path.cwd(), engine_process.minimal_env())\n"
             "Path('parent-pid.txt').write_text(str(parent.pid), encoding='ascii')\n"
             "while not Path('exit.txt').exists(): time.sleep(.02)\n"
             "os._exit(9)\n"
@@ -317,7 +320,7 @@ class TestEngineProcess(unittest.TestCase):
             "    while not Path('exit.txt').exists(): time.sleep(.02)\n"
             "    os._exit(9)\n"
             "windows_process_launch.create_suspended = crash_after_creation\n"
-            "engine_process.start([sys.executable, '-I', '-S', '-B', '-c', 'raise SystemExit(17)'], Path.cwd())\n"
+            "engine_process.start([sys.executable, '-I', '-S', '-B', '-c', 'raise SystemExit(17)'], Path.cwd(), engine_process.minimal_env())\n"
         )
         with subprocess.Popen([sys.executable, "-I", "-S", "-B", "-c", code], cwd=self.folder,
                               creationflags=subprocess.CREATE_NO_WINDOW) as supervisor:
@@ -341,7 +344,7 @@ class TestEngineProcess(unittest.TestCase):
         code = ("import time; from pathlib import Path\n"
                 "deadline = time.monotonic() + 10\n"
                 "while time.monotonic() < deadline and not Path('exit.txt').exists(): time.sleep(.02)\n")
-        process = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.folder, handoff=True)
+        process = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.folder, engine_process.minimal_env(), handoff=True)
         self.addCleanup(process.close)
         with self.child_handle(process.pid) as child:
             try:
@@ -397,7 +400,7 @@ class TestEngineProcess(unittest.TestCase):
     def test_one_shot_command_preserves_large_binary_stdout_and_stderr(self):
         argv = [sys.executable, "-I", "-S", "-B", "-c",
                 "import os,sys; os.write(1, bytes(range(256))*1600); os.write(2, b'\\xff\\x00'); sys.exit(7)"]
-        result = engine_process.run_command(argv, cwd=self.folder, timeout=10)
+        result = engine_process.run_command(argv, env=engine_process.build_env(), cwd=self.folder, timeout=10)
         self.assertEqual(result.returncode, 7)
         self.assertEqual(result.stdout, bytes(range(256)) * 1600)
         self.assertEqual(result.stderr, b"\xff\x00")
@@ -405,7 +408,7 @@ class TestEngineProcess(unittest.TestCase):
     def test_one_shot_timeout_reaps_descendant(self):
         argv = [sys.executable, "-I", "-S", "-B", "-c", self.parent_program(keep_running=True)]
         with ThreadPoolExecutor(1) as pool:
-            operation = pool.submit(engine_process.run_command, argv, cwd=self.folder, timeout=4)
+            operation = pool.submit(engine_process.run_command, argv, env=engine_process.build_env(), cwd=self.folder, timeout=4)
             with self.child_handle(self.read_child_pid()) as child:
                 self.assertFalse(child.finished(0))
                 with self.assertRaises(subprocess.TimeoutExpired):

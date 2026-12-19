@@ -23,6 +23,7 @@ import subprocess
 import unittest
 from unittest.mock import Mock, patch
 
+from app.lia.env_contract import Profile, env_for
 from app.lia import engine_process, hygiene_report, local_model_chat, storage
 from p05 import bench, fakes, inventory, launch, lockdep
 
@@ -406,7 +407,7 @@ class NonGoals(unittest.TestCase):
             self.assertEqual(observed, [True])
             observed.clear()
             command = [sys.executable, "-I", "-S", "-B", "-c", validation_sessions.PARSER]
-            result = engine_process.run_command(command, cwd=sandbox.ROOT, timeout=10, input_data=b"if")
+            result = engine_process.run_command(command, env=engine_process.build_env(), cwd=sandbox.ROOT, timeout=10, input_data=b"if")
             self.assertEqual(result.returncode, 2)
             self.assertEqual(observed, [])
         finally:
@@ -452,7 +453,7 @@ class Isolation(unittest.TestCase):
                     cli.chmod(0o700)
                 argv.append(str(installed))
             if os.name == "nt":
-                process = engine_process.start(argv, root, env)
+                process = engine_process.start(argv, root, env_for(Profile.TOOL, env))
                 if case == "N-4":
                     process._expect_descendant = True
                 try:
@@ -716,7 +717,7 @@ class Isolation(unittest.TestCase):
         with patch.object(engine_process, "_start", return_value=child), \
              patch.object(jobs, "_deny", side_effect=bench.Violation):
             with self.assertRaises(bench.Violation):
-                engine_process.run_command([sys.executable, "--version"], cwd=sandbox.ROOT, timeout=1)
+                engine_process.run_command([sys.executable, "--version"], env=engine_process.build_env(), cwd=sandbox.ROOT, timeout=1)
         child.close.assert_called_once()
 
     def test_skip_totals_count_tests_and_reject_incomplete_logs(self):
@@ -767,14 +768,14 @@ class Isolation(unittest.TestCase):
                 win.WAIT_TIMEOUT, win.WAIT_OBJECT_0 = 258, 0
                 win.WaitForSingleObject.return_value = win.GetExitCodeProcess.return_value = 0
                 if observer is None:
-                    result = engine_process.run_command([sys.executable, "--version"], timeout=1)
+                    result = engine_process.run_command([sys.executable, "--version"], env=engine_process.build_env(), timeout=1)
                     self.assertEqual(result.returncode, 0)
                     self.assertEqual(sampled, [])
                     self.assertEqual(set(process.resource_usage()), {
                         "elapsed_ms", "job_cpu_ms", "job_process_count", "job_active_processes"})
                 else:
                     with self.assertRaisesRegex(bench.Violation, "descendente vivo"):
-                        engine_process.run_command([sys.executable, "--version"], timeout=1)
+                        engine_process.run_command([sys.executable, "--version"], env=engine_process.build_env(), timeout=1)
                     self.assertEqual(sampled, [(23,)])
                     self.assertEqual(process.resource_usage()["active_before_terminate"], 1)
                 kernel.TerminateJobObject.assert_called_once_with(12, engine_process.CANCEL_EXIT_CODE)
@@ -1113,8 +1114,8 @@ class Isolation(unittest.TestCase):
             home.mkdir(parents=True)
             acl = [str(worker.system / "icacls.exe"), str(work), "/setintegritylevel", "(OI)(CI)L", "/L"]
             self.assertEqual(worker.prepare(acl, worker.system, engine_process.build_env())[0], acl)
-            env = engine_process.minimal_env()
-            env.update(dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)))
+            home_keys = ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")
+            env = env_for(Profile.OS_MIN, os.environ, dict.fromkeys(home_keys, str(home)))
             args = [str(worker.system / "findstr.exe"), "fixture"]
             command, _, child = worker.prepare(args, work, env, contained=True)
             self.assertEqual(command, args)
@@ -1156,7 +1157,7 @@ class Isolation(unittest.TestCase):
             self.assertEqual(hygiene_report._read(None)["host_ok"], True)
         for name in ("claude", "codex", "godot"):
             exe = sandbox.ROOT / "bin" / (name + bench.SUFFIX)
-            result = engine_process.run_command([str(exe), "--version"], cwd=sandbox.ROOT, timeout=10)
+            result = engine_process.run_command([str(exe), "--version"], env=engine_process.build_env(), cwd=sandbox.ROOT, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(b"fixture" if name == "godot" else name.encode(), result.stdout)
 

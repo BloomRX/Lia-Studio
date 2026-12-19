@@ -16,6 +16,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run
 from app import server
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import agent_accounts, agent_runtime, engine_process, headless, headless_request_cli, local_server, planning
 from app.lia import editor_runs, godot_runs, project_source, resource_admission, unreal_adapter, unreal_worker_inputs, windows_unattended
 from app.lia.storage import Storage, StorageError
@@ -83,8 +84,8 @@ class UnattendedCLITests(unittest.TestCase):
         pid = project_source.link(self.store, {"path": str(self.game)})["project_id"]
         absent = str(self.game / "projeto ausente 漢")
         entry = Path(run.__file__).resolve()
-        env = {**engine_process.build_env(), "USERPROFILE": str(self.store.projects_dir.parent),
-               "LIA_PROJECTS_DIR": str(self.store.projects_dir), "PYTHONIOENCODING": "ascii"}
+        parent = dict(os.environ, USERPROFILE=str(self.store.projects_dir.parent), PYTHONIOENCODING="ascii")
+        env = run.coordinator_environment(parent, None, 8080)
         cli = engine_process.run_command([sys.executable, "-B", str(entry), "--prepare-unattended", absent, str(self.game)],
                                          cwd=entry.parent, env=env, timeout=20)
         self.assertEqual(cli.returncode, 0, cli.stderr)
@@ -270,7 +271,7 @@ class HeadlessRequestCLITests(unittest.TestCase):
         (self.game / "project.godot").write_text('config_version=5\n[application]\nconfig/name="Fixture"\n', encoding="utf-8")
         for args in (("init", "-q"), ("add", "--", "."),
                      ("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Fixture")):
-            step = engine_process.run_command(["git", *args], cwd=self.game, env=engine_process.build_env(), timeout=20)
+            step = engine_process.run_command(["git", *args], cwd=self.game, env=env_for(EnvProfile.GIT, os.environ), timeout=20)
             self.assertEqual(step.returncode, 0, step.stderr)
 
         exe = root / "codex.exe"
@@ -393,7 +394,7 @@ class HeadlessRequestCLITests(unittest.TestCase):
         def commit_spec():
             for args in (("add", "--", spec.name), ("-c", "user.name=Fixture", "-c",
                          "user.email=fixture@example.invalid", "commit", "-qm", "Critérios")):
-                engine_process.run_command(["git", *args], cwd=self.game, env=engine_process.build_env(),
+                engine_process.run_command(["git", *args], cwd=self.game, env=env_for(EnvProfile.GIT, os.environ),
                                            timeout=20).check_returncode()
         commit_spec()
         request = {"paths": ["Source/Combat.cpp"], "specs": [spec.name]}

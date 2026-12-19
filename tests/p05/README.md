@@ -28,6 +28,71 @@ O hook de auditoria PEP 578 roda no próprio processo Python e não oferece
 isolamento de segurança. A ausência de violação não comprova ausência de
 efeitos. Verifique diretamente os eventos e o estado da fixture em cada prova.
 
+## C1 — Dono da raiz e ambiente dos processos
+
+Execute `python -B tests/p05/test_runtime_owner.py -v` para B19, G7 e G8.
+A parte 1 do verificador mantém essa suíte e os controles da bancada.
+O ensaio cria um descritor Godot, um executável vazio fora do PATH e uma
+base SQLite v3 com FTS5. Ele intercepta a criação do coordenador em
+`Popen` e, no Windows, também em `create_suspended`. Compara os ambientes
+com o observado na entrada do servidor por `--coordinator`. Em cada ambiente
+exercita as rotas de contexto e busca no catálogo em loopback, com a lista
+de rotas do coordenador ativa. A descoberta não executa o binário.
+
+A versão 1 de `app/lia/env_contract.py` define sete perfis. A seleção
+acontece antes do lançamento. Os receptores validam o tipo e preservam o
+ambiente congelado. `run.coordinator_environment` remove a credencial do
+proprietário por nome e por valor antes da seleção, fixa HOST em loopback
+e informa PORT. O processo iniciado reaplica a mesma função. O caminho
+absoluto em `--coordinator-root` mantém o vínculo com a raiz reservada.
+
+### Decisões sobre herança
+
+- **Hub.** Nas revisões `c2676a9` (fixada em `desktop/hub-skills.lock.json`) e
+  `00613b8` (checkout consultado) do Lia-AgentHub, os fontes não leem
+  `LIA_AGENTHUB_ROOT`. No Studio, `hygiene_report._hub_source` usa essa
+  variável para localizar o checkout. Ela pertence ao coordenador.
+  HUB herda as mesmas chaves de TOOL e admite apenas o PYTHONPATH definido
+  pela descoberta do módulo local. O Asset Bank passa o home por argumento.
+- **Unreal.** Somente `run._prepare` chama `windows_unattended.preparation`
+  pelo modo exclusivo `--prepare-unattended`. A preparação do diagnóstico
+  UBA consulta `LIA_TEST_UNREAL_CONTAINMENT_ROOT` e `LIA_TEST_UNREAL_WINDOWS_KITS`.
+  Não há essa operação em `headless.coordinator_route`. Essas duas chaves,
+  `LIA_TEST_UNREAL_ROOT` e qualquer outra chave de teste ficam fora da herança
+  de produção. `LIA_OTHER` não identifica configuração do Studio.
+- **Rede.** As chamadas de agentes recebem os parâmetros de rede por AGENT.
+  O coordenador precisa preservá-los para essas chamadas. Os demais perfis
+  não recebem NET. HTTP_PROXY e HTTPS_PROXY só passam como endereço de proxy
+  HTTP(S) ou host com porta, sem credenciais, caminho privado, consulta ou
+  fragmento. Um valor recusado é omitido por inteiro e nunca registrado.
+  NO_PROXY, SSL_CERT_FILE e NODE_EXTRA_CA_CERTS são herdados nesses dois perfis.
+
+### Revisão do contrato
+
+`c1_inventory.py` mantém os 42 lançamentos e uma vinculação Win32.
+Perfis múltiplos representam ramos. O repasse pelo supervisor mantém o
+perfil recebido. O transporte Codex exige AGENT e a execução composta usa
+o BUILD congelado na preparação. O inventário de leituras distingue
+configuração herdada, diagnóstico de teste e HOST/PORT definidos pelo
+processo. Uma leitura dinâmica sem chave resolvível falha. Ao mudar o
+contrato, revise as leituras e lançamentos e confira a versão e o hash
+fixado em `test_runtime_owner.py`.
+
+A bancada decora somente `env_for` para repor os diretórios descartáveis,
+a identificação do bootstrap, os controles do Git e as opções das fixtures.
+A tabela da aplicação permanece intacta. Somente a fixture do worker
+pode fornecer `FIXTURE_LINK` e `FIXTURE_TARGET` à bancada. A política
+nativa continua validando executável, argumentos e pasta antes de preparar
+o bootstrap. O transporte experimental `agent_cli.run_bounded` recebe
+`overrides` do perfil AGENT. Os utilitários externos ao inventário também
+usam ambientes tipados. O supervisor do Forge indica a supervisão por
+argumento e a captura P0 recebe por argumentos os caminhos opcionais do Node
+e do navegador.
+Os testes de produção usam a fábrica original com valores sintéticos.
+O corpus fechado v3 exige saída 4 em um filho por mutante de L1 a L9,
+V1 a V12, H1, M13 e M21. Erro de aplicação ou de compilação não vale
+como detecção. As sondas extras do scanner v2 continuam em memória.
+
 ## Limitações conhecidas
 
 Os contratos `KnownLimitations` em `test_sandbox.py` reproduzem os dois

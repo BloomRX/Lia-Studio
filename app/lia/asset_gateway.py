@@ -9,6 +9,7 @@ import subprocess
 from contextlib import contextmanager
 from pathlib import Path
 
+from .env_contract import Profile, env_for
 from . import engine_process, hub_skills
 from .storage import StorageError
 
@@ -41,17 +42,17 @@ class Gateway:
                                    "LIA_STUDIO_ASSET_HUB_HOME"))
         if not all(path.is_absolute() for path in (checkout, python, home)):
             raise StorageError("configure o checkout, o Python e o home do Hub para o Asset Bank")
-        env = engine_process.build_env()
+        env = env_for(Profile.GIT, os.environ)
         git = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(checkout)]
         try:
             pinned = hub_skills._lock()
             if pinned is None or not python.is_file() or not (home / "config" / "asset-bank.json").is_file():
                 raise ValueError
             lock, _ = pinned
-            commit = engine_process.run_command([*git, "rev-parse", "HEAD"], env=engine_process.child_env(env), timeout=5)
+            commit = engine_process.run_command([*git, "rev-parse", "HEAD"], env=env, timeout=5)
             status = engine_process.run_command(
                 [*git, "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", "src"],
-                env=engine_process.child_env(env), timeout=5,
+                env=env, timeout=5,
             )
             if (commit.returncode or commit.stdout.strip().decode("ascii") != lock["hubCommit"]
                     or status.returncode or status.stdout or not lock["hubFiles"]
@@ -61,17 +62,16 @@ class Gateway:
         except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
             raise StorageError("use um checkout limpo do Hub na revisão fixada e configure o Asset Bank") from None
         return cls([str(python), "-I", "-B", "-S", "-c", CLI_ENTRY, str(checkout / "src"),
-                    "--home", str(home), "assets"], checkout, env)
+                    "--home", str(home), "assets"], checkout)
 
-    def __init__(self, command, cwd, env):
+    def __init__(self, command, cwd):
         self.command = command
         self.cwd = cwd
-        self.env = env
 
     def run(self, args, payload, *, timeout):
         try:
             process = engine_process.run_command(
-                [*self.command, *args], cwd=self.cwd, env=engine_process.child_env(self.env), timeout=timeout,
+                [*self.command, *args], cwd=self.cwd, env=env_for(Profile.HUB, os.environ), timeout=timeout,
                 input_data=json.dumps(payload, separators=(",", ":")).encode("ascii"),
             )
             reply = json.loads(process.stdout)

@@ -11,250 +11,29 @@ if __name__ == "__main__" and "p05.sandbox" not in sys.modules:
 from p05 import sandbox
 from p05 import c1_mutants, fakes
 
-import ast
 import atexit
-from collections import Counter
 from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import hashlib
 from http.client import HTTPConnection
 import io
 import json
 import os
-import re
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
-
-
-# G8. Arquivo, escopo e chamadas diretas ou pelo supervisor. Repetições
-# contam: outra chamada na mesma função também exige revisão do inventário.
-INVENTORY_VERSION = 2
-LAUNCHES = {
-    "app/lia/agent_accounts.py": {
-        "_capture": ("engine_process.start", "subprocess.run"),
-        "_native": ("engine_process.start",),
-        "_codex_status": ("engine_process.start", "subprocess.Popen"),
-    },
-    "app/lia/agent_cli.py": {
-        "_run_windows": ("engine_process.start",),
-        "run_bounded": ("subprocess.Popen",),
-    },
-    "app/lia/agent_runtime.py": {
-        "_status_text": ("engine_process.run_command",),
-        "_git": ("engine_process.run_command",),
-        "_run": ("codex_transport.start", "engine_process.start", "engine_process.start"),
-    },
-    "app/lia/asset_gateway.py": {
-        "Gateway.from_host": ("engine_process.run_command", "engine_process.run_command"),
-        "Gateway.run": ("engine_process.run_command",),
-    },
-    "app/lia/codex_transport.py": {"start": ("engine_process.start",)},
-    "app/lia/editor_runs.py": {"launch": ("engine_process.start",)},
-    "app/lia/engine_process.py": {
-        "_start": ("appcontainer.create_suspended", "windows_process_launch.create_suspended"),
-        "run_command": ("subprocess.run", "engine_process._start"),
-    },
-    "app/lia/godot.py": {"_probe": ("engine_process.start",)},
-    "app/lia/godot_runs.py": {"launch": ("engine_process.start",)},
-    "app/lia/hygiene_report.py": {"_collect": ("subprocess.Popen",)},
-    "app/lia/local_server.py": {"source_revision": ("engine_process.run_command", "engine_process.run_command")},
-    "app/lia/resource_archive.py": {"_run_tar": ("engine_process.start",)},
-    "app/lia/snapshot_git.py": {"command": ("engine_process.run_command", "engine_process.run_command")},
-    "app/lia/unreal_adapter.py": {"_git": ("engine_process.run_command",), "run": ("engine_process.start",)},
-    "app/lia/unreal_build_execution.py": {"UnrealBuildExecution._run_stage": ("engine_process.start",)},
-    "app/lia/unreal_tag_authoring.py": {"_native_add": ("engine_process.start",)},
-    "app/lia/validation_sessions.py": {"_start_parser": ("engine_process.start", "subprocess.Popen")},
-    "app/lia/windows_appcontainer.py": {
-        "_workspace_acl": ("engine_process.run_command",),
-        "Profile.create_suspended": ("self._create_suspended",),
-        "Profile._create_suspended": ("windows_process_launch.create_suspended",),
-    },
-    "app/lia/windows_process_launch.py": {
-        "_LaunchApi.__init__": ("CreateProcessW",),
-        "create_suspended": ("api.create",),
-    },
-    "app/lia/windows_unattended.py": {"firewall_states": ("engine_process.run_command",)},
-    "run.py": {"ensure": ("engine_process.start", "subprocess.Popen")},
-}
-
-LAUNCH_MODULES = {"os", "nt", "posix", "subprocess", "_winapi", "_posixsubprocess", "asyncio",
-                  "multiprocessing", "webbrowser", "pty", "engine_process", "codex_transport",
-                  "windows_process_launch", "api"}
-NATIVE_LAUNCH = re.compile(r"(?:CreateProcess\w*|ShellExecute\w*|WinExec|RtlCreateUserProcess|NtCreateUserProcess)")
-
-
-def is_launcher(name):
-    module, _, method = name.rpartition(".")
-    if module == "subprocess":
-        return not method.isupper() and method not in {
-            "CompletedProcess", "SubprocessError", "CalledProcessError", "TimeoutExpired", "list2cmdline"}
-    if module in {"os", "nt", "posix"}:
-        return method.startswith(("spawn", "exec", "posix_spawn", "fork", "startfile", "popen", "system"))
-    return (name in {"engine_process.start", "engine_process._start", "engine_process.run_command",
-                     "codex_transport.start", "api.create", "pty.spawn", "_posixsubprocess.fork_exec",
-                     "commands.getoutput", "commands.getstatusoutput"}
-            or method in {"Popen", "Process", "Pool", "create_suspended", "_create_suspended", "ProcessPoolExecutor",
-                          "create_subprocess_exec", "create_subprocess_shell", "subprocess_exec", "subprocess_shell"}
-            or NATIVE_LAUNCH.fullmatch(method)
-            or module.startswith("multiprocessing") and method == "Manager"
-            or module == "webbrowser" and method.startswith("open"))
-
-
-class LaunchScan(ast.NodeVisitor):
-    """Exigir chamadas diretas para poder conferir o argumento de ambiente."""
-
-    def __init__(self, path):
-        self.path = path
-        self.scopes = []
-        self.aliases = {}
-        self.direct = set()
-        self.calls = Counter()
-        self.invalid = []
-        if path == "app/lia/engine_process.py":
-            self.aliases.update({k: "engine_process." + k for k in ("start", "_start", "run_command")})
-        elif path == "app/lia/codex_transport.py":
-            self.aliases["start"] = "codex_transport.start"
-
-    def visit_Module(self, node):
-        # Uma função pode usar um alias importado depois da definição.
-        for statement in node.body:
-            if isinstance(statement, (ast.Import, ast.ImportFrom)):
-                self.visit(statement)
-        self.generic_visit(node)
-
-    def visit_FunctionDef(self, node):
-        outer = self.aliases
-        self.aliases = outer.copy()
-        self.scopes.append(node)
-        self.generic_visit(node)
-        self.scopes.pop()
-        self.aliases = outer
-
-    visit_AsyncFunctionDef = visit_ClassDef = visit_FunctionDef
-
-    def visit_Import(self, node):
-        for item in node.names:
-            if item.asname:
-                self.aliases[item.asname] = item.name
-
-    def visit_ImportFrom(self, node):
-        for item in node.names:
-            if item.name == "*":
-                self.invalid.append((node.lineno, "import *"))
-            self.aliases[item.asname or item.name] = ".".join(filter(None, (node.module, item.name)))
-
-    def name(self, node):
-        if isinstance(node, ast.Name):
-            return self.aliases.get(node.id, node.id).removeprefix("app.lia.")
-        if isinstance(node, ast.Attribute):
-            return (self.name(node.value) + "." + node.attr).removeprefix("app.lia.")
-        if isinstance(node, ast.Subscript) and self.name(node.value) == "sys.modules":
-            if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
-                return node.slice.value.removeprefix("app.lia.")
-        if isinstance(node, ast.Call):
-            call = self.name(node.func)
-            if call == "getattr" and len(node.args) >= 2:
-                key = node.args[1]
-                if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                    return self.name(node.args[0]) + "." + key.value
-            if call in {"__import__", "importlib.import_module"} and node.args and isinstance(node.args[0], ast.Constant):
-                return str(node.args[0].value).removeprefix("app.lia.")
-            if call in {"_api", "_LaunchApi", "windows_process_launch._api", "windows_process_launch._LaunchApi"}:
-                return "api"
-        return ""
-
-    def visit_Assign(self, node):
-        value = self.name(node.value)
-        if self.path == "app/lia/engine_process.py" and ast.unparse(node) == "start = _start":
-            self.direct.add(node.value)  # único alias público do supervisor
-        if value in LAUNCH_MODULES:
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    self.aliases[target.id] = value
-        self.generic_visit(node)
-
-    def visit_AnnAssign(self, node):
-        # A anotação de _processes em validation_sessions usa subprocess.Popen.
-        self.direct.update(n for n in ast.walk(node.annotation) if isinstance(n, ast.Attribute) and n.attr == "Popen")
-        self.generic_visit(node)
-
-    def visit_Attribute(self, node):
-        if (isinstance(node, ast.Attribute) and node.attr in {"__dict__", "__getattribute__"}
-                and self.name(node.value) in LAUNCH_MODULES):
-            self.invalid.append((node.lineno, "lançador dinâmico"))
-        if isinstance(node.ctx, ast.Load) and node not in self.direct:
-            name = self.name(node)
-            if is_launcher(name):
-                self.invalid.append((node.lineno, f"referência indireta a {name}"))
-        self.generic_visit(node)
-
-    visit_Name = visit_Attribute
-
-    def visit_Constant(self, node):
-        # Vinculações Win32 por nome (ctypes, GetProcAddress, bind).
-        if isinstance(node.value, str) and NATIVE_LAUNCH.fullmatch(node.value):
-            self.calls[(".".join(s.name for s in self.scopes), node.value)] += 1
-
-    def visit_Call(self, node):
-        self.direct.add(node.func)
-        name = self.name(node.func)
-        if name in {"__import__", "importlib.import_module"} and not self.name(node):
-            self.invalid.append((node.lineno, "import dinâmico"))
-        if name == "vars" and node.args and self.name(node.args[0]) in LAUNCH_MODULES:
-            self.invalid.append((node.lineno, "lançador dinâmico"))
-        if name == "getattr" and len(node.args) >= 2:
-            if (self.name(node.args[0]) in LAUNCH_MODULES and not isinstance(node.args[1], ast.Constant)):
-                self.invalid.append((node.lineno, "lançador dinâmico"))
-            if node not in self.direct and is_launcher(self.name(node)):
-                self.invalid.append((node.lineno, "lançador indireto"))
-        if is_launcher(name):
-            self.calls[(".".join(s.name for s in self.scopes), name)] += 1
-            if not self.filtered(name, node):
-                self.invalid.append((node.lineno, name))
-        self.generic_visit(node)
-
-    def filtered(self, name, call):
-        if name == "api.create":
-            # A política de C0 valida o ambiente já filtrado e acrescenta o
-            # nome da suíte ao bootstrap Python. Nada mais pode alterar env.
-            if not self.scopes or len(call.args) < 7 or ast.unparse(call.args[6]) != "_environment(env)":
-                return False
-            scope = self.scopes[-1]
-            before = [ast.unparse(stmt) for stmt in scope.body[:2]]
-            uses = [n for stmt in scope.body[2:] for n in ast.walk(stmt) if isinstance(n, ast.Name) and n.id == "env"]
-            return (before == ["env = child_env(env)", "if launch_policy is not None:\n"
-                               "    argv, cwd, env = launch_policy(argv, cwd, env, contained=bool(security))"]
-                    and uses == [call.args[6].args[0]])
-        env = next((kw.value for kw in call.keywords if kw.arg == "env"), None)
-        if (name in {"engine_process.start", "engine_process._start", "codex_transport.start"}
-                or name.endswith("create_suspended")):
-            index = 3 if name == "codex_transport.start" else 2
-            if len(call.args) > index:
-                env = call.args[index]
-        return (isinstance(env, ast.Call) and len(env.args) == 1 and not env.keywords
-                and self.name(env.func) in {"engine_process.child_env", "windows_process_launch.child_env"})
-
-
-def audit_launches(path, source):
-    scan = LaunchScan(path)
-    scan.visit(ast.parse(source, filename=path))
-    expected = Counter((scope, call) for scope, calls in LAUNCHES.get(path, {}).items() for call in calls)
-    if expected != scan.calls:
-        raise AssertionError(f"inventário {path}: +{scan.calls - expected} -{expected - scan.calls}")
-    if scan.invalid:
-        raise AssertionError(f"sem child_env {path}: {scan.invalid}")
 
 
 def child(case, root, *, timeout=12):
     from app.lia import engine_process
 
     command = [*sandbox.bench.BOOT, ENTRY, "--child", case]
-    env = engine_process.minimal_env()
-    env["LIA_PROJECTS_DIR"] = str(root)
+    from app.lia.env_contract import Profile, env_for
+    env = env_for(Profile.OS_MIN, dict(os.environ, LIA_PROJECTS_DIR=str(root)))
     if os.name == "nt":
         process = engine_process.start(command, sandbox.ROOT, env)
         try:
@@ -427,13 +206,17 @@ def exercise(case):
     raise AssertionError("caso desconhecido")
 
 
-if __name__ == "__main__" and sys.argv[1:2] == ["--child"]:
+G8 = {*(f"L{i}" for i in range(1, 10)), *(f"V{i}" for i in range(1, 13)), "H1"}
+if __name__ == "__main__" and sys.argv[1:2] == ["--child"] and sys.argv[2] not in G8:
     raise SystemExit(exercise(sys.argv[2]))
 
+from p05.c1_inventory import INVENTORY_VERSION, LAUNCHES, PROCESS, READS_COORDINATOR, TEST_ONLY, audit_launches
 import run
 from app import server
 from app.lia import agent_runtime, draft_jobs, engine_process, godot_runs, local_server, runtime_owner, windows_unattended
 from app.lia.storage import Storage, StorageError
+from app.lia import env_contract, project_source, windows_appcontainer
+from app.lia.env_contract import Profile
 
 
 BENCH_KEYS = {"LIA_PROJECTS_DIR", "LIA_AGENTHUB_ROOT", "LIA_TEST_LEASE", "LIA_TEST_SANDBOX", "LIA_TEST_ROOT"}
@@ -444,19 +227,107 @@ def lia_keys(env):
     return {name for name in env if name.upper().startswith("LIA_")}
 
 
-def check_child_env(native):
-    source = {**dict.fromkeys(BENCH_KEYS, "1"), **SYNTHETIC, "lia_other": "x", "LiA_Test": "y",
-              "LIA_TEST_SUITE": "host", "PATH": "fixture"}
-    # A bancada decora a função na importação. Verificar também a versão
-    # exata distribuída, inclusive quando há uma política nativa instalada.
-    make_env = getattr(native.child_env, "__wrapped__", native.child_env)
-    for policy in (sandbox.policy.prepare, None):
-        with patch.object(native, "launch_policy", policy):
-            original = source.copy()
-            actual = make_env(original)
-        expected = {"PATH": "fixture"}
-        if actual != expected or source != original:
-            raise AssertionError(f"ambiente indevido: {sorted(set(actual) ^ set(expected))}")
+CONTRACT_HASH = "3b990af2492ebfebe44b2e093536b8bd49b253a435f0296b1b4098b6459948c7"
+TOKEN = "x" * 43
+VERIFIER = hashlib.sha256(TOKEN.encode("ascii")).hexdigest().encode("ascii")
+
+
+def synthetic_parent(folder, root):
+    return {
+        **dict.fromkeys(READS_COORDINATOR, str(folder)),
+        **dict.fromkeys(TEST_ONLY, "fixture"), **SYNTHETIC,
+        "PATH": str(folder / "empty"), "GODOT_EXECUTABLE": str(folder / "outside" / "godot.exe"),
+        "Godot_Executable": str(folder / "outside" / "godot.exe"),
+        "LIA_RESOURCE_CATALOG_DB": str(folder / "catalog.sqlite"), "LIA_PROJECTS_DIR": str(root),
+        "TEMP": str(folder), "TMP": str(folder), "HOME": str(folder), "USERPROFILE": str(folder),
+        "LANG": "C", "HTTP_PROXY": "http://proxy.invalid:8000", "HTTPS_PROXY": "http://a:b@proxy.invalid",
+        "GIT_DIR": "foreign", "GIT_CONFIG_GLOBAL": "foreign", "CODEX_HOME": "foreign",
+        "LIA_OWNER_TOKEN": "obsolete", "OWNER_CREDENTIAL": "obsolete", "USERNAME": f"prefix{TOKEN}suffix",
+        TOKEN: "alias", "HOST": "external.invalid", "PORT": "8118",
+    }
+
+
+def check_contract(case, module):
+    make = getattr(module.env_for, "__wrapped__", module.env_for)
+    profiles = module.Profile
+    case.assertEqual(set(module.CONTRACT), set(profiles))
+    parent = synthetic_parent(sandbox.ROOT, sandbox.ROOT / "projects")
+    original = parent.copy()
+    clean = module.scrub_owner(parent, VERIFIER)
+    case.assertEqual(parent.keys() - clean.keys(), {"LIA_OWNER_TOKEN", "OWNER_CREDENTIAL", "USERNAME", TOKEN})
+    case.assertEqual(make(profiles.COORDINATOR, {"Godot_Executable": "fixture"}, windows=True),
+                     {"GODOT_EXECUTABLE": "fixture"})
+    case.assertFalse(make(profiles.COORDINATOR, {"Godot_Executable": "fixture"}, windows=False))
+    with case.assertRaises(KeyError):
+        make("TOOL", parent)
+    for proxy in ("https://user@proxy.invalid", "user:pass@proxy.invalid:80", "https://proxy.invalid/path",
+                  "https://proxy.invalid?key=fixture", "http://[invalid"):
+        case.assertNotIn("HTTP_PROXY", make(profiles.AGENT, {"HTTP_PROXY": proxy}))
+    for profile in profiles:
+        env = make(profile, clean)
+        case.assertIs(module.require_child_env(env), env)
+        case.assertIs(env.profile, profile)
+        case.assertEqual(make(profile, env), env)
+        case.assertFalse(TEST_ONLY.intersection(env))
+        case.assertNotIn("LIA_OTHER", env)
+        case.assertNotIn("CODEX_HOME", env)
+        case.assertFalse(any(k.startswith("GIT_") for k in env))
+        case.assertNotIn("HTTPS_PROXY", env)
+        case.assertEqual("HTTP_PROXY" in env, profile in {profiles.AGENT, profiles.COORDINATOR})
+        if profile == profiles.COORDINATOR:
+            case.assertTrue(READS_COORDINATOR <= env.keys())
+        else:
+            case.assertFalse(lia_keys(env))
+        with case.assertRaises(module.ContractError):
+            make(profile, clean, {"LIA_X": "forbidden"})
+        with case.assertRaises(TypeError):
+            env["X"] = "late"
+        with case.assertRaises(AttributeError):
+            env.profile = profiles.TOOL
+    case.assertEqual(parent, original)
+    case.assertEqual(module.CONTRACT_VERSION, 1)
+    case.assertEqual(module.CONTRACT_HASH, CONTRACT_HASH)
+
+
+def startup(case, launcher, parent, root):
+    observed = {}
+    command = ["run.py", "--coordinator", "--coordinator-root", str(root)]
+    with (patch.dict(os.environ, parent, clear=True), patch.object(sys, "argv", command),
+          patch.object(launcher, "_available_owner_verifier", return_value=VERIFIER),
+          patch.object(launcher, "default_projects_dir", side_effect=AssertionError("raiz implícita")),
+          patch.object(engine_process, "configure_headless_errors"),
+          patch.object(server, "run", side_effect=lambda **kw: observed.update(os.environ)) as serve):
+        case.assertEqual(launcher.main(), 0)
+        case.assertEqual(serve.call_args.kwargs["projects_dir"], root)
+        case.assertTrue(serve.call_args.kwargs["coordinator_only"])
+    return observed
+
+
+def capture(case, parent, root, *, native):
+    class Intercepted(Exception):
+        pass
+
+    with (patch.dict(os.environ, parent, clear=True),
+          patch.object(run, "_available_owner_verifier", return_value=VERIFIER),
+          patch.object(run, "_service_port", return_value=8118),
+          patch.object(run, "_instance", side_effect=[False, True]),
+          patch.object(engine_process.windows_process_launch, "create_suspended", side_effect=Intercepted) as create,
+          patch.object(subprocess, "Popen") as popen):
+        if native:
+            # O supervisor real chega à fronteira Win32 sem criar processo.
+            with case.assertRaises(Intercepted):
+                run.ensure(8118)
+            command, _, env = create.call_args.args
+            popen.assert_not_called()
+        else:
+            with patch.object(run, "os", SimpleNamespace(name="posix", environ=os.environ)):
+                case.assertEqual(run.ensure(8118)["state"], "ready")
+            command, = popen.call_args.args
+            env = popen.call_args.kwargs["env"]
+            create.assert_not_called()
+    case.assertEqual(command[2:], ["--coordinator", "--coordinator-root", str(root)])
+    case.assertIs(env.profile, Profile.COORDINATOR)
+    return env
 
 
 @contextmanager
@@ -514,7 +385,7 @@ class Fixture(unittest.TestCase):
 
     def linked_repository(self):
         store, pid, path = self.project()
-        engine_process.run_command(["git", "init", "-q"], cwd=Path(path), timeout=10).check_returncode()
+        engine_process.run_command(["git", "init", "-q"], env=engine_process.build_env(), cwd=Path(path), timeout=10).check_returncode()
         agent_runtime.save_config(store, pid, dict(enabled=True, agents={}, edit_roots=[], read_roots=[], confirm=True))
         return pid, path
 
@@ -750,40 +621,87 @@ class Unit(Fixture):
         paths = {p.relative_to(repo).as_posix() for p in (repo / "app").rglob("*")
                  if p.suffix.lower() in {".py", ".pyw"}} | {"run.py", "desktop.py"}
         self.assertFalse(LAUNCHES.keys() - paths)
+        reads = set()
         for path in sorted(paths):
             with self.subTest(path=path):
-                audit_launches(path, (repo / path).read_bytes())
+                reads.update(audit_launches(path, (repo / path).read_bytes()))
+        self.assertEqual(reads - TEST_ONLY - PROCESS, READS_COORDINATOR)
+        self.assertEqual(reads & TEST_ONLY, TEST_ONLY - {"LIA_TEST_UNREAL_ROOT"})
+        self.assertEqual(reads & PROCESS, PROCESS)
+        for source in ("import os; os.getenv(unknown)",
+                       "def read(key):\n    from os import environ as e\n    return e.get(key)",
+                       "def read(key):\n    import os as system\n    e = system.environ\n    return e[key]"):
+            with self.assertRaisesRegex(AssertionError, "dinâmica"):
+                audit_launches("fixture.py", source)
+        with self.assertRaisesRegex(AssertionError, "classe"):
+            audit_launches("fixture.py", "from os import environ; environ['NEW_SETTING']")
 
     def test_g8_child_env_rejects_inherited_and_explicit_keys(self):
+        check_contract(self, env_contract)
         native = engine_process.windows_process_launch
-        self.assertIs(engine_process.child_env, native.child_env)
-        check_child_env(native)
-        self.assertEqual(native.child_env({}), {})
-        with patch.dict(os.environ, SYNTHETIC):
-            self.assertEqual(lia_keys(native.child_env(os.environ)), BENCH_KEYS)
+        for receiver in (lambda: engine_process.start([], self.root, {}),
+                         lambda: engine_process.run_command([], env={}, timeout=1),
+                         lambda: native.create_suspended([], self.root, {}, job=1, window=0),
+                         lambda: windows_appcontainer.Profile.create_suspended(
+                             None, [], self.root, {}, stdin=1, stdout=2, stderr=3, job=4),
+                         lambda: native._environment({})):
+            with self.assertRaises(TypeError):
+                receiver()
+        git = env_contract.env_for(Profile.GIT, {"GIT_DIR": "unsafe"}, {"GIT_ALLOW_PROTOCOL": ""})
+        self.assertEqual(git, {"GIT_ALLOW_PROTOCOL": ""})
 
     def test_g8_coordinator_root_without_host_environment(self):
-        with (patch.dict(os.environ, SYNTHETIC),
-              patch.object(engine_process, "build_env", engine_process.build_env.__wrapped__),
-              patch.object(run, "_service_port", return_value=8118),
-              patch.object(run, "_instance", side_effect=[False, True]),
-              patch.object(engine_process, "start") as start, patch.object(subprocess, "Popen") as popen):
-            self.assertEqual(run.ensure(8118)["state"], "ready")
-            if os.name == "nt":
-                command, _, env = start.call_args.args
-                popen.assert_not_called()
-            else:
-                command, = popen.call_args.args
-                env = popen.call_args.kwargs["env"]
-                start.assert_not_called()
-            self.assertEqual(lia_keys(env), set())
-            self.assertEqual((env["HOST"], env["PORT"]), ("127.0.0.1", "8118"))
-            self.assertEqual(command[2:], ["--coordinator", "--coordinator-root", str(self.root)])
-            with (patch.dict(os.environ, env, clear=True), patch.object(sys, "argv", command[1:]),
-                  patch.object(run, "default_projects_dir", side_effect=AssertionError("raiz implícita")),
-                  patch.object(server, "run") as serve):
-                self.assertEqual(run.main(), 0)
-            self.assertEqual(serve.call_args.kwargs["projects_dir"], self.root)
+        _, pid, _ = self.project()
+        parent = synthetic_parent(self.folder, self.root)
+        binary = Path(parent["GODOT_EXECUTABLE"])
+        binary.parent.mkdir()
+        binary.touch()
+        binary.chmod(0o700)
+        db = sqlite3.connect(parent["LIA_RESOURCE_CATALOG_DB"])
+        try:
+            db.executescript("""
+                PRAGMA user_version=3;
+                CREATE TABLE resources(id, name, kind, category, compatibility, availability,
+                                       acquisition, license, rights_class, active);
+                CREATE VIRTUAL TABLE resource_search USING fts5(name);
+                INSERT INTO resources VALUES ('file:1','Paisagem','file','art','','local','unknown','','RESEARCH_ONLY',1);
+                INSERT INTO resource_search(rowid, name) SELECT rowid, name FROM resources;
+            """)
+        finally:
+            db.close()
+        direct = startup(self, run, parent, self.root)
+        self.assertEqual(direct, run.coordinator_environment(parent, VERIFIER, 8118))
+        self.assertEqual((direct["HOST"], direct["PORT"]), ("127.0.0.1", "8118"))
+        self.assertEqual({key: direct[key] for key in READS_COORDINATOR},
+                         {key: parent[key] for key in READS_COORDINATOR})
+        self.assertFalse((TEST_ONLY | {"LIA_OTHER", "USERNAME", "LIA_OWNER_TOKEN"}) & direct.keys())
+        self.assertFalse(any(TOKEN in k or TOKEN in v for k, v in direct.items()))
+        for native in ((False, True) if os.name == "nt" else (False,)):
+            launched = capture(self, parent, self.root, native=native)
+            self.assertEqual(launched, direct)
+            block = engine_process.windows_process_launch._environment(launched)
+            self.assertEqual(dict(line.split("=", 1) for line in block[:].split("\0") if line), direct)
+            self.assertEqual(startup(self, run, launched, self.root), direct)
+        rows = []
+        for environment in (launched, direct):
+            with (patch.dict(os.environ, environment, clear=True),
+                  patch.object(engine_process, "_shutting_down", False),
+                  patch.object(project_source, "repository", return_value=None),
+                  server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler) as httpd,
+                  runtime_owner.owned_runtime(self.root, httpd, "server") as owner):
+                httpd.coordinator_only = True
+                httpd.coordinator_mutation = threading.Lock()
+                owner.start_http()
+                base = f"/api/projects/{pid}"
+                status, context = call(httpd.server_address, path=base + "/context")
+                self.assertEqual(status, 200, context)
+                self.assertEqual(context["engine"]["candidates"], [{"path": str(binary), "source": "GODOT_EXECUTABLE"}])
+                status, result = call(httpd.server_address, "POST", base + "/assets/resource-catalog/search",
+                                      '{"text":"Paisagem"}')
+                self.assertEqual(status, 200, result)
+                self.assertEqual([r["resource_id"] for r in result["items"]], ["file:1"])
+                rows.append(result["items"])
+        self.assertEqual(*rows)
 
     def test_g8_coordinator_root_requires_coordinator_and_absolute_path(self):
         for args in (["--stop", "--coordinator-root", str(self.root)],
@@ -853,29 +771,65 @@ class Unit(Fixture):
                          ["attach", "close", "leases", "draft", "engine", "joined", "uncertain", "release"])
 
 
+def load_mutant(path, source):
+    module = ModuleType("app.lia.mutant")
+    module.__file__ = str(sandbox.bench.REPO / path)
+    module.__package__ = "app.lia"
+    with patch.object(sys, "path", sys.path.copy()):
+        exec(compile(source, path, "exec"), vars(module))
+    return module
+
+
+def detect_g8(name):
+    case = unittest.TestCase()
+    path, source = c1_mutants.mutate(name)
+    caller = c1_mutants.mutate(name, c1_mutants.CALLERS) if name in c1_mutants.CALLERS else None
+    root = Path(os.environ["LIA_PROJECTS_DIR"])
+    parent = synthetic_parent(root.parent, root)
+    if path == c1_mutants.ENV:
+        module = load_mutant(path, source)
+        if caller:
+            launcher = load_mutant(*caller)
+            launcher.env_for, launcher.Profile = module.env_for, module.Profile
+            try:
+                escaped = launcher.coordinator_environment(parent, VERIFIER, 8118)
+                case.assertIn("LIA_X", escaped)
+            except module.ContractError:
+                return 0
+        try:
+            check_contract(case, module)
+        except AssertionError:
+            return 4
+    elif name in {"L9", "V8"}:
+        launcher = load_mutant(path, source)
+        expected = run.coordinator_environment(parent, VERIFIER, 8118)
+        observed = startup(case, launcher, parent, root)
+        if observed != expected:
+            return 4
+    else:
+        for target in ([(path, source), caller] if caller else [(path, source)]):
+            try:
+                audit_launches(*target)
+            except AssertionError:
+                continue
+            return 0
+        return 4
+    return 0
+
+
 class NegativeControls(Fixture):
     def test_g8_mutants(self):
-        bypass = {"G8_GIT", "G8_COORDINATOR", "G8_COORDINATOR_POSIX", "G8_PARSER", "G8_CONTAINER",
-                  "G8_COMMAND", "G8_TRANSPORT", "G8_NATIVE", "G8_NATIVE_FILTER", "G8_LATE",
-                  "G8_CALLBACK", "G8_DYNAMIC", "G8_DICT"}
-        extra = {"G8_EXTRA", "G8_DUPLICATE", "G8_ALIAS", "G8_CHECK_CALL", "G8_SPAWN", "G8_STARTFILE", "G8_WIN32"}
-        filters = {"G8_FILTER", "G8_CASE", "G8_HOST"}
-        self.assertEqual(INVENTORY_VERSION, 2)
+        self.assertEqual(INVENTORY_VERSION, 3)
         self.assertEqual(c1_mutants.VERSION, INVENTORY_VERSION)
-        self.assertEqual(set(c1_mutants.CORPUS), {"M13", "M21"} | bypass | extra | filters)
-        for mutant in sorted(bypass | extra | filters):
+        self.assertEqual(set(c1_mutants.CORPUS), {"M13", "M21"} | G8)
+        for mutant in sorted(G8):
             with self.subTest(mutant=mutant):
-                path, source = c1_mutants.mutate(mutant)
-                if mutant in filters:
-                    native = ModuleType(mutant)
-                    exec(compile(source, path, "exec"), vars(native))
-                    with self.assertRaisesRegex(AssertionError, "^ambiente indevido"):
-                        check_child_env(native)
-                else:
-                    reason = "^inventário" if mutant in extra else "^sem child_env"
-                    with self.assertRaisesRegex(AssertionError, reason):
-                        audit_launches(path, source)
-                print(mutant, "RED", flush=True)
+                code, out, err = child(mutant, self.root)
+                self.assertEqual(code, 4, out + err)
+                print(mutant, "RED", code, flush=True)
+        for name in c1_mutants.SCANNER:
+            with self.subTest(scanner=name), self.assertRaisesRegex(AssertionError, "^inventário|^ambiente"):
+                audit_launches(*c1_mutants.mutate(name, c1_mutants.SCANNER))
 
     def test_b19b_mutants(self):
         for mutant in ("M13", "M21"):
@@ -889,8 +843,10 @@ class NegativeControls(Fixture):
                 self.assertEqual("attach" in events, mutant != "M13")
                 self.assertLess(events.index("claim_release"), events.index("write"))
                 self.assertFalse(trace["file_at_release"])
-                print(mutant, "RED", *events, flush=True)
+                print(mutant, "RED", code, *events, flush=True)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--child"]:
+        raise SystemExit(detect_g8(sys.argv[2]))
     unittest.main()

@@ -12,6 +12,7 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import codex_transport, engine_process
 from app.lia.storage import StorageError
 
@@ -317,14 +318,14 @@ class CodexTransportTest(unittest.TestCase):
 
     def session(self, mode, **options):
         proc = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", SERVER, str(self.cwd), mode],
-                                    self.cwd, stdin_pipe=True)
+                                    self.cwd, engine_process.minimal_env(), stdin_pipe=True)
         return codex_transport.Session(proc, self.cwd, "edit", "fixture prompt", **options)
 
     def supervised_tree(self):
         import _winapi
 
         process = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", SUPERVISED_TREE],
-                                       self.cwd, stdin_pipe=True)
+                                       self.cwd, engine_process.minimal_env(), stdin_pipe=True)
         self.addCleanup(process.close)
         marker = self.cwd / "child-pid.txt"
         deadline = time.monotonic() + 5
@@ -360,7 +361,7 @@ class CodexTransportTest(unittest.TestCase):
         with (patch.object(engine_process, "start", return_value=process),
               patch.object(codex_transport, "Session", side_effect=RuntimeError("fixture post-launch failure"))):
             with self.assertRaisesRegex(RuntimeError, "fixture post-launch failure"):
-                codex_transport.start("fixture", self.cwd, self.cwd, {"CODEX_HOME": str(self.cwd)},
+                codex_transport.start("fixture", self.cwd, self.cwd, env_for(EnvProfile.AGENT, os.environ, {"CODEX_HOME": str(self.cwd)}),
                                       "edit", "fixture prompt")
         self.assert_tree_stopped(process, handles)
 
@@ -685,7 +686,7 @@ class CodexTransportTest(unittest.TestCase):
                         {"dynamic_tools": changed, "resume_dynamic_tools": TOOLS, "tool_handler": lambda *_: {}}):
             with self.subTest(options=options), patch.object(engine_process, "start") as spawn:
                 with self.assertRaises(StorageError):
-                    codex_transport.start("codex", self.cwd, self.cwd, {"CODEX_HOME": str(profile)}, "edit",
+                    codex_transport.start("codex", self.cwd, self.cwd, env_for(EnvProfile.AGENT, os.environ, {"CODEX_HOME": str(profile)}), "edit",
                                           "fixture", resume="thread-fixture", **options)
                 spawn.assert_not_called()
 
@@ -702,7 +703,7 @@ class CodexTransportTest(unittest.TestCase):
         project_config.write_text('[mcp_servers.unreal-mcp]\nurl="http://127.0.0.1:18413/mcp"\n', encoding="utf-8")
         for mode in ("read_only", "edit"):
             with self.subTest(mode=mode):
-                env = {**engine_process.build_env(), "CODEX_HOME": str(profile)}
+                env = env_for(EnvProfile.AGENT, os.environ, {"CODEX_HOME": str(profile)})
                 session = codex_transport.start(exe, self.cwd, self.cwd, env, mode, "never sent",
                                                 dynamic_tools=TOOLS, tool_handler=lambda *_: self.fail("no turn"))
                 opened = session._opened
@@ -726,9 +727,9 @@ class CodexTransportTest(unittest.TestCase):
 
         def launch_stub(_argv, workdir, env, *, stdin_pipe):
             return launch([sys.executable, "-I", "-S", "-B", "-c", SERVER, str(self.cwd), "persist-trust"],
-                          workdir, stdin_pipe=stdin_pipe)
+                          workdir, env, stdin_pipe=stdin_pipe)
 
-        env = {"CODEX_HOME": str(profile)}
+        env = env_for(EnvProfile.AGENT, os.environ, {"CODEX_HOME": str(profile)})
         self.assertFalse(config.exists())
         with patch.object(engine_process, "start", side_effect=launch_stub) as spawn:
             for _ in range(2):

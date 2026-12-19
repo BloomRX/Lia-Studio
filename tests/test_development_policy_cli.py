@@ -243,12 +243,12 @@ class OwnerProcessEnvironment(unittest.TestCase):
         def start_server(**_):
             executable = self.root / "codex.exe"
             with patch.object(agent_accounts, "profile_path", return_value=self.root / "profile"):
-                env = agent_accounts.profile_env(None, {"agent": "codex", "profile": "fixture"})
+                env = agent_accounts.profile_overrides(None, {"agent": "codex", "profile": "fixture"})
             self.assertEqual(env["CODEX_HOME"], str(self.root / "profile"))
             agent_accounts._capture([str(executable), "auth", "status"], self.root, env)
             run.engine_process.start(["engine-fixture"], self.root, run.engine_process.minimal_env())
             self.assertNotIn("LIA_OWNER_CREDENTIAL", os.environ)
-            self.assertEqual(os.environ["LIA_FIXTURE_KEEP"], "preserved")
+            self.assertNotIn("LIA_FIXTURE_KEEP", os.environ)
 
         process = Mock()
         process.wait.return_value = {"exit_code": 0, "stdout": "", "stderr": ""}

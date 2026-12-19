@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, List, Optional
 
+from .env_contract import Profile, env_for
 from . import engine_process, planning, runtime_policy
 from .storage import Storage, StorageError
 
@@ -160,9 +161,9 @@ def _start_parser():
     argv = [sys.executable, "-I", "-S", "-B", "-c", PARSER]
     if os.name == "nt":
         return engine_process.start(argv, Path(sys.executable).parent,
-                                    engine_process.child_env(engine_process.minimal_env()), stdin_pipe=True)
+                                    env_for(Profile.OS_MIN, os.environ), stdin_pipe=True)
     # The fixed parser uses a stdin pipe and never launches subprocesses.
-    return subprocess.Popen(argv, env=engine_process.child_env(engine_process.minimal_env()),
+    return subprocess.Popen(argv, env=env_for(Profile.OS_MIN, os.environ),
                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 

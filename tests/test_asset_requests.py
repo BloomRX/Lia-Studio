@@ -27,7 +27,7 @@ class TestAssetGatewayProcess(unittest.TestCase):
 
         folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         command = [sys.executable, "-I", "-B", "-S", "-c", "import time; time.sleep(30)"]
-        gateway = asset_gateway.Gateway(command, folder, engine_process.minimal_env())
+        gateway = asset_gateway.Gateway(command, folder)
         handles = []
 
         def break_pipe(process, data):
@@ -179,7 +179,7 @@ class TestAssetRequests(unittest.TestCase):
 
     def gateway_fixture(self, *, wrong_export=False, fail_call=False, fail_revoke=False,
                         record_fault=None, wrong_size=False):
-        gateway = asset_gateway.Gateway(["fixture"], self.store.projects_dir, {})
+        gateway = asset_gateway.Gateway(["fixture"], self.store.projects_dir)
         host = patch.object(asset_gateway.Gateway, "from_host", return_value=gateway)
         host.start()
         self.addCleanup(host.stop)

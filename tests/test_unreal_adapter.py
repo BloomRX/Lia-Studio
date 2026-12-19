@@ -761,7 +761,7 @@ class UnrealAdapterTest(unittest.TestCase):
                  ("cancelled", "import time; time.sleep(60)", engine_process.CANCEL_EXIT_CODE))
         for state, code, exit_code in cases:
             with self.subTest(state=state):
-                proc = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.game)
+                proc = engine_process.start([sys.executable, "-I", "-S", "-B", "-c", code], self.game, engine_process.minimal_env())
                 self.addCleanup(proc.close)
                 with patch.object(engine_process, "start", return_value=proc):
                     started = ua.run(self.store, self.pid, self.payload(), installs=self.installs)

@@ -18,6 +18,7 @@ from test_unreal_toolchain_containment import (
 )
 from test_unreal_pie import PIE_TEST, PROJECT, create_fixture
 
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import engine_process, godot, planning, resource_admission, unreal_adapter
 from app.lia.storage import Storage, StorageError
 from app.lia.unreal_build_plan import _BuildAction, _BuildPlanScope, _exported_actions, _replay_argv
@@ -143,9 +144,8 @@ def _copy_build_inputs(inputs, fixture, previous_bytes, *, report_groups=True, r
 
 
 def _private_environment(home, dotnet, autosdk):
-    environment = engine_process.build_env()
-    environment.update({name: str(home) for name in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")})
-    environment.update({
+    return env_for(EnvProfile.BUILD, os.environ, {
+        **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
         "HOMEDRIVE": home.drive,
         "HOMEPATH": str(home)[len(home.drive):],
         "PATH": os.pathsep.join((str(dotnet.parent), str(Path(os.environ["SystemRoot"]) / "System32"))),
@@ -155,7 +155,6 @@ def _private_environment(home, dotnet, autosdk):
         "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
         "UE_SDKS_ROOT": str(autosdk),
     })
-    return environment
 
 
 def _log_tail(path, limit=256 * 1024):
@@ -604,7 +603,7 @@ class UnrealBuildContainmentTest(unittest.TestCase):
                      ("-c", "user.name=Lia Fixture", "-c", "user.email=fixture@example.invalid",
                       "commit", "-qm", "Fonte descartável")):
             step = engine_process.run_command(["git", "-c", "core.fsmonitor=false", *args], cwd=descriptor.parent,
-                                              env=engine_process.build_env(), timeout=30)
+                                              env=env_for(EnvProfile.GIT, os.environ), timeout=30)
             self.assertEqual(step.returncode, 0, step.stderr)
         store = Storage(root / "state")
         pid = store.create_project(PROJECT)["id"]
@@ -735,9 +734,10 @@ class UnrealBuildContainmentTest(unittest.TestCase):
         copied = self._stage_editor(source, engine)
         command = [*command, "-NoCrashDialog", "-nop4", "-culture=en", "-DDC=(Memory=(Type=Memory))",
                    "-DDC-NoDefaultGraph", f"-UserDir={work}", f"-ABSLOG={logfile}"]
-        env = {**engine_process.minimal_env(),
-               **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(work)),
-               "UE_SKIP_UBT_SDK_SETUP": "1"}
+        env = env_for(EnvProfile.OS_MIN, os.environ, {
+            **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(work)),
+            "UE_SKIP_UBT_SDK_SETUP": "1",
+        })
         with Profile(least_privileged=False) as profile:
             prepare_workspace(profile, root, work, work, engine)
             kernel = WinDLL("kernel32", winmode=0x00000800)

@@ -68,7 +68,7 @@ class TestPublicPaths(unittest.TestCase):
 
     def test_tracked_files_have_no_personal_paths(self):
         files = engine_process.run_command(
-            ["git", "ls-files", "-z"], cwd=ROOT, timeout=30
+            ["git", "ls-files", "-z"], env=engine_process.build_env(), cwd=ROOT, timeout=30
         )
         files.check_returncode()
         self.assertTrue(files.stdout)

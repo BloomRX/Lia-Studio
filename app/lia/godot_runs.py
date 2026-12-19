@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .env_contract import Profile, env_for
 from . import engine_process, godot, planning, validation_sessions
 from .storage import StorageError
 
@@ -302,7 +304,7 @@ def launch(storage, pid, data):
         storage.write_history(pid, NAME, records)
         try:
             process = engine_process.start(argv, Path(prepared["project_dir"]),
-                                           engine_process.child_env(engine_process.minimal_env()),
+                                           env_for(Profile.OS_MIN, os.environ),
                                            unattended=data.get("unattended", False))
         except (OSError, StorageError) as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"

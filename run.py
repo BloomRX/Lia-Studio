@@ -26,11 +26,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from app.lia import engine_process
+from app.lia.env_contract import Profile, env_for, scrub_owner
 from app.lia.local_server import OWNER_TOKEN, active, contains_owner_token, enroll_owner, owner_verifier, reset_owner
 from app.lia.storage import StorageError, default_projects_dir, storage_id  # noqa: E402
-
-
-_OWNER_ENV_NAME = re.compile(r"(?:^|_)OWNER_(?:TOKEN|CREDENTIAL|BEARER)(?:_|$)", re.IGNORECASE)
 
 
 def _available_owner_verifier(root):
@@ -41,10 +39,8 @@ def _available_owner_verifier(root):
         return None
 
 
-def _owner_environment_keys(verifier):
-    return [name for name, value in os.environ.items()
-            if (_OWNER_ENV_NAME.search(name) or contains_owner_token(name, verifier)
-                or contains_owner_token(value, verifier))]
+def coordinator_environment(parent, verifier, port):
+    return env_for(Profile.COORDINATOR, scrub_owner(parent, verifier), {"HOST": "127.0.0.1", "PORT": str(port)})
 
 
 def _headless_status(port, expected_store):
@@ -105,16 +101,14 @@ def ensure(port):
     port = _service_port(root, port)
     if _instance(port, expected_store):
         return {"url": f"http://127.0.0.1:{port}", "state": "reused"}
-    excluded = set(_owner_environment_keys(_available_owner_verifier(root)))
-    env = {name: value for name, value in engine_process.build_env().items() if name not in excluded}
-    env.update(HOST="127.0.0.1", PORT=str(port))
+    env = coordinator_environment(os.environ, _available_owner_verifier(root), port)
     script = Path(__file__).resolve()
-    # O filho deve reservar a mesma raiz mesmo sem herdar LIA_PROJECTS_DIR.
+    # Fixar a mesma raiz absoluta mesmo se a seleção do pai era relativa.
     command = [sys.executable, str(script), "--coordinator", "--coordinator-root", str(root)]
-    bootstrap = (engine_process.start(command, script.parent, engine_process.child_env(env), handoff=True)
+    bootstrap = (engine_process.start(command, script.parent, env, handoff=True)
                  if os.name == "nt" else None)
     launcher = None if bootstrap else subprocess.Popen(
-        command, env=engine_process.child_env(env), stdin=subprocess.DEVNULL,
+        command, env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     handed_off = False
     try:
@@ -374,8 +368,13 @@ def main() -> int:
     if any(contains_owner_token(argument, verifier) for argument in sys.argv[1:]):
         parser.error("a credencial local deve ser digitada no terminal privado")
     # Downstream helpers and agents derive their own environments in this process.
-    for name in _owner_environment_keys(verifier):
-        os.environ.pop(name, None)
+    if args.coordinator:
+        selected = coordinator_environment(os.environ, verifier, args.port)
+        os.environ.clear()
+        os.environ.update(selected)
+    else:
+        for name in os.environ.keys() - scrub_owner(os.environ, verifier).keys():
+            del os.environ[name]
     if args.prepare_toolchain and not args.prepare_unattended:
         parser.error("use --prepare-toolchain com --prepare-unattended")
     if not 1 <= args.port <= 65535:

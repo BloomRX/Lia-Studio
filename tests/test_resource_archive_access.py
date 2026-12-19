@@ -207,7 +207,7 @@ class ResourceArchiveTests(TestCase):
     @skipUnless(os.name == "nt", "Windows Job")
     def test_reader_job_rejects_memory_beyond_its_limit(self):
         script = "try:\n bytearray(128 * 1024**2)\nexcept MemoryError:\n print('job-limit')\n"
-        reader = engine_process.start([sys.executable, "-I", "-S", "-c", script], self.root,
+        reader = engine_process.start([sys.executable, "-I", "-S", "-c", script], self.root, engine_process.minimal_env(),
                                       memory_limit_bytes=64 * 1024**2)
         result = reader.wait(timeout=20)
         self.assertEqual(result["exit_code"], 0)

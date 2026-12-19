@@ -25,6 +25,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
+from .env_contract import Profile, env_for
 from . import editor_runs, engine_process, godot, godot_runs, snapshot_git, unreal_local_lfs, validation_sessions
 from .editor_runs import UNREAL_FIXTURE_MARKER as DISPOSABLE_MARKER
 from .storage import StorageError
@@ -162,7 +163,7 @@ def _git(cwd: Path, *args: str, guarded=False) -> str | None:
         else:
             out = engine_process.run_command(
                 ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
-                env=engine_process.child_env({**engine_process.build_env(), "GIT_TERMINAL_PROMPT": "0"}), timeout=15)
+                env=env_for(Profile.GIT, os.environ, {"GIT_TERMINAL_PROMPT": "0"}), timeout=15)
     except (OSError, subprocess.SubprocessError, StorageError):
         return None
     return out.stdout.decode("utf-8", errors="replace").replace("\r\n", "\n").strip() if out.returncode == 0 else None
@@ -1325,14 +1326,15 @@ def _prepared_build_operation(build, profile, home, uproject, target, memory, *,
             "-UBAStoreCapacityGb=1", "-NoXGE", "-NoFASTBuild", "-NoSNDBS", "-Compiler=VisualStudio2022",
             f"-CompilerVersion={build.compiler_version}", f"-WindowsSDKVersion={build.windows_sdk_version}",
             f"-XmlConfigCache={config}", f"-Log={home / 'Build.log'}", "-NoVFS", f"-WriteOutdatedActions={plan}"]
-    env = {**engine_process.build_env(),
-           **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
-           "HOMEDRIVE": home.drive, "HOMEPATH": str(home)[len(home.drive):],
-           "DOTNET_ROOT": str(scope.dotnet.parent), "DOTNET_CLI_HOME": str(home),
-           "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
-           "UE_SDKS_ROOT": str(scope.sdk),
-           "PATH": os.pathsep.join(map(str, (scope.compiler.parent, scope.resource_compiler.parent, scope.dotnet.parent,
-                                           Path(os.environ["SystemRoot"]) / "System32")))}
+    env = env_for(Profile.BUILD, os.environ, {
+        **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
+        "HOMEDRIVE": home.drive, "HOMEPATH": str(home)[len(home.drive):],
+        "DOTNET_ROOT": str(scope.dotnet.parent), "DOTNET_CLI_HOME": str(home),
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
+        "UE_SDKS_ROOT": str(scope.sdk),
+        "PATH": os.pathsep.join(map(str, (scope.compiler.parent, scope.resource_compiler.parent,
+                                         scope.dotnet.parent, Path(os.environ["SystemRoot"]) / "System32"))),
+    })
     options = {}
     if cache_targets:
         from .unreal_build_execution import TargetQuery
@@ -1415,7 +1417,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
     if worker_editor_evidence and ((action == "build" and (not target.endswith("Editor") or configuration != "Development"))
                                    or (action == "test" and not build_run_id)):
         raise StorageError("escolha um target Editor em Development ou vincule seu build para a Automation")
-    cwd, env = uproject.parent, engine_process.build_env()
+    cwd = uproject.parent
+    env = env_for(Profile.TOOL, os.environ)
     initial_result = None
     editor_baseline = None
     editor_engine = None
@@ -1449,9 +1452,10 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                                               resource_admission.status())
             if action == "test":
                 launch_options.update(appcontainer=profile, memory_limit_bytes=reservation.memory_budget_bytes)
-                env = {**engine_process.minimal_env(),
-                       **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
-                       "UE_SKIP_UBT_SDK_SETUP": "1"}
+                env = env_for(Profile.OS_MIN, os.environ, {
+                    **dict.fromkeys(("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"), str(home)),
+                    "UE_SKIP_UBT_SDK_SETUP": "1",
+                })
                 argv.extend(("-culture=en", "-DDC=(Memory=(Type=Memory))",
                              "-DDC-NoDefaultGraph", f"-UserDir={home}", f"-ABSLOG={home / 'Editor.log'}"))
         if action == "package":
@@ -1476,7 +1480,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                 output.mkdir(parents=True, exist_ok=False)
             except OSError as exc:
                 raise StorageError("não foi possível preparar a saída do playtest") from exc
-            cwd, env = executable.parent, engine_process.minimal_env()
+            cwd = executable.parent
+            env = env_for(Profile.OS_MIN, os.environ)
             argv = [str(executable), "-stdout", "-FullStdOutLogOutput", f"-abslog={output / 'game.log'}",
                     f"-UserDir={output}"]
             initial_result = {"package_prerequisite": provenance}
@@ -1533,7 +1538,7 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                 process = _prepared_build_operation(prepared_build, profile, home, uproject, target,
                                                     reservation.memory_budget_bytes, cache_targets=worker_editor_evidence)
             else:
-                process = engine_process.start(argv, cwd, engine_process.child_env(env), **launch_options)
+                process = engine_process.start(argv, cwd, env, **launch_options)
         except (OSError, ValueError) as exc:
             failure = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             if prepared is not None:

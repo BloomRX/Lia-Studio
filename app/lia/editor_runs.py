@@ -13,6 +13,7 @@ import threading
 import uuid
 from pathlib import Path
 
+from .env_contract import Profile, env_for
 from . import engine_inspection, engine_process, godot, godot_runs, validation_sessions
 from .storage import StorageError
 
@@ -327,7 +328,7 @@ def launch(storage, pid, engine, data):
         try:
             if data.get("unattended"):
                 argv.extend(UNATTENDED_UNREAL if engine == "unreal" else ("-batchmode", "-nographics", "-quit", "-logFile", "-"))
-            process = engine_process.start(argv, cwd, engine_process.child_env(engine_process.minimal_env()),
+            process = engine_process.start(argv, cwd, env_for(Profile.OS_MIN, os.environ),
                                            unattended=data.get("unattended", False))
         except OSError as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"

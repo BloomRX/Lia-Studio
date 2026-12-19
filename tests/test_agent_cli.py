@@ -17,8 +17,7 @@ class TestAgentCliTransport(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="lia_cli_fake_")
         self.cwd = Path(self.tmp.name)
-        self.env = {key: value for key, value in os.environ.items()
-                    if key in ("SYSTEMROOT", "SystemRoot", "WINDIR")}
+        self.overrides = {"CODEX_HOME": str(self.cwd)}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -60,7 +59,7 @@ class TestAgentCliTransport(unittest.TestCase):
         os.environ["STUDIO_SECRET"] = "NOT_IN_CHILD"
         try:
             result = agent_cli.run_bounded([sys.executable, "-c", code], cwd=self.cwd,
-                                           env=self.env, timeout=3)
+                                           overrides=self.overrides, timeout=3)
         finally:
             if old is None: os.environ.pop("STUDIO_SECRET", None)
             else: os.environ["STUDIO_SECRET"] = old
@@ -71,10 +70,10 @@ class TestAgentCliTransport(unittest.TestCase):
     def test_timeout_and_oversized_output_are_blocked(self):
         with self.assertRaisesRegex(agent_cli.TransportError, "tempo limite"):
             agent_cli.run_bounded([sys.executable, "-c", "import time;time.sleep(2)"],
-                                  cwd=self.cwd, env=self.env, timeout=0.05)
+                                  cwd=self.cwd, overrides=self.overrides, timeout=0.05)
         with self.assertRaises(agent_cli.TransportError):
             agent_cli.run_bounded([sys.executable, "-c", "print('x'*300000)"],
-                                  cwd=self.cwd, env=self.env, timeout=3)
+                                  cwd=self.cwd, overrides=self.overrides, timeout=3)
 
 
 if __name__ == "__main__":

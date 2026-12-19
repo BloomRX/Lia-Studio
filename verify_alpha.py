@@ -192,10 +192,11 @@ def _supervise(command, env):
     if not getattr(sandbox, "READY", False) or sandbox.ROOT != bench.validate(os.environ):
         raise bench.Violation("supervisor sem isolamento")
     from app.lia import engine_process
+    from app.lia.env_contract import Profile, env_for
 
     # Individual supervisors own interaction handling. The enclosing test Job
     # also contains the intentional offscreen dialog in the Windows regression.
-    process = engine_process.start(command, ROOT, env, unattended=False)
+    process = engine_process.start(command, ROOT, env_for(Profile.TOOL, env), unattended=False)
     if command == [*bench.BOOT, "--negative", "N-4"] or bench.node_fixture(command):
         # As duas provas exigem que check_job abaixo recuse o resultado.
         process._expect_descendant = True

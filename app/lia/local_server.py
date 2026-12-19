@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 
+from .env_contract import Profile, env_for
 from .storage import StorageError
 
 LOCK_NAME = ".lia-server"
@@ -144,15 +145,15 @@ def source_revision(root):
     if not (root / ".git").exists():
         return identity
     prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]
-    from .engine_process import build_env, child_env, run_command
+    from .engine_process import run_command
     try:
-        env = {**build_env(), "GIT_TERMINAL_PROMPT": "0"}
-        revision = run_command([*prefix, "rev-parse", "HEAD"], timeout=3, env=child_env(env))
+        env = env_for(Profile.GIT, os.environ, {"GIT_TERMINAL_PROMPT": "0"})
+        revision = run_command([*prefix, "rev-parse", "HEAD"], timeout=3, env=env)
         revision.check_returncode()
         head = revision.stdout.strip()
         if re.fullmatch(rb"[0-9a-f]{40}|[0-9a-f]{64}", head):
             identity["revision"] = head.decode("ascii")
-        status = run_command([*prefix, "status", "--porcelain", "--untracked-files=no"], timeout=3, env=child_env(env))
+        status = run_command([*prefix, "status", "--porcelain", "--untracked-files=no"], timeout=3, env=env)
         status.check_returncode()
         identity["revision_dirty"] = bool(status.stdout.strip())
     except (OSError, subprocess.SubprocessError):

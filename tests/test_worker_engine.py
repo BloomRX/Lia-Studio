@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.lia.env_contract import Profile as EnvProfile, env_for
 from app.lia import (agent_accounts, agent_runtime, codex_transport, engine_process, godot, headless, local_server,
                      project_source, resource_admission, run_history, snapshot_git, unreal_adapter,
                      unreal_tag_authoring, unreal_worker_inputs, worker_engine)
@@ -31,7 +32,7 @@ PIE_TAG = "Lia.Studio.Fixture.WorkerPIE"
 
 def fixture_git(cwd, *args):
     result = engine_process.run_command(["git", "-C", str(cwd), *args], cwd=cwd,
-                                        env=engine_process.build_env(), timeout=30)
+                                        env=env_for(EnvProfile.GIT, os.environ), timeout=30)
     result.check_returncode()
     return result.stdout.decode("utf-8").strip()
 
@@ -618,8 +619,9 @@ class WorkerEngineTest(unittest.TestCase):
         engine_process.run_command([str(powershell), "-NoProfile", "-NonInteractive", "-Command",
                                     "New-Item -ItemType Junction -Path $env:FIXTURE_LINK "
                                     "-Target $env:FIXTURE_TARGET -ErrorAction Stop | Out-Null"], cwd=worker.cwd,
-                                   env={**engine_process.build_env(), "FIXTURE_LINK": str(worker.snapshot_root.parent),
-                                        "FIXTURE_TARGET": str(outside)}, timeout=10).check_returncode()
+                                   env=env_for(EnvProfile.TOOL, os.environ, {
+                                       "FIXTURE_LINK": str(worker.snapshot_root.parent), "FIXTURE_TARGET": str(outside),
+                                   }), timeout=10).check_returncode()
         with (patch.object(agent_runtime, "_matching_worktree", return_value=True),
               patch.object(worker_engine, "_tree", return_value="a" * 40),
               patch.object(agent_runtime, "_git_out") as git):
@@ -798,7 +800,7 @@ class WorkerEngineTest(unittest.TestCase):
             argv = [sys.executable, "-I", "-S", "-B", "-c", PROVIDER, str(cwd), flags]
             if native:
                 argv.append(PIE_TAG)
-            process = system_start(argv, cwd, stdin_pipe=True)
+            process = system_start(argv, cwd, env, stdin_pipe=True)
             provider_processes.append(process)
             return codex_transport.Session(process, cwd, mode, prompt, **options)
 

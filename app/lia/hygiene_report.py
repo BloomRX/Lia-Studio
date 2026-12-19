@@ -16,6 +16,7 @@ import threading
 import time
 import unicodedata
 
+from .env_contract import Profile, env_for
 from . import engine_process
 
 _REPORT_ENV = "LIA_HIGIENE_RELATORIO"
@@ -258,13 +259,16 @@ def _hub_command(env):
     raise FileNotFoundError
 
 
-def _collect(env):
+def _collect():
     """Limit the panel wait without terminating an in-flight Hub pass."""
     global _pending
     if _pending is not None and _pending.is_alive():
         raise subprocess.TimeoutExpired(_HUB_CLI, _TIMEOUT)
-    command = _hub_command(env)
-    process = subprocess.Popen(command, env=engine_process.child_env(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+    settings = {"PATH": os.environ.get("PATH", "")}
+    command = _hub_command(settings)
+    overrides = {"PYTHONPATH": settings["PYTHONPATH"]} if "PYTHONPATH" in settings else {}
+    process = subprocess.Popen(command, env=env_for(Profile.HUB, os.environ, overrides),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL,
                                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
     result = []
@@ -298,7 +302,7 @@ def _read(report_path):
                 raise OSError
             with path.open("rb") as report:
                 return _parse(report.read(_MAX_BYTES + 1))
-        exit_code, output = _collect(engine_process.build_env())
+        exit_code, output = _collect()
         if exit_code not in {0, 1, 2} or (exit_code and not output.strip()):
             return _unavailable("O comando de higiene do Agent Hub falhou.")
         return _parse(output, exit_code=exit_code)

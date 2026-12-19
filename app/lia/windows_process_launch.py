@@ -6,14 +6,11 @@ from ctypes import wintypes as W
 from functools import lru_cache
 import subprocess
 
+from .env_contract import require_child_env
+
 # Set only by the offline test harness. The AppContainer uses this same
 # entry point, before any native process or attribute list is created.
 launch_policy = None
-
-
-def child_env(source):
-    """Copia a seleção do chamador sem repassar configurações do Studio."""
-    return {name: source[name] for name in source if not name.upper().startswith("LIA_")}
 
 
 _CREATE_SUSPENDED = 0x00000004
@@ -75,6 +72,7 @@ def _api():
 
 
 def _environment(env):
+    env = require_child_env(env)
     seen = set()
     entries = []
     for key, value in env.items():
@@ -106,9 +104,11 @@ def elevated():
 
 
 def create_suspended(argv, cwd, env, *, job, window, stdio=None, security=()):
-    env = child_env(env)
+    env = require_child_env(env)
     if launch_policy is not None:
-        argv, cwd, env = launch_policy(argv, cwd, env, contained=bool(security))
+        argv, cwd, prepared = launch_policy(argv, cwd, env, contained=bool(security))
+    else:
+        prepared = env
     if any("\0" in argument for argument in argv) or "\0" in str(cwd):
         raise ValueError("caractere nulo em argumento ou pasta do processo")
     api = _api()
@@ -133,7 +133,7 @@ def create_suspended(argv, cwd, env, *, job, window, stdio=None, security=()):
         command = C.create_unicode_buffer(subprocess.list2cmdline(argv))
         process = _ProcessInformation()
         flags = _CREATE_SUSPENDED | window | _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT
-        check_win32(api.create(argv[0], command, None, None, stdio is not None, flags, _environment(env), str(cwd),
+        check_win32(api.create(argv[0], command, None, None, stdio is not None, flags, _environment(prepared), str(cwd),
                                C.byref(startup), C.byref(process)))
     finally:
         api.delete(buffer)
