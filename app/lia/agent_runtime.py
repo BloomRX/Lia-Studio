@@ -749,11 +749,14 @@ def _end_queue_attempt(storage, pid, rid, account_id):
 
 def _finish_queued(storage, pid, rid, state, code):
     with storage.stage_lock:
-        record = next((r for r in _load(storage, pid) if r["id"] == rid), None)
-        if record is not None and record["state"] == "queued":
-            _update(storage, pid, rid, state=state, finished_at=godot_runs._now(),
-                    result={"code": code, "verified_result": False})
-        _discard_queued(storage, pid, rid)
+        try:
+            record = next((r for r in _load(storage, pid) if r["id"] == rid), None)
+            if record is not None and record["state"] == "queued":
+                _update(storage, pid, rid, state=state, finished_at=godot_runs._now(),
+                        result={"code": code, "verified_result": False})
+        finally:
+            # Falha de persistência deixa o registro interrompido. Nunca reiniciar um pedido cancelado.
+            _discard_queued(storage, pid, rid)
 
 
 def _drain_queue(storage):

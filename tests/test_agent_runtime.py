@@ -5,6 +5,7 @@ import subprocess
 import os
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -69,22 +70,24 @@ class ProcessFinalizationTest(unittest.TestCase):
 
     def launch_agent(self, stack, store, pid, *, queue_if_busy=False):
         root = store.projects_dir
-        row = dict(agent="codex", enabled=True, subscription_only=True, profile="b" * 32,
+        agent = "claude" if queue_if_busy else "codex"
+        row = dict(agent=agent, enabled=True, subscription_only=True, profile="b" * 32,
                    name="Fixture", identity="c" * 64)
-        cfg = dict(enabled=True, read_roots=[str(root)], edit_roots=[], agents={"codex": dict(
-            executable="codex.exe", billing="subscription", timeout_s=10, model="", max_budget_usd=0.5)})
+        cfg = dict(enabled=True, read_roots=[str(root)], edit_roots=[], agents={agent: dict(
+            executable=ar.AGENTS[agent], billing="subscription", timeout_s=10, model="", max_budget_usd=0.5)})
         # A aquisição e a liberação são reais. Nenhum perfil, CLI ou Git do host.
         for obj, name, value in (
             (agent_accounts, "_load", {"accounts": {self.account_id: row}}),
+            (agent_accounts, "confirm_identity", True),
             (agent_accounts, "check_execution", {}), (agent_accounts, "profile_overrides", {}),
             (ar, "_require_coordinator", None), (ar, "task_of", {}), (ar, "_load_config", cfg),
-            (ar.godot, "_executable", root / "codex.exe"), (ar, "_git_out", str(root)),
+            (ar.godot, "_executable", root / ar.AGENTS[agent]), (ar, "_git_out", str(root)),
             (ar, "boundary_problem", None), (ar, "secret_files", []),
             (engine_process.windows_process_launch, "elevated", False),
         ):
             stack.enter_context(patch.object(obj, name, return_value=value))
         stack.enter_context(patch.object(ar, "os", SimpleNamespace(name="nt", path=os.path, environ={})))
-        return ar.run(store, pid, dict(agent="codex", mode="read_only", account_id=self.account_id,
+        return ar.run(store, pid, dict(agent=agent, mode="read_only", account_id=self.account_id,
                       module_id="m", task_id="t", workspace=str(root), revision=ar._revision(cfg),
                       prompt="fixture", confirm=True, queue_if_busy=queue_if_busy))
 
@@ -98,7 +101,76 @@ class ProcessFinalizationTest(unittest.TestCase):
         return editor_runs.launch(store, pid, "unity", dict(action="editor", module_id="", task_id="",
                                   revision=editor_runs._revision("unity", {}), confirm=True))
 
-    def check_terminal(self, runtime, case):
+    start_errors = {"start_error": OSError, "runtime_error": RuntimeError,
+                    "storage_error": StorageError, "value_error": ValueError,
+                    "windows_elevation_required": OSError, "start_write_error": OSError}
+    worker_errors = ("worker_error", "close_error", "worker_write_error")
+    queue_only = {"queued_cancel": "cancelled_while_queued", "queued_pending": "cancelled_while_queued",
+                  "queued_blocked": "queued_start_blocked", "queued_error": "queued_start_blocked",
+                  "queued_pending_write_error": None, "queued_cancel_write_error": None,
+                  "queued_blocked_write_error": None, "queue_supervision_write_error": None,
+                  "queue_supervision_error": "queue_supervision_error"}
+
+    def cases(self):
+        for runtime, queued in ((ar, False), (editor_runs, False), (ar, True)):
+            for case in (*self.start_errors, *self.worker_errors, "timeout", "cancelled", "exit_nonzero",
+                         "windows_dialog_required", "supervision_error", "exit_zero", "write_error"):
+                yield runtime, case, queued
+            if queued:
+                for case in self.queue_only:
+                    yield runtime, case, True
+            elif runtime is ar:
+                for case in ("retry_write", "accounting_error", "protocol_error", "pause", "reported_error",
+                             "scope_violation"):
+                    yield runtime, case, False
+
+    def from_queue(self, stack, store, pid, case, accounts, visible):
+        with patch.object(resource_admission, "check", side_effect=resource_admission.Busy("fixture", {})):
+            queued = self.launch_agent(stack, store, pid, queue_if_busy=True)
+        self.assertFalse(accounts, "conta retida na fila")
+        rid = queued["id"]
+        self.assertEqual(queued["status"], "queued")
+        _, retry = ar._queues[store.projects_dir][pid, rid]
+        if case in ("queued_cancel", "queued_cancel_write_error"):
+            return ar.cancel(store, pid, rid, {"confirm": True})
+        if case in ("queued_pending", "queued_pending_write_error"):
+            def cancel_during_check(*args):
+                status = ar.cancel(store, pid, rid, {"confirm": True})["status"]
+                self.assertEqual((status, bool(accounts), bool(visible)),
+                                 ("cancellation_pending", True, False), "cancelamento antecipado")
+                return {}
+
+            if case == "queued_pending_write_error":
+                # Cancelar uma vez. Se a fila esquecer o cancelamento após os dois
+                # erros de escrita, a próxima tentativa conseguirá iniciar o processo.
+                attempts = iter((cancel_during_check, lambda: {}))
+                with patch.object(agent_accounts, "check_execution", side_effect=lambda *args: next(attempts)()), \
+                        patch.object(resource_admission, "check", side_effect=[None, None, AssertionError("fila retida")]):
+                    ar._drain_queue(store)
+                return
+            with patch.object(agent_accounts, "check_execution", cancel_during_check):
+                result = retry()
+            self.assertEqual(result["state"], "cancelled", "retorno antes do cancelamento")
+            return result
+        if case in ("queued_blocked", "queued_blocked_write_error", "queued_error"):
+            error = ValueError() if case == "queued_error" else agent_accounts.ExecutionBlocked("limited", "fixture")
+            # Uma segunda tentativa inesperada deve falhar sem deixar o teste em loop.
+            with patch.object(agent_accounts, "check_execution", side_effect=error), \
+                    patch.object(resource_admission, "check", side_effect=[None, AssertionError("fila retida")]):
+                ar._drain_queue(store)
+            self.assertNotIn(store.projects_dir, ar._queues, "fila vazia retida")
+            return
+        # Uma nova pressão de recursos devolve a conta e o marcador, mas mantém a posição.
+        if case == "exit_zero":
+            with patch.object(resource_admission, "reserve", side_effect=resource_admission.Busy("fixture", {})), \
+                    self.assertRaises(resource_admission.Busy):
+                retry()
+            self.assertFalse(accounts, "conta retida após tentativa")
+            self.assertFalse(ar._queue_cancellations, "marcador retido após tentativa")
+            self.assertEqual(ar._queue_positions(store, pid), {rid: 1})
+        return retry()
+
+    def check_terminal(self, runtime, case, queued=False):
         with ExitStack() as stack:
             folder = stack.enter_context(tempfile.TemporaryDirectory())
             store = Storage(Path(folder))
@@ -111,140 +183,337 @@ class ProcessFinalizationTest(unittest.TestCase):
             accounts = stack.enter_context(patch.object(agent_accounts, "_IN_USE", set()))
             stack.enter_context(patch.object(runtime, "_active", {}))
             stack.enter_context(patch.object(runtime, "env_for", return_value={}))
-            stack.enter_context(patch.object(ar, "_handoff", {}))
-            stack.enter_context(patch.object(ar, "_queues", {}))
-            stack.enter_context(patch.object(ar, "_queue_cancellations", {}))
+            for name in ("_handoff", "_queues", "_queue_cancellations", "_queued_handoffs"):
+                stack.enter_context(patch.object(ar, name, {}))
             key = agent_accounts._key(store, self.account_id)
-            worker_failure = case in ("worker_error", "close_error")
+            worker_failure = case in self.worker_errors
+            supervised = case not in self.start_errors and not worker_failure and case not in self.queue_only
             proc = FakeProcess(stdout="", hold=worker_failure or case in ("timeout", "cancelled"),
                                timeout=case == "timeout", code=int(case == "exit_nonzero"))
-            proc.resource_usage = lambda: {"job_peak_memory_bytes": 1024}
+            proc.resource_usage = Mock(return_value={"job_peak_memory_bytes": 1024})
+            if case == "accounting_error":
+                proc.resource_usage.side_effect = OSError()
             if case == "supervision_error":
                 proc.wait = Mock(side_effect=OSError())
+            if case == "windows_dialog_required":
+                proc.wait = Mock(side_effect=engine_process.InteractionRequired(case))
+            if case == "protocol_error":
+                proc.observation = lambda elapsed: {"protocol_problem": "app_server_approval_required"}
+            if case == "pause":
+                proc.observation = lambda elapsed: {"interrupt_confirmed": True, "pause_reason": "operational_timeout"}
+            if case == "reported_error":
+                stack.enter_context(patch.object(ar, "summarize_stream", return_value={"reported_error": True}))
+            if case == "scope_violation":
+                stack.enter_context(patch.object(ar, "_prepare_run_result", return_value=(None, {"path": "fixture"})))
+            admitted, closing, commits, visible = [], [], [], []
             if worker_failure:
-                proc.close = Mock(wraps=proc.close, side_effect=OSError() if case == "close_error" else None)
-            admitted, commits, visible = [], [], []
+                def close():
+                    closing.append((len(leases), key in accounts, bool(ar._queued_handoffs)))
+                    if case == "close_error":
+                        raise OSError()
+                    proc.cancel()
+
+                proc.close = close
 
             def start(*args, **kwargs):
-                admitted.append((len(leases), key in accounts))
-                if case == "start_error":
-                    raise OSError()
+                self.assertFalse(ar._queue_cancellations, "marcador retido na partida")
+                admitted.append((len(leases), key in accounts, kwargs.get("console", False)))
+                if case in self.start_errors:
+                    error = self.start_errors[case]("fixture start")
+                    if case == "windows_elevation_required":
+                        error.winerror = 740
+                    raise error
                 return proc
 
             stack.enter_context(patch.object(engine_process, "start", start))
             thread = stack.enter_context(patch.object(runtime, "threading")).Thread
-            if worker_failure:
+            if worker_failure or case.startswith("queue_supervision"):
                 thread.return_value.start.side_effect = RuntimeError()
+                if queued and worker_failure:
+                    thread.return_value.start.side_effect = [None, RuntimeError()]
 
-            # Observar a primeira saída de L1 com finished_at, inclusive em launch.
-            # Leituras reentrantes do observador não disparam uma segunda amostra.
+            # Só a gravação terminal falha. A primeira tentativa do agente pode
+            # ser recuperada por _finish_run ainda sob a mesma aquisição de L1.
+            failures = []
+            write = store.write_history
+
+            def write_history(project, name, records):
+                if name == runtime.NAME and records[-1]["finished_at"]:
+                    self.assertTrue(store.stage_lock.held_by_me(), "gravação sem L1")
+                    if case.endswith("write_error") or (case == "retry_write" and not failures):
+                        failures.append(records[-1]["result"]["code"])
+                        raise StorageError("fixture write")
+                return write(project, name, records)
+
+            stack.enter_context(patch.object(store, "write_history", write_history))
             release = store.stage_lock.release
             store.set_write_hook(lambda path, ok: commits.append(path.name) if ok else None)
-            observed = 0
+            observed = (0, 0)
 
             def observe_release():
                 nonlocal observed
                 release()
-                if store.stage_lock.held_by_me() or visible or runtime.NAME not in commits[observed:]:
+                if store.stage_lock.held_by_me() or visible:
                     return
-                observed = len(commits)
+                if len(failures) == observed[1] and runtime.NAME not in commits[observed[0]:]:
+                    return
+                observed = len(commits), len(failures)
                 record, = runtime._load(reader, pid)
-                if not record["finished_at"]:
+                if not record["finished_at"] and not failures:
                     return
-                visible.append((record, runtime.has_active(reader, pid), len(leases), tuple(commits)))
-                if runtime is ar:
-                    try:
-                        agent_accounts.acquire(reader, self.account_id, "codex")
-                    except agent_accounts.ExecutionBlocked as exc:
-                        self.fail(f"conta indisponível na primeira leitura: {exc.code}")
+                visible.append((record, runtime.has_active(reader, pid), len(leases), tuple(commits),
+                                key in accounts, ar.has_queued(reader, pid), bool(ar._queue_cancellations),
+                                bool(ar._queued_handoffs)))
+                if runtime is ar and key not in accounts and case != "queued_pending_write_error":
+                    agent_accounts.acquire(reader, self.account_id, "claude" if queued else "codex")
 
             stack.enter_context(patch.object(store.stage_lock, "release", observe_release))
-            if case == "queued_cancel":
-                with patch.object(resource_admission, "check", side_effect=resource_admission.Busy("fixture", {})):
-                    queued = self.launch_agent(stack, store, pid, queue_if_busy=True)
-                self.assertNotIn(key, accounts)
-                pending = []
 
-                def cancel_during_check(*args):
-                    status = ar.cancel(store, pid, queued["id"], {"confirm": True})["status"]
-                    pending.append((status, key in accounts, bool(visible)))
-                    return {}
+            def launch():
+                if queued:
+                    return self.from_queue(stack, store, pid, case, accounts, visible)
+                return (self.launch_agent if runtime is ar else self.launch_editor)(stack, store, pid)
 
-                _, retry = ar._queues[store.projects_dir][pid, queued["id"]]
-                with patch.object(agent_accounts, "check_execution", cancel_during_check):
-                    self.assertEqual(retry()["state"], "cancelled")
-                self.assertEqual(pending, [("cancellation_pending", True, False)])
-                self.assertFalse(admitted)
-                self.assertFalse(ar._queue_cancellations)
-                self.assertFalse(ar.has_queued(store, pid))
-                self.assertIn(key, accounts)
-                done, active, reserved, _ = visible[0]
-                self.assertFalse(active or reserved)
-                self.assertEqual((done["state"], done["result"]["code"]), ("cancelled", "cancelled_while_queued"))
-                return
-            launch = self.launch_agent if runtime is ar else self.launch_editor
-            run = launch(stack, store, pid)
-            self.assertEqual(admitted, [(1, runtime is ar)])
-            supervised = case != "start_error" and not worker_failure
+            if case == "queue_supervision_error":
+                with self.assertRaisesRegex(StorageError, "supervisionar a fila"):
+                    launch()
+            elif case in ("worker_write_error", "start_write_error", "queued_cancel_write_error",
+                          "queue_supervision_write_error"):
+                with self.assertRaisesRegex(StorageError, "fixture write"):
+                    launch()
+            else:
+                run = launch()
+
+            if case.startswith("queue_supervision"):
+                self.assertFalse(ar._queues, "fila vazia retida")
+            if case in self.queue_only:
+                self.assertFalse(admitted, "partida após cancelamento")
+            else:
+                self.assertEqual(admitted, [(1, runtime is ar, queued)])
             if supervised:
                 self.assertTrue(runtime.has_active(store, pid))
                 self.assertEqual(len(leases), 1, "reserva liberada durante a execução")
                 if runtime is ar:
                     self.assertIn(key, accounts, "conta liberada durante a execução")
+                if queued:
+                    self.assertFalse(ar.has_queued(store, pid), "fila retida")
+                    self.assertFalse(ar._queue_cancellations, "marcador retido")
+                    self.assertIn(ar._key(store, pid, run["id"]), ar._queued_handoffs, "handoff ausente")
                 if case == "cancelled":
                     runtime.cancel(store, pid, run["id"], {"confirm": True})
                 worker = thread.call_args.kwargs
                 worker["target"](*worker["args"])
+                if case in ("cancelled", "timeout") and runtime is ar:
+                    self.assertTrue(proc.done.is_set(), "cancelamento não enviado")
             elif worker_failure:
-                proc.close.assert_called_once_with()
-            self.assertTrue(visible, "histórico terminal não persistiu")
-            done, active, reserved, writes = visible[0]
+                self.assertEqual(closing, [(1, runtime is ar, queued)], "close sem os recursos do processo")
+
+            self.assertTrue(visible, "finalização não observada")
+            done, active, reserved, writes, busy, pending, marker, handoff = visible[0]
             self.assertFalse(active, "processo ativo na primeira leitura")
             self.assertEqual(reserved, 0, "reserva ativa na primeira leitura")
+            self.assertFalse(busy, "account_busy na primeira leitura")
+            self.assertFalse(pending, "fila retida")
+            self.assertFalse(marker, "marcador retido")
+            self.assertFalse(handoff, "handoff retido")
             if runtime is ar:
-                self.assertIn(key, accounts, "liberação duplicada atingiu a nova execução")
+                if case == "queued_pending_write_error":
+                    self.assertFalse(accounts)
+                    self.assertEqual(failures, ["cancelled_while_queued", "queued_start_blocked"])
+                else:
+                    self.assertIn(key, accounts, "liberação duplicada atingiu a nova execução")
                 if supervised:
-                    self.assertIn(resource_admission.ESTIMATES_FILE, writes)
-            code = case
-            if worker_failure:
+                    proc.resource_usage.assert_called_once_with()
+                    if case != "accounting_error":
+                        self.assertIn(resource_admission.ESTIMATES_FILE, writes, "estimativa ausente")
+            if case.endswith("write_error"):
+                twice = (runtime is ar and supervised) or case == "queued_pending_write_error"
+                self.assertEqual(len(failures), 2 if twice else 1)
+                self.assertIsNone(done["finished_at"])
+                current = (ar.get_run(reader, pid, done["id"]) if runtime is ar
+                           else editor_runs.public_run(reader, pid, done))
+                self.assertEqual(current["status"], "interrupted")
+                return
+            if case == "retry_write":
+                self.assertEqual(failures, ["exit_zero"])
+            self.assertTrue(done["finished_at"], "histórico terminal não persistiu")
+            code = self.queue_only.get(case, case)
+            if case in self.start_errors and case != "windows_elevation_required":
+                code = "start_error"
+            elif worker_failure:
                 code = "supervision_error" if runtime is ar else "start_error"
             elif case == "timeout" and runtime is editor_runs:
                 code = "supervision_error"
-            state = {"cancelled": "cancelled", "exit_zero": "completed"}.get(case, "failed")
+            elif case in ("exit_zero", "exit_nonzero") and queued:
+                code = "terminal_closed"
+            code = {"retry_write": "supervision_error", "accounting_error": "exit_zero",
+                    "protocol_error": "app_server_approval_required", "pause": "operational_timeout",
+                    "reported_error": "exit_zero", "scope_violation": "edit_scope_violation"}.get(case, code)
+            state = ("cancelled" if case in ("cancelled", "queued_cancel", "queued_pending", "pause")
+                     else "completed" if case in ("exit_zero", "accounting_error") else "failed")
             self.assertEqual((done["state"], done["result"]["code"]), (state, code))
 
     def test_cancel_during_queued_account_check(self):
-        self.check_terminal(ar, "queued_cancel")
+        for case in ("queued_pending", "queued_pending_write_error"):
+            with self.subTest(case=case):
+                self.check_terminal(ar, case, True)
 
     def test_terminal_history_and_process_retirement_are_published_together(self):
-        for runtime in (ar, editor_runs):
-            for case in ("start_error", "worker_error", "close_error", "timeout", "cancelled",
-                         "exit_nonzero", "supervision_error", "exit_zero"):
-                with self.subTest(runtime=runtime.NAME, case=case):
-                    self.check_terminal(runtime, case)
+        for runtime, case, queued in self.cases():
+            if case in ("queued_pending", "queued_pending_write_error"):
+                continue  # Exercitados em test_cancel_during_queued_account_check.
+            with self.subTest(runtime=runtime.NAME, case=case, queued=queued):
+                self.check_terminal(runtime, case, queued)
+
+    def mutations(self, runtime, case, queued):
+        # Matriz ramo × recurso. Cada célula retira uma obrigação por vez.
+        agent = runtime is ar
+        launch = "_run" if agent else "launch"
+        if case in self.queue_only:
+            if case.startswith("queue_supervision"):
+                guard = 'profile = account["profile"] if account else None\n        account_guard.close()'
+                yield "_run", guard, guard.replace("account_guard.close()", "pass"), "account_busy"
+                yield "_enqueue", "del _queues[root]", "pass", "fila vazia retida"
+            elif case == "queued_pending_write_error":
+                yield "_finish_queued", "finally:", "except StorageError: raise\n        else:", "partida após cancelamento"
+            else:
+                yield "_finish_queued", "_discard_queued(storage, pid, rid)", "pass", "fila retida"
+            if case == "queued_pending":
+                yield "cancel", "if key in _queue_cancellations:", "if False:", "cancelamento antecipado"
+                yield "_run", "account_guard.close()\n            return", "pass\n            return", "retorno antes"
+            if case in ("queued_pending", "queued_blocked", "queued_error", "queued_blocked_write_error"):
+                yield "_end_queue_attempt", "agent_accounts.release(storage, account_id)", "pass", "account_busy"
+            if case in ("queued_blocked", "queued_error", "queued_blocked_write_error"):
+                yield "_drain_queue", "del _queues[root]", "pass", "fila vazia retida"
+            return
+
+        if queued:
+            yield "_discard_queued", "_queue_cancellations.pop(_key(storage, pid, rid), None)", "pass", "marcador retido"
+            yield "_discard_queued", "_queues.get(storage.projects_dir, {}).pop((pid, rid), None)", "pass", "fila retida"
+        if case in self.start_errors:
+            if agent:
+                yield launch, "stack.callback(account_guard.close)", "pass", "account_busy"
+            if case not in ("start_write_error", "windows_elevation_required"):
+                errors = "OSError, RuntimeError, StorageError, ValueError"
+                remaining = ", ".join(name for name in errors.split(", ") if name != self.start_errors[case].__name__)
+                yield launch, errors, remaining, "fixture start"
+            # Neste ramo a reserva ainda pertence ao contexto de admissão.
+            code = 'code = "windows_elevation_required"'
+            yield launch, code, 'reservation.retain()\n            ' + code, "reserva ativa"
+            return
+
+        if case in self.worker_errors:
+            yield launch, "process.close()", "pass", "close"
+            if agent:
+                yield launch, "reservation.retain()", "pass", "close sem os recursos"
+                yield launch, "account_guard.pop_all()", "pass", "close sem os recursos"
+            else:
+                yield launch, "process.close()", "reservation.retain()\n                process.close()", "reserva ativa"
+        else:
+            yield launch, "reservation.retain()", "pass", "reserva liberada"
+            if agent:
+                transfer = "account_guard.pop_all()"
+                yield launch, transfer, "if not queued_id: " + transfer if queued else "pass", "conta liberada"
+                if case == "timeout":
+                    yield "_wait", "process.cancel()", "pass", "cancelamento não enviado"
+            else:
+                yield "_finish", "with storage.stage_lock:", "if True:", "gravação sem L1"
+
+        if agent:
+            yield "_release_process", "_active.pop(key, None)", "pass", "processo ativo"
+            yield "_release_process", "reservation.release()", "pass", "reserva ativa"
+            yield "_release_process", 'agent_accounts.release(storage, account["id"])', "pass", "account_busy"
+            if queued:
+                yield "_release_process", "_queued_handoffs.pop(key, None)", "pass", "handoff retido"
+            if case == "exit_zero" and queued:
+                yield "_end_queue_attempt", "_queue_cancellations.pop", "_queue_cancellations.get", "marcador retido após"
+            if case in ("worker_write_error", "write_error"):
+                function = "_run" if case == "worker_write_error" else "_wait"
+                call = "_release_process(storage, pid, rid, reservation,"
+                yield function, call, 'if _load(storage, pid)[-1]["finished_at"]: ' + call, "processo ativo"
+        else:
+            pop = "_active.pop(_key(storage, pid, rid), None)"
+            yield "_finish", pop, "pass", "processo ativo"
+            if case not in self.worker_errors:
+                yield "_finish", "reservation.release()", "pass", "reserva ativa"
+            if case in ("worker_write_error", "write_error"):
+                cleanup = inspect.getsource(editor_runs._finish).split("finally:\n")[1]
+                guarded = '            if _load(storage, pid)[-1]["finished_at"]:\n'
+                yield "_finish", cleanup, guarded + textwrap.indent(cleanup, "    "), "processo ativo"
+
+    def mutant(self, runtime, function, old, new):
+        source = inspect.getsource(getattr(runtime, function))
+        self.assertEqual(source.count(old), 1)
+        namespace = {}
+        exec(compile(source.replace(old, new), runtime.__file__, "exec"), vars(runtime), namespace)
+        return patch.object(runtime, function, namespace[function])
 
     def test_terminal_mutants(self):
-        # Atrasar a devolução até o retorno de run reproduz a janela de start_error.
-        for runtime, function, old, new, case, reason in (
-            (ar, "_run", "stack.callback(account_guard.close)", "pass", "start_error", "account_busy"),
-            (ar, "_run", "account_guard.pop_all()", "pass", "exit_zero", "conta liberada durante a execução"),
-            (ar, "cancel", "if key in _queue_cancellations:", "if False:", "queued_cancel", "account_busy"),
-            (ar, "_release_process", 'agent_accounts.release(storage, account["id"])', "pass",
-             "worker_error", "account_busy"),
-            (ar, "_release_process", "reservation.release()", "pass", "timeout", "reserva ativa"),
-            (ar, "_release_process", "_active.pop(key, None)", "pass", "cancelled", "processo ativo"),
-            (editor_runs, "_finish", "reservation.release()", "pass", "cancelled", "reserva ativa"),
-            (editor_runs, "_finish", "with storage.stage_lock:", "if True:", "timeout", "processo ativo"),
-            (editor_runs, "_finish", "_active.pop(_key(storage, pid, rid), None)", "pass",
-             "worker_error", "processo ativo"),
-        ):
-            with self.subTest(runtime=runtime.NAME, mutation=old):
-                source = inspect.getsource(getattr(runtime, function))
-                self.assertEqual(source.count(old), 1)
-                namespace = {}
-                exec(compile(source.replace(old, new), runtime.__file__, "exec"), vars(runtime), namespace)
-                with patch.object(runtime, function, namespace[function]), self.assertRaisesRegex(AssertionError, reason):
-                    self.check_terminal(runtime, case)
+        for runtime, case, queued in self.cases():
+            for function, old, new, reason in self.mutations(runtime, case, queued):
+                with self.subTest(runtime=runtime.NAME, case=case, queued=queued, mutation=old):
+                    error = self.start_errors[case] if reason == "fixture start" else AssertionError
+                    with self.mutant(runtime, function, old, new), self.assertRaisesRegex(error, reason):
+                        self.check_terminal(runtime, case, queued)
+
+    def test_account_release_survives_reservation_error(self):
+        def check():
+            store, reservation = Mock(projects_dir="fixture"), Mock()
+            reservation.release.side_effect = RuntimeError("fixture")
+            with patch.object(agent_accounts, "release") as release, patch.object(ar, "_active", {}), \
+                    patch.object(ar, "_queued_handoffs", {}):
+                with self.assertRaisesRegex(RuntimeError, "fixture"):
+                    ar._release_process(store, "p", "r", reservation, {"id": self.account_id})
+                release.assert_called_once_with(store, self.account_id)
+
+        check()
+        with self.mutant(ar, "_release_process", "finally:", "except RuntimeError: raise\n    else:"), \
+                self.assertRaisesRegex(AssertionError, "release"):
+            check()
+
+    def check_driver(self, case):
+        store = SimpleNamespace(projects_dir="fixture")
+        step = dict(agent="codex", mode="read_only", instruction="fixture")
+        data = dict(module_id="m", task_id="t", workspace="fixture", revision="r")
+        chain = dict(id="c", spec={"steps": [step, step]}, steps=[{}, {}], error=None, finished_at=None)
+        status = case if case in ("failed", "interrupted") else "completed"
+        result = dict(status=status, state=status, finished_at="done")
+
+        def save(*args):
+            if case == "first_write" or (case == "last_write" and chain["finished_at"]):
+                raise StorageError("fixture")
+
+        with patch.object(ar, "_chains", {}), patch.object(ar, "_chain_save", save), \
+                patch.object(ar, "threading") as threads, patch.object(ar, "compose_prompt", return_value="fixture"), \
+                patch.object(ar, "run", return_value={"id": "r"}), patch.object(ar, "get_run", return_value=result):
+            if case == "thread_error":
+                threads.Thread.return_value.start.side_effect = RuntimeError("fixture")
+            if case in ("first_write", "thread_error"):
+                with self.assertRaisesRegex((StorageError, RuntimeError), "fixture"):
+                    ar._start_driver(store, "p", chain, data)
+            else:
+                ar._start_driver(store, "p", chain, data)
+                self.assertTrue(ar._chain_active(store, "p", "c"))
+                worker = threads.Thread.call_args.kwargs
+                if case == "last_write":
+                    with self.assertRaisesRegex(StorageError, "fixture"):
+                        worker["target"](*worker["args"])
+                else:
+                    worker["target"](*worker["args"])
+                self.assertEqual(chain["state"], "completed" if status == "completed" else "failed")
+                self.assertTrue(chain["finished_at"])
+            self.assertFalse(ar._chain_active(store, "p", "c"), "coordenação retida")
+
+    def test_driver_retirement_and_mutants(self):
+        for case in ("first_write", "thread_error", "completed", "failed", "interrupted", "last_write"):
+            with self.subTest(case=case):
+                self.check_driver(case)
+                if case in ("first_write", "thread_error"):
+                    function, pop = "_start_driver", "_chains.pop(key, None)"
+                else:
+                    function, pop = "_drive", '_chains.pop((storage.projects_dir, pid, chain["id"]), None)'
+                with self.mutant(ar, function, pop, "pass"), self.assertRaisesRegex(AssertionError, "coordenação retida"):
+                    self.check_driver(case)
 
 
 class AgentRuntimeTest(unittest.TestCase):
