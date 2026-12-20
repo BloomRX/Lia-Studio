@@ -11,6 +11,7 @@ if __name__ == "__main__" and "p05.sandbox" not in sys.modules:
 
 from p05 import sandbox
 
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from functools import cached_property
@@ -18,12 +19,12 @@ from hashlib import sha256
 import random
 import threading
 import time
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 import unittest
 from unittest.mock import patch
 import uuid
 
-from app.lia import kernel, lifecycle_registry, resource_admission, runtime_owner, storage
+from app.lia import animation_authoring, kernel, lifecycle_registry, resource_admission, runtime_owner, skills, storage
 from p05 import fakes, lockdep
 
 PID, TOKEN = "alpha", "a.0"
@@ -272,6 +273,63 @@ class SharedRoot(unittest.TestCase):
         self.assertEqual(fresh.read_structured_global("lia_settings.json"), {"value": "new"})
         self.assertFalse((self.root / "lia_lifecycle.json").exists())
 
+    def test_raw_root_is_private(self):
+        store = storage.Storage(self.root)
+        self.assertEqual(vars(store)["_projects_dir"], store.projects_dir)
+        with self.assertRaises(AttributeError):
+            store.projects_dir = self.base
+
+        module = Path(storage.__file__).resolve()
+        app = module.parents[1]
+        for path in app.rglob("*"):
+            if path == module or path.suffix.lower() not in {".py", ".pyw"}:
+                continue
+            # Inclui acessos por atributo e por nome literal (getattr, vars).
+            for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+                if (isinstance(node, ast.Attribute) and node.attr == "_projects_dir" or
+                        isinstance(node, ast.Constant) and node.value == "_projects_dir"):
+                    self.fail(f"raiz privada em {path.relative_to(app)}:{node.lineno}")
+
+    def test_stale_root_readers(self):
+        old = storage.Storage(self.root)
+        with old.stage_lock, patch.object(skills.hub_skills, "verified_catalog", return_value=[]):
+            self.assertEqual(skills.list_skills(old), [])
+            self.root.rename(self.base / "previous")
+            fresh = storage.Storage(self.root)
+            skill = skills.create_skill(fresh, "# Nova")
+            # L1 já foi adquirida antes da troca. O próprio acesso deve falhar.
+            with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+                skills.list_skills(old)
+            with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+                skills.get_skill(skill["id"], old)
+            with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+                animation_authoring.list_all(old)
+            with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+                old.projects_dir
+
+    def test_stale_root_routes(self):
+        from app import server
+
+        old = storage.Storage(self.root)
+        self.root.rename(self.base / "previous")
+        fresh = storage.Storage(self.root)
+        skill = skills.create_skill(fresh, "# Nova")
+        clip = dict(name="Nova", duration_ms=500, loop=False, tracks={},
+                    source=dict(kind="own", reference="", license=""))
+        project = animation_authoring.create(fresh, clip)
+        local = ("127.0.0.1", 0)
+        handler = SimpleNamespace(server=SimpleNamespace(server_address=local),
+                                  client_address=local, command="GET", _body={})
+        with patch.object(skills.hub_skills, "verified_catalog", return_value=[]):
+            for handler.path in ("/api/skills", f"/api/skills/{skill['id']}", "/api/animation",
+                                 f"/api/animation/projects/{project['id']}"):
+                with self.subTest(path=handler.path):
+                    with server.storage.bind(fresh):
+                        self.assertEqual(server.Handler._dispatch_api(handler)[1], 200)
+                    with server.storage.bind(old):
+                        self.assertEqual(server.Handler._dispatch_api(handler),
+                                         ({"error": "storage_root_changed"}, 400))
+
     def test_root_check_owns_lock(self):
         store = storage.Storage(self.root)
         store.create_project("Before")
@@ -281,6 +339,9 @@ class SharedRoot(unittest.TestCase):
             raise PermissionError
 
         with patch.object(storage, "_root_key", denied):
+            # Isole a aquisição de L1. A leitura do índice também valida projects_dir.
+            with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"), store.stage_lock:
+                pass
             with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
                 store.list_projects()
 
@@ -381,6 +442,8 @@ class SharedRoot(unittest.TestCase):
             ("path", "info.st_dev, info.st_ino", "0, 0", "test_isolation", "identical"),
             ("stale", "OwnedRLock(self._check_root)", "OwnedRLock()",
              "test_root_check_owns_lock", "StorageError not raised"),
+            ("raw_root", "self._check_root()\n        return self._projects_dir", "return self._projects_dir",
+             "test_stale_root_readers", "StorageError not raised"),
             ("identity", "if _root_key(path) == key:", "if True:",
              "test_isolation", "StorageError not raised"),
             ("archive", "self.kernel.publish(project_id, _entry_state(p))", "pass",

@@ -316,11 +316,10 @@ def _under_stage_lock(operation):
 
 class Storage:
     def __init__(self, projects_dir: Optional[Path] = None):
-        self.projects_dir = (projects_dir or default_projects_dir()).resolve()
-        self.projects_dir.mkdir(parents=True, exist_ok=True)
-        self._index_path = self.projects_dir / INDEX_FILE
+        self._projects_dir = (projects_dir or default_projects_dir()).resolve()
+        self._projects_dir.mkdir(parents=True, exist_ok=True)
         # A identidade física distingue uma pasta recriada no mesmo caminho.
-        key = self._root_key = _root_key(self.projects_dir)
+        key = self._root_key = _root_key(self._projects_dir)
         with _LOCK_GUARD:
             state = _ROOT_STATES.get(key)
             if state is None:
@@ -333,7 +332,17 @@ class Storage:
         self.set_write_hook(None)
 
     def _check_root(self) -> None:
-        _validate_root(self.projects_dir, self._root_key)
+        _validate_root(self._projects_dir, self._root_key)
+
+    @property
+    def projects_dir(self) -> Path:
+        """Revalida cada acesso, inclusive em leitores que não adquirem L1."""
+        self._check_root()
+        return self._projects_dir
+
+    @property
+    def _index_path(self) -> Path:
+        return self.projects_dir / INDEX_FILE
 
     def set_write_hook(self, hook: Callable[[Path, bool], None] | None) -> None:
         """Configure antes do uso. False permite vetar a escrita, True confirma a troca."""
@@ -345,17 +354,18 @@ class Storage:
     def _read_index(self) -> Dict[str, Any]:
         # No Windows, a leitura pode colidir com a troca atômica do índice.
         with self.stage_lock:
-            if self._index_path.is_symlink():
+            path = self._index_path
+            if path.is_symlink():
                 raise StorageError("link simbólico não permitido em lia_index.json")
-            if not self._index_path.exists():
-                if self._backup_path(self._index_path).exists():
+            if not path.exists():
+                if self._backup_path(path).exists():
                     raise StorageError("índice ausente com backup disponível; recupere antes de continuar")
                 if any(folder.is_dir() and any((folder / name).exists()
                        for name in ("PROJECT_BRIEF.md", "GDD.md", "modules.json"))
                        for folder in self.projects_dir.iterdir()):
                     raise StorageError("índice ausente mas há pastas de projeto; revise os dados antes de continuar")
                 return {"version": INDEX_VERSION, "projects": []}
-            return self._read_json(self._index_path)
+            return self._read_json(path)
 
     def _write_index(self, data: Dict[str, Any]) -> None:
         data["version"] = INDEX_VERSION
