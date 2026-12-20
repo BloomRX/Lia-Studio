@@ -13,6 +13,7 @@ import tempfile
 import threading
 import uuid
 import weakref
+from collections import defaultdict
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from functools import partial, wraps
@@ -147,11 +148,27 @@ def validate_project_type(value: Any) -> str:
     return value
 
 
+class _Index(dict):
+    """Os mesmos bytes validados servem à revisão e à troca condicional."""
+
+    def __init__(self, data, original):
+        super().__init__(data)
+        self.original = original
+
+
+class _ProjectEntry(dict):
+    # O servidor monta a resposta depois de soltar L1. Congelar o contexto
+    # desta leitura sem acrescentar campos ao JSON ou reter o Storage.
+    __slots__ = ("revision_context",)
+
+
 def project_revision(entry: dict) -> str:
     # Mesma projeção para índices antigos e para a lista. O relógio sozinho
     # não distingue duas edições no mesmo segundo.
     data = {"project_type": "game", "description": "", **entry}
-    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    context = getattr(entry, "revision_context", None)
+    payload = (data, *context) if context else data
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
 def _project_conflict():
@@ -182,7 +199,7 @@ def _decode_json(text: str, name: str) -> Any:
         for entry in raw["projects"]:
             validate_project_type(entry.get("project_type", "game"))
             _validate_description(entry.get("description", ""))
-        return raw
+        return _Index(raw, text)
     if isinstance(raw, dict) and "schema_version" in raw:
         if name == PREFERENCES_FILE and raw["schema_version"] == SCHEMA_VERSION and set(raw) != {"schema_version", "data"}:
             raise StorageError("estrutura inválida nas preferências gerais")
@@ -248,8 +265,10 @@ class _StorageKernel(Kernel):
     def attach(self):
         from .runtime_owner import Lifecycle
 
-        self._lifecycle = Lifecycle(self.storage)
-        self._lifecycle.attach()
+        with self.stage_lock:
+            self._lifecycle = Lifecycle(self.storage)
+            self._lifecycle.attach()
+            self.storage._root_state.renew_nonce()
 
     def check_preparation(self, pid):
         self._lifecycle.check_preparation(pid)
@@ -272,7 +291,9 @@ class _StorageKernel(Kernel):
         with self.G:
             gate = self._gates.get(pid)
             if gate is None:
-                self._gates[pid] = _Gate(state, uuid.uuid4().hex, 0)
+                lineages = self.storage._root_state.initial_lineages
+                self._gates[pid] = _Gate(state, lineages[pid], 0)
+                del lineages[pid]
             elif gate.state != state:
                 gate.state = state
                 gate.epoch += 1
@@ -296,12 +317,42 @@ def _entry_state(entry):
 class RootState:
     def __init__(self, store):
         self.stage_lock = store.stage_lock
+        self.nonce = uuid.uuid4().hex
+        self.index_sha = None
+        # Ler o índice pode reservar a linhagem, mas só o kernel publica
+        # o estado. Materializar o primeiro portão conserva o token observado.
+        self.initial_lineages = defaultdict(lambda: uuid.uuid4().hex)
         self.pending_deletes = set()
         self.delete_blocked = set()
         # Caminhos já obtidos por escritores podem sobreviver à remoção do índice.
         self.deleted_folders = {}
         # Admissões do kernel continuam fechadas até integrar as sondas.
         self.kernel = _StorageKernel(store, activity=None)
+
+    def renew_nonce(self):
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("troca de nonce sem L1")
+        self.nonce = uuid.uuid4().hex
+
+    def track_index(self, content, *, committed=False, restored=False):
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("observação do índice sem L1")
+        digest = hashlib.sha256(content.encode("utf-8")).digest()
+        if restored or (not committed and self.index_sha is not None and self.index_sha != digest):
+            self.renew_nonce()
+        self.index_sha = digest
+
+    def entry_view(self, entry):
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("revisão sem L1")
+        view = _ProjectEntry(entry)
+        pid = entry["id"]
+        # Inserção, linhagem e época só mudam sob L1. Não consultamos o
+        # estado transitório (closing), que pode mudar sob G sem L1.
+        gate = self.kernel._gates.get(pid)
+        token = gate.token if gate else f"{self.initial_lineages[pid]}.0"
+        view.revision_context = (token, self.nonce)
+        return view
 
 
 class _IndexProjection:
@@ -429,24 +480,28 @@ class Storage:
                        for folder in self.projects_dir.iterdir()):
                     raise StorageError("índice ausente mas há pastas de projeto; revise os dados antes de continuar")
                 return {"version": INDEX_VERSION, "projects": []}
-            return self._read_json(path)
+            index = self._read_json(path)
+            self._root_state.track_index(index.original)
+            return index
 
     def _write_index(self, data: Dict[str, Any]) -> None:
         data["version"] = INDEX_VERSION
         self._write_json(self._index_path, data)
 
+    @_under_stage_lock
     def list_projects(self) -> List[Dict[str, Any]]:
         idx = self._read_index()
         # preserva ordem por atualização desc
         # Projeção de leitura para v1 e v2 anteriores aos tipos. Não migrar o índice.
-        items = [{"project_type": "game", **p} for p in idx["projects"]]
+        items = [self._root_state.entry_view({"project_type": "game", **p}) for p in idx["projects"]]
         items.sort(key=lambda p: p.get("updated", ""), reverse=True)
         return items
 
+    @_under_stage_lock
     def get_entry(self, project_id: str) -> Optional[Dict[str, Any]]:
         for p in self._read_index()["projects"]:
             if p["id"] == project_id:
-                return {"project_type": "game", **p}
+                return self._root_state.entry_view({"project_type": "game", **p})
         return None
 
     @_under_stage_lock
@@ -520,7 +575,7 @@ class Storage:
                 except (StorageError, OSError):
                     pass  # estado incerto: preservar a pasta para revisão manual
                 raise
-            return entry
+            return self._root_state.entry_view(entry)
 
     def bind_project_source(self, project_id: str, source: dict) -> Dict[str, Any]:
         with self.stage_lock:
@@ -532,7 +587,7 @@ class Storage:
                         raise StorageError("o projeto já tem um vínculo de origem")
                     entry["source"] = source
                     self._write_index(idx)
-                    return entry
+                    return self._root_state.entry_view(entry)
             raise StorageError(f"projeto não encontrado: {project_id}")
 
     def save_general(self, project_id: str, name: str, description: str, revision: str) -> dict:
@@ -545,20 +600,19 @@ class Storage:
             raise StorageError("revisão do projeto inválida")
         with self.stage_lock:
             self._authorize_write(project_id)
-            original = self._json_text(self._index_path)
-            index = _decode_json(original, INDEX_FILE)
+            index = self._read_index()
             matches = [p for p in index["projects"] if p["id"] == project_id]
             if len(matches) != 1:
                 raise StorageError("projeto ausente ou duplicado no índice")
             entry = matches[0]
-            if revision != project_revision(entry):
+            if revision != project_revision(self._root_state.entry_view(entry)):
                 raise _project_conflict()
             if (entry.get("name"), entry.get("description", "")) != (name.strip(), description):
                 entry.update(name=name.strip(), description=description,
                              updated=datetime.now(timezone.utc).isoformat())
                 index["version"] = INDEX_VERSION
-                self._write_json(self._index_path, index, expected=original)
-            return {"project_type": "game", **entry}
+                self._write_json(self._index_path, index, expected=index.original)
+            return self._root_state.entry_view({"project_type": "game", **entry})
 
     def update_entry(self, project_id: str, **fields) -> Dict[str, Any]:
         with self.stage_lock:
@@ -566,7 +620,7 @@ class Storage:
             p = self._update_entry(project_id, fields)
             if "archived" in fields or "status" in fields:
                 self.kernel.publish(project_id, _entry_state(p))
-            return p
+            return self._root_state.entry_view(p)
 
     def _update_entry(self, project_id, fields):
         if not self.stage_lock.held_by_me():
@@ -832,7 +886,10 @@ class Storage:
                 raise _project_conflict()
             elif backup.exists():
                 raise StorageError(f"{name} ausente mas possui backup; recupere antes de gravar")
-            if expected is None:
+            if name == INDEX_FILE:
+                self._atomic_write(path, content, expected=expected,
+                                   on_replace=partial(self._root_state.track_index, committed=True))
+            elif expected is None:
                 self._atomic_write(path, content)
             else:
                 self._atomic_write(path, content, expected=expected)
@@ -1018,7 +1075,10 @@ class Storage:
                 shutil.copy2(path, saved)
             else:
                 saved = None
-            self._atomic_write(path, content)
+            if name == INDEX_FILE:
+                self._atomic_write(path, content, on_replace=partial(self._root_state.track_index, restored=True))
+            else:
+                self._atomic_write(path, content)
             if name == PREFERENCES_FILE and not backup.exists():
                 self._atomic_write(backup, content)
             return {"restored": name, "preserved": saved.name if saved else ""}
@@ -1040,9 +1100,11 @@ class Storage:
     @staticmethod
     def _atomic_write(path: Path, content: str, *, newline: str | None = None,
                       expected: str | None = None, hook: Callable[[Path, bool], None] | None = None,
+                      on_replace: Callable[[str], None] | None = None,
                       stage_lock: OwnedRLock | None = None, validate: Callable[[], None] | None = None) -> None:
         with stage_lock if stage_lock is not None else nullcontext():
-            Storage._replace_file(path, content, newline=newline, expected=expected, hook=hook, validate=validate)
+            Storage._replace_file(path, content, newline=newline, expected=expected, hook=hook, validate=validate,
+                                  on_replace=on_replace)
 
     def _write_shutdown_marker(self, content: str, *, expected: str | None) -> None:
         # O prazo pode vencer com L1 ocupada. Só o marcador de emergência
@@ -1051,7 +1113,7 @@ class Storage:
                            expected=expected, hook=None, validate=self._check_root)
 
     @staticmethod
-    def _replace_file(path: Path, content: str, *, newline, expected, hook, validate) -> None:
+    def _replace_file(path: Path, content: str, *, newline, expected, hook, validate, on_replace=None) -> None:
         if not isinstance(content, str):
             raise StorageError("conteúdo deve ser texto")
         safe = redact(content)
@@ -1084,6 +1146,9 @@ class Storage:
             if validate is not None:
                 validate()
             os.replace(tmp, path)
+            # Um gancho pode reler o índice ou lançar erro depois da troca.
+            if on_replace is not None:
+                on_replace(content)
             if hook is not None:
                 hook(path, True)
         finally:

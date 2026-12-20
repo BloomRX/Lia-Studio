@@ -679,9 +679,9 @@ class SharedRoot(unittest.TestCase):
 
     def test_root_mutants(self):
         source = Path(storage.__file__).read_text(encoding="utf-8")
-        always_open = ("_Gate(state, uuid.uuid4().hex, 0)", "_Gate('open', uuid.uuid4().hex, 0)")
+        always_open = ("_Gate(state, lineages[pid], 0)", "_Gate('open', lineages[pid], 0)")
         veto = 'gate.state in ("deleted", "diverged")'
-        lookup = 'gate = self.kernel._gates.get(pid)'
+        lookup = '            gate = self.kernel._gates.get(pid)'
         cases = (
             ("private", "_ROOT_STATES.get(key)", "None", "test_concurrent_open", "is not"),
             ("global", "with _LOCK_GUARD:", "key = 0\n        with _LOCK_GUARD:",
@@ -714,10 +714,10 @@ class SharedRoot(unittest.TestCase):
             ("first_write", *always_open,
              "test_write_after_delete_without_prior_gate", "caminho recriou pasta excluída"),
             ("cached_missing", lookup,
-             'gate = vars(self).setdefault("_cache", {}).setdefault(pid, self.kernel._gates.get(pid))',
+             '            gate = vars(self).setdefault("_cache", {}).setdefault(pid, self.kernel._gates.get(pid))',
              "test_write_guards", "faltou diverged"),
             ("cached_writer", lookup,
-             'gate = vars(self).setdefault("_cache", {}).setdefault(pid, self.kernel._gates.get(pid))',
+             '            gate = vars(self).setdefault("_cache", {}).setdefault(pid, self.kernel._gates.get(pid))',
              "test_delete_before_file_replace", "autorização anterior reutilizada"),
             ("diverged", veto, 'gate.state == "deleted"', "test_write_guards", "faltou diverged"),
             ("pending", " or pid in root.pending_deletes", "", "test_write_guards", "faltou pending_deletes"),
@@ -739,17 +739,287 @@ class SharedRoot(unittest.TestCase):
              "self._store.update_entry(project_id, **fields)", "test_projection_is_internal",
              "P2 passou pela autorização pública"),
         )
-        for name, old, new, oracle, reason in cases:
-            with self.subTest(mutant=name):
-                self.assertEqual(source.count(old), 1)
-                mutant = ModuleType("app.lia.storage_mutant")
-                mutant.__package__ = storage.__package__
-                exec(compile(source.replace(old, new), storage.__file__, "exec"), vars(mutant))
-                with patch.object(sys.modules[__name__], "storage", mutant):
-                    result = SharedRoot(oracle).run()
-                self.assertFalse(result.errors or result.skipped, result.errors)
-                self.assertEqual(len(result.failures), 1)
-                self.assertIn(reason, result.failures[0][1].split("AssertionError: ")[-1])
+        check_storage_mutants(self, source, cases)
+
+
+def check_storage_mutants(test, source, cases):
+    for name, old, new, oracle, reason in cases:
+        with test.subTest(mutant=name):
+            test.assertEqual(source.count(old), 1)
+            mutant = ModuleType("app.lia.storage_mutant")
+            mutant.__package__ = storage.__package__
+            exec(compile(source.replace(old, new), "<mutant>", "exec"), vars(mutant))
+            with patch.object(sys.modules[__name__], "storage", mutant):
+                result = type(test)(oracle).run()
+            test.assertFalse(result.errors or result.skipped, result.errors)
+            test.assertEqual(len(result.failures), 1)
+            test.assertIn(reason, result.failures[0][1].split("AssertionError: ")[-1])
+
+
+class ProjectRevisions(unittest.TestCase):
+    """C3c-1. Revisões de projetos descartáveis na bancada C0."""
+
+    def setUp(self):
+        self.store = storage.Storage(sandbox.ROOT / "projects" / uuid.uuid4().hex)
+        self.root = self.store._root_state
+        self.index = self.store._index_path
+        self.backup = self.store._backup_path(self.index)
+        self.entry = self.store.create_project("Inicial")
+        self.pid = self.entry["id"]
+        self.old = storage.project_revision(self.entry)
+
+    def current(self):
+        return storage.project_revision(self.store.get_entry(self.pid))
+
+    def conflict(self, revision):
+        before = self.index.read_bytes(), self.backup.read_bytes()
+        with self.assertRaises(storage.FieldError, msg="revisão vencida aceita") as caught:
+            self.store.save_general(self.pid, "Inicial", "", revision)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(caught.exception.payload["validation"]["field"], "revision")
+        self.assertEqual((self.index.read_bytes(), self.backup.read_bytes()), before)
+
+    def test_backup(self):
+        original = self.index.read_bytes()
+        other = storage.Storage(self.store.projects_dir)
+        saved = other.save_general(self.pid, "Novo", "", self.old)
+        self.assertNotEqual(storage.project_revision(saved), self.old, "entrada ignorada")
+        self.assertEqual(self.backup.read_bytes(), original)
+        # Sem GET entre o commit, a cópia externa e o PUT. Até um no-op é obsoleto.
+        self.index.write_bytes(self.backup.read_bytes())
+        self.conflict(self.old)
+        self.assertNotEqual(self.current(), self.old)
+        self.assertEqual(json.loads(original)["projects"], [self.entry])
+
+    def test_restart(self):
+        token = self.store.kernel.current(self.pid)["token"]
+        self.store.update_entry(self.pid, name="Alterado")
+        self.index.write_bytes(self.backup.read_bytes())
+        # Simular novo processo sem herdar RootState, mesmo com linhagem
+        # recuperada idêntica. A primeira leitura apenas estabelece o SHA.
+        with patch.object(storage, "_ROOT_STATES", {}):
+            self.store = storage.Storage(self.index.parent)
+            self.store.kernel.attach()
+            root = self.store._root_state
+            nonce = root.nonce
+            with self.store.stage_lock:
+                root.initial_lineages[self.pid] = token.split(".")[0]
+            self.conflict(self.old)
+            self.assertEqual(root.nonce, nonce, "primeira leitura trocou nonce")
+            self.assertEqual(self.store.kernel.current(self.pid)["token"], token)
+            self.assertEqual(root.index_sha, sha256(self.index.read_bytes()).digest())
+
+    def test_attach(self):
+        other = storage.Storage(self.store.projects_dir)
+        token = other.kernel.current(self.pid)["token"]
+        self.assertEqual(self.current(), self.old, "materializar portão mudou revisão")
+        seen = {self.old}
+        for _ in range(2):
+            other.kernel.attach()
+            new = self.current()
+            self.assertNotIn(new, seen, "attach reutilizou revisão")
+            self.assertEqual(other.kernel.current(self.pid)["token"], token)
+            self.assertEqual(storage.project_revision(self.entry), self.old)
+            seen.add(new)
+        self.conflict(self.old)
+
+    def test_bytes(self):
+        original = self.index.read_bytes()
+        changed = original.replace(b" ", b"\t", 1)
+        self.assertNotEqual(original, changed)
+        self.assertEqual(json.loads(original), json.loads(changed))
+        self.index.write_bytes(changed)
+        entry, = self.store.list_projects()
+        rev = storage.project_revision(entry)
+        self.assertNotEqual(rev, self.old, "bytes externos ignorados")
+        self.assertEqual(self.current(), rev, "releitura mudou revisão")
+        self.index.write_bytes(original)
+        self.assertNotIn(self.current(), {self.old, rev}, "retorno aos bytes antigos")
+        self.assertEqual(self.backup.read_bytes(), original)
+
+    def test_recover(self):
+        original = self.index.read_bytes()
+        self.assertEqual(self.backup.read_bytes(), original)
+        self.index.write_bytes(b"{")
+        with patch.object(storage.os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            self.store.recover_json(storage.INDEX_FILE, confirm=True)
+        self.assertEqual(self.entry.revision_context[1], self.root.nonce, "troca antes do replace")
+        self.store.recover_json(storage.INDEX_FILE, confirm=True)
+        self.assertEqual(self.index.read_bytes(), original)
+        self.conflict(self.old)
+        fresh = self.current()
+        self.store.write_history(self.pid, "qa.json", [])
+        self.assertEqual(self.current(), fresh, "gravação alheia mudou revisão")
+        (self.store.project_path(self.pid) / "qa.json").unlink()
+        self.store.recover_json("qa.json", self.pid, True)
+        self.assertEqual(self.current(), fresh, "recuperação alheia mudou revisão")
+
+    def test_commit(self):
+        other = storage.Storage(self.store.projects_dir)
+        b = other.create_project("Outro")
+        self.assertEqual(self.root.index_sha, sha256(self.index.read_bytes()).digest(), "SHA após criação")
+        observed = []
+
+        def observe(path, committed):
+            if committed and path == self.index:
+                observed.append((self.root.index_sha, sha256(path.read_bytes()).digest(), self.current()))
+                raise OSError("após troca")
+
+        other.set_write_hook(observe)
+        with self.assertRaisesRegex(OSError, "após troca"):
+            other.save_general(b["id"], "Outro nome", "", storage.project_revision(b))
+        digest = sha256(self.index.read_bytes()).digest()
+        self.assertEqual(observed, [(digest, digest, self.old)], "SHA ausente no gancho")
+        self.assertEqual(self.current(), self.old, "outra gravação mudou revisão")
+        self.assertEqual(self.root.index_sha, digest)
+
+    def test_replace(self):
+        original = self.index.read_bytes()
+        changed = original + b" "
+
+        def race(path, committed):
+            if path == self.index and not committed:
+                path.write_bytes(changed)
+
+        self.store.set_write_hook(race)
+        with self.assertRaises(storage.FieldError, msg="substitui bytes sem comparar") as caught:
+            self.store.save_general(self.pid, "Novo", "", self.old)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertEqual(self.index.read_bytes(), changed)
+        self.assertEqual(self.root.index_sha, sha256(original).digest())
+        self.conflict(self.old)
+
+    def test_token(self):
+        original = self.index.read_bytes()
+        self.store.kernel.current(self.pid)
+        with patch.object(storage, "_now", return_value=self.entry["updated"]):
+            self.store.archive_project(self.pid)
+            reopened = self.store.reopen_project(self.pid)
+        self.assertEqual(self.index.read_bytes(), original)
+        self.assertEqual(self.root.nonce, self.entry.revision_context[1], "commit mudou nonce")
+        self.assertNotEqual(self.current(), self.old, "época ignorada")
+        self.assertEqual(self.current(), storage.project_revision(reopened))
+        self.conflict(self.old)
+
+    def test_lineage(self):
+        other = self.store.create_project("Outro")["id"]
+        first = self.store.kernel.current(self.pid)["token"]
+        second = self.store.kernel.current(other)["token"]
+        self.assertNotEqual(first, second, "linhagem repetida entre projetos")
+        with patch.object(storage, "_ROOT_STATES", {}):
+            restarted = storage.Storage(self.index.parent)
+            token = restarted.kernel.current(self.pid)["token"]
+        self.assertNotEqual(token, first, "linhagem repetida entre reinicios")
+
+    def test_limits(self):
+        self.assertRegex(self.old, r"\A[0-9a-f]{64}\Z")
+        raw = dict(self.entry)
+        legacy = sha256(json.dumps({"description": "", **raw}, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(storage.project_revision(raw), legacy, "contrato legado")
+        self.conflict(legacy)
+        for bad in (None, "0" * 63, "0" * 65, "A" * 64):
+            with self.assertRaisesRegex(storage.StorageError, "revisão do projeto inválida", msg="formato aceito"):
+                self.store.save_general(self.pid, "Inicial", "", bad)
+        for name, description in (("x" * 121, ""), ("x", "y" * 2001)):
+            with self.assertRaises(storage.StorageError, msg="limite excedido"):
+                self.store.save_general(self.pid, name, description, self.old)
+        saved = self.store.save_general(self.pid, "x" * 120, "y" * 2000, self.old)
+        self.assertEqual(storage.project_revision(saved), self.current(), "retorno sem contexto")
+        linked = self.store.bind_project_source(self.pid, {"engine": "fixture"})
+        self.assertEqual(storage.project_revision(linked), self.current(), "vínculo sem contexto")
+
+    def test_guards(self):
+        # Mesmo SHA para que a guarda de renew_nonce não mascare a de track_index.
+        content = self.index.read_bytes().decode()
+        with ThreadPoolExecutor(1) as pool, self.store.stage_lock:
+            for name, args in (("renew_nonce", ()), ("track_index", (content,)), ("entry_view", (self.entry,))):
+                with self.assertRaisesRegex(AssertionError, "sem L1", msg=name):
+                    pool.submit(getattr(self.root, name), *args).result(LIMIT)
+
+    def test_l1(self):
+        lock = self.store.stage_lock
+        release = storage.OwnedRLock.release
+        events = []
+
+        def observe(owned):
+            release(owned)
+            if owned is lock and not lock.held_by_me():
+                events.append("solta")
+
+        with patch.object(storage.OwnedRLock, "release", observe):
+            for op in (self.current, self.store.list_projects,
+                       lambda: self.store.save_general(self.pid, "Novo", "", self.old), self.store.kernel.attach):
+                events.clear()
+                op()
+                self.assertEqual(events, ["solta"], "posse única de L1")
+
+    def test_revision_mutants(self):
+        source = Path(storage.__file__).read_text(encoding="utf-8")
+        guards = [
+            (method, f'if not self.stage_lock.held_by_me():\n            raise AssertionError("{message} sem L1")',
+             "pass", "test_guards", method)
+            for method, message in (("renew_nonce", "troca de nonce"), ("track_index", "observação do índice"),
+                                    ("entry_view", "revisão"))
+        ]
+        cases = (
+            *guards,
+            ("attach_lock", "with self.stage_lock:\n            self._lifecycle =",
+             "with nullcontext():\n            self._lifecycle =", "test_l1", "troca de nonce sem L1"),
+            ("get_lock", "@_under_stage_lock\n    def get_entry", "def get_entry", "test_l1", "revisão sem L1"),
+            ("list_lock", "@_under_stage_lock\n    def list_projects", "def list_projects", "test_l1", "revisão sem L1"),
+            ("split", "self._lifecycle.attach()\n            self.storage._root_state.renew_nonce()",
+             "self._lifecycle.attach()\n        with self.stage_lock:\n            self.storage._root_state.renew_nonce()",
+             "test_l1", "posse única de L1"),
+            ("save_lock", "index = self._read_index()\n            matches =",
+             "index = self._read_index()\n        with self.stage_lock:\n            matches =",
+             "test_l1", "posse única de L1"),
+            ("attach", "self.storage._root_state.renew_nonce()", "pass", "test_attach", "attach reutilizou revisão"),
+            ("initial", "self.index_sha is not None and ", "", "test_restart", "primeira leitura trocou nonce"),
+            ("sha", "self.index_sha != digest", "False", "test_bytes", "bytes externos ignorados"),
+            ("equal", "self.index_sha != digest", "True", "test_bytes", "releitura mudou revisão"),
+            ("canonical", "track_index(index.original)", "track_index(json.dumps(index, ensure_ascii=False, indent=2))",
+             "test_bytes", "bytes externos ignorados"),
+            ("skip_read", "self._root_state.track_index(index.original)", "pass",
+             "test_backup", "revisão vencida aceita"),
+            ("skip_commit", "if name == INDEX_FILE:\n                self._atomic_write(path, content, expected=",
+             "if False:\n                self._atomic_write(path, content, expected=", "test_commit", "SHA após criação"),
+            ("other_commit", "if name == INDEX_FILE:\n                self._atomic_write(path, content, expected=",
+             "if True:\n                self._atomic_write(path, content, expected=", "test_recover", "gravação alheia"),
+            ("no_compare", "expected=index.original", "expected=None",
+             "test_replace", "substitui bytes sem comparar"),
+            ("commit_nonce", "not committed and ", "", "test_token", "commit mudou nonce"),
+            ("skip_restore", "if restored or (", "if (", "test_recover", "revisão vencida aceita"),
+            ("other_restore", "if name == INDEX_FILE:\n                self._atomic_write(path, content, on_replace=",
+             "if True:\n                self._atomic_write(path, content, on_replace=",
+             "test_recover", "recuperação alheia mudou revisão"),
+            ("before_replace", "os.replace(tmp, path)", "if on_replace: on_replace(content)\n            os.replace(tmp, path)",
+             "test_recover", "troca antes do replace"),
+            ("skip_callback", "if on_replace is not None:", "if False:", "test_commit", "SHA após criação"),
+            ("late_callback", "on_replace(content)\n            if hook is not None:\n                hook(path, True)",
+             "hook(path, True)\n                on_replace(content)\n            elif hook is not None:\n                hook(path, True)",
+             "test_commit", "SHA ausente no gancho"),
+            ("lineage", "_Gate(state, lineages[pid], 0)", "_Gate(state, uuid.uuid4().hex, 0)",
+             "test_attach", "materializar portão mudou revisão"),
+            ("lineage_const", "defaultdict(lambda: uuid.uuid4().hex)", 'defaultdict(lambda: "0" * 32)',
+             "test_lineage", "linhagem repetida entre projetos"),
+            ("token", "gate.token if gate", 'f"{gate.lineage}.0" if gate', "test_token", "época ignorada"),
+            ("nonce", "(token, self.nonce)", "(token, None)", "test_attach", "attach reutilizou revisão"),
+            ("entry", "(data, *context)", "tuple(context)", "test_backup", "entrada ignorada"),
+            ("legacy", "if context else data", "if context else {}", "test_limits", "contrato legado"),
+            ("stale", "if revision != project_revision(self._root_state.entry_view(entry)):",
+             "if False:", "test_backup", "revisão vencida aceita"),
+            ("short", "len(revision) != 64", "len(revision) > 64", "test_limits", "formato aceito"),
+            ("long", "len(revision) != 64", "len(revision) < 64", "test_limits", "formato aceito"),
+            ("alphabet", 'c not in "0123456789abcdef"', 'c not in "0123456789abcdefA"',
+             "test_limits", "formato aceito"),
+            ("name", "len(name.strip()) <= 120", "len(name.strip()) <= 121", "test_limits", "limite excedido"),
+            ("description", "len(value) > 2000", "len(value) > 2001", "test_limits", "limite excedido"),
+            ("save", 'return self._root_state.entry_view({"project_type": "game", **entry})',
+             "return entry", "test_limits", "retorno sem contexto"),
+            ("bind", "                    return self._root_state.entry_view(entry)",
+             "                    return entry", "test_limits", "vínculo sem contexto"),
+        )
+        check_storage_mutants(self, source, cases)
 
 
 class ServerTransitions(unittest.TestCase):
@@ -792,6 +1062,33 @@ class ServerTransitions(unittest.TestCase):
                 call(self.pid, "archive"), call(self.pid, "reopen"),
                 call(self.pid, "delete", confirm=False), call(self.pid, "delete", confirm=True),
             ], "delegação incompleta")
+
+    def test_revision_restore(self):
+        index = self.store._index_path
+        backup = self.store._backup_path(index)
+        original = index.read_bytes()
+        status, data = self.request("GET", "")
+        self.assertEqual(status, 200)
+        entry = data["entry"]
+        raw, = json.loads(original)["projects"]
+        self.assertEqual(entry, dict(raw, description="", origin=None, revision=entry["revision"]))
+        body = dict(name="Novo", description="Rascunho", revision=entry["revision"])
+        self.assertEqual(self.request("PUT", "/general", body)[0], 200)
+        self.assertEqual(backup.read_bytes(), original)
+        index.write_bytes(b"{")
+        self.store.recover_json(storage.INDEX_FILE, confirm=True)
+        status, error = self.request("PUT", "/general", body)
+        self.assertEqual(status, 409)
+        self.assertEqual(error["validation"]["field"], "revision")
+        self.assertIn("current", error, "409 sem versão atual")
+        current = error["current"]
+        self.assertNotEqual(current["revision"], entry["revision"])
+        self.assertEqual(current, dict(entry, revision=current["revision"]))
+        self.assertEqual(self.request("GET", "")[1]["entry"], current)
+        self.assertEqual((index.read_bytes(), backup.read_bytes()), (original, original))
+        status, saved = self.request("PUT", "/general", dict(body, revision=current["revision"]))
+        self.assertEqual(status, 200)
+        self.assertEqual(self.request("GET", "")[1]["entry"], saved)
 
     def test_engine_precedence(self):
         original = self.store.get_entry(self.pid)
@@ -909,6 +1206,7 @@ class ServerContract(unittest.TestCase):
 
         source = Path(server.__file__).read_text(encoding="utf-8")
         cases = (
+            ('if exc.status == 409 and current:', 'if False:', "revision_restore", "409 sem versão atual"),
             ('storage.transition(pid, "archive")', 'storage.archive_project(pid)', "delegation", "delegação"),
             ('storage.transition(pid, "reopen")', 'storage.reopen_project(pid)', "delegation", "delegação"),
             ('storage.transition(pid, "delete",', 'storage.delete_project(pid,', "delegation", "delegação"),
