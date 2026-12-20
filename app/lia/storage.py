@@ -13,8 +13,9 @@ import tempfile
 import threading
 import uuid
 import weakref
+from contextlib import nullcontext
 from datetime import datetime, timezone
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional
 
@@ -193,10 +194,11 @@ def _decode_json(text: str, name: str) -> Any:
 class OwnedRLock:
     """L1 reentrante, com consulta de posse local à thread, sem API privada."""
 
-    def __init__(self):
+    def __init__(self, validate: Callable[[], None] | None = None):
         stage_lock = threading.RLock()
         self._lock = stage_lock
         self._local = threading.local()
+        self._validate = validate
 
     # A trava observada e a exposta pelo Storage representam a mesma L1.
     def __eq__(self, other):
@@ -212,6 +214,12 @@ class OwnedRLock:
         if not self._lock.acquire(blocking, timeout):
             return False
         self._local.depth = getattr(self._local, "depth", 0) + 1
+        try:
+            if self._validate is not None:
+                self._validate()
+        except BaseException:
+            self.release()
+            raise
         return True
 
     def release(self) -> None:
@@ -238,7 +246,15 @@ class _StorageKernel(Kernel):
         self._lifecycle.check_preparation(pid)
 
     def unclean_shutdown(self):
-        self._lifecycle.unclean_shutdown()
+        # O prazo já venceu. Se o escritor travou em L1, o marcador de
+        # emergência ainda precisa validar a raiz sem esperar por ele.
+        if not self.stage_lock.acquire(blocking=False):
+            self.storage._check_root()
+            return self._lifecycle.unclean_shutdown()
+        try:
+            self._lifecycle.unclean_shutdown()
+        finally:
+            self.stage_lock.release()
 
     def publish(self, pid, state):
         """Publica sob L1 sem substituir um portão já observado."""
@@ -253,10 +269,7 @@ class _StorageKernel(Kernel):
                 gate.epoch += 1
 
     def current(self, pid):
-        # Inicialização sob demanda. Nunca buscar L1 segurando G.
-        with self.G:
-            if pid in self._gates:
-                return self._gates[pid].current()
+        # Mesmo um portão em memória pertence à raiz validada sob L1.
         with self.stage_lock:
             with self.G:
                 if pid in self._gates:
@@ -278,28 +291,50 @@ class RootState:
         self.kernel = _StorageKernel(store, activity=None)
 
 
+def _root_key(path: Path):
+    info = path.stat()
+    return (os.getpid(), os.path.normcase(os.path.realpath(path)), info.st_dev, info.st_ino)
+
+
+def _under_stage_lock(operation):
+    """Mantém L1 durante leituras que também acessam arquivos fora do índice."""
+    @wraps(operation)
+    def locked(self, *args, **kwargs):
+        with self.stage_lock:
+            return operation(self, *args, **kwargs)
+    return locked
+
+
 class Storage:
     def __init__(self, projects_dir: Optional[Path] = None):
         self.projects_dir = (projects_dir or default_projects_dir()).resolve()
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         self._index_path = self.projects_dir / INDEX_FILE
         # A identidade física distingue uma pasta recriada no mesmo caminho.
-        info = self.projects_dir.stat()
-        key = (os.getpid(), os.path.normcase(os.path.realpath(self.projects_dir)), info.st_dev, info.st_ino)
+        key = self._root_key = _root_key(self.projects_dir)
         with _LOCK_GUARD:
             state = _ROOT_STATES.get(key)
             if state is None:
-                self.stage_lock = OwnedRLock()
+                self.stage_lock = OwnedRLock(self._check_root)
                 state = RootState(self)
                 _ROOT_STATES[key] = state
             self._root_state = state
             self.stage_lock = state.stage_lock
             self.kernel = state.kernel
+        self.set_write_hook(None)
+
+    def _check_root(self) -> None:
+        try:
+            if _root_key(self.projects_dir) == self._root_key:
+                return
+        except OSError:
+            pass
+        raise StorageError("storage_root_changed")
 
     def set_write_hook(self, hook: Callable[[Path, bool], None] | None) -> None:
         """Configure antes do uso. False permite vetar a escrita, True confirma a troca."""
         # Manter a chamada estática dos escritores sem instância e isolar cada raiz.
-        self._atomic_write = partial(Storage._atomic_write, hook=hook)
+        self._atomic_write = partial(Storage._atomic_write, hook=hook, stage_lock=self.stage_lock)
 
     # ---- índice de projetos ----
     def _read_index(self) -> Dict[str, Any]:
@@ -335,6 +370,7 @@ class Storage:
                 return {"project_type": "game", **p}
         return None
 
+    @_under_stage_lock
     def _project_folder(self, entry: Dict[str, Any]) -> Path:
         folder = entry["folder"]
         candidate = Path(folder)
@@ -350,6 +386,7 @@ class Storage:
             raise StorageError("pasta do projeto ou caminho pai é um link simbólico; revise o índice e a pasta")
         return path
 
+    @_under_stage_lock
     def project_path(self, project_id: str) -> Path:
         entry = self.get_entry(project_id)
         if not entry:
@@ -543,6 +580,7 @@ class Storage:
             self._atomic_write(path, content)
             self._touch(project_id)
 
+    @_under_stage_lock
     def list_docs(self, project_id: str) -> List[str]:
         proj_dir = self.project_path(project_id)
         if not proj_dir.exists():
@@ -552,6 +590,7 @@ class Storage:
     # ---- dados estruturados ----
     _LIST_FILES = {"decisions.json", "modules.json", "qa.json", "evidence.json", "sessions.json", "attempt_events.json", "validation_sessions.json", "code_changes.json", "draft_jobs.json", "assets.json", "run_history.json", "godot_runs.json", "editor_runs.json", "unreal_runs.json", "agent_runs.json", "agent_chains.json"}
 
+    @_under_stage_lock
     def read_structured(self, project_id: str, name: str) -> Any:
         if name not in STRUCTURED_FILES:
             raise StorageError(f"arquivo estruturado inválido: {name}")
@@ -564,6 +603,7 @@ class Storage:
             return [] if name in self._LIST_FILES else {}
         return self._read_json(path)
 
+    @_under_stage_lock
     def preflight_structured_write(self, project_id: str, name: str) -> None:
         """Confere corrupção/links/backup antes de outras escritas relacionadas.
 
@@ -605,14 +645,15 @@ class Storage:
     def read_structured_global(self, name: str) -> Any:
         if name not in GLOBAL_FILES:
             raise StorageError(f"arquivo global inválido: {name}")
-        path = self.projects_dir / name
-        if path.is_symlink():
-            raise StorageError(f"link simbólico não permitido em {name}")
-        if not path.exists():
-            if self._backup_path(path).exists():
-                raise StorageError(f"{name} ausente com backup disponível; recupere antes de continuar")
-            return {}
-        return self._read_json(path)
+        with self.stage_lock:
+            path = self.projects_dir / name
+            if path.is_symlink():
+                raise StorageError(f"link simbólico não permitido em {name}")
+            if not path.exists():
+                if self._backup_path(path).exists():
+                    raise StorageError(f"{name} ausente com backup disponível; recupere antes de continuar")
+                return {}
+            return self._read_json(path)
 
     def write_structured_global(self, name: str, data: Any) -> None:
         if name not in GLOBAL_FILES:
@@ -736,6 +777,7 @@ class Storage:
             from . import providers
             providers.validate_settings(data)
 
+    @_under_stage_lock
     def inspect_json_issues(self) -> List[Dict[str, Any]]:
         """Diagnóstico somente leitura; nunca reconstitui um índice vazio por engano."""
         issues: List[Dict[str, Any]] = []
@@ -780,6 +822,7 @@ class Storage:
                 inspect(base / name, entry["id"])
         return issues
 
+    @_under_stage_lock
     def inspect_storage_issues(self) -> List[Dict[str, Any]]:
         """Amplia diagnóstico JSON com documentos simbólicos/ilegíveis (sem recuperação automática)."""
         issues = self.inspect_json_issues()
@@ -868,7 +911,13 @@ class Storage:
 
     @staticmethod
     def _atomic_write(path: Path, content: str, *, newline: str | None = None,
-                      expected: str | None = None, hook: Callable[[Path, bool], None] | None = None) -> None:
+                      expected: str | None = None, hook: Callable[[Path, bool], None] | None = None,
+                      stage_lock: OwnedRLock | None = None) -> None:
+        with stage_lock if stage_lock is not None else nullcontext():
+            Storage._replace_file(path, content, newline=newline, expected=expected, hook=hook)
+
+    @staticmethod
+    def _replace_file(path: Path, content: str, *, newline, expected, hook) -> None:
         if not isinstance(content, str):
             raise StorageError("conteúdo deve ser texto")
         safe = redact(content)

@@ -118,6 +118,7 @@ def validate(data):
 
 
 def _load(storage):
+    # A leitura global revalida a raiz sob L1. Sempre tomar L1 antes de _LOCK.
     data = storage.read_structured_global(NAME)
     if not data:
         data = {"accounts": {}}
@@ -388,7 +389,7 @@ def verify_versions(candidates, body):
 def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=False, include_execution=False):
     clis = {agent: find_executable(agent, candidates) for agent in AGENTS}
     stamps = {agent: _executable_stamp(exe) for agent, exe in clis.items()}
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         accounts = []
         rows = _load(storage)["accounts"]
         statuses = {}
@@ -760,7 +761,7 @@ def operate(storage, account_id, action, body, candidates):
         or set(body) != {"confirm"} or body["confirm"] is not True):
         raise StorageError("confirme a operação da conta de agente")
     launched = False
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         data = _load(storage)
         row = _row(data, account_id)
         key = _key(storage, account_id)
@@ -848,7 +849,7 @@ def operate(storage, account_id, action, body, candidates):
         else:
             with _LOCK:
                 _AUTH[key] = {"state": "unavailable"}
-        with _LOCK:
+        with storage.stage_lock, _LOCK:
             return _public(storage, account_id, _row(_load(storage), account_id))
     except (OSError, subprocess.SubprocessError) as exc:
         raise StorageError("não foi possível concluir a operação no CLI oficial") from exc
@@ -861,7 +862,7 @@ def operate(storage, account_id, action, body, candidates):
 
 def acquire(storage, account_id, agent):
     key = _key(storage, account_id)
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         row = _row(_load(storage), account_id)
         if row["agent"] != agent or not row["enabled"]:
             raise account_error("a conta está desabilitada ou pertence a outro agente")
@@ -874,7 +875,7 @@ def acquire(storage, account_id, agent):
 
 
 def get_selection(storage, account_id, agent):
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         row = _row(_load(storage), account_id)
         if row["agent"] != agent or not row["enabled"]:
             raise StorageError("escolha uma conta habilitada do agente selecionado")
@@ -882,14 +883,14 @@ def get_selection(storage, account_id, agent):
 
 
 def default_account(storage, agent):
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         return next((aid for aid, row in _load(storage)["accounts"].items()
                      if row["agent"] == agent and row["enabled"] and row["default"]), None)
 
 
 def preparation_accounts(storage, agent, ids):
     """Report prerequisites saved in the Studio registry, without opening auth profiles."""
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         rows = _load(storage)["accounts"]
         result = []
         for aid in sorted(set(ids)):
@@ -910,7 +911,7 @@ def preparation_accounts(storage, agent, ids):
 
 def policy_accounts(storage, names):
     """Resolve the owner's exact account labels without reading profiles or contacting providers."""
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         accounts = _load(storage)["accounts"]
         selected = []
         for name in names:
@@ -928,7 +929,7 @@ def policy_accounts(storage, names):
 
 
 def has_accounts(storage, agent):
-    with _LOCK:
+    with storage.stage_lock, _LOCK:
         return any(row["agent"] == agent for row in _load(storage)["accounts"].values())
 
 

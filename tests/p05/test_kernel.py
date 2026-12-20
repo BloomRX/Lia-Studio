@@ -16,7 +16,6 @@ from contextlib import contextmanager, ExitStack
 from functools import cached_property
 from hashlib import sha256
 import random
-import tempfile
 import threading
 import time
 from types import ModuleType
@@ -138,7 +137,8 @@ def get(k):
 
 class SharedRoot(unittest.TestCase):
     def setUp(self):
-        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.base = sandbox.ROOT / "projects" / uuid.uuid4().hex
+        self.base.mkdir()  # Herdar a ACL da bancada também no Windows.
         self.root = self.base / "root"
 
     def test_concurrent_open(self):
@@ -204,6 +204,79 @@ class SharedRoot(unittest.TestCase):
         self.assertIsNot(first.kernel, replacement.kernel)
         with self.assertRaisesRegex(kernel.KernelError, "project_not_found"):
             replacement.kernel.current(pid)
+        fresh = replacement.create_project("New")["id"]
+        current = replacement.kernel.current(fresh)
+        before = {p.name: p.read_bytes() for p in self.root.glob("lia_index.json*")}
+        with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+            first.archive_project(fresh)
+        self.assertEqual({p.name: p.read_bytes() for p in self.root.glob("lia_index.json*")}, before)
+        self.assertEqual(replacement.kernel.current(fresh), current)
+        self.assertFalse(replacement.get_entry(fresh)["archived"])
+        self.assertFalse(first.stage_lock.held_by_me())
+
+    def test_stale_root_access(self):
+        old = storage.Storage(self.root)
+        old.kernel.attach()
+        pid = old.create_project("Old")["id"]
+        old.kernel.current(pid)  # exercitar também um portão já em memória
+        with old.stage_lock:
+            self.root.rename(self.base / "previous")
+            with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+                old.create_project("Late")
+            self.assertFalse(self.root.exists())
+            self.assertTrue(old.stage_lock.held_by_me())
+        fresh = storage.Storage(self.root)
+        fresh.create_project("New")
+        with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+            old._atomic_write(self.root / "late.txt", "Late")
+        self.assertFalse((self.root / "late.txt").exists())
+        with (patch.object(storage.Storage, "_json_text", side_effect=AssertionError("leitura indevida")),
+              patch.object(old, "_atomic_write", side_effect=AssertionError("escrita indevida"))):
+            for operation, args in (
+                (old.list_projects, ()), (old.kernel.current, (pid,)),
+                (old.kernel.unclean_shutdown, ()),
+                (old.read_structured_global, ("lia_settings.json",)),
+                (old.write_structured_global, ("lia_settings.json", {})),
+                (old.inspect_json_issues, ()), (old.inspect_storage_issues, ()),
+                (old.recover_json, (storage.INDEX_FILE, None, True)),
+                (old.save_general, (pid, "Late", "", "0" * 64)),
+                (old.create_project, ("Late",)),
+            ):
+                with self.subTest(operation=operation.__name__):
+                    with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+                        operation(*args)
+                    self.assertFalse(old.stage_lock.held_by_me())
+        self.assertEqual([p["name"] for p in fresh.list_projects()], ["New"])
+        self.assertFalse((self.root / "lia_lifecycle.json").exists())
+
+    def test_root_check_owns_lock(self):
+        store = storage.Storage(self.root)
+
+        def denied(path):
+            self.assertTrue(store.stage_lock.held_by_me())
+            raise PermissionError
+
+        with patch.object(storage, "_root_key", denied):
+            with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+                store.list_projects()
+
+        def probe():
+            self.assertTrue(store.stage_lock.acquire(blocking=False))
+            store.stage_lock.release()
+
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(probe).result(LIMIT)
+
+    def test_stale_shutdown_with_busy_lock(self):
+        old = storage.Storage(self.root)
+        old.kernel.attach()
+        with ThreadPoolExecutor(1) as pool, old.stage_lock:
+            self.root.rename(self.base / "previous")
+            self.root.mkdir()
+            marker = pool.submit(old.kernel.unclean_shutdown)
+            with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+                marker.result(LIMIT)
+        self.assertEqual(list(self.root.iterdir()), [])
 
     def test_root_mutants(self):
         source = Path(storage.__file__).read_text(encoding="utf-8")
@@ -212,6 +285,8 @@ class SharedRoot(unittest.TestCase):
             ("global", "with _LOCK_GUARD:", "key = 0\n        with _LOCK_GUARD:",
              "test_isolation", "identical"),
             ("path", "info.st_dev, info.st_ino", "0, 0", "test_isolation", "identical"),
+            ("stale", "OwnedRLock(self._check_root)", "OwnedRLock()",
+             "test_isolation", "StorageError not raised"),
             ("archive", "self.kernel.publish(project_id, _entry_state(p))", "pass",
              "test_confirmed_changes", "'open' != 'archived'"),
             ("delete", 'self.kernel.publish(project_id, "deleted")', "pass",

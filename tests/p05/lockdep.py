@@ -37,10 +37,12 @@ class ObservedLock:
 
     def release(self):
         self.lock.release()
-        held = list(getattr(_local, "held", ()))
-        if self in held:
-            held.remove(self)
-            _local.held = tuple(held)
+        held = getattr(_local, "held", ())
+        # A reentrada de L1 sob outra trava libera a aquisição mais recente.
+        for i in range(len(held) - 1, -1, -1):
+            if held[i] is self:
+                _local.held = held[:i] + held[i + 1:]
+                break
 
     def __enter__(self):
         return self.acquire()

@@ -229,8 +229,7 @@ class AccountUnitTests(unittest.TestCase):
 
     def test_m12_rejects_unrelated_failures(self):
         reader = b"\nThread 0x1\n  File a in policy_accounts\n  File h in development_policy"
-        writer = (b"\nThread 0x2\n  File s in _write_json\n  File s in write_structured_global"
-                  b"\n  File a in _save\n  File a in create")
+        writer = b"\nThread 0x2\n  File s in read_structured_global\n  File a in _load\n  File a in create"
         trace = TIMEOUT + reader + writer
         self.assertTrue(create_deadlock(Mock(returncode=1, stdout=BARRIER, stderr=trace)))
         for status, output, error in ((1, b"", b"setup failed"), (1, BARRIER, b"failure after rendezvous"),
@@ -456,6 +455,13 @@ def check_write(test, action, *, failure=False, change=None):
 
 
 class AccountIntegrationTests(unittest.TestCase):
+    def test_global_read_preserves_outer_locks(self):
+        store, _ = project()
+        with store.stage_lock, accounts._LOCK:
+            accounts._load(store)
+            self.assertEqual(held(), (store.stage_lock, accounts._LOCK))
+        self.assertFalse(held())
+
     def test_b20b_each_writer(self):
         for action in WRITERS:
             with self.subTest(action=action):
@@ -564,7 +570,7 @@ class MutationTests(unittest.TestCase):
                 pass
 
 
-BARRIER = b"B20 create: policy_accounts(L1) and _save(_LOCK) rendezvous"
+BARRIER = b"B20 create: policy_accounts(L1) and _load(_LOCK) rendezvous"
 TIMEOUT = f"Timeout (0:00:{WATCHDOG})!".encode()
 
 
@@ -578,7 +584,7 @@ def create_deadlock(result):
     stacks = [[name for name in stack if name not in (b"acquire", b"__enter__", b"stage_attempt")]
               for stack in stacks]
     return (any(stack[:2] == [b"policy_accounts", b"development_policy"] for stack in stacks)
-            and any(stack[:4] == [b"_write_json", b"write_structured_global", b"_save", b"create"]
+            and any(stack[:3] == [b"read_structured_global", b"_load", b"create"]
                     for stack in stacks))
 
 
@@ -669,8 +675,8 @@ def race(descriptor, exe, pair, rounds):
     accounts.update(store, owner, options)
 
     # A enters policy_accounts holding L1. B starts only then. Rendezvous
-    # again immediately before B's first L1 acquisition: in the old code
-    # B is already inside _save holding _LOCK, in the fix it holds neither.
+    # again immediately before B's first L1 acquisition. The mutant blocks
+    # already in _load while holding _LOCK, since reads now validate under L1.
     barrier = threading.Barrier(2, timeout=PROGRESS_LIMIT)
     errors = []
     expected = {owner}
@@ -699,7 +705,7 @@ def race(descriptor, exe, pair, rounds):
             errors.append(exc)
             barrier.abort()
 
-    ready = saved = False
+    ready = loaded = saved = False
     acquire = store.stage_lock.acquire
     writer = threading.current_thread()
 
@@ -708,14 +714,17 @@ def race(descriptor, exe, pair, rounds):
         if not ready and threading.current_thread() is writer:
             ready = True
             barrier.wait()
-            if pair == 0 and action == "create" and saved and held() == (accounts._LOCK,):
+            if pair == 0 and action == "create" and loaded and held() == (accounts._LOCK,):
                 print(BARRIER.decode(), flush=True)
         return acquire(*args, **kwargs)
 
     def writer_trace(frame, event, arg):
-        nonlocal saved
-        if event == "call" and frame.f_code is accounts._save.__code__:
-            saved = True
+        nonlocal loaded, saved
+        if event == "call":
+            if frame.f_code is accounts._load.__code__:
+                loaded = True
+            elif frame.f_code is accounts._save.__code__:
+                saved = True
 
     store.stage_lock.acquire = stage_attempt
     thread = threading.Thread(target=previews, daemon=True)
@@ -725,7 +734,7 @@ def race(descriptor, exe, pair, rounds):
         for action in actions:
             barrier.wait()
             started = time.monotonic()
-            ready = saved = False
+            ready = loaded = saved = False
             if pair == 0:
                 faulthandler.dump_traceback_later(WATCHDOG, exit=True)
             sys.settrace(writer_trace)
@@ -747,7 +756,7 @@ def race(descriptor, exe, pair, rounds):
                 sys.settrace(None)
                 if pair == 0:
                     faulthandler.cancel_dump_traceback_later()
-            if not ready or not saved:
+            if not ready or not loaded or not saved:
                 raise AssertionError(f"missed rendezvous or write for {action}")
             if pair != 0:
                 accounts.operate(store, aid, "remove", {"confirm": True}, {"codex": str(exe)})
