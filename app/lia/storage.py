@@ -296,6 +296,15 @@ def _root_key(path: Path):
     return (os.getpid(), os.path.normcase(os.path.realpath(path)), info.st_dev, info.st_ino)
 
 
+def _validate_root(path: Path, key) -> None:
+    try:
+        if _root_key(path) == key:
+            return
+    except OSError:
+        pass
+    raise StorageError("storage_root_changed")
+
+
 def _under_stage_lock(operation):
     """Mantém L1 durante leituras que também acessam arquivos fora do índice."""
     @wraps(operation)
@@ -324,17 +333,13 @@ class Storage:
         self.set_write_hook(None)
 
     def _check_root(self) -> None:
-        try:
-            if _root_key(self.projects_dir) == self._root_key:
-                return
-        except OSError:
-            pass
-        raise StorageError("storage_root_changed")
+        _validate_root(self.projects_dir, self._root_key)
 
     def set_write_hook(self, hook: Callable[[Path, bool], None] | None) -> None:
         """Configure antes do uso. False permite vetar a escrita, True confirma a troca."""
         # Manter a chamada estática dos escritores sem instância e isolar cada raiz.
-        self._atomic_write = partial(Storage._atomic_write, hook=hook, stage_lock=self.stage_lock)
+        self._atomic_write = partial(Storage._atomic_write, hook=hook, stage_lock=self.stage_lock,
+                                     validate=self._check_root)
 
     # ---- índice de projetos ----
     def _read_index(self) -> Dict[str, Any]:
@@ -539,10 +544,12 @@ class Storage:
                 idx["projects"] = [p for p in idx["projects"] if p["id"] != project_id]
                 self._write_index(idx)
             except Exception:
+                self._check_root()
                 os.replace(staged, proj_dir)  # rollback: índice e pasta continuam acessíveis
                 raise
             self.kernel.publish(project_id, "deleted")
             try:
+                self._check_root()
                 shutil.rmtree(staged)
             except OSError as exc:
                 raise StorageError(f"entrada removida, mas a pasta ainda existe em {staged}; remova-a manualmente") from exc
@@ -912,12 +919,18 @@ class Storage:
     @staticmethod
     def _atomic_write(path: Path, content: str, *, newline: str | None = None,
                       expected: str | None = None, hook: Callable[[Path, bool], None] | None = None,
-                      stage_lock: OwnedRLock | None = None) -> None:
+                      stage_lock: OwnedRLock | None = None, validate: Callable[[], None] | None = None) -> None:
         with stage_lock if stage_lock is not None else nullcontext():
-            Storage._replace_file(path, content, newline=newline, expected=expected, hook=hook)
+            Storage._replace_file(path, content, newline=newline, expected=expected, hook=hook, validate=validate)
+
+    def _write_shutdown_marker(self, content: str, *, expected: str | None) -> None:
+        # O prazo pode vencer com L1 ocupada. Só o marcador de emergência
+        # dispensa a espera e os hooks do escritor, nunca a identidade da raiz.
+        self._replace_file(self.projects_dir / "lia_lifecycle.json", content, newline=None,
+                           expected=expected, hook=None, validate=self._check_root)
 
     @staticmethod
-    def _replace_file(path: Path, content: str, *, newline, expected, hook) -> None:
+    def _replace_file(path: Path, content: str, *, newline, expected, hook, validate) -> None:
         if not isinstance(content, str):
             raise StorageError("conteúdo deve ser texto")
         safe = redact(content)
@@ -933,6 +946,8 @@ class Storage:
             raise StorageError("texto contém caracteres Unicode inválidos") from exc
         if hook is not None:
             hook(path, False)
+        if validate is not None:
+            validate()
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
@@ -945,9 +960,13 @@ class Storage:
                 raise StorageError("o arquivo temporário diverge do conteúdo validado")
             if expected is not None and Storage._json_text(path) != expected:
                 raise _project_conflict()
+            if validate is not None:
+                validate()
             os.replace(tmp, path)
             if hook is not None:
                 hook(path, True)
         finally:
             if os.path.exists(tmp):
+                if validate is not None:
+                    validate()
                 os.unlink(tmp)

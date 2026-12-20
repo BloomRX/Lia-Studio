@@ -28,7 +28,7 @@ from pathlib import Path
 from .env_contract import Profile, env_for, redact
 from . import editor_runs, engine_process, godot, godot_runs, snapshot_git, unreal_local_lfs, validation_sessions
 from .editor_runs import UNREAL_FIXTURE_MARKER as DISPOSABLE_MARKER
-from .storage import StorageError
+from .storage import StorageError, _root_key, _validate_root
 from .unreal_build_execution import BuildInputError
 from .unreal_build_plan import _BuildPlanScope
 
@@ -1248,6 +1248,7 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None, *, is_
     from . import local_server, windows_appcontainer
 
     root = godot._local_path(Path(root))
+    root_key = _root_key(root)
     work_root = godot._local_path(root / "work")
     work = godot._local_path(uproject.parent.parent)
     engine = godot._local_path(root / "ue")
@@ -1274,6 +1275,7 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None, *, is_
 
     def release_marker():
         if not quarantine.is_set():
+            _validate_root(root, root_key)
             marker.unlink()
 
     with ExitStack() as claim, ExitStack() as scope:
@@ -1282,6 +1284,7 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None, *, is_
                 raise StorageError("a área Unreal preparada já está em uso")
             _prepared_roots.add(root)
         claim.callback(release_root)
+        _validate_root(root, root_key)
         operation = claim.enter_context(_prepared_operation_file(root, create=True))
         if not local_server._acquire(operation):
             raise StorageError("a área Unreal preparada já está em uso")
@@ -1295,10 +1298,12 @@ def _prepared_editor_scope(root, installation, uproject, rid, build=None, *, is_
         role = "editor" if build is None else "build"
         profile = scope.enter_context(windows_appcontainer.Profile(least_privileged=False))
         home = _prepared_home(work, role, rid, profile.name)
+        _validate_root(root, root_key)
         home.mkdir()
 
         def release_acl():
             try:
+                _validate_root(root, root_key)
                 windows_appcontainer.release_workspace(profile, root, work, *inputs)
             except (OSError, StorageError):
                 quarantine.set()
@@ -1427,6 +1432,8 @@ def run(storage, pid, data: dict, *, installs: list[dict] | None = None, agent_r
                           test_filter=data.get("test_filter", ""), rid=rid)
         from . import unreal_preflight
         unreal_preflight.check(action, uproject, target, configuration, info["engine"])
+    # A preparação da área privada acontece antes da aquisição de L1.
+    storage._check_root()
     prepared_context = (nullcontext() if prepared_root is None
                         else _prepared_editor_scope(prepared_root, info["engine"], uproject, rid, prepared_build,
                                                     is_cancelled=is_cancelled))

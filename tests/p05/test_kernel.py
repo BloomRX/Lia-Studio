@@ -23,7 +23,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from app.lia import kernel, storage
+from app.lia import kernel, lifecycle_registry, resource_admission, runtime_owner, storage
 from p05 import fakes, lockdep
 
 PID, TOKEN = "alpha", "a.0"
@@ -161,43 +161,61 @@ class SharedRoot(unittest.TestCase):
         pid = a.create_project("Shared")["id"]
         original = a.kernel.current(pid)
         self.assertEqual(original["state"], "open")
+        self.assertEqual(b.kernel.current(pid), original)
         with patch.object(b, "_write_index", side_effect=OSError), self.assertRaises(OSError):
             b.archive_project(pid)
         self.assertEqual(a.kernel.current(pid), original)
+        self.assertFalse(a.get_entry(pid)["archived"])
         b.archive_project(pid)
         archived = a.kernel.current(pid)
         self.assertEqual(archived["state"], "archived")
         self.assertNotEqual(original["token"], archived["token"])
         self.assertEqual(b.kernel.current(pid), archived)
+        self.assertTrue(a.get_entry(pid)["archived"])
         b.reopen_project(pid)
-        self.assertEqual(a.kernel.current(pid)["state"], "open")
-        self.assertNotEqual(a.kernel.current(pid)["token"], original["token"])
+        reopened = a.kernel.current(pid)
+        self.assertEqual(reopened["state"], "open")
+        self.assertNotIn(reopened["token"], (original["token"], archived["token"]))
+        self.assertEqual(b.kernel.current(pid), reopened)
+        self.assertFalse(a.get_entry(pid)["archived"])
 
     def test_deleted_writer(self):
         a = storage.Storage(self.root)
         pid = a.create_project("Removed")["id"]
         folder = a.project_path(pid)
         b = storage.Storage(self.root)
+        original = a.kernel.current(pid)
+        self.assertEqual(original["state"], "open")
+        a.write_doc(pid, "GDD.md", "ok")
+        a.write_structured(pid, "modules.json", [{"id": "before"}], touch=False)
         with patch.object(b, "_write_index", side_effect=OSError), self.assertRaises(OSError):
             b.delete_project(pid, confirm=True)
-        self.assertEqual(a.kernel.current(pid)["state"], "open")
-        a.write_doc(pid, "GDD.md", "ok")
+        self.assertEqual(a.kernel.current(pid), original)
+        self.assertEqual(a.read_doc(pid, "GDD.md"), "ok")
+        self.assertEqual(a.read_structured(pid, "modules.json"), [{"id": "before"}])
         b.delete_project(pid, confirm=True)
         self.assertEqual(a.kernel.current(pid)["state"], "deleted")
-        with self.assertRaises(storage.StorageError):
+        self.assertIsNone(a.get_entry(pid))
+        self.assertFalse(folder.exists())
+        with self.assertRaisesRegex(storage.StorageError, "projeto não encontrado"):
             a.write_doc(pid, "GDD.md", "late")
-        with self.assertRaises(storage.StorageError):
+        with self.assertRaisesRegex(storage.StorageError, "projeto não encontrado"):
             a.write_structured(pid, "modules.json", [], touch=False)
         self.assertFalse(folder.exists())
 
     def test_isolation(self):
         first = storage.Storage(self.root)
         pid = first.create_project("Separate")["id"]
+        # create_project só grava o índice. Materializar o portão antes de
+        # consultar qualquer outra raiz, inclusive a recriada no mesmo caminho.
+        original = first.kernel.current(pid)
+        self.assertEqual(original["state"], "open")
         other = storage.Storage(self.base / "other")
         self.assertIsNot(first.stage_lock, other.stage_lock)
         self.assertIsNot(first.kernel, other.kernel)
-        with self.assertRaisesRegex(kernel.KernelError, "project_not_found"):
+        with self.assertRaisesRegex(kernel.KernelError, "project_not_found", msg="portão vazou entre raízes"):
             other.kernel.current(pid)
+        self.assertEqual(first.kernel.current(pid), original)
         self.root.rename(self.base / "previous")
         replacement = storage.Storage(self.root)
         self.assertIsNot(first.stage_lock, replacement.stage_lock)
@@ -206,7 +224,9 @@ class SharedRoot(unittest.TestCase):
             replacement.kernel.current(pid)
         fresh = replacement.create_project("New")["id"]
         current = replacement.kernel.current(fresh)
+        self.assertEqual(current["state"], "open")
         before = {p.name: p.read_bytes() for p in self.root.glob("lia_index.json*")}
+        self.assertIn(storage.INDEX_FILE, before)
         with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
             first.archive_project(fresh)
         self.assertEqual({p.name: p.read_bytes() for p in self.root.glob("lia_index.json*")}, before)
@@ -218,7 +238,7 @@ class SharedRoot(unittest.TestCase):
         old = storage.Storage(self.root)
         old.kernel.attach()
         pid = old.create_project("Old")["id"]
-        old.kernel.current(pid)  # exercitar também um portão já em memória
+        self.assertEqual(old.kernel.current(pid)["state"], "open")
         with old.stage_lock:
             self.root.rename(self.base / "previous")
             with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
@@ -226,7 +246,9 @@ class SharedRoot(unittest.TestCase):
             self.assertFalse(self.root.exists())
             self.assertTrue(old.stage_lock.held_by_me())
         fresh = storage.Storage(self.root)
-        fresh.create_project("New")
+        entry = fresh.create_project("New")
+        fresh.write_structured_global("lia_settings.json", {"value": "new"})
+        self.assertEqual(fresh.read_structured_global("lia_settings.json"), {"value": "new"})
         with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
             old._atomic_write(self.root / "late.txt", "Late")
         self.assertFalse((self.root / "late.txt").exists())
@@ -239,7 +261,7 @@ class SharedRoot(unittest.TestCase):
                 (old.write_structured_global, ("lia_settings.json", {})),
                 (old.inspect_json_issues, ()), (old.inspect_storage_issues, ()),
                 (old.recover_json, (storage.INDEX_FILE, None, True)),
-                (old.save_general, (pid, "Late", "", "0" * 64)),
+                (old.save_general, (entry["id"], "Late", "", storage.project_revision(entry))),
                 (old.create_project, ("Late",)),
             ):
                 with self.subTest(operation=operation.__name__):
@@ -247,10 +269,12 @@ class SharedRoot(unittest.TestCase):
                         operation(*args)
                     self.assertFalse(old.stage_lock.held_by_me())
         self.assertEqual([p["name"] for p in fresh.list_projects()], ["New"])
+        self.assertEqual(fresh.read_structured_global("lia_settings.json"), {"value": "new"})
         self.assertFalse((self.root / "lia_lifecycle.json").exists())
 
     def test_root_check_owns_lock(self):
         store = storage.Storage(self.root)
+        store.create_project("Before")
 
         def denied(path):
             self.assertTrue(store.stage_lock.held_by_me())
@@ -267,10 +291,76 @@ class SharedRoot(unittest.TestCase):
         with ThreadPoolExecutor(1) as pool:
             pool.submit(probe).result(LIMIT)
 
+    def test_estimates_follow_store(self):
+        store = storage.Storage(self.root)
+        path = self.root / resource_admission.ESTIMATES_FILE
+        writes = []
+        store.set_write_hook(lambda target, committed: writes.append((target, committed)))
+        resource_admission.learn(store, "build", 4096 * resource_admission.MIB)
+        self.assertEqual(writes, [(path, False), (path, True)])
+        self.assertGreater(resource_admission._read_estimates(store)["build"],
+                           resource_admission.STARTUP_MIB["build"])
+        self.root.rename(self.base / "previous")
+        replacement = storage.Storage(self.root)
+        resource_admission.learn(replacement, "test", resource_admission.MIB)
+        before = path.read_bytes()
+        with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+            resource_admission.learn(store, "build", resource_admission.MIB)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(writes, [(path, False), (path, True)])
+
+    def test_swap_in_write_hook(self):
+        store = storage.Storage(self.root)
+        target = self.root / "current.txt"
+        store._atomic_write(target, "old")
+
+        def swap(path, committed):
+            self.assertEqual((path, committed), (target, False))
+            self.root.rename(self.base / "previous")
+            storage.Storage(self.root)._atomic_write(target, "new")
+
+        store.set_write_hook(swap)
+        with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+            store._atomic_write(target, "late")
+        self.assertEqual(target.read_text(), "new")
+        self.assertEqual((self.base / "previous" / target.name).read_text(), "old")
+
+    def test_direct_shutdown_marker(self):
+        old = runtime_owner.Lifecycle(storage.Storage(self.root))
+        old.unclean_shutdown()
+        self.assertTrue(old.store._read_json(old.path)["unclean_shutdown"])
+        self.root.rename(self.base / "previous")
+        fresh = storage.Storage(self.root)
+        fresh._write_json(old.path, {"seq": 3, "projects": {}})
+        before = old.path.read_bytes()
+        with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+            old.unclean_shutdown()
+        self.assertEqual(old.path.read_bytes(), before)
+
+    def test_stale_registry(self):
+        old = storage.Storage(self.root)
+        pid = old.create_project("Before")["id"]
+        registry = lifecycle_registry.LifecycleRegistry(self.root)
+        with old.stage_lock:
+            initial = registry.attach(old, claim_ns=time.time_ns())
+        self.assertEqual(initial["projects"][pid]["state"], "open")
+        self.assertTrue(registry.path.is_file() and registry.backup.is_file())
+        reference = registry.reference.read_bytes()
+        self.root.rename(self.base / "previous")
+        fresh = storage.Storage(self.root)
+        orphan = self.root / ".lia_lifecycle.json.abcdefgh.tmp"
+        fresh._atomic_write(orphan, "new")
+        with fresh.stage_lock, self.assertRaisesRegex(lifecycle_registry.RegistryError, "^storage_root_changed$"):
+            registry.attach(fresh, claim_ns=orphan.stat().st_mtime_ns + 1)
+        self.assertEqual(list(self.root.iterdir()), [orphan])
+        self.assertEqual(registry.reference.read_bytes(), reference)
+
     def test_stale_shutdown_with_busy_lock(self):
         old = storage.Storage(self.root)
         old.kernel.attach()
         with ThreadPoolExecutor(1) as pool, old.stage_lock:
+            pool.submit(old.kernel.unclean_shutdown).result(LIMIT)
+            self.assertTrue(old._read_json(self.root / "lia_lifecycle.json")["unclean_shutdown"])
             self.root.rename(self.base / "previous")
             self.root.mkdir()
             marker = pool.submit(old.kernel.unclean_shutdown)
@@ -284,8 +374,14 @@ class SharedRoot(unittest.TestCase):
             ("private", "_ROOT_STATES.get(key)", "None", "test_concurrent_open", "is not"),
             ("global", "with _LOCK_GUARD:", "key = 0\n        with _LOCK_GUARD:",
              "test_isolation", "identical"),
+            ("shared_gates", "self.kernel = _StorageKernel(store, activity=None)",
+             'self.kernel = _StorageKernel(store, activity=None)\n'
+             '        self.kernel._gates = globals().setdefault("_shared_gates", {})',
+             "test_isolation", "portão vazou entre raízes"),
             ("path", "info.st_dev, info.st_ino", "0, 0", "test_isolation", "identical"),
             ("stale", "OwnedRLock(self._check_root)", "OwnedRLock()",
+             "test_root_check_owns_lock", "StorageError not raised"),
+            ("identity", "if _root_key(path) == key:", "if True:",
              "test_isolation", "StorageError not raised"),
             ("archive", "self.kernel.publish(project_id, _entry_state(p))", "pass",
              "test_confirmed_changes", "'open' != 'archived'"),

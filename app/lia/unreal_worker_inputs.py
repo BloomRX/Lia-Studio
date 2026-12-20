@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from . import godot, local_server, unreal_adapter, unreal_plugins
 from .env_contract import redact
-from .storage import FieldError, StorageError
+from .storage import FieldError, StorageError, _root_key, _validate_root
 from .unreal_build_plan import _BuildPlanScope
 
 _MSVC_PACKAGE = "14.44.35207"
@@ -787,15 +787,18 @@ class WorkerInputs:
         plugin_files = {Path("ue") / path for path in plugins}
         try:
             project_dir = godot._local_path(project_dir)
+            project_key = _root_key(project_dir)
             if any(project_dir.is_relative_to(source) or source.is_relative_to(project_dir)
                    for source in (self.engine, self.msvc, self.kits)):
                 raise StorageError("o armazenamento precisa estar separado das instalações Unreal e SDK")
             _check_cancelled(is_cancelled)
+            _validate_root(project_dir, project_key)
             parent = project_dir / "unreal_worker"
             if not os.path.lexists(parent):
                 parent.mkdir(exist_ok=True)
             parent = godot._local_path(parent)
             with _publish_lock(parent, is_cancelled, progress) as lease:
+                _validate_root(project_dir, project_key)
                 _recover_staging(parent, lease)
                 if progress:
                     progress("inspecting_installation", None, None, None, None)
@@ -819,6 +822,7 @@ class WorkerInputs:
                         "o Windows, build e Automation. Libere espaço nesse volume e tente novamente."
                     )
                 destination = parent / (key + "-" + uuid4().hex[:8])
+                _validate_root(project_dir, project_key)
                 with TemporaryDirectory(prefix=".unreal-", dir=parent) as temporary:
                     staging = godot._local_path(Path(temporary))
                     _record_staging(lease, staging)
@@ -843,10 +847,12 @@ class WorkerInputs:
                     manifest = redact(json.dumps({"identity": identity, "files": entries})).encode("utf-8")
                     if len(manifest) > _MAX_MANIFEST:
                         raise StorageError("manifesto dos insumos Unreal acima do limite de preparação local")
+                    _validate_root(project_dir, project_key)
                     (staging / _MANIFEST).write_bytes(manifest)
                     _check_cancelled(is_cancelled)
                     if confirm_ready:
                         confirm_ready()
+                    _validate_root(project_dir, project_key)
                     staging.rename(destination)
                 _record_staging(lease)
                 return godot._local_path(destination)

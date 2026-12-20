@@ -1015,6 +1015,7 @@ def _matching_worktree(cwd, base, branch):
 
 
 def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | None]:
+    storage._check_root()  # git add também escreve no worktree guardado pela execução
     policy = record.get("execution_policy", {})
     git = snapshot_git.command if policy.get("unreal_contained") or policy.get("unattended") else _git
     exclude = ["--", ".", f":(exclude,top,literal){ENGINE_REQUEST_FILE}"] if policy.get("engine_actions") else []
@@ -1043,9 +1044,10 @@ def _capture_diff(storage, pid, record, cwd: Path) -> tuple[dict | None, dict | 
     text = patch.decode("utf-8", errors="replace")
     if redact(text) != text:
         raise StorageError("o diff contém a credencial do proprietário")
-    folder = storage.project_path(pid) / "agent_diffs"
-    folder.mkdir(exist_ok=True)
-    (folder / f"{record['id']}.diff").write_bytes(patch)
+    with storage.stage_lock:
+        folder = storage.project_path(pid) / "agent_diffs"
+        folder.mkdir(exist_ok=True)
+        (folder / f"{record['id']}.diff").write_bytes(patch)
     return {"files": files[:200], "stat": stat.stdout.decode("utf-8", errors="replace").strip()[-2000:],
             "diff_sha256": hashlib.sha256(patch).hexdigest(),
             "diff_truncated": len(patch) >= MAX_DIFF}, violation
@@ -1584,6 +1586,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             if extend_scope or new_session:
                 check_edit_checkpoint(storage, pid, prior)
         if mode == "edit" and prior is None:
+            storage._check_root()
             cwd.parent.mkdir(exist_ok=True)
             checkout = snapshot_git.output if prepared_inputs is not None or unattended else _git_out
             checkout(workspace, "worktree", "add", "-b", branch, str(cwd), base or "HEAD")

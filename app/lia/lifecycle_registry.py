@@ -379,7 +379,8 @@ def _read(path: Path, *, reference: bool = False) -> _File:
         return _File(CORRUPT, raw)
 
 
-def _atomic(path: Path, raw: bytes, *, exclusive_hook: Callable | None = None) -> None:
+def _atomic(path: Path, raw: bytes, *, check_root: Callable, exclusive_hook: Callable | None = None) -> None:
+    check_root()
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     tmp = Path(name)
@@ -389,14 +390,17 @@ def _atomic(path: Path, raw: bytes, *, exclusive_hook: Callable | None = None) -
             stream.flush()
             os.fsync(stream.fileno())
         if exclusive_hook is None:
+            check_root()
             os.replace(tmp, path)
         else:
             exclusive_hook("before_rename")
+            check_root()
             # rename no POSIX sobrescreveria o vencedor de uma corrida.
             install = os.rename if os.name == "nt" else os.link
             install(tmp, path)
             exclusive_hook("after_rename")
     finally:
+        check_root()
         tmp.unlink(missing_ok=True)
 
 
@@ -445,6 +449,8 @@ class LifecycleRegistry:
             local_app_data = Path(os.environ["LOCALAPPDATA"])
         if not root.is_absolute() or not local_app_data.is_absolute():
             raise ValueError("raiz e LOCALAPPDATA devem ser absolutos")
+        # A C3a também funciona só com o claim e um Index, sem Storage.
+        self._root_info = root.stat()
         self.path = root / "lia_lifecycle.json"
         self.backup = root / "lia_lifecycle.json.bak"
         self.reference = reference_path(root, local_app_data)
@@ -453,7 +459,19 @@ class LifecycleRegistry:
         self.hook = hook
         self.mark_uncertain = mark_uncertain
 
+    def _check_root(self):
+        try:
+            if os.path.samestat(self._root_info, self.path.parent.stat()):
+                return
+        except OSError:
+            pass
+        raise RegistryError("storage_root_changed")
+
+    def _atomic(self, path, raw, *, exclusive_hook=None):
+        _atomic(path, raw, check_root=self._check_root, exclusive_hook=exclusive_hook)
+
     def _facts(self) -> _Facts:
+        self._check_root()
         registry = _read(self.path)
         backup = _read(self.backup)
         reference = _read(self.reference, reference=True)
@@ -467,10 +485,10 @@ class LifecycleRegistry:
         _validate(data, reference=False)
         raw = _encode(data)
         if previous.version is None:
-            _atomic(self.path, raw, exclusive_hook=self.hook)
-            _atomic(self.backup, raw)
+            self._atomic(self.path, raw, exclusive_hook=self.hook)
+            self._atomic(self.backup, raw)
         elif previous.version == CORRUPT:
-            _atomic(self.path, raw)
+            self._atomic(self.path, raw)
         else:
             # Se só o .bak guarda um fato, não o substituir antes que a
             # união esteja durável. Uma queda entre as trocas deve ser segura.
@@ -479,10 +497,10 @@ class LifecycleRegistry:
                       or facts.tombstones != previous.data["tombstones"]
                       or facts.terminal != collect_terminal([previous.data])))
             if not defer:
-                _atomic(self.backup, previous.raw)
-            _atomic(self.path, raw)
+                self._atomic(self.backup, previous.raw)
+            self._atomic(self.path, raw)
             if defer:
-                _atomic(self.backup, previous.raw)
+                self._atomic(self.backup, previous.raw)
         return _File(Version(data["seq"], _digest(raw)), raw, data)
 
     def _publish(self, registry: _File) -> _File:
@@ -504,7 +522,7 @@ class LifecycleRegistry:
                     "projects": data["projects"], "deleted": deleted,
                     "ledgers": (reference.data or {}).get("ledgers", {})}
         _validate(snapshot, reference=True)
-        _atomic(self.reference, _encode(snapshot))
+        self._atomic(self.reference, _encode(snapshot))
         return registry
 
     def _commit(self, data: dict | None, facts: _Facts, *, phase: str = "") -> _File:
@@ -545,7 +563,7 @@ class LifecycleRegistry:
                 self.hook("P4")
         # Queda entre o rename exclusivo e o primeiro backup.
         if not self.backup.exists():
-            _atomic(self.backup, current.raw)
+            self._atomic(self.backup, current.raw)
         return current
 
     def _reset(self, index: Index, states: dict, facts: _Facts, action: str) -> _File:
@@ -623,6 +641,7 @@ class LifecycleRegistry:
     def attach(self, index: Index, *, claim_ns: int) -> dict:
         """Repara sob o claim. A anomalia do índice é transitória e não vai ao disco."""
         for path in (self.path, self.backup, self.reference):
+            self._check_root()
             _clean_orphans(path, claim_ns)
         facts = self._facts()
         registry, backup, reference = facts.registry, facts.backup, facts.reference

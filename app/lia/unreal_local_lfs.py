@@ -11,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from . import godot, snapshot_git
-from .storage import StorageError
+from .storage import StorageError, _root_key, _validate_root
 
 _VERSION = b"version https://git-lfs.github.com/spec/v1"
 _POINTER = re.compile(re.escape(_VERSION) + rb"\r?\noid sha256:([0-9a-f]{64})\r?\nsize (0|[1-9][0-9]{0,12})\r?\n?")
@@ -158,9 +158,11 @@ def _scratch(work):
     # directory inherits the work ACL, including the prepared AppContainer.
     folder = godot._local_path(work) / f".lfs-{uuid4().hex}"
     folder.mkdir()
+    key = _root_key(folder)
     try:
         yield folder
     finally:
+        _validate_root(folder, key)
         shutil.rmtree(folder)
 
 
@@ -168,10 +170,12 @@ def _scratch(work):
 def materialized(project, work, quarantine, is_cancelled=None):
     """Restore exact pointer bytes before the closing Git checkpoint, or quarantine."""
     changed = []
+    project_key = _root_key(project)
     try:
         pointers = _pointers(project, is_cancelled)
         if pointers:
             objects = _objects(project, pointers, is_cancelled)
+            _validate_root(project, project_key)
             with _scratch(work) as staged:
                 for index, (_, _, mode, oid, size) in enumerate(pointers):
                     _check_cancelled(is_cancelled)
@@ -187,6 +191,7 @@ def materialized(project, work, quarantine, is_cancelled=None):
                     with _read(target, info) as stream:
                         if stream.read(_POINTER_LIMIT + 1) != raw or stat.S_IMODE(info.st_mode) != mode:
                             raise StorageError(f"o ponteiro LFS mudou antes da materialização ({target.name})")
+                    _validate_root(project, project_key)
                     (staged / str(index)).replace(target)
                     changed.append(pointer)
         yield
@@ -195,6 +200,7 @@ def materialized(project, work, quarantine, is_cancelled=None):
     finally:
         if changed and not quarantine.is_set():
             try:
+                _validate_root(project, project_key)
                 for target, _, mode, oid, size in changed:
                     info = _regular(target)
                     if info.st_size != size or stat.S_IMODE(info.st_mode) != mode:
@@ -206,6 +212,7 @@ def materialized(project, work, quarantine, is_cancelled=None):
                         pointer.write_bytes(raw)
                         pointer.chmod(mode)
                         _regular(target)
+                        _validate_root(project, project_key)
                         pointer.replace(target)
             except (OSError, StorageError) as exc:
                 quarantine.set()

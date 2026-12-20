@@ -462,6 +462,7 @@ class WorkerEngine:
 
         state = "failed"
         try:
+            self.storage._check_root()
             root = self.prepared_inputs.prepare(
                 self.dir, is_cancelled, plugins=plugins, progress=progress, confirm_ready=confirm_ready,
                 snapshot_bytes=snapshot_bytes)
@@ -499,6 +500,7 @@ class WorkerEngine:
         return base
 
     def _snapshot_tree(self, base):
+        self.storage._check_root()
         tree = _tree(self.dir, self.cwd, base, self.record["execution_policy"]["write_paths"])
         if not unreal_adapter.GIT_COMMIT.fullmatch(tree):
             raise StorageError("a árvore Git do snapshot Unreal é inválida")
@@ -517,6 +519,7 @@ class WorkerEngine:
             commit = self._snapshots[path]
             _clean_snapshot(path, commit)
             return path, commit
+        self.storage._check_root()
         for folder in (self.snapshot_root.parent, self.snapshot_root):
             _private_directory(folder)
         if os.path.lexists(revision_dir):
@@ -524,6 +527,7 @@ class WorkerEngine:
         if snapshot_bytes is None:
             snapshot_bytes = _snapshot_size(self.cwd, tree, include_lfs=self._prepared_root is not None)
         _check_snapshot_space(self.snapshot_root, snapshot_bytes)
+        self.storage._check_root()
         if self._prepared_root is not None:
             if os.name == "nt":
                 from .windows_appcontainer import create_work_directory
@@ -534,6 +538,7 @@ class WorkerEngine:
         commit = runtime._git_out(self.cwd, "-c", "commit.gpgSign=false", "-c", "user.name=Lia Studio", "-c",
                                   "user.email=studio@lia.local", "commit-tree", tree, "-p", base,
                                   "-m", "Snapshot de validação do worker")
+        self.storage._check_root()
         snapshot_git.output(self.cwd, "worktree", "add", "--detach", str(path), commit)
         _clean_snapshot(path, commit)
         self._snapshots[path] = commit

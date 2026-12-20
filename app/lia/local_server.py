@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 
 from .env_contract import Profile, env_for, redact
-from .storage import StorageError
+from .storage import StorageError, _root_key, _validate_root
 
 LOCK_NAME = ".lia-server"
 MAX_INFO = 512
@@ -32,8 +32,9 @@ def _digest_owner_token(token):
 
 def enroll_owner(root):
     token = secrets.token_urlsafe(32)
-    with claim(root, ("127.0.0.1", 0)):
+    with claim(root, ("127.0.0.1", 0)) as check_root:
         path = root / OWNER_VERIFIER
+        check_root()
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -91,7 +92,7 @@ def reset_owner(root, *, confirm):
     if os.name != "nt":
         raise StorageError("a redefinição local exige Windows 11 com Windows Hello")
     from . import windows_consent
-    with claim(root, ("127.0.0.1", 0)):
+    with claim(root, ("127.0.0.1", 0)) as check_root:
         found = _owner_file(root)
         if found is None:
             raise StorageError("este armazenamento ainda não tem credencial; use --init-owner")
@@ -100,6 +101,7 @@ def reset_owner(root, *, confirm):
         if not confirm():
             raise StorageError("redefinição cancelada")
         windows_consent.verify_at_desktop("Lia Studio: redefinir a credencial do proprietário e suspender autorizações anteriores.")
+        check_root()
         current = _owner_file(root)
         if current is None or current[1] != original or current[1].st_mtime_ns != original.st_mtime_ns:
             raise StorageError("o verificador mudou durante a confirmação; revise o armazenamento e repita")
@@ -109,14 +111,17 @@ def reset_owner(root, *, confirm):
                        "generation": secrets.token_hex(16)}
         temporary = None
         try:
+            check_root()
             with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=root, prefix=".lia-owner-", delete=False) as stream:
                 temporary = stream.name
                 json.dump(replacement, stream)
                 stream.flush()
                 os.fsync(stream.fileno())
+            check_root()
             os.replace(temporary, path)
         finally:
             if temporary is not None and os.path.exists(temporary):
+                check_root()
                 os.unlink(temporary)
         return token
 
@@ -232,15 +237,21 @@ def active(root):
 @contextmanager
 def claim(root, address):
     root.mkdir(parents=True, exist_ok=True)
+    key = _root_key(root)
+
+    def check_root():
+        _validate_root(root, key)
+
     with _file(root, create=True) as stream:
         if not _acquire(stream):
             raise StorageError("já existe um Studio ativo para este armazenamento")
         try:
+            check_root()
             host, port = address
             stream.seek(1)
             stream.write(redact(json.dumps({"host": host, "port": port})).encode("ascii"))
             stream.truncate()
-            yield
+            yield check_root
         finally:
             stream.truncate(0)
             _release(stream)

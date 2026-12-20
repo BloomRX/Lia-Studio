@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from threading import Lock
 from time import monotonic
 
-from .storage import Storage, StorageError
+from .storage import StorageError
 
 MIB = 1024 ** 2
 # Provisional startup reservations, in MiB. Steady-state use is reflected in the
@@ -37,6 +37,7 @@ def configure(storage):
 
 
 def _read_estimates(storage):
+    storage._check_root()
     path = storage.projects_dir / ESTIMATES_FILE
     if path.is_symlink():
         return {}
@@ -59,13 +60,14 @@ def _estimate_bytes(kind, storage):
 def learn(storage, kind, peak_bytes):
     if kind not in STARTUP_MIB or type(peak_bytes) is not int or peak_bytes <= 0:
         return
-    with _lock:
+    # check/reserve já podem chegar sob L1. Nunca esperar por L1 sob _lock.
+    with storage.stage_lock, _lock:
         estimates = _read_estimates(storage)
         previous = estimates.get(kind, STARTUP_MIB[kind])
         peak = min(MAX_STARTUP_MIB, (peak_bytes + MIB - 1) // MIB)
         estimates[kind] = max(STARTUP_MIB[kind], (3 * previous + peak + 3) // 4)
         try:
-            Storage._atomic_write(storage.projects_dir / ESTIMATES_FILE, json.dumps(estimates, sort_keys=True))
+            storage._atomic_write(storage.projects_dir / ESTIMATES_FILE, json.dumps(estimates, sort_keys=True))
         except OSError:
             logging.getLogger(__name__).warning("Não foi possível gravar as estimativas de admissão.")
 

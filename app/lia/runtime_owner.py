@@ -102,6 +102,7 @@ class Lifecycle:
     def unclean_shutdown(self):
         # O prazo pode ter vencido com L1 ocupada. Não chamar _write_json,
         # que espera por L1, nem substituir dados corrompidos por um registro vazio.
+        self.store._check_root()
         path = self.path
         if path.is_symlink():
             raise StorageError("registro de ciclo de vida inválido")
@@ -119,7 +120,7 @@ class Lifecycle:
             previous = None
             record = data = self._initial_timeout()
         data["unclean_shutdown"] = True
-        Storage._atomic_write(path, json.dumps(record, ensure_ascii=False), expected=previous)
+        self.store._write_shutdown_marker(json.dumps(record, ensure_ascii=False), expected=previous)
 
 
 class Admissions:

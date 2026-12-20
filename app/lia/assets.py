@@ -4,6 +4,7 @@ Fonte, licença e categoria são DECLARAÇÕES do usuário. Hash verifica apenas
 integridade dos bytes, nunca direitos, qualidade visual, build ou uso no jogo.
 """
 from __future__ import annotations
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -232,11 +233,14 @@ def materialize_resource(storage: Storage, project_id: str, link_id, data):
         final = parent / link_id
         if os.path.lexists(final):
             return _staged_asset(final, leaf, provenance)
-        with resource_admission.reserve("archive"), TemporaryDirectory(prefix=".archive-", dir=parent) as temporary:
+        with resource_admission.reserve("archive"), ExitStack() as stack:
+            storage._check_root()
+            temporary = stack.enter_context(TemporaryDirectory(prefix=".archive-", dir=parent))
             stage = Path(temporary) / "ready"
             stage.mkdir()
             result = resource_archive.copy_member(source, stage / leaf)
             record = {**provenance, **result}
+            storage._check_root()
             with (stage / "receipt.json").open("x", encoding="utf-8") as stream:
                 stream.write(redact(json.dumps(record, ensure_ascii=False, sort_keys=True)))
             with storage.stage_lock:
@@ -246,6 +250,7 @@ def materialize_resource(storage: Storage, project_id: str, link_id, data):
                     raise StorageError("a origem ou os direitos do recurso mudaram durante a preparação")
                 if os.path.lexists(final):
                     return _staged_asset(final, leaf, provenance)
+                storage._check_root()
                 stage.rename(final)
         return {**record, "staged_path": str(final / leaf), "reused": False}
     except OSError as exc:

@@ -15,7 +15,7 @@ import time
 
 from .env_contract import ChildEnv, Profile as EnvProfile, require_child_env
 from . import engine_process, godot
-from .storage import StorageError
+from .storage import StorageError, _root_key, _validate_root
 from .unreal_build_plan import _BuildPlanScope, _prepare_replay, _read_instructions, _writable_output
 from .windows_appcontainer import Profile
 
@@ -82,6 +82,7 @@ class UnrealBuildExecution:
         self._env = env
         self._memory_limit_bytes = memory_limit_bytes
         self._target_query = target_query
+        self._project_key = _root_key(scope.project) if target_query is not None else None
         self._lock = Lock()
         self._wait_lock = Lock()
         self._cancelled = False
@@ -182,6 +183,7 @@ class UnrealBuildExecution:
                     return engine_process.CANCEL_EXIT_CODE
                 _remaining(deadline)
                 _writable_output(str(destination), self._scope.project)
+                _validate_root(self._scope.project, self._project_key)
                 candidate.replace(destination)
         except (ValueError, StorageError, RecursionError) as error:
             self._append(self._stderr, f"\n[Unreal] TargetInfo recusado. {error}\n".encode("utf-8", errors="replace"))
