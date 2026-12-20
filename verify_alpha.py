@@ -62,6 +62,7 @@ CHECKS = {
     "c3a_registry": ("C3a | B11u, B12u, B12v", [sys.executable, "tests/p05/c3a/test_registry.py", "-v"]),
     "c3a_crashes": ("C3a | Recuperação após queda", [sys.executable, "tests/p05/c3a/test_crashes.py"]),
     "c3a_mutants": ("Mutantes C3a v4", [sys.executable, "tests/p05/c3a/mutants.py"]),
+    "c3b_kernel": ("C3b | B4u, B5u, B17u e mutantes", [sys.executable, "tests/p05/test_kernel.py", "-v"]),
     "permissions": ("Política efetiva mínima (sem executor)", [sys.executable, "tests/test_permissions.py"]),
     "registry": ("Tool Registry e preflight estático", [sys.executable, "tests/test_tool_registry.py"]),
     "runtime_policy": ("Grants locais aplicados às operações restritas", [sys.executable, "tests/test_runtime_policy.py"]),
@@ -144,7 +145,7 @@ CHECKS = {
 }
 
 PARTS = (
-    ("Core: armazenamento e preparação", ("sandbox", "runtime_owner", "locks", "c3a_registry", "c3a_crashes", "c3a_mutants", "core-1")),
+    ("Core: armazenamento e preparação", ("sandbox", "runtime_owner", "locks", "c3a_registry", "c3a_crashes", "c3a_mutants", "c3b_kernel", "core-1")),
     ("Core: plano, Sessions, handoff e evidências", ("core-2",)),
     ("Core: etapas, QA, Skills e catálogos", ("core-3",)),
     ("HTTP: origem, bloqueios e decisões", ("core-4",)),

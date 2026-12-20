@@ -14,8 +14,9 @@ import threading
 import uuid
 import weakref
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
-from typing import Any, Dict, List, NoReturn, Optional
+from typing import Any, Callable, Dict, List, NoReturn, Optional
 
 from .env_contract import ContractError, owner_guard, redact
 
@@ -188,6 +189,41 @@ def _decode_json(text: str, name: str) -> Any:
     return raw
 
 
+class OwnedRLock:
+    """L1 reentrante, com consulta de posse local à thread, sem API privada."""
+
+    def __init__(self):
+        stage_lock = threading.RLock()
+        self._lock = stage_lock
+        self._local = threading.local()
+
+    # A trava observada e a exposta pelo Storage representam a mesma L1.
+    def __eq__(self, other):
+        return self is other or self._lock is other
+
+    def __hash__(self):
+        return hash(self._lock)
+
+    def held_by_me(self) -> bool:
+        return getattr(self._local, "depth", 0) > 0
+
+    def acquire(self, blocking=True, timeout=-1) -> bool:
+        if not self._lock.acquire(blocking, timeout):
+            return False
+        self._local.depth = getattr(self._local, "depth", 0) + 1
+        return True
+
+    def release(self) -> None:
+        self._lock.release()
+        self._local.depth -= 1
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+
+
 class Storage:
     def __init__(self, projects_dir: Optional[Path] = None):
         self.projects_dir = (projects_dir or default_projects_dir()).resolve()
@@ -195,7 +231,12 @@ class Storage:
         self._index_path = self.projects_dir / INDEX_FILE
         # Instâncias do mesmo armazenamento compartilham a seção crítica.
         with _LOCK_GUARD:
-            self.stage_lock = _STORE_LOCKS.setdefault(self.projects_dir, threading.RLock())
+            self.stage_lock = _STORE_LOCKS.setdefault(self.projects_dir, OwnedRLock())
+
+    def set_write_hook(self, hook: Callable[[Path, bool], None] | None) -> None:
+        """Configure antes do uso. False permite vetar a escrita, True confirma a troca."""
+        # Manter a chamada estática dos escritores sem instância e isolar cada raiz.
+        self._atomic_write = partial(Storage._atomic_write, hook=hook)
 
     # ---- índice de projetos ----
     def _read_index(self) -> Dict[str, Any]:
@@ -760,7 +801,7 @@ class Storage:
 
     @staticmethod
     def _atomic_write(path: Path, content: str, *, newline: str | None = None,
-                      expected: str | None = None) -> None:
+                      expected: str | None = None, hook: Callable[[Path, bool], None] | None = None) -> None:
         if not isinstance(content, str):
             raise StorageError("conteúdo deve ser texto")
         safe = redact(content)
@@ -774,6 +815,8 @@ class Storage:
             encoded = content.encode("utf-8")
         except UnicodeError as exc:
             raise StorageError("texto contém caracteres Unicode inválidos") from exc
+        if hook is not None:
+            hook(path, False)
         path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
         try:
@@ -787,6 +830,8 @@ class Storage:
             if expected is not None and Storage._json_text(path) != expected:
                 raise _project_conflict()
             os.replace(tmp, path)
+            if hook is not None:
+                hook(path, True)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)

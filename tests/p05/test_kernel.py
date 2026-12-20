@@ -1,0 +1,785 @@
+"""C3b. Transmissor e persistência sintéticos, com a bancada C0."""
+import sys
+from pathlib import Path
+
+if __name__ == "__main__" and "p05.sandbox" not in sys.modules:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    import verify_alpha
+
+    command = [sys.executable, "tests/p05/test_kernel.py", *sys.argv[1:]]
+    raise SystemExit(0 if verify_alpha.check("C3b", command) else 1)
+
+from p05 import sandbox
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, ExitStack
+from functools import cached_property
+from hashlib import sha256
+import random
+import threading
+import time
+from types import ModuleType
+import unittest
+from unittest.mock import patch
+import uuid
+
+from app.lia import kernel, storage
+from p05 import fakes, lockdep
+
+PID, TOKEN = "alpha", "a.0"
+ARCHIVE = (PID, "archive", TOKEN, "request")
+SEED = 20261219
+LIMIT = 4
+PROBES = ("agent", "queued_memory", "queued_persisted", "chain",
+          "godot", "editor", "unreal", "parser")
+
+
+def held():
+    return tuple(lock.name for lock in getattr(lockdep._local, "held", ()))
+
+
+class Store:
+    """Mesmo formato do attach e dos recibos da C3a. Nenhum índice em disco."""
+
+    def __init__(self, events):
+        self.stage_lock = storage.OwnedRLock()
+        self.events = events
+        self.projects = {PID: dict(lineage="a", epoch=0, state="open"),
+                         "beta": dict(lineage="b", epoch=0, state="open")}
+        self.replay = {}
+
+    def attach(self):
+        return dict(projects=self.projects, replay=self.replay)
+
+    def commit(self, pid, action, token, request_id):
+        if not self.stage_lock.held_by_me() or held() != ("storage.stage_lock",):
+            raise AssertionError("commit exige só L1")
+        project = self.projects[pid]
+        state = {"archive": "archived", "reopen": "open", "delete": "deleted", "accept-index": "open"}[action]
+        if action == "accept-index":
+            project["lineage"] = "reconciled"
+        project.update(state=state, epoch=project["epoch"] + 1)
+        new = f"{project['lineage']}.{project['epoch']}"
+        record = dict(pid=pid, action=action, request_id=request_id, from_token=token,
+                      to_token=new, result=dict(pid=pid, state=state, token=new))
+        self.replay[pid] = [*self.replay.get(pid, []), record][-64:]
+        self.events("commit")
+        return record
+
+
+class Activity:
+    def __init__(self):
+        self.active = set()
+        self.jobs = set()
+        self.probes = []
+        self.signalled = []
+
+    def busy(self, pid):
+        self.probes.append(held())
+        return bool(self.active)
+
+    def drafts(self, pid):
+        return frozenset(self.jobs)
+
+    def cancel_drafts(self, pid, jobs):
+        if held() != ("storage.stage_lock",):
+            raise AssertionError("pedido de cancelamento fora de L1")
+        self.jobs.difference_update(jobs)
+        return [lambda: self.signalled.append((jobs, held()))]
+
+
+def fixture(events=None):
+    events = events or fakes.Hooks()
+    k = kernel.Kernel(Store(events), Activity(), hook=events)
+    k.attach()
+    return k
+
+
+def response(operation, *args, **kwargs):
+    try:
+        return 200, operation(*args, **kwargs)
+    except kernel.KernelError as error:
+        return error.status, error.payload
+
+
+def sender(k, events):
+    with k.lease(PID, "chat", lambda: events("cancel"), TOKEN) as lease:
+        events("pre_probe")
+        with lease.transmit():
+            events("in_transmit")
+            events("received")
+
+
+def drain_or_done(pool, k, **options):
+    # O controle pode chegar à espera ou, num mutante, confirmar imediatamente.
+    # Ambos desbloqueiam o ensaio. Um watchdog nunca conta como mutante morto.
+    ready = threading.Event()
+    wait = k.G.wait
+    observed = []
+
+    def waiting(timeout):
+        observed.append((k.stage_lock.held_by_me(), timeout))
+        ready.set()
+        return wait(timeout)
+
+    k.G.wait = waiting
+    future = pool.submit(response, k.transition, *ARCHIVE, **options)
+    future.add_done_callback(lambda _: ready.set())
+    if not ready.wait(LIMIT):
+        raise TimeoutError("a transição não chegou à drenagem")
+    return future, observed
+
+
+def get(k):
+    with k.request(), k.stage_lock:
+        return k.current(PID)
+
+
+class Races(unittest.TestCase):
+    def test_b3u_transmitting(self):
+        events = fakes.Hooks()
+        k = fixture(events)
+        arrived, release = events.pause("in_transmit")
+        with ThreadPoolExecutor(2) as pool:
+            effect = pool.submit(response, sender, k, events)
+            # Se um mutante esperar, o envio termina nessa espera e o contexto
+            # sai antes da revalidação. Não depender de uma janela de 50 ms.
+            events.actions["after_drain_before_commit"] = lambda: effect.result(LIMIT)
+            try:
+                self.assertTrue(arrived.wait(LIMIT))
+                change, waits = drain_or_done(pool, k)
+            finally:
+                release.set()
+            self.assertEqual(effect.result(LIMIT)[0], 200)
+            self.assertEqual(change.result(LIMIT), (409, {"code": "inflight"}),
+                             "arquivamento sem consentimento durante envio")
+        self.assertFalse(waits, "sem consentimento não há drenagem do lease")
+        self.assertEqual([name for _, name in events.events],
+                         ["pre_probe", "between_check_and_send", "in_transmit", "received"])
+        self.assertEqual(k.current(PID), {"state": "open", "token": TOKEN})
+        self.assertEqual((k.seq, k.storage.replay), (0, {}))
+        self.assertEqual(response(k.transition, *ARCHIVE)[0], 200)
+
+    def test_b3u_exit_during_probe(self):
+        for consent in (False, True):
+            with self.subTest(consent=consent), ExitStack() as context:
+                k = fixture()
+                signals = []
+                lease = context.enter_context(k.lease(PID, "preview", lambda: signals.append(held())))
+                context.enter_context(lease.transmit())
+
+                def finish(pid):
+                    if not lease.revoked:
+                        self.assertFalse(held())
+                        self.assertEqual(k.current(pid)["state"], "closing")
+                        context.close()
+                    return False
+
+                with patch.object(k.activity, "busy", finish):
+                    outcome = response(k.transition, *ARCHIVE, consent)
+                self.assertFalse(signals, "callback de lease já encerrado")
+                if consent:
+                    self.assertEqual(outcome[0], 200)
+                else:
+                    self.assertEqual(outcome, (409, {"code": "inflight"}))
+                    self.assertEqual((k.seq, k.storage.replay), (0, {}))
+                    self.assertEqual(response(k.transition, *ARCHIVE)[0], 200)
+
+    def race(self, pool, point):
+        events = fakes.Hooks()
+        k = fixture(events)
+        late = point == "after_drain_before_commit"
+        arrived, release = events.pause("pre_probe" if late else point)
+        drained, commit = events.pause(point) if late else (None, None)
+        effect = pool.submit(response, sender, k, events)
+        try:
+            self.assertTrue(arrived.wait(LIMIT))
+            if point == "pre_probe":
+                status, _ = response(k.transition, *ARCHIVE, True)
+                release.set()
+            elif late:
+                change = pool.submit(response, k.transition, *ARCHIVE, True)
+                self.assertTrue(drained.wait(LIMIT))
+                release.set()
+                effect.result(LIMIT)
+                commit.set()
+                status, _ = change.result(LIMIT)
+            else:
+                change, _ = drain_or_done(pool, k, cancel_inflight=True)
+                release.set()
+                status, _ = change.result(LIMIT)
+            sent, result = effect.result(LIMIT)
+        finally:
+            release.set()
+            if late:
+                commit.set()
+        marks = [n for n, name in events.events if name == "received"]
+        commits = [n for n, name in events.events if name == "commit"]
+        self.assertEqual((status, len(commits)), (200, 1))
+        self.assertFalse(any(n > commits[0] for n in marks), "recebimento após o commit")
+        if sent == 409:
+            self.assertEqual(marks, [], "recusa com recebimento")
+            self.assertEqual(result, {"code": "refused", "transmitted": False})
+        refused = point == "pre_probe" or late
+        self.assertEqual((sent, len(marks)), (409, 0) if refused else (200, 1))
+        self.assertEqual(k.current(PID)["state"], "archived")
+
+    def test_b4u(self):
+        points = ["pre_probe", "between_check_and_send", "in_transmit", "after_drain_before_commit"] * 75
+        random.Random(SEED).shuffle(points)
+        with ThreadPoolExecutor(2) as pool:
+            for index, point in enumerate(points):
+                with self.subTest(iteration=index, point=point):
+                    self.race(pool, point)
+
+    def test_b4u_pre_probe(self):
+        with ThreadPoolExecutor(2) as pool:
+            self.race(pool, "pre_probe")
+
+    def test_b4u_between_check_and_send(self):
+        with ThreadPoolExecutor(2) as pool:
+            self.race(pool, "between_check_and_send")
+
+    def stuck(self, seconds, deadline):
+        events = fakes.Hooks()
+        k = fixture(events)
+        arrived, release = threading.Event(), threading.Event()
+
+        def block():
+            arrived.set()
+            release.wait(seconds)
+
+        events.actions["in_transmit"] = block
+        with ThreadPoolExecutor(2) as pool:
+            effect = pool.submit(response, sender, k, events)
+            try:
+                self.assertTrue(arrived.wait(LIMIT))
+                start = time.monotonic()
+                change, waits = drain_or_done(pool, k, deadline_total=deadline, cancel_inflight=True)
+                before = time.monotonic()
+                snapshot = get(k)
+                latency = time.monotonic() - before
+                status, result = change.result(deadline + .5)
+                elapsed = time.monotonic() - start
+                state = k.current(PID)
+                self.assertFalse(effect.done())
+                if seconds == 10:
+                    print(f"B5u | GET {latency * 1000:.2f} ms | transição {elapsed:.3f} s | {status} {result}")
+                    effect.result(seconds + 1)
+            finally:
+                release.set()
+            self.assertEqual(effect.result(LIMIT)[0], 200)
+        names = [name for _, name in events.events]
+        if "commit" in names:
+            self.assertLess(names.index("received"), names.index("commit"), "commit durante o envio")
+        self.assertLess(latency, .2, "GET bloqueado pela transição")
+        self.assertEqual(snapshot["state"], "closing")
+        self.assertTrue(waits)
+        for owned, delay in waits:
+            self.assertFalse(owned, "drenagem sob L1")
+            self.assertGreater(delay, 0)
+            self.assertLessEqual(delay, deadline)
+        self.assertGreaterEqual(elapsed, deadline - .02)
+        self.assertLessEqual(elapsed, deadline + .5)
+        self.assertEqual((status, result), (409, {"code": "effect_in_progress", "uncertain": True}))
+        self.assertEqual(state, {"state": "open", "token": TOKEN})
+        self.assertEqual(names.count("cancel"), 1)
+        self.assertNotIn("commit", names)
+        self.assertEqual(response(k.transition, *ARCHIVE)[0], 200)
+        self.assertEqual(k.current(PID)["state"], "archived")
+
+    def test_b5u(self):
+        self.stuck(10, 5)
+
+    def test_b5u_same_tick(self):
+        # No mesmo tick, (8192 + .45) - 8192 excede .45. Só o relógio
+        # do kernel é controlado. A espera da Condition e o GET são reais.
+        with fakes.Clock(start=8192).inject(kernel):
+            self.stuck(2, .45)
+
+    def test_b17u_active(self):
+        for probe in PROBES:
+            with self.subTest(probe=probe):
+                k = fixture()
+                k.activity.active.add(probe)
+                with k.lease(PID, "chat", lambda: self.fail("cancelamento com sonda ativa")):
+                    self.assertEqual(response(k.transition, *ARCHIVE, True),
+                                     (409, {"code": "project_busy"}))
+                self.assertEqual(k.current(PID)["state"], "open")
+                self.assertFalse(k.storage.replay)
+
+    def test_b17u_after_drain(self):
+        with ThreadPoolExecutor(1) as pool:
+            for probe in PROBES:
+                events = fakes.Hooks()
+                k = fixture(events)
+                arrived, release = events.pause("after_drain_before_commit")
+                change = pool.submit(response, k.transition, *ARCHIVE)
+                try:
+                    self.assertTrue(arrived.wait(LIMIT))
+                    k.activity.active.add(probe)
+                finally:
+                    release.set()
+                self.assertEqual(change.result(LIMIT), (409, {"code": "project_busy"}),
+                                 f"sonda tardia ignorada ({probe})")
+                self.assertEqual(k.activity.probes, [(), ("storage.stage_lock",)])
+                self.assertEqual(k.current(PID)["state"], "open")
+                self.assertFalse(k.storage.replay)
+
+    def test_b17u_draft(self):
+        k = fixture()
+        k.activity.jobs.add("draft")
+        signals = []
+        with k.lease(PID, "draft-job", lambda: signals.append(held())) as lease:
+            self.assertEqual(response(k.transition, *ARCHIVE), (409, {"code": "inflight"}))
+            self.assertEqual(response(k.transition, *ARCHIVE, "false"), (409, {"code": "inflight"}))
+            self.assertFalse(k.activity.signalled or signals or lease.revoked)
+            self.assertEqual(response(k.transition, *ARCHIVE, True)[0], 200)
+            self.assertTrue(lease.revoked)
+        self.assertEqual(signals, [()], "lease sem sinal de cancelamento")
+        self.assertEqual(k.activity.signalled, [({"draft"}, ())])
+
+
+
+class Invariants(unittest.TestCase):
+    def setUp(self):
+        self.k = fixture()
+
+    @cached_property
+    def root(self):
+        root = sandbox.ROOT / "projects" / uuid.uuid4().hex
+        root.mkdir()  # Herdar a ACL da raiz descartável da C0 no Windows.
+        return root
+
+    @contextmanager
+    def refuses(self, code, status=409):
+        with self.assertRaises(kernel.KernelError, msg=f"faltou {code}") as failure:
+            yield
+        self.assertEqual((failure.exception.status, failure.exception.code), (status, code))
+
+    def test_owned_rlock(self):
+        first = storage.Storage(self.root)
+        second = storage.Storage(self.root)
+        lock = first.stage_lock
+        self.assertIs(lock, second.stage_lock)
+        self.assertFalse(lock.held_by_me())
+
+        def contend():
+            self.assertFalse(lock.held_by_me())
+            self.assertFalse(lock.acquire(blocking=False))
+            self.assertFalse(lock.acquire(timeout=.01))
+            with self.assertRaises(RuntimeError):
+                lock.release()
+            self.assertFalse(lock.held_by_me())
+
+        with ThreadPoolExecutor(1) as pool, lock:
+            with lock:
+                self.assertTrue(lock.held_by_me())
+            self.assertTrue(lock.held_by_me())
+            pool.submit(contend).result(LIMIT)
+            self.assertTrue(lock.held_by_me())
+        self.assertFalse(lock.held_by_me())
+
+    def test_write_hook(self):
+        first = storage.Storage(self.root)
+        other = storage.Storage(self.root / "other")
+        target = self.root / "background.txt"
+        seen = []
+
+        def on_write(path, committed):
+            if path.name == "veto":
+                raise storage.StorageError("recusado")
+            seen.append((path, committed))
+            self.k.on_write(path, committed)
+
+        first.set_write_hook(on_write)
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(first._atomic_write, target, "inicial").result(LIMIT)
+        self.assertEqual(seen, [(target, False), (target, True)])
+        self.assertEqual(self.k.seq, 1)
+        with self.assertRaises(storage.StorageError):
+            first._atomic_write(self.root / "absent" / "veto", "")
+        self.assertFalse((self.root / "absent").exists())
+        with patch.object(storage.os, "replace", side_effect=OSError), self.assertRaises(OSError):
+            first._atomic_write(target, "falha")
+        self.assertEqual(target.read_text(), "inicial")
+        self.assertEqual(seen[-1], (target, False))
+        other._atomic_write(other.projects_dir / "isolado", "ok")
+        storage.Storage._atomic_write(self.root / "static", "ok")
+        self.assertEqual(self.k.seq, 1)
+
+    def test_reentrant(self):
+        k = self.k
+        with k.lease(PID, "preview", lambda: None) as lease, k.stage_lock, k.stage_lock:
+            with self.refuses("transition_under_stage_lock", 500):
+                k.transition(*ARCHIVE)
+            with self.assertRaisesRegex(AssertionError, "transmissão sob L1"):
+                with lease.transmit():
+                    pass
+            self.assertFalse(lease.transmitting)
+        self.assertEqual(k.current(PID)["state"], "open")
+
+    def test_cleanup_and_shutdown(self):
+        k = self.k
+        with self.assertRaises(OSError), k.request(), k.admit(PID, "mutation", TOKEN):
+            self.assertEqual(k.global_inflight, 1)
+            self.assertFalse(held())
+            raise OSError
+        self.assertEqual((k.global_inflight, k.seq), (0, 1))
+        with k.lease(PID, "chat", lambda: None) as lease:
+            with self.assertRaises(OSError), lease.transmit():
+                self.assertTrue(lease.transmitting)
+                self.assertFalse(held())
+                raise OSError
+            self.assertFalse(lease.transmitting, "envio ficou marcado")
+            self.assertEqual(response(k.transition, *ARCHIVE), (409, {"code": "inflight"}))
+        with self.refuses("refused"), lease.transmit():
+            pass
+        self.assertEqual(response(k.transition, *ARCHIVE)[0], 200)
+        signals = []
+        with k.lease("beta", "chat", lambda: signals.append(held())) as active:
+            k.close_admissions()
+            k.cancel_leases()
+            with self.refuses("shutting_down", 503), active.transmit():
+                pass
+        self.assertEqual(signals, [()])
+        for cm in (k.request(), k.admit("beta", "mutation"), k.lease("beta", "preview", lambda: None)):
+            with self.refuses("shutting_down", 503), cm:
+                pass
+        with self.refuses("shutting_down", 503):
+            k.transition(*ARCHIVE)
+
+    def test_reopen_revokes_old_lease(self):
+        k = self.k
+        with k.lease(PID, "chat", lambda: None) as lease:
+            k.transition(*ARCHIVE, True)
+            with self.refuses("project_archived"), k.admit(PID, "mutation"):
+                pass
+            k.transition(PID, "reopen", "a.1", "second")
+            with self.refuses("refused"), lease.transmit():
+                pass
+        with self.refuses("lifecycle_stale"), k.admit(PID, "mutation", TOKEN):
+            pass
+        k.transition(PID, "delete", "a.2", "delete")
+        with self.refuses("deleted"), k.lease(PID, "preview", lambda: None):
+            pass
+        with self.refuses("deleted"):
+            k.transition(PID, "reopen", "a.3", "new")
+
+    def test_replay(self):
+        k = self.k
+        for token, rid in ((None, "x"), (TOKEN, "")):
+            with self.refuses("precondition_required", 428):
+                k.transition(PID, "archive", token, rid)
+        first = k.transition(*ARCHIVE)
+        k.transition(PID, "reopen", "a.1", "second")
+        self.assertEqual(k.seq, 2)
+        restarted = kernel.Kernel(k.storage, Activity())
+        restarted.attach()
+        for instance in (k, restarted):
+            result = instance.transition(*ARCHIVE)
+            self.assertTrue(result["replayed"])
+            self.assertEqual(result["result"], first["result"])
+            self.assertEqual(result["current"], {"state": "open", "token": "a.2"})
+            for pid, action, token in ((PID, "delete", TOKEN), (PID, "archive", "a.2"),
+                                       ("beta", "archive", TOKEN)):
+                with self.refuses("idempotency_conflict"):
+                    instance.transition(pid, action, token, "request")
+            with self.refuses("lifecycle_stale"):
+                instance.transition(PID, "archive", TOKEN, "new")
+
+    def test_accept_index_only_from_diverged(self):
+        store = Store(fakes.Hooks())
+        store.projects[PID]["state"] = "diverged"
+        k = kernel.Kernel(store, Activity())
+        k.attach()
+        with self.refuses("diverged"):
+            k.transition(*ARCHIVE)
+        outcome = k.transition(PID, "accept-index", TOKEN, "sync")
+        self.assertEqual(outcome["current"], {"state": "open", "token": "reconciled.1"})
+        with self.refuses("lifecycle_stale"):
+            k.transition(*ARCHIVE)
+
+    @contextmanager
+    def detached_worker(self, *, cooperative=True):
+        k = self.k
+        started, finish = threading.Event(), threading.Event()
+        signals = []
+
+        def cancel():
+            signals.append(held())
+            if cooperative:
+                finish.set()
+
+        def send(lease):
+            with lease.transmit():
+                started.set()
+                if not finish.wait(LIMIT):
+                    raise TimeoutError("worker sem liberação")
+
+        with ThreadPoolExecutor(1) as pool:
+            with k.lease(PID, "draft-job", cancel) as lease:
+                worker = pool.submit(send, lease)
+                self.assertTrue(started.wait(LIMIT))
+            try:
+                self.assertTrue(lease.revoked)
+                self.assertTrue(lease.transmitting)
+                yield lease, signals
+            finally:
+                finish.set()
+                worker.result(LIMIT)
+        self.assertFalse(lease.transmitting)
+
+    def test_cancel_after_lease_exit(self):
+        k = self.k
+        with ThreadPoolExecutor(1) as pool, self.detached_worker() as (lease, signals):
+            # O sinal deve ter ocorrido antes da primeira espera ou do retorno.
+            # Em caso de falha, a saída da fixture libera o worker antes do join.
+            change, _ = drain_or_done(pool, k, cancel_inflight=True)
+            self.assertEqual(signals, [()], "cancelamento perdido após saída do contexto")
+            status, result = change.result(LIMIT)
+            self.assertEqual(status, 200)
+            self.assertEqual(result["current"], {"state": "archived", "token": "a.1"})
+            self.assertFalse(lease.transmitting)
+        self.assertEqual(k.seq, 1)
+
+    def test_delete_with_mixed_leases(self):
+        k = self.k
+        active, other = [], []
+        delete = (PID, "delete", TOKEN, "delete")
+        with (k.lease("beta", "chat", lambda: other.append(held())) as beta,
+              k.lease(PID, "preview", lambda: active.append(held())) as preview,
+              self.detached_worker() as (_, worker)):
+            self.assertEqual(response(k.transition, *delete, "true"), (409, {"code": "inflight"}))
+            self.assertFalse(active or worker or other or preview.revoked)
+            self.assertEqual(response(k.transition, *delete, True)[0], 200)
+            self.assertEqual((active, worker, other), ([()], [()], []))
+            self.assertTrue(preview.revoked)
+            with beta.transmit():
+                self.assertFalse(held())
+
+    def test_lease_exit_does_not_unmark_a_worker(self):
+        k = self.k
+        with self.detached_worker(cooperative=False) as (lease, signals):
+            self.assertEqual(response(k.transition, *ARCHIVE, False, .02),
+                             (409, {"code": "inflight"}))
+            self.assertFalse(signals)
+            self.assertEqual(response(k.transition, *ARCHIVE, True, .02),
+                             (409, {"code": "effect_in_progress", "uncertain": True}))
+            self.assertEqual(signals, [()])
+            self.assertEqual(k.current(PID), {"state": "open", "token": TOKEN})
+            self.assertEqual((k.seq, k.storage.replay), (0, {}))
+        with self.refuses("refused"), lease.transmit():
+            pass
+        self.assertEqual(response(k.transition, *ARCHIVE)[0], 200)
+
+    def test_shutdown_after_lease_exit(self):
+        k = self.k
+        with self.detached_worker() as (_, signals):
+            k.close_admissions()
+            k.cancel_leases()
+            self.assertEqual(signals, [()])
+        k.cancel_leases()
+        self.assertEqual(signals, [()], "callback retido após o fim do envio")
+
+    def test_error_after_lease_exit(self):
+        k = self.k
+        with self.assertRaisesRegex(OSError, "envio interrompido"), ExitStack() as context:
+            lease = context.enter_context(k.lease(PID, "chat", lambda: self.fail("callback retido")))
+            with lease.transmit():
+                context.close()
+                raise OSError("envio interrompido")
+        self.assertFalse(lease.transmitting)
+        k.cancel_leases()
+        self.assertEqual(response(k.transition, *ARCHIVE)[0], 200)
+
+    def test_replay_limit(self):
+        k = self.k
+        for n in range(65):
+            k.transition(PID, "archive" if n % 2 == 0 else "reopen", f"a.{n}", str(n))
+        with self.refuses("lifecycle_stale"):
+            k.transition(PID, "archive", TOKEN, "0")
+        self.assertTrue(k.transition(PID, "reopen", "a.1", "1")["replayed"])
+
+    def test_admitted_effect_and_competing_transition(self):
+        k = self.k
+        with ThreadPoolExecutor(1) as pool:
+            with k.admit(PID, "mutation"):
+                transition, waits = drain_or_done(pool, k)
+                self.assertEqual(get(k)["state"], "closing")
+                with self.refuses("transition_in_progress"), k.admit(PID, "late"):
+                    pass
+                with self.refuses("transition_in_progress"), k.lease(PID, "chat", lambda: None):
+                    pass
+                with self.refuses("transition_in_progress"):
+                    k.transition(PID, "archive", TOKEN, "second")
+                with self.refuses("idempotency_conflict"):
+                    k.transition("beta", "archive", "b.0", "request")
+                with k.admit("beta", "unrelated"):
+                    pass
+                self.assertTrue(waits)
+                self.assertFalse(transition.done())
+            self.assertEqual(transition.result(LIMIT)[0], 200)
+        self.assertEqual(k.seq, 3)
+
+    def test_timeout_keeps_previous_state(self):
+        k = self.k
+        with k.admit(PID, "mutation"):
+            self.assertEqual(response(k.transition, *ARCHIVE, deadline_total=.01),
+                             (409, {"code": "effect_in_progress", "uncertain": False}),
+                             "commit com operação admitida")
+        k.transition(*ARCHIVE)
+        k.activity.active.add("chain")
+        with self.refuses("project_busy"):
+            k.transition(PID, "reopen", "a.1", "second")
+        self.assertEqual(k.current(PID), {"state": "archived", "token": "a.1"})
+
+    def test_l1_deadline(self):
+        k = self.k
+        with ThreadPoolExecutor(1) as pool, k.stage_lock:
+            for jobs in (set(), {"draft"}):
+                k.activity.jobs = jobs
+                change = pool.submit(response, k.transition, *ARCHIVE, True, .04)
+                self.assertEqual(change.result(1), (409, {"code": "transition_timeout"}))
+                self.assertEqual(k.current(PID)["state"], "open")
+                self.assertFalse(k.activity.signalled)
+
+    def test_one_budget(self):
+        k = self.k
+        timer = fakes.Clock()
+        k.activity.jobs.add("draft")
+        acquire = k.stage_lock.acquire
+        spent = []
+
+        def timed(*, timeout):
+            self.assertFalse(held())
+            spent.append(timeout)
+            return acquire(timeout=timeout)
+
+        def barrier(point):
+            self.assertFalse(held())
+            if point == "after_drain_before_commit":
+                timer.advance(2)
+
+        k.hook = barrier
+        with (timer.inject(kernel), patch.object(k.stage_lock, "acquire", timed),
+              k.lease(PID, "preview", lambda: timer.advance(1))):
+            k.transition(*ARCHIVE, True)
+        self.assertEqual(spent, [4, 2], "prazo total reiniciado")
+
+    def test_commit_unknown(self):
+        k = self.k
+        with (patch.object(k.storage, "commit", side_effect=OSError),
+              self.assertRaises(kernel.KernelError) as error):
+            k.transition(*ARCHIVE)
+        self.assertEqual(error.exception.status, 500)
+        self.assertEqual(error.exception.headers, {"X-Lia-Outcome": "unknown"})
+        self.assertEqual(k.current(PID)["state"], "diverged", "falha de E/S reabriu o projeto")
+        with self.refuses("diverged"), k.admit(PID, "mutation"):
+            pass
+
+    def test_commit_preflight_refusal(self):
+        k = self.k
+
+        def refuse(*args):
+            self.assertTrue(k.stage_lock.held_by_me())
+            self.assertEqual(k.current(PID)["state"], "committing")
+            with self.refuses("transition_in_progress"), k.admit(PID, "late"):
+                pass
+            raise kernel.KernelError("contains_project")
+
+        with patch.object(k.storage, "commit", refuse), self.refuses("contains_project"):
+            k.transition(PID, "delete", TOKEN, "request")
+        self.assertEqual(k.current(PID), {"state": "open", "token": TOKEN})
+        self.assertFalse(k.stage_lock.held_by_me())
+        self.assertEqual(response(k.transition, *ARCHIVE)[0], 200)
+
+    def test_abort_on_callback_error(self):
+        k = self.k
+
+        def cancel():
+            self.assertFalse(held())
+            raise RuntimeError("cancelamento")
+
+        with k.lease(PID, "chat", cancel), self.assertRaisesRegex(RuntimeError, "cancelamento"):
+            k.transition(*ARCHIVE, True)
+        self.assertEqual(k.current(PID)["state"], "open")
+        self.assertEqual(response(k.transition, *ARCHIVE)[0], 200)
+
+
+# Corpus fechado C3b v2. Exigir o oráculo indicado, nunca erro de execução,
+# travamento ou falha de compilação. O módulo mutado só existe em memória.
+CORPUS = (
+    ("M1", 'gate.state != "open" or self.revoked or self.transmitting', "self.transmitting",
+     "Races.test_b4u_pre_probe", "recebimento após o commit"),
+    ("M2", '            self.transmitting = True\n        try:\n            kernel.hook("between_check_and_send")',
+     '        try:\n            kernel.hook("between_check_and_send")\n            self.transmitting = True',
+     "Races.test_b4u_between_check_and_send", "recebimento após o commit"),
+    ("M3", "self.inflight == 0 and not self.transmitting()", "self.inflight == 0",
+     "Races.test_b5u_same_tick", "commit durante o envio"),
+    ("M4", "with self.G:\n            uncertain = gate.transmitting()",
+     "with self.stage_lock, self.G:\n            uncertain = gate.transmitting()",
+     "Races.test_b5u_same_tick", "GET bloqueado pela transição"),
+    ("M5", "if self.activity.busy(pid) or self.activity.drafts(pid) - cancelled:", "if False:",
+     "Races.test_b17u_after_drain", "sonda tardia ignorada"),
+    ("M20", '(record["pid"], record["action"], record["from_token"]) != identity',
+     'record["pid"] != pid', "Invariants.test_replay", "faltou idempotency_conflict"),
+    ("REVOKED", " or self.revoked or self.transmitting", " or self.transmitting",
+     "Invariants.test_reopen_revokes_old_lease", "faltou refused"),
+    ("FINALLY", "self.transmitting = False\n                if self.revoked:", "if self.revoked:",
+     "Invariants.test_cleanup_and_shutdown", "envio ficou marcado"),
+    ("L1", "if kernel.stage_lock.held_by_me():", "if False:",
+     "Invariants.test_reentrant", "AssertionError not raised"),
+    ("BUDGET", "remaining = deadline - clock()\n        if remaining", "remaining = 5\n        if remaining",
+     "Invariants.test_one_budget", "prazo total reiniciado"),
+    ("DIVERGED", 'gate.state = "diverged"', 'gate.state = "open"',
+     "Invariants.test_commit_unknown", "falha de E/S reabriu o projeto"),
+    ("INFLIGHT", "self.inflight == 0 and not self.transmitting()", "not self.transmitting()",
+     "Invariants.test_timeout_keeps_previous_state", "commit com operação admitida"),
+    ("CANCEL", "lease.cancel()\n        if jobs:", "pass\n        if jobs:",
+     "Races.test_b17u_draft", "lease sem sinal de cancelamento"),
+    ("B3", "had_leases = bool(gate.leases)",
+     "had_leases = any(not lease.transmitting for lease in gate.leases)",
+     "Races.test_b3u_transmitting", "arquivamento sem consentimento durante envio"),
+    ("CANCEL_EXIT", "leases = tuple(gate.leases)",
+     "leases = tuple(lease for lease in gate.leases if not lease.revoked)",
+     "Invariants.test_cancel_after_lease_exit", "cancelamento perdido após saída do contexto"),
+)
+
+
+class Mutants(unittest.TestCase):
+    def run_case(self, name, module):
+        suite = sys.modules[__name__]
+        result = unittest.TestResult()
+        with patch.object(suite, "kernel", module):
+            unittest.defaultTestLoader.loadTestsFromName(name, suite).run(result)
+        self.assertEqual(result.testsRun, 1)
+        self.assertFalse(result.errors or result.skipped or result.unexpectedSuccesses or result.expectedFailures,
+                         f"execução inválida de {name}: {result.errors}")
+        return result.failures
+
+    def test_closed_corpus(self):
+        expected = {"M1", "M2", "M3", "M4", "M5", "M20", "REVOKED", "FINALLY",
+                    "L1", "BUDGET", "DIVERGED", "INFLIGHT", "CANCEL", "B3", "CANCEL_EXIT"}
+        self.assertEqual(len(CORPUS), len(expected))
+        self.assertEqual({row[0] for row in CORPUS}, expected)
+        raw = Path(kernel.__file__).read_bytes()
+        source = raw.decode("utf-8").replace("\r\n", "\n")
+        print("C3b v2 | SHA-256", sha256(raw).hexdigest())
+        for oracle in sorted({row[3] for row in CORPUS}):
+            self.assertFalse(self.run_case(oracle, kernel), f"controle positivo falhou em {oracle}")
+        for name, old, new, oracle, message in CORPUS:
+            with self.subTest(mutant=name):
+                self.assertEqual(source.count(old), 1, "alvo ausente ou ambíguo")
+                self.assertNotEqual(old, new)
+                mutant = ModuleType("app.lia.kernel_mutant")
+                with patch.dict(sys.modules, {mutant.__name__: mutant}):
+                    exec(compile(source.replace(old, new), kernel.__file__, "exec"), vars(mutant))
+                    failures = self.run_case(oracle, mutant)
+                self.assertEqual(len(failures), 1, f"{name} sobreviveu ou falhou mais de uma vez")
+                self.assertIn(message, failures[0][1].split("AssertionError: ")[-1])
+                print(f"{name} MORTO | {oracle} | {message}")
+
+
+if __name__ == "__main__":
+    unittest.main()
