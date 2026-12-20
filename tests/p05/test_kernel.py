@@ -804,6 +804,46 @@ class ServerTransitions(unittest.TestCase):
                                      (400, {"error": f"encerre a engine antes de {verb} este projeto"}))
                 self.assertEqual(self.store.get_entry(self.pid), original)
 
+    def test_unknown_action(self):
+        with self.assertRaises(storage.StorageError) as caught:
+            self.store.transition(self.pid, "purge", confirm=True)
+        self.assertEqual(str(caught.exception), "ação de projeto inválida")
+        self.assertIsNotNone(self.store.get_entry(self.pid))
+        self.assertTrue(self.store.project_path(self.pid).is_dir())
+
+    def test_probe_and_write_share_lock(self):
+        lock = self.store.stage_lock
+        release = storage.OwnedRLock.release
+        events = []
+
+        def observe_release(owned):
+            release(owned)
+            if owned is lock and not owned.held_by_me():
+                events.append("solta")
+
+        def probe(store, pid):
+            events.append("sonda" if lock.held_by_me() else "sonda sem L1")
+            return False
+
+        for action, name in (("archive", "archive_project"), ("delete", "delete_project")):
+            write = getattr(self.store, name)
+
+            def observe_write(*args, **kwargs):
+                events.append("gravação" if lock.held_by_me() else "gravação sem L1")
+                result = write(*args, **kwargs)
+                events.append("fim")
+                return result
+
+            with self.subTest(action=action), ExitStack() as stack:
+                for engine in (self.server.godot_runs, self.server.editor_runs, self.server.unreal_adapter):
+                    stack.enter_context(patch.object(engine, "has_active", side_effect=probe))
+                stack.enter_context(patch.object(self.store, name, side_effect=observe_write))
+                stack.enter_context(patch.object(storage.OwnedRLock, "release", observe_release))
+                events.clear()
+                self.store.transition(self.pid, action, confirm=True)
+                self.assertEqual(events, ["sonda"] * 3 + ["gravação", "fim", "solta"],
+                                 "sonda e gravação fora da mesma posse de L1")
+
     def test_archived(self):
         module = planning.create_module(self.store, self.pid, {"name": "M"})
         task = planning.create_task(self.store, self.pid, module["id"], {"name": "T"})
