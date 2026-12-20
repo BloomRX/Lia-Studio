@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import threading
 import uuid
@@ -232,46 +233,48 @@ def public_run(storage, pid, item, *, logs=False):
     return result
 
 
-def _finish(storage, pid, rid, output, failure=None):
-    with storage.stage_lock:
-        records = _load(storage, pid)
-        current = next((r for r in records if r["id"] == rid), None)
-        if not current or current["finished_at"] is not None:
-            raise StorageError("resultado terminal do editor não pode ser alterado")
-        if failure:
-            state, result = "failed", godot_runs._result(failure, **(output or {}))
-        else:
-            exit_code = output["exit_code"]
-            cancelled = (current["state"] == "cancellation_pending"
-                         and exit_code == engine_process.CANCEL_EXIT_CODE)
-            state = "cancelled" if cancelled else "completed" if exit_code == 0 else "failed"
-            code = "cancelled" if cancelled else "exit_zero" if exit_code == 0 else "exit_nonzero"
-            result = godot_runs._result(code, **output)
-        current.update(state=state, result=result,
-                       finished_at=max(godot_runs._now(), current["started_at"]))
-        validate_entries(records)
-        storage.write_history(pid, NAME, records)
-        return current
-
-
-def _wait(storage, pid, rid, process, reservation=None):
-    try:
-        output = process.wait()
-        failure = None
-    except engine_process.InteractionRequired as exc:
-        output, failure = process.snapshot(), exc.code
-    except Exception:
-        output, failure = None, "supervision_error"
+def _finish(storage, pid, rid, output, failure=None, *, reservation=None):
+    # Durante launch a reserva ainda pertence ao contexto de admissão sob L1.
+    # Após retain, o supervisor a devolve junto com a publicação terminal.
     with storage.stage_lock:
         try:
-            _finish(storage, pid, rid, output, failure)
-        except (OSError, StorageError):
-            pass  # leitura posterior exibe interrupted se resultado não persistiu
+            records = _load(storage, pid)
+            current = next((r for r in records if r["id"] == rid), None)
+            if not current or current["finished_at"] is not None:
+                raise StorageError("resultado terminal do editor não pode ser alterado")
+            if failure:
+                state, result = "failed", godot_runs._result(failure, **(output or {}))
+            else:
+                exit_code = output["exit_code"]
+                cancelled = (current["state"] == "cancellation_pending"
+                             and exit_code == engine_process.CANCEL_EXIT_CODE)
+                state = "cancelled" if cancelled else "completed" if exit_code == 0 else "failed"
+                code = "cancelled" if cancelled else "exit_zero" if exit_code == 0 else "exit_nonzero"
+                result = godot_runs._result(code, **output)
+            current.update(state=state, result=result,
+                           finished_at=max(godot_runs._now(), current["started_at"]))
+            validate_entries(records)
+            storage.write_history(pid, NAME, records)
+            return current
         finally:
             with _lock:
                 _active.pop(_key(storage, pid, rid), None)
             if reservation:
                 reservation.release()
+
+
+def _wait(storage, pid, rid, process, reservation=None):
+    try:
+        try:
+            output, failure = process.wait(), None
+        except engine_process.InteractionRequired as exc:
+            output, failure = process.snapshot(), exc.code
+    except Exception:
+        output, failure = None, "supervision_error"
+    try:
+        _finish(storage, pid, rid, output, failure, reservation=reservation)
+    except (OSError, StorageError):
+        pass  # leitura posterior exibe interrupted se resultado não persistiu
 
 
 def launch(storage, pid, engine, data):
@@ -331,7 +334,7 @@ def launch(storage, pid, engine, data):
                 argv.extend(UNATTENDED_UNREAL if engine == "unreal" else ("-batchmode", "-nographics", "-quit", "-logFile", "-"))
             process = engine_process.start(argv, cwd, env_for(Profile.OS_MIN, os.environ),
                                            unattended=data.get("unattended", False))
-        except OSError as exc:
+        except (OSError, RuntimeError, StorageError, ValueError) as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             return public_run(storage, pid, _finish(storage, pid, rid, None, code))
         with _lock:
@@ -339,12 +342,11 @@ def launch(storage, pid, engine, data):
         try:
             worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, reservation), daemon=True)
             worker.start()
-        except RuntimeError:
+        except Exception:
             try:
                 process.close()
-            finally:
-                with _lock:
-                    _active.pop(_key(storage, pid, rid), None)
+            except Exception:
+                logging.getLogger(__name__).warning("Encerramento do editor sem confirmação após falha de supervisão.")
             return public_run(storage, pid, _finish(storage, pid, rid, None, "start_error"))
         reservation.retain()
         return public_run(storage, pid, record)

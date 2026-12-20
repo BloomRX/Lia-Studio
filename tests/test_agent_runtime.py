@@ -1,4 +1,5 @@
 """Agent Runtime: contrato, worktree, revisão e retomada com supervisor falso (nenhum CLI real)."""
+import inspect
 import json
 import subprocess
 import os
@@ -7,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import ExitStack
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -14,7 +16,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.lia import agent_accounts, agent_budget, agent_observation, agent_runtime as ar, engine_process, planning, resource_admission
+from app.lia import (agent_accounts, agent_budget, agent_observation, agent_runtime as ar,
+                     editor_runs, engine_process, planning, resource_admission)
 from app.lia.storage import Storage, StorageError
 
 CLAUDE_STREAM = "\n".join(json.dumps(e) for e in (
@@ -62,72 +65,186 @@ def git(cwd, *a):
 
 
 class ProcessFinalizationTest(unittest.TestCase):
-    def observe_publication(self, store, pid, runtime, wait):
-        # Primeira leitura possível após o commit, sem thread nem polling.
-        commits, visible = [], []
-        store.set_write_hook(lambda path, ok: commits.append(path.name) if ok else None)
-        release = store.stage_lock.release
+    account_id = "a" * 32
 
-        def observe_release():
-            release()
-            if not store.stage_lock.held_by_me() and runtime.NAME in commits and not visible:
-                visible.append((runtime.has_active(store, pid), tuple(commits)))
+    def launch_agent(self, stack, store, pid, *, queue_if_busy=False):
+        root = store.projects_dir
+        row = dict(agent="codex", enabled=True, subscription_only=True, profile="b" * 32,
+                   name="Fixture", identity="c" * 64)
+        cfg = dict(enabled=True, read_roots=[str(root)], edit_roots=[], agents={"codex": dict(
+            executable="codex.exe", billing="subscription", timeout_s=10, model="", max_budget_usd=0.5)})
+        # A aquisição e a liberação são reais. Nenhum perfil, CLI ou Git do host.
+        for obj, name, value in (
+            (agent_accounts, "_load", {"accounts": {self.account_id: row}}),
+            (agent_accounts, "check_execution", {}), (agent_accounts, "profile_overrides", {}),
+            (ar, "_require_coordinator", None), (ar, "task_of", {}), (ar, "_load_config", cfg),
+            (ar.godot, "_executable", root / "codex.exe"), (ar, "_git_out", str(root)),
+            (ar, "boundary_problem", None), (ar, "secret_files", []),
+            (engine_process.windows_process_launch, "elevated", False),
+        ):
+            stack.enter_context(patch.object(obj, name, return_value=value))
+        stack.enter_context(patch.object(ar, "os", SimpleNamespace(name="nt", path=os.path, environ={})))
+        return ar.run(store, pid, dict(agent="codex", mode="read_only", account_id=self.account_id,
+                      module_id="m", task_id="t", workspace=str(root), revision=ar._revision(cfg),
+                      prompt="fixture", confirm=True, queue_if_busy=queue_if_busy))
 
-        with patch.object(store.stage_lock, "release", observe_release):
-            wait()
-        self.assertTrue(visible, "histórico terminal não persistiu")
-        active, writes = visible[0]
-        self.assertFalse(active, "histórico terminal visível com processo ainda ativo")
-        return writes
+    def launch_editor(self, stack, store, pid):
+        root = store.projects_dir
+        metadata = dict(sha256="0" * 64, bytes=1, declared_editor_version="1")
+        inspection = (root / "Unity.exe", root / "ProjectSettings" / "ProjectVersion.txt", metadata, ())
+        stack.enter_context(patch.object(editor_runs, "_platform", return_value=True))
+        stack.enter_context(patch.object(editor_runs, "_configs", return_value={"unity": {}}))
+        stack.enter_context(patch.object(editor_runs, "_inspect", return_value=inspection))
+        return editor_runs.launch(store, pid, "unity", dict(action="editor", module_id="", task_id="",
+                                  revision=editor_runs._revision("unity", {}), confirm=True))
+
+    def check_terminal(self, runtime, case):
+        with ExitStack() as stack:
+            folder = stack.enter_context(tempfile.TemporaryDirectory())
+            store = Storage(Path(folder))
+            reader = Storage(store.projects_dir)
+            pid = store.create_project("Teste")["id"]
+            sample = resource_admission.Sample(16 * 1024**3, 8 * 1024**3, 8)
+            stack.enter_context(patch.object(resource_admission, "_sample", return_value=sample))
+            stack.enter_context(patch.object(resource_admission, "_default_storage", store))
+            leases = stack.enter_context(patch.object(resource_admission, "_leases", {}))
+            accounts = stack.enter_context(patch.object(agent_accounts, "_IN_USE", set()))
+            stack.enter_context(patch.object(runtime, "_active", {}))
+            stack.enter_context(patch.object(runtime, "env_for", return_value={}))
+            stack.enter_context(patch.object(ar, "_handoff", {}))
+            stack.enter_context(patch.object(ar, "_queues", {}))
+            stack.enter_context(patch.object(ar, "_queue_cancellations", {}))
+            key = agent_accounts._key(store, self.account_id)
+            worker_failure = case in ("worker_error", "close_error")
+            proc = FakeProcess(stdout="", hold=worker_failure or case in ("timeout", "cancelled"),
+                               timeout=case == "timeout", code=int(case == "exit_nonzero"))
+            proc.resource_usage = lambda: {"job_peak_memory_bytes": 1024}
+            if case == "supervision_error":
+                proc.wait = Mock(side_effect=OSError())
+            if worker_failure:
+                proc.close = Mock(wraps=proc.close, side_effect=OSError() if case == "close_error" else None)
+            admitted, commits, visible = [], [], []
+
+            def start(*args, **kwargs):
+                admitted.append((len(leases), key in accounts))
+                if case == "start_error":
+                    raise OSError()
+                return proc
+
+            stack.enter_context(patch.object(engine_process, "start", start))
+            thread = stack.enter_context(patch.object(runtime, "threading")).Thread
+            if worker_failure:
+                thread.return_value.start.side_effect = RuntimeError()
+
+            # Observar a primeira saída de L1 com finished_at, inclusive em launch.
+            # Leituras reentrantes do observador não disparam uma segunda amostra.
+            release = store.stage_lock.release
+            store.set_write_hook(lambda path, ok: commits.append(path.name) if ok else None)
+            observed = 0
+
+            def observe_release():
+                nonlocal observed
+                release()
+                if store.stage_lock.held_by_me() or visible or runtime.NAME not in commits[observed:]:
+                    return
+                observed = len(commits)
+                record, = runtime._load(reader, pid)
+                if not record["finished_at"]:
+                    return
+                visible.append((record, runtime.has_active(reader, pid), len(leases), tuple(commits)))
+                if runtime is ar:
+                    try:
+                        agent_accounts.acquire(reader, self.account_id, "codex")
+                    except agent_accounts.ExecutionBlocked as exc:
+                        self.fail(f"conta indisponível na primeira leitura: {exc.code}")
+
+            stack.enter_context(patch.object(store.stage_lock, "release", observe_release))
+            if case == "queued_cancel":
+                with patch.object(resource_admission, "check", side_effect=resource_admission.Busy("fixture", {})):
+                    queued = self.launch_agent(stack, store, pid, queue_if_busy=True)
+                self.assertNotIn(key, accounts)
+                pending = []
+
+                def cancel_during_check(*args):
+                    status = ar.cancel(store, pid, queued["id"], {"confirm": True})["status"]
+                    pending.append((status, key in accounts, bool(visible)))
+                    return {}
+
+                _, retry = ar._queues[store.projects_dir][pid, queued["id"]]
+                with patch.object(agent_accounts, "check_execution", cancel_during_check):
+                    self.assertEqual(retry()["state"], "cancelled")
+                self.assertEqual(pending, [("cancellation_pending", True, False)])
+                self.assertFalse(admitted)
+                self.assertFalse(ar._queue_cancellations)
+                self.assertFalse(ar.has_queued(store, pid))
+                self.assertIn(key, accounts)
+                done, active, reserved, _ = visible[0]
+                self.assertFalse(active or reserved)
+                self.assertEqual((done["state"], done["result"]["code"]), ("cancelled", "cancelled_while_queued"))
+                return
+            launch = self.launch_agent if runtime is ar else self.launch_editor
+            run = launch(stack, store, pid)
+            self.assertEqual(admitted, [(1, runtime is ar)])
+            supervised = case != "start_error" and not worker_failure
+            if supervised:
+                self.assertTrue(runtime.has_active(store, pid))
+                self.assertEqual(len(leases), 1, "reserva liberada durante a execução")
+                if runtime is ar:
+                    self.assertIn(key, accounts, "conta liberada durante a execução")
+                if case == "cancelled":
+                    runtime.cancel(store, pid, run["id"], {"confirm": True})
+                worker = thread.call_args.kwargs
+                worker["target"](*worker["args"])
+            elif worker_failure:
+                proc.close.assert_called_once_with()
+            self.assertTrue(visible, "histórico terminal não persistiu")
+            done, active, reserved, writes = visible[0]
+            self.assertFalse(active, "processo ativo na primeira leitura")
+            self.assertEqual(reserved, 0, "reserva ativa na primeira leitura")
+            if runtime is ar:
+                self.assertIn(key, accounts, "liberação duplicada atingiu a nova execução")
+                if supervised:
+                    self.assertIn(resource_admission.ESTIMATES_FILE, writes)
+            code = case
+            if worker_failure:
+                code = "supervision_error" if runtime is ar else "start_error"
+            elif case == "timeout" and runtime is editor_runs:
+                code = "supervision_error"
+            state = {"cancelled": "cancelled", "exit_zero": "completed"}.get(case, "failed")
+            self.assertEqual((done["state"], done["result"]["code"]), (state, code))
+
+    def test_cancel_during_queued_account_check(self):
+        self.check_terminal(ar, "queued_cancel")
 
     def test_terminal_history_and_process_retirement_are_published_together(self):
-        for state, code in (("failed", "timeout"), ("cancelled", "cancelled"),
-                            ("failed", "exit_nonzero"), ("failed", "supervision_error"),
-                            ("completed", "exit_zero")):
-            with self.subTest(code=code), tempfile.TemporaryDirectory() as folder:
-                store = Storage(Path(folder))
-                pid = store.create_project("Teste")["id"]
-                rid = "0123456789ab"
-                proc = FakeProcess(hold=code in ("timeout", "cancelled"), timeout=code == "timeout",
-                                   code=1 if code == "exit_nonzero" else 0)
-                proc.resource_usage = lambda: {"job_peak_memory_bytes": 1024}
-                if code == "supervision_error":
-                    proc.wait = Mock(side_effect=OSError())
-                record = dict(id=rid, agent="claude", mode="read_only", module_id="", task_id="",
-                              workspace=folder, cwd=folder, branch="", resume_of="", prompt_sha256="0" * 64,
-                              state="running", review=None, started_at=ar.godot_runs._now(), finished_at=None, result=None)
-                store.write_history(pid, ar.NAME, [record])
-                with patch.object(ar, "_active", {ar._key(store, pid, rid): proc}):
-                    if code == "cancelled":
-                        ar.cancel(store, pid, rid, {"confirm": True})
+        for runtime in (ar, editor_runs):
+            for case in ("start_error", "worker_error", "close_error", "timeout", "cancelled",
+                         "exit_nonzero", "supervision_error", "exit_zero"):
+                with self.subTest(runtime=runtime.NAME, case=case):
+                    self.check_terminal(runtime, case)
 
-                    def wait():
-                        ar._wait(store, pid, rid, proc, {"timeout_s": 10}, "claude", "read_only", None,
-                                 {"mode": "local_model", "plan": None}, time.monotonic())
-                    writes = self.observe_publication(store, pid, ar, wait)
-                    self.assertIn(resource_admission.ESTIMATES_FILE, writes)
-                    done = ar.get_run(Storage(Path(folder)), pid, rid)
-                    self.assertTrue(done["finished_at"])
-                    self.assertEqual((done["status"], done["result"]["code"]), (state, code))
-
-    def test_editor_cancellation_retires_process_before_publishing(self):
-        from app.lia import editor_runs
-
-        with tempfile.TemporaryDirectory() as folder:
-            store = Storage(Path(folder))
-            pid = store.create_project("Teste")["id"]
-            rid = "0123456789ab"
-            proc = FakeProcess(hold=True, stdout="")
-            record = dict(id=rid, engine="unity", action="editor", module_id="", task_id="",
-                          executable="Unity.exe", project_path="ProjectVersion.txt", declared_version="1",
-                          descriptor_sha256="0" * 64, descriptor_bytes=1, state="running",
-                          started_at=ar.godot_runs._now(), finished_at=None, result=None)
-            store.write_history(pid, editor_runs.NAME, [record])
-            with patch.object(editor_runs, "_active", {editor_runs._key(store, pid, rid): proc}):
-                editor_runs.cancel(store, pid, rid, {"confirm": True})
-                self.observe_publication(store, pid, editor_runs, lambda: editor_runs._wait(store, pid, rid, proc))
-            done, = editor_runs._load(Storage(Path(folder)), pid)
-            self.assertEqual((done["state"], done["result"]["code"]), ("cancelled", "cancelled"))
+    def test_terminal_mutants(self):
+        # Atrasar a devolução até o retorno de run reproduz a janela de start_error.
+        for runtime, function, old, new, case, reason in (
+            (ar, "_run", "stack.callback(account_guard.close)", "pass", "start_error", "account_busy"),
+            (ar, "_run", "account_guard.pop_all()", "pass", "exit_zero", "conta liberada durante a execução"),
+            (ar, "cancel", "if key in _queue_cancellations:", "if False:", "queued_cancel", "account_busy"),
+            (ar, "_release_process", 'agent_accounts.release(storage, account["id"])', "pass",
+             "worker_error", "account_busy"),
+            (ar, "_release_process", "reservation.release()", "pass", "timeout", "reserva ativa"),
+            (ar, "_release_process", "_active.pop(key, None)", "pass", "cancelled", "processo ativo"),
+            (editor_runs, "_finish", "reservation.release()", "pass", "cancelled", "reserva ativa"),
+            (editor_runs, "_finish", "with storage.stage_lock:", "if True:", "timeout", "processo ativo"),
+            (editor_runs, "_finish", "_active.pop(_key(storage, pid, rid), None)", "pass",
+             "worker_error", "processo ativo"),
+        ):
+            with self.subTest(runtime=runtime.NAME, mutation=old):
+                source = inspect.getsource(getattr(runtime, function))
+                self.assertEqual(source.count(old), 1)
+                namespace = {}
+                exec(compile(source.replace(old, new), runtime.__file__, "exec"), vars(runtime), namespace)
+                with patch.object(runtime, function, namespace[function]), self.assertRaisesRegex(AssertionError, reason):
+                    self.check_terminal(runtime, case)
 
 
 class AgentRuntimeTest(unittest.TestCase):

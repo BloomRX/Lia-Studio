@@ -57,6 +57,8 @@ BILLING_ALL = BILLING_ALLOWED + ("api_paid", "unknown")
 MODEL = re.compile(r"[A-Za-z0-9._:\-]{0,64}")
 _active: dict[tuple, object] = {}
 _queues: dict[Path, dict] = {}
+# Tentativas da fila com conta em uso. True indica cancelamento durante a preparação.
+_queue_cancellations: dict[tuple, bool] = {}
 _queued_handoffs: dict[tuple, str] = {}
 ADMISSION_RETRY_SECONDS = 2
 _handoff: dict[tuple, str] = {}   # só memória: texto final curto p/ encadear passos; some ao reiniciar
@@ -733,6 +735,16 @@ def has_queued(storage, pid) -> bool:
 def _discard_queued(storage, pid, rid):
     with _lock:
         _queues.get(storage.projects_dir, {}).pop((pid, rid), None)
+        _queue_cancellations.pop(_key(storage, pid, rid), None)
+
+
+def _end_queue_attempt(storage, pid, rid, account_id):
+    with storage.stage_lock:
+        agent_accounts.release(storage, account_id)
+        with _lock:
+            cancelled = _queue_cancellations.pop(_key(storage, pid, rid), False)
+        if cancelled:
+            _finish_queued(storage, pid, rid, "cancelled", "cancelled_while_queued")
 
 
 def _finish_queued(storage, pid, rid, state, code):
@@ -1236,14 +1248,18 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, mode, worktree, auth, st
 
 
 def _release_process(storage, pid, rid, reservation, account):
+    if not storage.stage_lock.held_by_me():
+        raise AssertionError("liberação de execução sem L1")
     key = _key(storage, pid, rid)
     with _lock:
         _active.pop(key, None)
         _queued_handoffs.pop(key, None)
-    if reservation:
-        reservation.release()
-    if account:
-        agent_accounts.release(storage, account["id"])
+    try:
+        if reservation:
+            reservation.release()
+    finally:
+        if account:
+            agent_accounts.release(storage, account["id"])
 
 
 def _require_coordinator(storage, pid, authority, authorize_start):
@@ -1272,30 +1288,30 @@ def run(storage, pid, data: dict, *, expected_profile=None, authority=None, auth
             or "account_id" not in data and bool({"model", "effort", "transport"} & data.keys())
             or "transport" in data and (data["transport"] != "app_server" or data.get("agent") != "codex")):
         raise StorageError("confirme a delegação e informe agente, modo, Task, workspace e revisão")
-    with storage.stage_lock:
-        _require_coordinator(storage, pid, authority, authorize_start)
-        if queued_id and queued_id not in _queue_positions(storage, pid):
-            raise StorageError("a execução saiu da fila")
     account_id = data.get("account_id")
-    if "account_id" in data and not agent_accounts.valid_id(account_id):
-        raise agent_accounts.account_error("identificador inválido")
-    if account_id is None:
-        if agent_accounts.has_accounts(storage, data["agent"]):
-            raise agent_accounts.account_error("a seleção é obrigatória para este agente")
-        return _run(storage, pid, data, None, authority=authority, authorize_start=authorize_start,
+    with ExitStack() as account_guard:
+        account = None
+        with storage.stage_lock:
+            _require_coordinator(storage, pid, authority, authorize_start)
+            if queued_id and queued_id not in _queue_positions(storage, pid):
+                raise StorageError("a execução saiu da fila")
+            if "account_id" in data and not agent_accounts.valid_id(account_id):
+                raise agent_accounts.account_error("identificador inválido")
+            if account_id is None:
+                if agent_accounts.has_accounts(storage, data["agent"]):
+                    raise agent_accounts.account_error("a seleção é obrigatória para este agente")
+            else:
+                account = agent_accounts.acquire(storage, account_id, data["agent"])
+                if queued_id:
+                    with _lock:
+                        _queue_cancellations[_key(storage, pid, queued_id)] = False
+                    account_guard.callback(_end_queue_attempt, storage, pid, queued_id, account_id)
+                else:
+                    account_guard.callback(agent_accounts.release, storage, account_id)
+                if expected_profile is not None and expected_profile != account["profile"]:
+                    raise StorageError("o perfil da conta mudou desde a criação da coordenação")
+        return _run(storage, pid, data, account, account_guard, authority=authority, authorize_start=authorize_start,
                     extend_scope=extend_scope, new_session=new_session, queued_id=queued_id)
-    account = agent_accounts.acquire(storage, account_id, data["agent"])
-    try:
-        if expected_profile is not None and expected_profile != account["profile"]:
-            raise StorageError("o perfil da conta mudou desde a criação da coordenação")
-        result = _run(storage, pid, data, account, authority=authority, authorize_start=authorize_start,
-                      extend_scope=extend_scope, new_session=new_session, queued_id=queued_id)
-    except Exception:
-        agent_accounts.release(storage, account_id)
-        raise
-    if result["state"] == "queued":
-        agent_accounts.release(storage, account_id)
-    return result
 
 
 def _check_budget(budget, records, mid, tid, estimate):
@@ -1304,8 +1320,8 @@ def _check_budget(budget, records, mid, tid, estimate):
     return agent_budget.check(budget, task_runs, estimate)
 
 
-def _run(storage, pid, data, account, *, authority=None, authorize_start=None, extend_scope=False, new_session=False,
-         queued_id=None):
+def _run(storage, pid, data, account, account_guard, *, authority=None, authorize_start=None,
+         extend_scope=False, new_session=False, queued_id=None):
     from . import worker_engine
     if os.name == "nt" and engine_process.windows_process_launch.elevated():
         raise StorageError("o Agent Runtime exige iniciar o Studio em uma sessão Windows sem elevação")
@@ -1480,6 +1496,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         request = deepcopy(data)
         request.pop("queue_if_busy", None)
         profile = account["profile"] if account else None
+        account_guard.close()  # A fila adquire a conta novamente ao tentar iniciar.
         return _enqueue(storage, pid, {key: record[key] for key in _FIELDS},
                         lambda: run(storage, pid, request, expected_profile=profile, authority=authority,
                                     authorize_start=authorize_start, extend_scope=extend_scope,
@@ -1573,10 +1590,17 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                       model=model, effort=effort,
                       transport="app_server" if app_server else "native" if native_session else "managed_cli")
     with storage.stage_lock, ExitStack() as stack:
+        # Toda saída antes da transferência ao supervisor libera a conta sob L1,
+        # inclusive se a publicação da falha lançar uma exceção.
+        stack.callback(account_guard.close)
         if queued_id and queued_id not in _queue_positions(storage, pid):
             raise StorageError("a execução saiu da fila")
         with _lock:
+            cancelled = queued_id and _queue_cancellations.get(_key(storage, pid, rid))
             waiting = bool(_queues.get(storage.projects_dir))
+        if cancelled:
+            account_guard.close()
+            return get_run(storage, pid, rid)
         if queue_if_busy and waiting:
             return enqueue()
         try:
@@ -1590,6 +1614,10 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
         check_revision(latest_cfg, data["revision"])
         if authorize_start:
             authorize_start(latest_cfg)
+        if queued_id:
+            with _lock:
+                if _queue_cancellations.get(_key(storage, pid, rid)):
+                    raise StorageError("execução cancelada durante a preparação")
         if (storage.get_entry(pid) or {}).get("archived"):
             raise StorageError("o projeto foi arquivado durante a preparação")
         records = _load(storage, pid)
@@ -1654,7 +1682,7 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                     process = engine_process.start(argv, cwd, env, console=True)
                 else:
                     process = engine_process.start(argv, cwd, env)
-        except (OSError, RuntimeError, StorageError) as exc:
+        except (OSError, RuntimeError, StorageError, ValueError) as exc:
             code = "windows_elevation_required" if getattr(exc, "winerror", None) == 740 else "start_error"
             _update(storage, pid, rid, state="failed", result={"code": code},
                     finished_at=godot_runs._now())
@@ -1666,20 +1694,19 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
                 if queued_id and native_session:
                     _queued_handoffs[key] = prompt
             reservation.retain()
+            account_guard.pop_all()  # _release_process assume ambos, mesmo se worker.start falhar.
     if process is None:
-        if account:
-            agent_accounts.release(storage, data["account_id"])
         return get_run(storage, pid, rid)
     try:
         worker = threading.Thread(target=_wait, args=(storage, pid, rid, process, agent_cfg, agent, mode,
                                   cwd if mode == "edit" else None, auth, started, record.get("account"), native_session, reservation),
                                   daemon=True)
         worker.start()
-    except RuntimeError:
+    except Exception:
         try:
             process.close()
-        except (OSError, TimeoutError, RuntimeError):
-            pass
+        except Exception:
+            logging.getLogger(__name__).warning("Encerramento do agente sem confirmação após falha de supervisão.")
         with storage.stage_lock:
             try:
                 _finish_run(storage, pid, rid, "failed", {"code": "supervision_error"})
@@ -1695,6 +1722,11 @@ def cancel(storage, pid, rid, data) -> dict:
     with storage.stage_lock:
         record = next((r for r in _load(storage, pid) if r["id"] == rid), None)
         if record is not None and record["state"] == "queued":
+            with _lock:
+                key = _key(storage, pid, rid)
+                if key in _queue_cancellations:
+                    _queue_cancellations[key] = True
+                    return {"id": rid, "status": "cancellation_pending"}
             _finish_queued(storage, pid, rid, "cancelled", "cancelled_while_queued")
             return {"id": rid, "status": "cancelled"}
         process = _process_for(storage, pid, record) if record is not None else None

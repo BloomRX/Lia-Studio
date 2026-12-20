@@ -234,7 +234,14 @@ class SharedRoot(unittest.TestCase):
                 k._gates[pid] = kernel._Gate("open", project["lineage"], project["epoch"])
                 k.accepting = True
         # Apenas a bancada liga as sondas e o adaptador do kernel ao registro.
-        registry.hook = events.append
+        intermediate = []
+
+        def observe_phase(phase):
+            events.append(phase)
+            if phase in ("P2", "P3", "P4"):
+                intermediate.append((phase, b.get_entry(pid)["archived"], k.current(pid)))
+
+        registry.hook = observe_phase
         k.activity = Activity()
         k.hook = lambda name: ready.set() if name == "after_drain_before_commit" else None
 
@@ -250,7 +257,7 @@ class SharedRoot(unittest.TestCase):
                 self.assertTrue(a.stage_lock.held_by_me())
                 changes.append(pool.submit(k.transition, pid, "archive", token, "archive-plan"))
                 self.assertTrue(ready.wait(LIMIT))
-                self.assertEqual(k.current(pid)["state"], "closing")
+                self.assertEqual(k.current(pid), {"state": "closing", "token": token})
                 events.append("closing")
 
         changes = []
@@ -260,7 +267,13 @@ class SharedRoot(unittest.TestCase):
                 module = planning.create_module(a, pid, {"name": "Mapa"})
             except storage.ProjectTransitionError as exc:
                 self.fail(f"closing interrompeu a escrita: {exc.code}")
-            self.assertEqual(changes[0].result(LIMIT)["current"]["state"], "archived")
+            final = changes[0].result(LIMIT)["current"]
+        # Sob L1, a revalidação já mudou o portão para committing. Só o
+        # retorno do registro publica archived e avança o token no kernel.
+        committing = {"state": "committing", "token": token}
+        self.assertEqual(intermediate, [(phase, True, committing) for phase in ("P2", "P3", "P4")],
+                         "projeção publicou o portão antes do fim do commit")
+        self.assertEqual(final, {"state": "archived", "token": f"{project['lineage']}.{project['epoch'] + 1}"})
         self.assertEqual([e for e in events if e not in (storage.INDEX_FILE, storage.INDEX_FILE + ".bak")],
                          ["modules.json", "closing", "modules.json.bak", "MODULE_INDEX.md",
                           "JOURNAL.md", "commit", "P1", "P2", "P3", "P4"])
@@ -320,6 +333,41 @@ class SharedRoot(unittest.TestCase):
             a.write_doc(pid, "GDD.md", "late")
         self.assertEqual(error.exception.code, "deleted")
         self.assertFalse(path.parent.exists())
+
+    def test_nested_path_after_delete(self):
+        a = storage.Storage(self.root)
+        b = storage.Storage(self.root)
+        pid = a.create_project("Nested")["id"]
+        folder = a.project_path(pid)
+        path = folder / "agent_diffs" / "nested" / "change.diff"
+        with b.stage_lock:
+            b.kernel.publish(pid, "diverged")
+        with self.assertRaises(storage.ProjectTransitionError, msg="subpasta divergente aceita") as error:
+            a._atomic_write(path, "late")
+        self.assertEqual(error.exception.code, "diverged")
+        self.assertFalse(path.parent.exists())
+        with b.stage_lock:
+            b.kernel.publish(pid, "open")
+        b.delete_project(pid, confirm=True)
+        with self.assertRaises(storage.ProjectTransitionError, msg="subpasta excluída aceita") as error:
+            a._atomic_write(path, "late")
+        self.assertEqual(error.exception.code, "deleted")
+        self.assertFalse(folder.exists())
+
+    def test_structured_veto_before_mkdir(self):
+        a = storage.Storage(self.root)
+        b = storage.Storage(self.root)
+        pid = a.create_project("Structured")["id"]
+        folder = a.project_path(pid)
+        index = a._index_path.read_bytes()
+        b.delete_project(pid, confirm=True)
+        # O índice antigo ainda resolve o caminho. O veto no replace seria tardio.
+        a._index_path.write_bytes(index)
+        for write in (a.write_structured, a.write_history):
+            with self.assertRaises(storage.ProjectTransitionError) as error:
+                write(pid, "qa.json", [])
+            self.assertEqual(error.exception.code, "deleted")
+            self.assertFalse(folder.exists(), "escrita estruturada recriou a pasta antes do veto")
 
     def test_delete_before_file_replace(self):
         a = storage.Storage(self.root)
@@ -676,6 +724,15 @@ class SharedRoot(unittest.TestCase):
              "test_write_guards", "criação durante recuperação"),
             ("raw", "self._authorize_path(path)", "pass",
              "test_write_after_delete_without_prior_gate", "caminho recriou pasta excluída"),
+            ("deleted_parent", "target.is_relative_to(folder)", "target.parent == folder",
+             "test_nested_path_after_delete", "subpasta excluída aceita"),
+            ("indexed_parent", 'target.is_relative_to(root / entry["folder"])', 'target.parent == root / entry["folder"]',
+             "test_nested_path_after_delete", "subpasta divergente aceita"),
+            ("late_structured", "self._authorize_write(project_id)\n            proj_dir = self.project_path(project_id)\n"
+             "            proj_dir.mkdir", "proj_dir = self.project_path(project_id)\n            proj_dir.mkdir",
+             "test_structured_veto_before_mkdir", "recriou a pasta antes do veto"),
+            ("projection_store", "registry.transition(_IndexProjection(self),", "registry.transition(self,",
+             "test_archive_during_module_write", "projeção publicou o portão antes do fim do commit"),
             ("public_p2", "self._store._update_entry(project_id, fields)",
              "self._store.update_entry(project_id, **fields)", "test_projection_is_internal",
              "P2 passou pela autorização pública"),
