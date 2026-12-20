@@ -19,13 +19,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional
 
 from .env_contract import ContractError, owner_guard, redact
+from .kernel import Kernel, _Gate
 
 INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
 SCHEMA_VERSION = 2
 PREFERENCES_FILE = "preferences.json"
 PROJECT_TYPES = ("game", "app", "sdk", "research", "art", "other")
-_STORE_LOCKS = weakref.WeakValueDictionary()
+_ROOT_STATES = weakref.WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
 _EXACT_JSON_FILES = {name + suffix for name in (PREFERENCES_FILE, INDEX_FILE, "decisions.json")
                      for suffix in ("", ".bak")}
@@ -224,14 +225,76 @@ class OwnedRLock:
         self.release()
 
 
+class _StorageKernel(Kernel):
+    """Portões da C3b. O dono ainda usa a preparação conservadora da C1."""
+
+    def attach(self):
+        from .runtime_owner import Lifecycle
+
+        self._lifecycle = Lifecycle(self.storage)
+        self._lifecycle.attach()
+
+    def check_preparation(self, pid):
+        self._lifecycle.check_preparation(pid)
+
+    def unclean_shutdown(self):
+        self._lifecycle.unclean_shutdown()
+
+    def publish(self, pid, state):
+        """Publica sob L1 sem substituir um portão já observado."""
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("publicação sem L1")
+        with self.G:
+            gate = self._gates.get(pid)
+            if gate is None:
+                self._gates[pid] = _Gate(state, uuid.uuid4().hex, 0)
+            elif gate.state != state:
+                gate.state = state
+                gate.epoch += 1
+
+    def current(self, pid):
+        # Inicialização sob demanda. Nunca buscar L1 segurando G.
+        with self.G:
+            if pid in self._gates:
+                return self._gates[pid].current()
+        with self.stage_lock:
+            with self.G:
+                if pid in self._gates:
+                    return self._gates[pid].current()
+            entry = self.storage.get_entry(pid)
+            if entry is not None:
+                self.publish(pid, _entry_state(entry))
+            return super().current(pid)
+
+
+def _entry_state(entry):
+    return "archived" if entry.get("archived") or entry.get("status") == "arquivado" else "open"
+
+
+class RootState:
+    def __init__(self, store):
+        self.stage_lock = store.stage_lock
+        # Admissões do kernel continuam fechadas até integrar as sondas.
+        self.kernel = _StorageKernel(store, activity=None)
+
+
 class Storage:
     def __init__(self, projects_dir: Optional[Path] = None):
         self.projects_dir = (projects_dir or default_projects_dir()).resolve()
         self.projects_dir.mkdir(parents=True, exist_ok=True)
         self._index_path = self.projects_dir / INDEX_FILE
-        # Instâncias do mesmo armazenamento compartilham a seção crítica.
+        # A identidade física distingue uma pasta recriada no mesmo caminho.
+        info = self.projects_dir.stat()
+        key = (os.getpid(), os.path.normcase(os.path.realpath(self.projects_dir)), info.st_dev, info.st_ino)
         with _LOCK_GUARD:
-            self.stage_lock = _STORE_LOCKS.setdefault(self.projects_dir, OwnedRLock())
+            state = _ROOT_STATES.get(key)
+            if state is None:
+                self.stage_lock = OwnedRLock()
+                state = RootState(self)
+                _ROOT_STATES[key] = state
+            self._root_state = state
+            self.stage_lock = state.stage_lock
+            self.kernel = state.kernel
 
     def set_write_hook(self, hook: Callable[[Path, bool], None] | None) -> None:
         """Configure antes do uso. False permite vetar a escrita, True confirma a troca."""
@@ -388,6 +451,8 @@ class Storage:
                             p[k] = v
                     p["updated"] = _now()
                     self._write_index(idx)
+                    if "archived" in fields or "status" in fields:
+                        self.kernel.publish(project_id, _entry_state(p))
                     return p
             raise StorageError(f"projeto não encontrado: {project_id}")
 
@@ -439,6 +504,7 @@ class Storage:
             except Exception:
                 os.replace(staged, proj_dir)  # rollback: índice e pasta continuam acessíveis
                 raise
+            self.kernel.publish(project_id, "deleted")
             try:
                 shutil.rmtree(staged)
             except OSError as exc:
@@ -517,11 +583,12 @@ class Storage:
     def write_structured(self, project_id: str, name: str, data: Any, *, touch: bool = True) -> None:
         if name not in STRUCTURED_FILES:
             raise StorageError(f"arquivo estruturado inválido: {name}")
-        proj_dir = self.project_path(project_id)
-        proj_dir.mkdir(parents=True, exist_ok=True)
-        self._write_json(proj_dir / name, data)
-        if touch:
-            self._touch(project_id)
+        with self.stage_lock:
+            proj_dir = self.project_path(project_id)
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            self._write_json(proj_dir / name, data)
+            if touch:
+                self._touch(project_id)
 
     def write_history(self, project_id: str, name: str, data: Any) -> None:
         """Persiste histórico sem escritas adicionais no índice de projetos."""

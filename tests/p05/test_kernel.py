@@ -1,4 +1,4 @@
-"""C3b. Transmissor e persistência sintéticos, com a bancada C0."""
+"""C3b sintética e C3c com raízes temporárias na bancada C0."""
 import sys
 from pathlib import Path
 
@@ -16,6 +16,7 @@ from contextlib import contextmanager, ExitStack
 from functools import cached_property
 from hashlib import sha256
 import random
+import tempfile
 import threading
 import time
 from types import ModuleType
@@ -133,6 +134,100 @@ def drain_or_done(pool, k, **options):
 def get(k):
     with k.request(), k.stage_lock:
         return k.current(PID)
+
+
+class SharedRoot(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.base / "root"
+
+    def test_concurrent_open(self):
+        ready = threading.Barrier(4, timeout=LIMIT)
+
+        def open_store(i):
+            ready.wait()
+            return storage.Storage(self.root if i % 2 else self.root / ".." / "root")
+
+        with ThreadPoolExecutor(4) as pool:
+            first, *others = pool.map(open_store, range(4))
+        for other in others:
+            self.assertIs(first.stage_lock, other.stage_lock)
+            self.assertIs(first.kernel, other.kernel)
+            self.assertIs(first.kernel.stage_lock, other.stage_lock)
+
+    def test_confirmed_changes(self):
+        a = storage.Storage(self.root)
+        b = storage.Storage(self.root)
+        pid = a.create_project("Shared")["id"]
+        original = a.kernel.current(pid)
+        self.assertEqual(original["state"], "open")
+        with patch.object(b, "_write_index", side_effect=OSError), self.assertRaises(OSError):
+            b.archive_project(pid)
+        self.assertEqual(a.kernel.current(pid), original)
+        b.archive_project(pid)
+        archived = a.kernel.current(pid)
+        self.assertEqual(archived["state"], "archived")
+        self.assertNotEqual(original["token"], archived["token"])
+        self.assertEqual(b.kernel.current(pid), archived)
+        b.reopen_project(pid)
+        self.assertEqual(a.kernel.current(pid)["state"], "open")
+        self.assertNotEqual(a.kernel.current(pid)["token"], original["token"])
+
+    def test_deleted_writer(self):
+        a = storage.Storage(self.root)
+        pid = a.create_project("Removed")["id"]
+        folder = a.project_path(pid)
+        b = storage.Storage(self.root)
+        with patch.object(b, "_write_index", side_effect=OSError), self.assertRaises(OSError):
+            b.delete_project(pid, confirm=True)
+        self.assertEqual(a.kernel.current(pid)["state"], "open")
+        a.write_doc(pid, "GDD.md", "ok")
+        b.delete_project(pid, confirm=True)
+        self.assertEqual(a.kernel.current(pid)["state"], "deleted")
+        with self.assertRaises(storage.StorageError):
+            a.write_doc(pid, "GDD.md", "late")
+        with self.assertRaises(storage.StorageError):
+            a.write_structured(pid, "modules.json", [], touch=False)
+        self.assertFalse(folder.exists())
+
+    def test_isolation(self):
+        first = storage.Storage(self.root)
+        pid = first.create_project("Separate")["id"]
+        other = storage.Storage(self.base / "other")
+        self.assertIsNot(first.stage_lock, other.stage_lock)
+        self.assertIsNot(first.kernel, other.kernel)
+        with self.assertRaisesRegex(kernel.KernelError, "project_not_found"):
+            other.kernel.current(pid)
+        self.root.rename(self.base / "previous")
+        replacement = storage.Storage(self.root)
+        self.assertIsNot(first.stage_lock, replacement.stage_lock)
+        self.assertIsNot(first.kernel, replacement.kernel)
+        with self.assertRaisesRegex(kernel.KernelError, "project_not_found"):
+            replacement.kernel.current(pid)
+
+    def test_root_mutants(self):
+        source = Path(storage.__file__).read_text(encoding="utf-8")
+        cases = (
+            ("private", "_ROOT_STATES.get(key)", "None", "test_concurrent_open", "is not"),
+            ("global", "with _LOCK_GUARD:", "key = 0\n        with _LOCK_GUARD:",
+             "test_isolation", "identical"),
+            ("path", "info.st_dev, info.st_ino", "0, 0", "test_isolation", "identical"),
+            ("archive", "self.kernel.publish(project_id, _entry_state(p))", "pass",
+             "test_confirmed_changes", "'open' != 'archived'"),
+            ("delete", 'self.kernel.publish(project_id, "deleted")', "pass",
+             "test_deleted_writer", "'open' != 'deleted'"),
+        )
+        for name, old, new, oracle, reason in cases:
+            with self.subTest(mutant=name):
+                self.assertEqual(source.count(old), 1)
+                mutant = ModuleType("app.lia.storage_mutant")
+                mutant.__package__ = storage.__package__
+                exec(compile(source.replace(old, new), storage.__file__, "exec"), vars(mutant))
+                with patch.object(sys.modules[__name__], "storage", mutant):
+                    result = SharedRoot(oracle).run()
+                self.assertFalse(result.errors or result.skipped, result.errors)
+                self.assertEqual(len(result.failures), 1)
+                self.assertIn(reason, result.failures[0][1].split("AssertionError: ")[-1])
 
 
 class Races(unittest.TestCase):
