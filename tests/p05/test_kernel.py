@@ -156,6 +156,20 @@ class SharedRoot(unittest.TestCase):
             self.assertIs(first.kernel, other.kernel)
             self.assertIs(first.kernel.stage_lock, other.stage_lock)
 
+    def test_first_read_after_archive(self):
+        a = storage.Storage(self.root)
+        b = storage.Storage(self.root)
+        pid = a.create_project("Shared")["id"]
+        b.archive_project(pid)
+        self.assertEqual(a.kernel.current(pid)["state"], "archived")
+
+    def test_first_read_after_delete(self):
+        a = storage.Storage(self.root)
+        b = storage.Storage(self.root)
+        pid = a.create_project("Removed")["id"]
+        b.delete_project(pid, confirm=True)
+        self.assertEqual(a.kernel.current(pid)["state"], "deleted")
+
     def test_confirmed_changes(self):
         a = storage.Storage(self.root)
         b = storage.Storage(self.root)
@@ -431,6 +445,7 @@ class SharedRoot(unittest.TestCase):
 
     def test_root_mutants(self):
         source = Path(storage.__file__).read_text(encoding="utf-8")
+        always_open = ("_Gate(state, uuid.uuid4().hex, 0)", "_Gate('open', uuid.uuid4().hex, 0)")
         cases = (
             ("private", "_ROOT_STATES.get(key)", "None", "test_concurrent_open", "is not"),
             ("global", "with _LOCK_GUARD:", "key = 0\n        with _LOCK_GUARD:",
@@ -446,6 +461,8 @@ class SharedRoot(unittest.TestCase):
              "test_stale_root_readers", "StorageError not raised"),
             ("identity", "if _root_key(path) == key:", "if True:",
              "test_isolation", "StorageError not raised"),
+            ("always_open_archive", *always_open, "test_first_read_after_archive", "'open' != 'archived'"),
+            ("always_open_delete", *always_open, "test_first_read_after_delete", "'open' != 'deleted'"),
             ("archive", "self.kernel.publish(project_id, _entry_state(p))", "pass",
              "test_confirmed_changes", "'open' != 'archived'"),
             ("delete", 'self.kernel.publish(project_id, "deleted")', "pass",
