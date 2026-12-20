@@ -1081,14 +1081,14 @@ def _worker_engine_requests(record, cwd):
         return {"worker_engine_request_error": "manifesto inválido ou fora da autoridade da execução"}
 
 
-def _finish_run(storage, pid, rid, state, result, *, worktree=None):
+def _prepare_run_result(storage, pid, rid, result, worktree):
     diff = None
     violation = None
     if worktree is not None:
         with storage.stage_lock:
             current = next((r for r in _load(storage, pid) if r["id"] == rid), None)
             if current is None or current["finished_at"] is not None:
-                return
+                return None, None
         diff, violation = _capture_diff(storage, pid, current, worktree)
         result.update(_worker_engine_requests(current, worktree))
         if diff and not violation and any(tool["name"] == "lia_unreal_build"
@@ -1098,6 +1098,15 @@ def _finish_run(storage, pid, rid, state, result, *, worktree=None):
                 result["worker_engine_validation"] = final_evidence(storage, pid, current, worktree)
             except StorageError:
                 result["worker_engine_validation"] = {"status": "pending", "code": "snapshot_unavailable"}
+    return diff, violation
+
+
+def _finish_run(storage, pid, rid, state, result, *, worktree=None):
+    diff, violation = _prepare_run_result(storage, pid, rid, result, worktree)
+    _publish_run(storage, pid, rid, state, result, diff, violation)
+
+
+def _publish_run(storage, pid, rid, state, result, diff, violation):
     with storage.stage_lock:
         current = next((r for r in _load(storage, pid) if r["id"] == rid), None)
         if current is None or current["finished_at"] is not None:
@@ -1197,28 +1206,44 @@ def _wait(storage, pid, rid, process, cfg_agent, agent, mode, worktree, auth, st
                     (result.get("exit_code") == engine_process.CANCEL_EXIT_CODE and observation.get("pause_reason"))):
                 state = "cancelled"
                 result["code"] = observation.get("pause_reason") or "cancelled"
-        _finish_run(storage, pid, rid, state, result, worktree=worktree)
+        diff, violation = _prepare_run_result(storage, pid, rid, result, worktree)
     except Exception as exc:  # supervisão nunca deve deixar a execução 'running'
+        state, result = "failed", {"code": "supervision_error", "error_type": type(exc).__name__}
+        diff = violation = None
+
+    # A espera e o checkpoint Git ficam fora de L1. Quem ler finished_at já
+    # deve encontrar o processo retirado e nenhuma escrita de estimativa pendente.
+    with storage.stage_lock:
         try:
-            _finish_run(storage, pid, rid, "failed", {"code": "supervision_error", "error_type": type(exc).__name__})
-        except Exception:
-            pass
-    finally:
-        try:
-            job = process.process if isinstance(process, codex_transport.Session) else process
-            accounting = getattr(job, "resource_usage", None)
-            usage = accounting() if accounting else None
-            if usage:
-                resource_admission.learn(storage, mode, usage.get("job_peak_memory_bytes"))
-        except (OSError, RuntimeError, StorageError):
-            logging.getLogger(__name__).warning("Não foi possível ler o pico de memória da execução.")
-        with _lock:
-            _active.pop(_key(storage, pid, rid), None)
-            _queued_handoffs.pop(_key(storage, pid, rid), None)
-        if reservation:
-            reservation.release()
-        if account:
-            agent_accounts.release(storage, account["id"])
+            _publish_run(storage, pid, rid, state, result, diff, violation)
+        except Exception as exc:
+            try:
+                failure = {"code": "supervision_error", "error_type": type(exc).__name__}
+                _finish_run(storage, pid, rid, "failed", failure)
+            except Exception:
+                logging.getLogger(__name__).warning("Não foi possível persistir o resultado da execução.")
+        finally:
+            try:
+                job = process.process if isinstance(process, codex_transport.Session) else process
+                accounting = getattr(job, "resource_usage", None)
+                usage = accounting() if accounting else None
+                if usage:
+                    resource_admission.learn(storage, mode, usage.get("job_peak_memory_bytes"))
+            except (OSError, RuntimeError, StorageError):
+                logging.getLogger(__name__).warning("Não foi possível ler o pico de memória da execução.")
+            finally:
+                _release_process(storage, pid, rid, reservation, account)
+
+
+def _release_process(storage, pid, rid, reservation, account):
+    key = _key(storage, pid, rid)
+    with _lock:
+        _active.pop(key, None)
+        _queued_handoffs.pop(key, None)
+    if reservation:
+        reservation.release()
+    if account:
+        agent_accounts.release(storage, account["id"])
 
 
 def _require_coordinator(storage, pid, authority, authorize_start):
@@ -1655,14 +1680,11 @@ def _run(storage, pid, data, account, *, authority=None, authorize_start=None, e
             process.close()
         except (OSError, TimeoutError, RuntimeError):
             pass
-        finally:
-            with _lock:
-                _active.pop(_key(storage, pid, rid), None)
-                _queued_handoffs.pop(_key(storage, pid, rid), None)
-            reservation.release()
-        _finish_run(storage, pid, rid, "failed", {"code": "supervision_error"})
-        if account:
-            agent_accounts.release(storage, data["account_id"])
+        with storage.stage_lock:
+            try:
+                _finish_run(storage, pid, rid, "failed", {"code": "supervision_error"})
+            finally:
+                _release_process(storage, pid, rid, reservation, record.get("account"))
         return get_run(storage, pid, rid)
     return {**_public(record, just_started=True), **({"handoff": prompt} if native_session else {})}
 

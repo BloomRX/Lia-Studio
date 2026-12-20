@@ -11,7 +11,7 @@ from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import agent_accounts, agent_budget, agent_observation, agent_runtime as ar, engine_process, planning, resource_admission
@@ -59,6 +59,75 @@ class FakeProcess:
 
 def git(cwd, *a):
     subprocess.run(["git", "-C", str(cwd), *a], check=True, capture_output=True)
+
+
+class ProcessFinalizationTest(unittest.TestCase):
+    def observe_publication(self, store, pid, runtime, wait):
+        # Primeira leitura possível após o commit, sem thread nem polling.
+        commits, visible = [], []
+        store.set_write_hook(lambda path, ok: commits.append(path.name) if ok else None)
+        release = store.stage_lock.release
+
+        def observe_release():
+            release()
+            if not store.stage_lock.held_by_me() and runtime.NAME in commits and not visible:
+                visible.append((runtime.has_active(store, pid), tuple(commits)))
+
+        with patch.object(store.stage_lock, "release", observe_release):
+            wait()
+        self.assertTrue(visible, "histórico terminal não persistiu")
+        active, writes = visible[0]
+        self.assertFalse(active, "histórico terminal visível com processo ainda ativo")
+        return writes
+
+    def test_terminal_history_and_process_retirement_are_published_together(self):
+        for state, code in (("failed", "timeout"), ("cancelled", "cancelled"),
+                            ("failed", "exit_nonzero"), ("failed", "supervision_error"),
+                            ("completed", "exit_zero")):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as folder:
+                store = Storage(Path(folder))
+                pid = store.create_project("Teste")["id"]
+                rid = "0123456789ab"
+                proc = FakeProcess(hold=code in ("timeout", "cancelled"), timeout=code == "timeout",
+                                   code=1 if code == "exit_nonzero" else 0)
+                proc.resource_usage = lambda: {"job_peak_memory_bytes": 1024}
+                if code == "supervision_error":
+                    proc.wait = Mock(side_effect=OSError())
+                record = dict(id=rid, agent="claude", mode="read_only", module_id="", task_id="",
+                              workspace=folder, cwd=folder, branch="", resume_of="", prompt_sha256="0" * 64,
+                              state="running", review=None, started_at=ar.godot_runs._now(), finished_at=None, result=None)
+                store.write_history(pid, ar.NAME, [record])
+                with patch.object(ar, "_active", {ar._key(store, pid, rid): proc}):
+                    if code == "cancelled":
+                        ar.cancel(store, pid, rid, {"confirm": True})
+
+                    def wait():
+                        ar._wait(store, pid, rid, proc, {"timeout_s": 10}, "claude", "read_only", None,
+                                 {"mode": "local_model", "plan": None}, time.monotonic())
+                    writes = self.observe_publication(store, pid, ar, wait)
+                    self.assertIn(resource_admission.ESTIMATES_FILE, writes)
+                    done = ar.get_run(Storage(Path(folder)), pid, rid)
+                    self.assertTrue(done["finished_at"])
+                    self.assertEqual((done["status"], done["result"]["code"]), (state, code))
+
+    def test_editor_cancellation_retires_process_before_publishing(self):
+        from app.lia import editor_runs
+
+        with tempfile.TemporaryDirectory() as folder:
+            store = Storage(Path(folder))
+            pid = store.create_project("Teste")["id"]
+            rid = "0123456789ab"
+            proc = FakeProcess(hold=True, stdout="")
+            record = dict(id=rid, engine="unity", action="editor", module_id="", task_id="",
+                          executable="Unity.exe", project_path="ProjectVersion.txt", declared_version="1",
+                          descriptor_sha256="0" * 64, descriptor_bytes=1, state="running",
+                          started_at=ar.godot_runs._now(), finished_at=None, result=None)
+            store.write_history(pid, editor_runs.NAME, [record])
+            with patch.object(editor_runs, "_active", {editor_runs._key(store, pid, rid): proc}):
+                editor_runs.cancel(store, pid, rid, {"confirm": True})
+                self.observe_publication(store, pid, editor_runs, lambda: editor_runs._wait(store, pid, rid, proc))
+            done, = editor_runs._load(Storage(Path(folder)), pid)
+            self.assertEqual((done["state"], done["result"]["code"]), ("cancelled", "cancelled"))
 
 
 class AgentRuntimeTest(unittest.TestCase):

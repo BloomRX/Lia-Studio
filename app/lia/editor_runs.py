@@ -262,15 +262,16 @@ def _wait(storage, pid, rid, process, reservation=None):
         output, failure = process.snapshot(), exc.code
     except Exception:
         output, failure = None, "supervision_error"
-    try:
-        _finish(storage, pid, rid, output, failure)
-    except (OSError, StorageError):
-        pass  # leitura posterior exibe interrupted se resultado não persistiu
-    finally:
-        with _lock:
-            _active.pop(_key(storage, pid, rid), None)
-        if reservation:
-            reservation.release()
+    with storage.stage_lock:
+        try:
+            _finish(storage, pid, rid, output, failure)
+        except (OSError, StorageError):
+            pass  # leitura posterior exibe interrupted se resultado não persistiu
+        finally:
+            with _lock:
+                _active.pop(_key(storage, pid, rid), None)
+            if reservation:
+                reservation.release()
 
 
 def launch(storage, pid, engine, data):

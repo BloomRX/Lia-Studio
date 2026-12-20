@@ -24,7 +24,7 @@ import unittest
 from unittest.mock import patch
 import uuid
 
-from app.lia import animation_authoring, kernel, lifecycle_registry, resource_admission, runtime_owner, skills, storage
+from app.lia import animation_authoring, kernel, lifecycle_registry, planning, resource_admission, runtime_owner, skills, storage
 from p05 import fakes, lockdep
 
 PID, TOKEN = "alpha", "a.0"
@@ -217,6 +217,190 @@ class SharedRoot(unittest.TestCase):
         with self.assertRaisesRegex(storage.StorageError, "projeto não encontrado"):
             a.write_structured(pid, "modules.json", [], touch=False)
         self.assertFalse(folder.exists())
+
+    def test_archive_during_module_write(self):
+        a = storage.Storage(self.root)
+        b = storage.Storage(self.root)
+        pid = a.create_project("Plan")["id"]
+        events = []
+        ready = threading.Event()
+        registry = lifecycle_registry.LifecycleRegistry(self.root)
+        k = a.kernel
+        with a.stage_lock:
+            data = registry.attach(b, claim_ns=time.time_ns())
+            project = data["projects"][pid]
+            token = lifecycle_registry.token(project)
+            with k.G:
+                k._gates[pid] = kernel._Gate("open", project["lineage"], project["epoch"])
+                k.accepting = True
+        # Apenas a bancada liga as sondas e o adaptador do kernel ao registro.
+        registry.hook = events.append
+        k.activity = Activity()
+        k.hook = lambda name: ready.set() if name == "after_drain_before_commit" else None
+
+        def commit(*args):
+            events.append("commit")
+            return b._commit_projection(registry, *args)
+
+        def observe(path, committed):
+            if not committed:
+                return
+            events.append(path.name)
+            if path.name == "modules.json":
+                self.assertTrue(a.stage_lock.held_by_me())
+                changes.append(pool.submit(k.transition, pid, "archive", token, "archive-plan"))
+                self.assertTrue(ready.wait(LIMIT))
+                self.assertEqual(k.current(pid)["state"], "closing")
+                events.append("closing")
+
+        changes = []
+        a.set_write_hook(observe)
+        with patch.object(k.storage, "commit", commit, create=True), ThreadPoolExecutor(1) as pool:
+            try:
+                module = planning.create_module(a, pid, {"name": "Mapa"})
+            except storage.ProjectTransitionError as exc:
+                self.fail(f"closing interrompeu a escrita: {exc.code}")
+            self.assertEqual(changes[0].result(LIMIT)["current"]["state"], "archived")
+        self.assertEqual([e for e in events if e not in (storage.INDEX_FILE, storage.INDEX_FILE + ".bak")],
+                         ["modules.json", "closing", "modules.json.bak", "MODULE_INDEX.md",
+                          "JOURNAL.md", "commit", "P1", "P2", "P3", "P4"])
+        self.assertEqual(events[events.index("commit") - 1], storage.INDEX_FILE)
+        self.assertEqual(a.read_structured(pid, "modules.json"), [module])
+        self.assertEqual(a.read_doc(pid, "MODULE_INDEX.md"), planning.render_module_index([module]))
+        self.assertIn("Mapa", a.read_doc(pid, "JOURNAL.md"))
+        self.assertTrue(a.get_entry(pid)["archived"])
+        self.assertIn("Definir tarefas", a.get_entry(pid)["next_step"])
+
+    def test_projection_is_internal(self):
+        store = storage.Storage(self.root)
+        pid = store.create_project("P2")["id"]
+        with store.stage_lock:
+            store.kernel.publish(pid, "diverged")
+        projection = storage._IndexProjection(store)
+        fields = dict(archived=True, status="arquivado")
+        with store.stage_lock:
+            with self.assertRaises(lifecycle_registry.RegistryError):
+                projection.update_entry(pid, name="alterado")
+            with self.assertRaises(storage.ProjectTransitionError):
+                store.update_entry(pid, **fields)
+            try:
+                projection.update_entry(pid, **fields)
+            except storage.ProjectTransitionError:
+                self.fail("P2 passou pela autorização pública")
+            self.assertTrue(store.get_entry(pid)["archived"])
+            self.assertEqual(store.kernel.current(pid)["state"], "diverged", "P2 publicou o portão")
+        with self.assertRaisesRegex(AssertionError, "sem L1"):
+            projection.update_entry(pid, **fields)
+
+    def test_archived_writes(self):
+        a = storage.Storage(self.root)
+        b = storage.Storage(self.root)
+        pid = a.create_project("Archived")["id"]
+        b.archive_project(pid)
+        try:
+            a.write_doc(pid, "GDD.md", "ok")
+            a.write_history(pid, "modules.json", [])
+        except storage.ProjectTransitionError:
+            self.fail("archived recusou escrita")
+        self.assertEqual(b.read_doc(pid, "GDD.md"), "ok")
+        self.assertEqual(b.kernel.current(pid)["state"], "archived")
+
+    def test_write_after_delete_without_prior_gate(self):
+        a = storage.Storage(self.root)
+        b = storage.Storage(self.root)
+        pid = a.create_project("Removed")["id"]
+        path = a.project_path(pid) / "GDD.md"
+        index = a._index_path.read_bytes()
+        b.delete_project(pid, confirm=True)
+        with self.assertRaises(storage.ProjectTransitionError, msg="caminho recriou pasta excluída"):
+            a._atomic_write(path, "late")
+        # A ausência da entrada ou da pasta não pode mascarar a falta do veto.
+        a._index_path.write_bytes(index)
+        with self.assertRaises(storage.ProjectTransitionError, msg="primeira escrita após exclusão") as error:
+            a.write_doc(pid, "GDD.md", "late")
+        self.assertEqual(error.exception.code, "deleted")
+        self.assertFalse(path.parent.exists())
+
+    def test_delete_before_file_replace(self):
+        a = storage.Storage(self.root)
+        pid = a.create_project("Removed")["id"]
+        path = a.project_path(pid) / "GDD.md"
+        a.write_doc(pid, "GDD.md", "original")
+        b = storage.Storage(self.root)
+
+        def remove(target, committed):
+            if target == path and not committed:
+                b.delete_project(pid, confirm=True)
+
+        a.set_write_hook(remove)
+        with self.assertRaises(storage.ProjectTransitionError, msg="autorização anterior reutilizada"):
+            a._atomic_write(path, "late")
+        self.assertFalse(path.parent.exists())
+
+    def test_pending_delete_rollback(self):
+        a = storage.Storage(self.root)
+        pid = a.create_project("Pending")["id"]
+        b = storage.Storage(self.root)
+        a.write_doc(pid, "GDD.md", "original")
+
+        def interrupt(index):
+            with self.assertRaises(storage.ProjectTransitionError, msg="exclusão pendente ignorada"):
+                a.update_entry(pid, name="late")
+            raise OSError("rollback")
+
+        with patch.object(b, "_write_index", interrupt), self.assertRaisesRegex(OSError, "rollback"):
+            b.delete_project(pid, confirm=True)
+        self.assertEqual(a.read_doc(pid, "GDD.md"), "original")
+        a.write_doc(pid, "GDD.md", "ok")
+
+    def test_write_guards(self):
+        a = storage.Storage(self.root)
+        entry = a.create_project("Guards")
+        pid = entry["id"]
+        b = storage.Storage(self.root)
+        root = b._root_state
+        with self.assertRaisesRegex(AssertionError, "sem L1"):
+            a._authorize_write(pid)
+        with patch.object(b.kernel, "recovery_required", True):
+            with self.assertRaises(storage.ProjectTransitionError, msg="criação durante recuperação"):
+                a.create_project("Late")
+        with a.stage_lock:
+            for target, name, value, code in (
+                (root, "pending_deletes", {pid}, "recovery_required"),
+                (root, "delete_blocked", {pid}, "delete_blocked"),
+                (b.kernel, "recovery_required", True, "recovery_required"),
+            ):
+                with patch.object(target, name, value):
+                    with self.assertRaises(storage.ProjectTransitionError, msg=f"faltou {name}") as error:
+                        a._authorize_write(pid)
+                    self.assertEqual(error.exception.code, code)
+            a._authorize_write(pid)
+            b.kernel.publish(pid, "diverged")
+            with self.assertRaises(storage.ProjectTransitionError, msg="faltou diverged"):
+                a._authorize_write(pid)
+        path = a.project_path(pid) / "GDD.md"
+        revision = storage.project_revision(entry)
+        for write, args in (
+            (a.bind_project_source, (pid, {"engine": "test"})),
+            (a.save_general, (pid, "Changed", "", revision)),
+            (a.update_entry, (pid,)),
+            (a.record_stage_transition, (pid, "preparation", "mvp", "", "")),
+            (a.preflight_structured_write, (pid, "qa.json")),
+            (a.write_structured, (pid, "qa.json", [])),
+            (a.write_history, (pid, "qa.json", [])),
+            (a.write_doc, (pid, "GDD.md", "late")),
+            (a.recover_json, ("qa.json", pid, True)),
+            (a._atomic_write, (path, "late")),
+            (a.delete_project, (pid, True)),
+        ):
+            with self.assertRaises(storage.ProjectTransitionError, msg=write) as error:
+                write(*args)
+            self.assertEqual(error.exception.code, "diverged")
+        self.assertEqual(a.get_entry(pid), entry)
+        self.assertEqual(a.read_structured(pid, "qa.json"), [])
+        self.assertEqual(a.read_doc(pid, "GDD.md"), "")
+        self.assertEqual(a.list_docs(pid), [])
+        self.assertEqual(list(path.parent.iterdir()), [])
 
     def test_isolation(self):
         first = storage.Storage(self.root)
@@ -446,6 +630,8 @@ class SharedRoot(unittest.TestCase):
     def test_root_mutants(self):
         source = Path(storage.__file__).read_text(encoding="utf-8")
         always_open = ("_Gate(state, uuid.uuid4().hex, 0)", "_Gate('open', uuid.uuid4().hex, 0)")
+        veto = 'gate.state in ("deleted", "diverged")'
+        lookup = 'gate = self.kernel._gates.get(pid)'
         cases = (
             ("private", "_ROOT_STATES.get(key)", "None", "test_concurrent_open", "is not"),
             ("global", "with _LOCK_GUARD:", "key = 0\n        with _LOCK_GUARD:",
@@ -467,6 +653,32 @@ class SharedRoot(unittest.TestCase):
              "test_confirmed_changes", "'open' != 'archived'"),
             ("delete", 'self.kernel.publish(project_id, "deleted")', "pass",
              "test_deleted_writer", "'open' != 'deleted'"),
+            ("archived", veto, 'gate.state in ("deleted", "diverged", "archived")',
+             "test_archived_writes", "archived recusou escrita"),
+            ("closing", veto, 'gate.state in ("deleted", "diverged", "closing")',
+             "test_archive_during_module_write", "closing interrompeu a escrita"),
+            ("transition_id", veto, '(gate.transition_id is not None or ' + veto + ')',
+             "test_archive_during_module_write", "closing interrompeu a escrita"),
+            ("deleted", veto, 'gate.state == "diverged"',
+             "test_write_after_delete_without_prior_gate", "caminho recriou pasta excluída"),
+            ("first_write", *always_open,
+             "test_write_after_delete_without_prior_gate", "caminho recriou pasta excluída"),
+            ("cached_missing", lookup,
+             'gate = vars(self).setdefault("_cache", {}).setdefault(pid, self.kernel._gates.get(pid))',
+             "test_write_guards", "faltou diverged"),
+            ("cached_writer", lookup,
+             'gate = vars(self).setdefault("_cache", {}).setdefault(pid, self.kernel._gates.get(pid))',
+             "test_delete_before_file_replace", "autorização anterior reutilizada"),
+            ("diverged", veto, 'gate.state == "deleted"', "test_write_guards", "faltou diverged"),
+            ("pending", " or pid in root.pending_deletes", "", "test_write_guards", "faltou pending_deletes"),
+            ("blocked", "if pid in root.delete_blocked:", "if False:", "test_write_guards", "faltou delete_blocked"),
+            ("recovery", "if self.kernel.recovery_required or", "if",
+             "test_write_guards", "criação durante recuperação"),
+            ("raw", "self._authorize_path(path)", "pass",
+             "test_write_after_delete_without_prior_gate", "caminho recriou pasta excluída"),
+            ("public_p2", "self._store._update_entry(project_id, fields)",
+             "self._store.update_entry(project_id, **fields)", "test_projection_is_internal",
+             "P2 passou pela autorização pública"),
         )
         for name, old, new, oracle, reason in cases:
             with self.subTest(mutant=name):

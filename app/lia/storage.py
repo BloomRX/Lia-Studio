@@ -126,6 +126,13 @@ class StorageError(Exception):
     pass
 
 
+class ProjectTransitionError(StorageError):
+    def __init__(self, code, pid):
+        super().__init__(f"projeto não encontrado: {pid}" if code == "deleted" else code)
+        self.code = code
+        self.status = 409
+
+
 class FieldError(StorageError):
     def __init__(self, field, reason, expected, action, *, status=400):
         super().__init__(f"{field}: {reason}")
@@ -236,6 +243,8 @@ class OwnedRLock:
 class _StorageKernel(Kernel):
     """Portões da C3b. O dono ainda usa a preparação conservadora da C1."""
 
+    recovery_required = False
+
     def attach(self):
         from .runtime_owner import Lifecycle
 
@@ -287,8 +296,27 @@ def _entry_state(entry):
 class RootState:
     def __init__(self, store):
         self.stage_lock = store.stage_lock
+        self.pending_deletes = set()
+        self.delete_blocked = set()
+        # Caminhos já obtidos por escritores podem sobreviver à remoção do índice.
+        self.deleted_folders = {}
         # Admissões do kernel continuam fechadas até integrar as sondas.
         self.kernel = _StorageKernel(store, activity=None)
+
+
+class _IndexProjection:
+    """P2 do registro sob L1. O kernel publica o resultado ao concluir o commit."""
+
+    def __init__(self, store):
+        self._store = store
+        self.list_projects = store.list_projects
+
+    def update_entry(self, project_id, **fields):
+        from .lifecycle_registry import RegistryError, _PROJECTIONS
+
+        if fields not in _PROJECTIONS.values():
+            raise RegistryError("projeção inválida")
+        return self._store._update_entry(project_id, fields)
 
 
 def _root_key(path: Path):
@@ -344,10 +372,46 @@ class Storage:
     def _index_path(self) -> Path:
         return self.projects_dir / INDEX_FILE
 
+    def _authorize_write(self, pid):
+        """L1 cobre a decisão e a escrita. Fechar admissões não revoga o escritor."""
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("autorização sem L1")
+        root = self._root_state
+        if self.kernel.recovery_required or pid in root.pending_deletes:
+            raise ProjectTransitionError("recovery_required", pid)
+        if pid is None:
+            return  # criação ainda não tem portão de projeto
+        if pid in root.delete_blocked:
+            raise ProjectTransitionError("delete_blocked", pid)
+        with self.kernel.G:
+            gate = self.kernel._gates.get(pid)
+            if gate is not None and gate.state in ("deleted", "diverged"):
+                raise ProjectTransitionError(gate.state, pid)
+
+    def _authorize_path(self, path):
+        # Também há escritores que recebem somente o caminho, sem o id.
+        root = self.projects_dir
+        if path.parent == root:
+            return
+        target = Path(os.path.abspath(path))
+        for folder, pid in self._root_state.deleted_folders.items():
+            if target.is_relative_to(folder):
+                self._authorize_write(pid)
+        for entry in self._read_index()["projects"]:
+            if target.is_relative_to(root / entry["folder"]):
+                self._authorize_write(entry["id"])
+
     def set_write_hook(self, hook: Callable[[Path, bool], None] | None) -> None:
         """Configure antes do uso. False permite vetar a escrita, True confirma a troca."""
+        def observe(path, committed):
+            if hook is not None:
+                hook(path, committed)
+            if not committed:
+                # O gancho pode ter reentrado em L1 e concluído uma exclusão.
+                self._authorize_path(path)
+
         # Manter a chamada estática dos escritores sem instância e isolar cada raiz.
-        self._atomic_write = partial(Storage._atomic_write, hook=hook, stage_lock=self.stage_lock,
+        self._atomic_write = partial(Storage._atomic_write, hook=observe, stage_lock=self.stage_lock,
                                      validate=self._check_root)
 
     # ---- índice de projetos ----
@@ -418,6 +482,7 @@ class Storage:
         if not isinstance(name, str) or not name.strip():
             raise StorageError("nome do projeto é obrigatório")
         with self.stage_lock:
+            self._authorize_write(None)
             idx = self._read_index()  # falhar antes de criar qualquer pasta se o índice estiver danificado
             base_dir = Path(location).expanduser().resolve() if location else self.projects_dir
             base_dir.mkdir(parents=True, exist_ok=True)
@@ -459,6 +524,7 @@ class Storage:
 
     def bind_project_source(self, project_id: str, source: dict) -> Dict[str, Any]:
         with self.stage_lock:
+            self._authorize_write(project_id)
             idx = self._read_index()
             for entry in idx["projects"]:
                 if entry["id"] == project_id:
@@ -478,6 +544,7 @@ class Storage:
                 any(c not in "0123456789abcdef" for c in revision)):
             raise StorageError("revisão do projeto inválida")
         with self.stage_lock:
+            self._authorize_write(project_id)
             original = self._json_text(self._index_path)
             index = _decode_json(original, INDEX_FILE)
             matches = [p for p in index["projects"] if p["id"] == project_id]
@@ -495,18 +562,31 @@ class Storage:
 
     def update_entry(self, project_id: str, **fields) -> Dict[str, Any]:
         with self.stage_lock:
-            idx = self._read_index()
-            for p in idx["projects"]:
-                if p["id"] == project_id:
-                    for k, v in fields.items():
-                        if k in ("name", "status", "archived", "phase", "next_step"):
-                            p[k] = v
-                    p["updated"] = _now()
-                    self._write_index(idx)
-                    if "archived" in fields or "status" in fields:
-                        self.kernel.publish(project_id, _entry_state(p))
-                    return p
-            raise StorageError(f"projeto não encontrado: {project_id}")
+            self._authorize_write(project_id)
+            p = self._update_entry(project_id, fields)
+            if "archived" in fields or "status" in fields:
+                self.kernel.publish(project_id, _entry_state(p))
+            return p
+
+    def _update_entry(self, project_id, fields):
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("alteração do índice sem L1")
+        idx = self._read_index()
+        for p in idx["projects"]:
+            if p["id"] == project_id:
+                for k, v in fields.items():
+                    if k in ("name", "status", "archived", "phase", "next_step"):
+                        p[k] = v
+                p["updated"] = _now()
+                self._write_index(idx)
+                return p
+        raise StorageError(f"projeto não encontrado: {project_id}")
+
+    def _commit_projection(self, registry, pid, action, token, request_id):
+        """Caminho interno do commit já admitido pelo kernel."""
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("commit sem L1")
+        return registry.transition(_IndexProjection(self), pid, action, token, request_id)
 
     def record_stage_transition(self, project_id: str, expected: str, target: str,
                                 note: str, next_step: str) -> None:
@@ -515,6 +595,7 @@ class Storage:
         Chamado pelo serviço de gates sob `stage_lock`; recusa estado desatualizado.
         """
         with self.stage_lock:
+            self._authorize_write(project_id)
             idx = self._read_index()
             for entry in idx["projects"]:
                 if entry["id"] == project_id:
@@ -541,6 +622,7 @@ class Storage:
         if confirm is not True:
             raise StorageError("exclusão requer confirmação explícita (confirm=true)")
         with self.stage_lock:
+            self._authorize_write(project_id)
             idx = self._read_index()  # nunca excluir pastas se o índice estiver inválido
             entry = next((p for p in idx["projects"] if p["id"] == project_id), None)
             if entry is None:
@@ -550,14 +632,20 @@ class Storage:
                 raise StorageError("pasta do projeto ausente ou inválida; nada foi excluído")
             staged = proj_dir.with_name(f".{proj_dir.name}.pending-delete-{uuid.uuid4().hex[:8]}")
             os.replace(proj_dir, staged)
+            root = self._root_state
+            root.pending_deletes.add(project_id)
+            root.deleted_folders[proj_dir] = project_id
             try:
                 idx["projects"] = [p for p in idx["projects"] if p["id"] != project_id]
                 self._write_index(idx)
             except Exception:
                 self._check_root()
                 os.replace(staged, proj_dir)  # rollback: índice e pasta continuam acessíveis
+                root.pending_deletes.remove(project_id)
+                del root.deleted_folders[proj_dir]
                 raise
             self.kernel.publish(project_id, "deleted")
+            root.pending_deletes.remove(project_id)
             try:
                 self._check_root()
                 shutil.rmtree(staged)
@@ -587,6 +675,7 @@ class Storage:
         if not isinstance(content, str):
             raise StorageError("conteúdo do documento deve ser texto")
         with self.stage_lock:
+            self._authorize_write(project_id)
             proj_dir = self.project_path(project_id)
             path = proj_dir / doc
             if path.is_symlink():
@@ -628,6 +717,7 @@ class Storage:
         """
         if name not in STRUCTURED_FILES:
             raise StorageError(f"arquivo estruturado inválido: {name}")
+        self._authorize_write(project_id)
         path = self.project_path(project_id) / name
         backup = self._backup_path(path)
         if path.is_symlink() or backup.is_symlink():
@@ -641,6 +731,7 @@ class Storage:
         if name not in STRUCTURED_FILES:
             raise StorageError(f"arquivo estruturado inválido: {name}")
         with self.stage_lock:
+            self._authorize_write(project_id)
             proj_dir = self.project_path(project_id)
             proj_dir.mkdir(parents=True, exist_ok=True)
             self._write_json(proj_dir / name, data)
@@ -876,13 +967,14 @@ class Storage:
             raise StorageError("recuperação exige confirmação explícita")
         if not isinstance(name, str) or (project_id is not None and not isinstance(project_id, str)):
             raise StorageError("arquivo de recuperação inválido")
-        if project_id is None and name in GLOBAL_FILES | {INDEX_FILE}:
-            path = self.projects_dir / name
-        elif project_id is not None and name in STRUCTURED_FILES:
-            path = self.project_path(project_id) / name
-        else:
-            raise StorageError("arquivo de recuperação não permitido")
         with self.stage_lock:
+            if project_id is None and name in GLOBAL_FILES | {INDEX_FILE}:
+                path = self.projects_dir / name
+            elif project_id is not None and name in STRUCTURED_FILES:
+                self._authorize_write(project_id)
+                path = self.project_path(project_id) / name
+            else:
+                raise StorageError("arquivo de recuperação não permitido")
             backup = self._backup_path(path)
             if path.is_symlink() or backup.is_symlink():
                 raise StorageError("recuperação por link simbólico não permitida")
