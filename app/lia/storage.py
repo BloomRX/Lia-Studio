@@ -612,6 +612,25 @@ class Storage:
                     return
             raise StorageError("projeto não encontrado")
 
+    def transition(self, pid: str, action: str, *, confirm: bool = False):
+        """Fachada das três ações HTTP enquanto a persistência usa as operações locais."""
+        from . import editor_runs, godot_runs, unreal_adapter
+
+        if action == "reopen":
+            return self.reopen_project(pid)
+        if action not in ("archive", "delete"):
+            raise StorageError("ação de projeto inválida")
+        # A sonda e a gravação continuam sob a mesma L1. A engine ativa
+        # tem precedência até sobre a falta de confirmação da exclusão.
+        with self.stage_lock:
+            if (godot_runs.has_active(self, pid) or editor_runs.has_active(self, pid)
+                    or unreal_adapter.has_active(self, pid)):
+                verb = "arquivar" if action == "archive" else "excluir"
+                raise StorageError(f"encerre a engine antes de {verb} este projeto")
+            if action == "archive":
+                return self.archive_project(pid)
+            return self.delete_project(pid, confirm=confirm)
+
     def archive_project(self, project_id: str) -> Dict[str, Any]:
         return self.update_entry(project_id, archived=True, status="arquivado")
 

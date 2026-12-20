@@ -23,7 +23,9 @@ from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary,
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
 from .lia import hygiene_report, preferences
 from .lia.env_contract import owner_guard, redact
-from .lia.storage import FieldError, PREFERENCES_FILE, Storage, StorageError, resolve_root, storage_id
+from .lia.kernel import KernelError
+from .lia.storage import (FieldError, PREFERENCES_FILE, ProjectTransitionError, Storage, StorageError,
+                          resolve_root, storage_id)
 from .lia import resource_admission, runtime_owner
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -282,21 +284,13 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
 
     if method == "DELETE" and not sub:
         confirm = query.get("confirm", ["false"])[0].lower() == "true"
-        with storage.stage_lock:
-            if (godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid)
-                or unreal_adapter.has_active(storage, pid)):
-                raise StorageError("encerre a engine antes de excluir este projeto")
-            storage.delete_project(pid, confirm=confirm)
+        storage.transition(pid, "delete", confirm=confirm)
         return {"deleted": True}
 
     if method == "POST" and sub == ["archive"]:
-        with storage.stage_lock:
-            if (godot_runs.has_active(storage, pid) or editor_runs.has_active(storage, pid)
-                or unreal_adapter.has_active(storage, pid)):
-                raise StorageError("encerre a engine antes de arquivar este projeto")
-            return storage.archive_project(pid)
+        return storage.transition(pid, "archive")
     if method == "POST" and sub == ["reopen"]:
-        return storage.reopen_project(pid)
+        return storage.transition(pid, "reopen")
 
     if method == "GET" and sub[0] == "docs" and len(sub) == 2:
         return {"doc": sub[1], "content": storage.read_doc(pid, sub[1])}
@@ -995,6 +989,15 @@ class Handler(BaseHTTPRequestHandler):
                                        "aguarde os recursos e repita o mesmo pedido").payload()
             payload["resource_admission"] = e.pressure
             return payload, 409
+        except KernelError as e:
+            # O diagnóstico interno pode incluir o token do portão.
+            message = {
+                "project_busy": "encerre a atividade do projeto antes de continuar",
+                "restore_deferred": "a restauração do índice com registro de projetos está adiada",
+            }.get(e.code, "não foi possível concluir a operação do projeto")
+            return {"error": message, "code": e.code}, e.status
+        except ProjectTransitionError as e:
+            return {"error": str(e), "code": e.code}, e.status
         except FieldError as e:
             return e.payload, e.status
         except StorageError as e:

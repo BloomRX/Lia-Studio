@@ -16,12 +16,14 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from functools import cached_property
 from hashlib import sha256
+from http.client import HTTPConnection
+import json
 import random
 import threading
 import time
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import uuid
 
 from app.lia import animation_authoring, kernel, lifecycle_registry, planning, resource_admission, runtime_owner, skills, storage
@@ -745,6 +747,155 @@ class SharedRoot(unittest.TestCase):
                 exec(compile(source.replace(old, new), storage.__file__, "exec"), vars(mutant))
                 with patch.object(sys.modules[__name__], "storage", mutant):
                     result = SharedRoot(oracle).run()
+                self.assertFalse(result.errors or result.skipped, result.errors)
+                self.assertEqual(len(result.failures), 1)
+                self.assertIn(reason, result.failures[0][1].split("AssertionError: ")[-1])
+
+
+class ServerTransitions(unittest.TestCase):
+    """C3c-3. A mesma fronteira HTTP para o servidor real e os mutantes."""
+
+    def setUp(self):
+        from app import server
+
+        self.server = getattr(self, "server", server)
+        self.store = storage.Storage(sandbox.ROOT / "projects" / uuid.uuid4().hex)
+        self.pid = self.store.create_project("HTTP")["id"]
+        self.enterContext(self.server.storage.bind(self.store))
+        self.http = self.enterContext(server.ThreadingHTTPServer(("127.0.0.1", 0), self.server.Handler))
+        thread = threading.Thread(target=self.http.serve_forever, args=(0.01,))
+        thread.start()
+        self.addCleanup(thread.join, LIMIT)
+        self.addCleanup(self.http.shutdown)
+
+    def request(self, method, suffix, body=None):
+        conn = HTTPConnection(*self.http.server_address, timeout=LIMIT)
+        try:
+            conn.request(method, f"/api/projects/{self.pid}{suffix}", json.dumps(body) if body else None)
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def test_delegation(self):
+        with patch.object(self.store, "transition", wraps=self.store.transition) as transition:
+            for action, archived in (("archive", True), ("reopen", False)):
+                result = self.request("POST", "/" + action)
+                self.assertEqual(result, (200, self.store.get_entry(self.pid)))
+                self.assertIs(result[1]["archived"], archived)
+            self.assertEqual(self.request("DELETE", ""), (400, {
+                "error": "exclusão requer confirmação explícita (confirm=true)"}))
+            self.assertIsNotNone(self.store.get_entry(self.pid))
+            self.assertEqual(self.request("DELETE", "?confirm=TRUE"), (200, {"deleted": True}))
+            self.assertIsNone(self.store.get_entry(self.pid))
+            self.assertEqual(transition.call_args_list, [
+                call(self.pid, "archive"), call(self.pid, "reopen"),
+                call(self.pid, "delete", confirm=False), call(self.pid, "delete", confirm=True),
+            ], "delegação incompleta")
+
+    def test_engine_precedence(self):
+        original = self.store.get_entry(self.pid)
+        for engine in (self.server.godot_runs, self.server.editor_runs, self.server.unreal_adapter):
+            with self.subTest(engine=engine.__name__), patch.object(
+                    engine, "has_active", side_effect=lambda store, pid: store.stage_lock.held_by_me()):
+                for method, suffix, verb in (("POST", "/archive", "arquivar"),
+                                             ("DELETE", "", "excluir"), ("DELETE", "?confirm=true", "excluir")):
+                    self.assertEqual(self.request(method, suffix),
+                                     (400, {"error": f"encerre a engine antes de {verb} este projeto"}))
+                self.assertEqual(self.store.get_entry(self.pid), original)
+
+    def test_archived(self):
+        module = planning.create_module(self.store, self.pid, {"name": "M"})
+        task = planning.create_task(self.store, self.pid, module["id"], {"name": "T"})
+        self.store.archive_project(self.pid)
+        status, preview = self.request("POST", "/handoff/preview", {"module_id": module["id"], "task_id": task["id"]})
+        self.assertEqual(status, 200, "preview arquivado bloqueado")
+        self.assertFalse(preview["saved"])
+        self.assertIn("Arquivado: sim", preview["content"])
+        self.assertFalse((self.store.project_path(self.pid) / "HANDOFF.md").exists())
+        route = "/agent-runs/abcdef012345/confirm-interruption"
+        self.assertEqual(self.request("POST", route), (400, {"error": "confirme o registro da interrupção"}))
+        message = "reabra o projeto arquivado antes de registrar interrupções"
+        self.assertEqual(self.server.agent_runtime.ARCHIVED_INTERRUPTION, message)
+        self.assertEqual(self.request("POST", route, {"confirm": True}), (400, {"error": message}),
+                         "recusa de interrupção alterada")
+
+    def test_mapping(self):
+        generic = "não foi possível concluir a operação do projeto"
+        for code, status, message in (
+            ("project_busy", 409, "encerre a atividade do projeto antes de continuar"),
+            ("restore_deferred", 409, "a restauração do índice com registro de projetos está adiada"),
+            ("invalid_action", 400, generic), ("project_not_found", 404, generic),
+            ("lifecycle_stale", 409, generic), ("precondition_required", 428, generic),
+            ("commit_unknown", 500, generic), ("shutting_down", 503, generic),
+        ):
+            error = kernel.KernelError(code, status, current={"token": "interno"})
+            with patch.object(self.store, "transition", side_effect=error):
+                self.assertEqual(self.request("POST", "/archive"), (status, {"code": code, "error": message}),
+                                 f"KernelError {code}")
+        for code in ("deleted", "diverged", "delete_blocked", "recovery_required"):
+            error = storage.ProjectTransitionError(code, self.pid)
+            message = f"projeto não encontrado: {self.pid}" if code == "deleted" else code
+            with patch.object(self.store, "transition", side_effect=error):
+                self.assertEqual(self.request("POST", "/reopen"), (409, {"code": code, "error": message}),
+                                 f"ProjectTransitionError {code}")
+
+
+class ServerContract(unittest.TestCase):
+    def test_routes_72cda21(self):
+        from app import server
+
+        # Assinaturas geradas de git show 72cda21:app/server.py. A bancada
+        # não precisa do histórico Git. Preservar ordem e aninhamento dos testes.
+        expected = {
+            "api_projects": (143, "70bfd538a077dc248b8d690675c377b5300012a80d810f60a50103975a1e9c4f"),
+            "_dispatch_api": (58, "3b1ecd7507f5fa815274cd5f4c1e0bedda7069bb98f36bb46a1fe2f4bf1a9f05"),
+            "_route_admitted": (7, "853994eeac5c3d3b38a4a614d1ef398f8993dd1aa97b086eaf7d31e3931762f6"),
+        }
+        tree = ast.parse(Path(server.__file__).read_bytes())
+        actual = {}
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef) or fn.name not in expected:
+                continue
+            conditions = sorted((n for n in ast.walk(fn) if isinstance(n, ast.If)), key=lambda n: n.lineno)
+            rows = [f"{node.col_offset} {ast.unparse(node.test)}" for node in conditions
+                    if any(isinstance(n, ast.Name) and n.id in {"method", "parts", "sub"}
+                           or isinstance(n, ast.Attribute) and n.attr == "command" for n in ast.walk(node.test))]
+            actual[fn.name] = len(rows), sha256("\n".join(rows).encode()).hexdigest()
+        self.assertEqual(actual, expected)
+
+    def test_server_mutants(self):
+        from app import server
+
+        source = Path(server.__file__).read_text(encoding="utf-8")
+        cases = (
+            ('storage.transition(pid, "archive")', 'storage.archive_project(pid)', "delegation", "delegação"),
+            ('storage.transition(pid, "reopen")', 'storage.reopen_project(pid)', "delegation", "delegação"),
+            ('storage.transition(pid, "delete",', 'storage.delete_project(pid,', "delegation", "delegação"),
+            ('return handoff.preview(', 'return {}, 409  # ', "archived", "preview arquivado"),
+            ('return agent_runtime.confirm_interruption(',
+             'if body.get("confirm"): return {}, 409\n                return agent_runtime.confirm_interruption(',
+             "archived", "recusa de interrupção"),
+            ('"project_busy": "encerre', '"busy": "encerre', "mapping", "KernelError project_busy"),
+            ('"restore_deferred":', '"restore":', "mapping", "KernelError restore_deferred"),
+            ('"não foi possível concluir a operação do projeto"', 'str(e)', "mapping", "KernelError invalid_action"),
+            ('"error": message, "code": e.code}, e.status', '"error": message, **e.payload}, e.status',
+             "mapping", "KernelError project_busy"),
+            ('"error": message, "code": e.code}, e.status', '"error": message, "code": e.code}, 409',
+             "mapping", "KernelError invalid_action"),
+            ('except ProjectTransitionError as e:', 'except KernelError as e:', "mapping", "ProjectTransitionError deleted"),
+            ('"error": str(e), "code": e.code', '"error": e.code, "code": e.code', "mapping", "ProjectTransitionError deleted"),
+        )
+        for old, new, oracle, reason in cases:
+            with self.subTest(mutant=new):
+                self.assertEqual(source.count(old), 1)
+                mutant = ModuleType("app.server_mutant")
+                mutant.__file__ = server.__file__
+                mutant.__package__ = server.__package__
+                exec(compile(source.replace(old, new), server.__file__, "exec"), vars(mutant))
+                case = ServerTransitions("test_" + oracle)
+                case.server = mutant
+                result = case.run()
                 self.assertFalse(result.errors or result.skipped, result.errors)
                 self.assertEqual(len(result.failures), 1)
                 self.assertIn(reason, result.failures[0][1].split("AssertionError: ")[-1])

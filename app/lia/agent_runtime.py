@@ -36,6 +36,7 @@ from . import (agent_accounts, agent_brief, agent_budget, agent_observation, cod
 from .storage import FieldError, StorageError
 
 NAME = "agent_runs.json"
+ARCHIVED_INTERRUPTION = "reabra o projeto arquivado antes de registrar interrupções"
 CONFIG = "agent_runtime_config.json"
 AGENTS = {"claude": "claude.exe", "codex": "codex.exe"}
 MODES = ("read_only", "edit")
@@ -2228,7 +2229,7 @@ def reconcile(storage, pid, *, rid=None) -> list:
         if not entry:
             raise StorageError("projeto não encontrado")
         if entry.get("archived"):
-            raise StorageError("reabra o projeto arquivado antes de registrar interrupções")
+            raise StorageError(ARCHIVED_INTERRUPTION)
         positions = _queue_positions(storage, pid)
         for r in _load(storage, pid):
             if rid is not None and r["id"] != rid:
