@@ -21,9 +21,11 @@ from functools import cached_property, partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional
 
+from . import project_folders
 from .env_contract import ContractError, owner_guard, redact
 from .kernel import Kernel, KernelError, _Gate
-from .lifecycle_registry import LifecycleRegistry, RegistryError, _PROJECTIONS, _state
+from .lifecycle_registry import (LifecycleRegistry, RegistryError, _PROJECTIONS, _state,
+                                 decide_tombstone, monotonic_updated)
 
 INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
@@ -127,6 +129,10 @@ def storage_id(path: Path) -> str:
 
 class StorageError(Exception):
     pass
+
+
+class _DeleteRefused(KernelError):
+    """Sem efeito pendente. A fachada preserva o erro original do Storage."""
 
 
 class ProjectTransitionError(StorageError):
@@ -314,6 +320,7 @@ class _StorageKernel(Kernel):
             data = self.registry.attach(_IndexProjection(store), claim_ns=root.claim_ns,
                                         initial_lineages=lineages, initialize=initialize, restored=restored,
                                         initial_timeout=Lifecycle._initial_timeout())
+            data = store._recover_deletes(data)
         except RegistryError as exc:
             raise StorageError(str(exc)) from exc
         if data is not None:
@@ -555,13 +562,17 @@ class Storage:
         root = self.projects_dir
         if path.parent == root:
             return
+        self._authorize_write(None)
         target = Path(os.path.abspath(path))
         for folder, pid in self._root_state.deleted_folders.items():
             if target.is_relative_to(folder):
                 self._authorize_write(pid)
-        for entry in self._read_index()["projects"]:
-            if target.is_relative_to(root / entry["folder"]):
-                self._authorize_write(entry["id"])
+        # Num índice legado aninhado, o filho não herda o bloqueio do ancestral.
+        matches = [entry for entry in self._read_index()["projects"]
+                   if target.is_relative_to(root / entry["folder"])]
+        if matches:
+            closest = max(matches, key=lambda entry: len((root / entry["folder"]).parts))
+            self._authorize_write(closest["id"])
 
     def set_write_hook(self, hook: Callable[[Path, bool], None] | None) -> None:
         """Configure antes do uso. False permite vetar a escrita, True confirma a troca."""
@@ -651,16 +662,21 @@ class Storage:
             self._authorize_write(None)
             idx = self._read_index()  # falhar antes de criar qualquer pasta se o índice estiver danificado
             base_dir = Path(location).expanduser().resolve() if location else self.projects_dir
-            base_dir.mkdir(parents=True, exist_ok=True)
             pid = uuid.uuid4().hex[:12]
             reserved = self.kernel._gates.keys() | {p["id"] for p in idx["projects"]}
             while pid in reserved:
                 pid = uuid.uuid4().hex[:12]
             folder = f"{_slug(name)}-{pid[:6]}"
             proj_dir = base_dir / folder
-            while proj_dir.exists():
+            while proj_dir.exists() or proj_dir in self._root_state.deleted_folders:
                 folder = f"{_slug(name)}-{uuid.uuid4().hex[:6]}"
                 proj_dir = base_dir / folder
+            reserved_folders = [self.projects_dir / p["folder"] for p in idx["projects"]]
+            reserved_folders.extend(self._root_state.deleted_folders)
+            if (project_folders.overlaps(proj_dir, reserved_folders)
+                    or project_folders.inside_worktree(proj_dir)
+                    or self.projects_dir.is_relative_to(proj_dir)):
+                raise StorageError("a pasta se sobrepõe a um projeto ou worktree")
             proj_dir.mkdir(parents=True)
             entry = {
                 "id": pid, "name": name.strip(), "project_type": project_type,
@@ -728,7 +744,7 @@ class Storage:
                 raise _project_conflict()
             if (entry.get("name"), entry.get("description", "")) != (name.strip(), description):
                 entry.update(name=name.strip(), description=description,
-                             updated=datetime.now(timezone.utc).isoformat())
+                             updated=monotonic_updated(entry.get("updated"), _now()))
                 index["version"] = INDEX_VERSION
                 self._write_json(self._index_path, index, expected=index.original)
             return self._root_state.entry_view({"project_type": "game", **entry})
@@ -753,7 +769,7 @@ class Storage:
                 for k, v in fields.items():
                     if k in ("name", "status", "archived", "phase", "next_step"):
                         p[k] = v
-                p["updated"] = _now()
+                p["updated"] = monotonic_updated(p.get("updated"), _now())
                 self._write_index(idx)
                 return p
         raise StorageError(f"projeto não encontrado: {project_id}")
@@ -773,7 +789,11 @@ class Storage:
             if k._gate(pid).state != "committing" or k._pending.get(request_id) != (pid, action, token):
                 raise KernelError("transition_in_progress")
         try:
+            if action == "delete":
+                return self._commit_delete(pid, token, request_id)
             return self._commit_projection(k.registry, pid, action, token, request_id)
+        except _DeleteRefused:
+            raise
         except Exception as exc:
             k.recovery_required = True
             # Até um KernelError de gancho após P1 tem desfecho desconhecido.
@@ -798,7 +818,7 @@ class Storage:
                     })
                     entry["stage"] = target
                     entry["next_step"] = next_step
-                    entry["updated"] = _now()
+                    entry["updated"] = monotonic_updated(entry.get("updated"), _now())
                     self._write_index(idx)
                     return
             raise StorageError("projeto não encontrado")
@@ -822,7 +842,7 @@ class Storage:
                 raise StorageError(f"encerre a engine antes de {verb} este projeto")
             if action == "archive":
                 return self.archive_project(pid, token=token, request_id=request_id)
-            return self.delete_project(pid, confirm=confirm)
+            return self.delete_project(pid, confirm=confirm, token=token, request_id=request_id)
 
     def _transition(self, pid, action, token, request_id):
         with self.stage_lock:
@@ -840,7 +860,7 @@ class Storage:
             if legacy:
                 current = k.current(pid)
                 token, request_id = current["token"], uuid.uuid4().hex
-                target = "archived" if action == "archive" else "open"
+                target = {"archive": "archived", "reopen": "open"}.get(action)
                 if current["state"] == target:
                     return self.get_entry(pid)
             if action == "accept-index":
@@ -850,6 +870,8 @@ class Storage:
                 if entry is None or _state(entry) not in _PROJECTIONS:
                     raise ProjectTransitionError("diverged", pid)
             outcome = k.commit_locked(self, pid, action, token, request_id)
+            if legacy and action == "delete":
+                return True
             return self.get_entry(pid) if legacy else outcome
 
     def archive_project(self, project_id: str, *, token=None, request_id=None) -> Dict[str, Any]:
@@ -861,40 +883,155 @@ class Storage:
     def accept_index(self, project_id: str, token: str, request_id: str) -> dict:
         return self._transition(project_id, "accept-index", token, request_id)
 
-    def delete_project(self, project_id: str, confirm: bool = False) -> bool:
+    def delete_project(self, project_id: str, confirm: bool = False, *, token=None, request_id=None) -> bool | dict:
         if confirm is not True:
             raise StorageError("exclusão requer confirmação explícita (confirm=true)")
         with self.stage_lock:
+            self._authorize_write(None)
+            with self.kernel.G:
+                replay = isinstance(request_id, str) and request_id in self.kernel._replay
+            if replay:
+                return self.kernel.commit_locked(self, project_id, "delete", token, request_id)
+            entries = self._read_index()["projects"]
+            if project_id in project_folders.ancestors(entries, self.projects_dir):
+                raise ProjectTransitionError("contains_project", project_id)
             self._authorize_write(project_id)
-            idx = self._read_index()  # nunca excluir pastas se o índice estiver inválido
-            entry = next((p for p in idx["projects"] if p["id"] == project_id), None)
+            try:
+                return self._transition(project_id, "delete", token, request_id)
+            except _DeleteRefused as exc:
+                raise exc.__cause__ from None
+
+    def _delete_action(self, stone):
+        """Mesma decisão antes de cada troca e na retomada. Ausência não é erro de leitura."""
+        pid = stone["pid"]
+        root = self.projects_dir
+        entries = self._read_index()["projects"]
+        indexed = [p for p in entries if p["id"] == pid]
+        try:
+            original, staged = project_folders.quarantine_paths(stone, root, self.kernel.registry.reference)
+            before = project_folders.directory(original)
+            after = project_folders.directory(staged)
+            if indexed and (len(indexed) != 1 or self._project_folder(indexed[0]) != original):
+                return "blocked"
+            for entry in entries:
+                if entry["id"] != pid:
+                    other = project_folders.canonical(root / entry["folder"])
+                    if other.is_relative_to(original) or other.is_relative_to(staged):
+                        return "blocked"
+            info = after or before
+            matches = info is not None and info.st_dev == stone["dev"] and info.st_ino == stone["ino"]
+            if info is not None and not matches:
+                return "blocked"
+            if info is not None:
+                tree = staged if after else original
+                project_folders.check_tree(tree)
+                # A varredura pode demorar. Conferir novamente o objeto imediatamente
+                # antes de permitir a troca ou a remoção.
+                verified = project_folders.directory(tree)
+                if verified is None or not os.path.samestat(info, verified):
+                    return "blocked"
+            return decide_tombstone(stone["phase"], indexed=bool(indexed), original_exists=bool(before),
+                                    staged_exists=bool(after), identity_matches=matches, safe_tree=True)
+        except (ValueError, OSError, StorageError):
+            return "blocked"
+
+    def _resume_delete(self, stone, *, rollback_only=False):
+        registry = self.kernel.registry
+        action = self._delete_action(stone)
+        if rollback_only and action not in ("discard", "undo"):
+            # O gancho do índice pode ter falhado *depois* da troca.
+            return None
+        if action == "undo":
+            self._check_root()
+            os.replace(stone["staged"], stone["original"])
+            action = self._delete_action(stone)
+        if action == "index_removed":
+            data = registry.advance_delete(stone, action)
+            stone = data["tombstones"][stone["pid"]]
+            registry.hook("T3")
+            action = self._delete_action(stone)
+        if action == "remove":
+            self._check_root()
+            shutil.rmtree(Path(stone["staged"]))
+            registry.hook("T4")
+            action = self._delete_action(stone)
+        if action not in ("discard", "done"):
+            action = "blocked"
+        data = registry.advance_delete(stone, action)
+        if action == "done":
+            registry.hook("T5")
+        return data
+
+    def _commit_delete(self, pid, token, request_id):
+        registry = self.kernel.registry
+        root = self._root_state
+        try:
+            entry = self.get_entry(pid)
             if entry is None:
-                raise StorageError(f"projeto não encontrado: {project_id}")
-            proj_dir = self._project_folder(entry)
-            if not proj_dir.is_dir() or proj_dir.is_symlink():
-                raise StorageError("pasta do projeto ausente ou inválida; nada foi excluído")
-            staged = proj_dir.with_name(f".{proj_dir.name}.pending-delete-{uuid.uuid4().hex[:8]}")
-            os.replace(proj_dir, staged)
-            root = self._root_state
-            root.pending_deletes.add(project_id)
-            root.deleted_folders[proj_dir] = project_id
-            try:
-                idx["projects"] = [p for p in idx["projects"] if p["id"] != project_id]
-                self._write_index(idx)
-            except Exception:
-                self._check_root()
-                os.replace(staged, proj_dir)  # rollback: índice e pasta continuam acessíveis
-                root.pending_deletes.remove(project_id)
-                del root.deleted_folders[proj_dir]
-                raise
-            self.kernel.publish(project_id, "deleted")
-            root.pending_deletes.remove(project_id)
-            try:
-                self._check_root()
-                shutil.rmtree(staged)
-            except OSError as exc:
-                raise StorageError(f"entrada removida, mas a pasta ainda existe em {staged}; remova-a manualmente") from exc
-            return True
+                raise StorageError("projeto ausente no índice")
+            original = self._project_folder(entry)
+            staged = original.with_name(f".{original.name}.pending-delete-{uuid.uuid4().hex[:8]}")
+            info = project_folders.directory(original)
+            if info is None:
+                raise ProjectTransitionError("delete_blocked", pid)
+            stone = dict(phase="staged", pid=pid, original=str(original), staged=str(staged),
+                         dev=info.st_dev, ino=info.st_ino, from_token=token, request_id=request_id)
+            if self._delete_action(stone) != "discard":
+                raise ProjectTransitionError("delete_blocked", pid)
+        except (OSError, ValueError):
+            raise _DeleteRefused("delete_blocked") from ProjectTransitionError("delete_blocked", pid)
+        except StorageError as exc:
+            raise _DeleteRefused("delete_blocked") from exc
+        root.pending_deletes.add(pid)
+        root.deleted_folders.update({original: pid, staged: pid})
+        registry.advance_delete(stone, "staged", indexed_state=_state(entry))
+        registry.hook("T0")
+        if self._delete_action(stone) != "discard":
+            registry.advance_delete(stone, "blocked")
+            raise StorageError("a pasta mudou antes de entrar em quarentena")
+        try:
+            self._check_root()
+            os.replace(original, staged)
+            registry.hook("T1")
+            if self._delete_action(stone) != "undo":
+                raise StorageError("a pasta em quarentena mudou")
+            idx = self._read_index()
+            idx["projects"] = [p for p in idx["projects"] if p["id"] != pid]
+            self._write_index(idx)
+        except Exception as exc:
+            data = self._resume_delete(stone, rollback_only=True)
+            if data is not None and pid not in data["tombstones"]:
+                root.pending_deletes.remove(pid)
+                del root.deleted_folders[original], root.deleted_folders[staged]
+                raise _DeleteRefused("delete_rolled_back") from exc
+            raise
+        registry.hook("T2")
+        data = self._resume_delete(stone)
+        if pid not in data["deleted"]:
+            raise StorageError("exclusão bloqueada para revisão manual")
+        root.pending_deletes.remove(pid)
+        return data["replay"][pid][-1]
+
+    def _recover_deletes(self, data):
+        """Sob L1 e reserva da raiz, antes de publicar qualquer portão."""
+        root = self._root_state
+        entries = self._read_index()["projects"]
+        blocked = project_folders.ancestors(entries, self.projects_dir)
+        folders = {folder: pid for folder, pid in root.deleted_folders.items()
+                   if pid in self.kernel._gates and self.kernel._gates[pid].state == "deleted"}
+        if data is not None:
+            for pid, stone in data["tombstones"].items():
+                if pid not in data["deleted"] and stone["phase"] in ("staged", "index_removed"):
+                    data = self._resume_delete(stone)
+            for pid, stone in data["tombstones"].items():
+                if stone["phase"] == "blocked":
+                    blocked.add(pid)
+                for key in ("original", "staged"):
+                    folders[Path(stone[key])] = pid
+        root.pending_deletes.clear()
+        root.delete_blocked = blocked
+        root.deleted_folders = folders
+        return data
 
     # ---- documentos ----
     def read_doc(self, project_id: str, doc: str) -> str:

@@ -324,20 +324,27 @@ class DurableCases:
     def test_pid_reserved(self):
         second = self.store.create_project("B")["id"]
         self.store.delete_project(self.pid, confirm=True)
+        # Simular uma entrada recém-chegada, sem portão correspondente.
+        del self.k._gates[second]
         candidates = iter([second, self.pid, "abcdef012345"])
         generate = uuid.uuid4
         def choose():
             return SimpleNamespace(hex=next(candidates, generate().hex))
 
-        with patch.object(storage.uuid, "uuid4", choose):
+        # A segunda barreira (register) não deve mascarar uma escolha indevida.
+        with patch.object(storage.uuid, "uuid4", choose), patch.object(self.reg, "register"):
             created = self.store.create_project("C")
         self.assertEqual(created["id"], "abcdef012345", "identidade ocupada")
 
     def test_terminal_gate(self):
         second = self.store.create_project("B")["id"]
         self.store.archive_project(self.pid)
+        previous = self.snapshot()
         self.store.delete_project(second, confirm=True)
         before = self.k.current(second)
+        # Mesmo restaurando todas as testemunhas pré-T5, a memória não reabre o PID.
+        for path, content in zip((self.reg.path, self.reg.backup, self.reg.reference), previous[2:]):
+            path.write_bytes(content)
         self.index.write_bytes(b"{")
         self.store.recover_json(storage.INDEX_FILE, confirm=True)
         self.assertEqual(self.k.current(second), before, "restaurou portao terminal")

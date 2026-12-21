@@ -28,7 +28,7 @@ from unittest.mock import call, patch
 import uuid
 
 from app.lia import animation_authoring, kernel, lifecycle_registry, planning, resource_admission, runtime_owner, skills, storage
-from p05 import c3c, fakes, lockdep
+from p05 import c3c, c3c_delete, fakes, lockdep
 
 PID, TOKEN = "alpha", "a.0"
 ARCHIVE = (PID, "archive", TOKEN, "request")
@@ -689,7 +689,8 @@ class SharedRoot(unittest.TestCase):
 
     def test_root_mutants(self):
         source = Path(storage.__file__).read_text(encoding="utf-8")
-        always_open = ("_Gate(state, lineages[pid], 0)", "_Gate('open', lineages[pid], 0)")
+        always_open = ('return data["replay"][pid][-1]',
+                       'record = data["replay"][pid][-1]\n        record["result"]["state"] = "open"\n        return record')
         veto = 'gate.state in ("deleted", "diverged")'
         lookup = '            gate = self.kernel._gates.get(pid)'
         cases = (
@@ -714,7 +715,7 @@ class SharedRoot(unittest.TestCase):
             ("always_open_delete", *always_open, "test_first_read_after_delete", "'open' != 'deleted'"),
             ("archive", 'outcome = k.commit_locked(self, pid, action, token, request_id)', 'outcome = None',
              "test_confirmed_changes", "'open' != 'archived'"),
-            ("delete", 'self.kernel.publish(project_id, "deleted")', "pass",
+            ("delete", 'if legacy and action == "delete":', 'if legacy and action == "delete":\n                self.kernel.publish(pid, "open")',
              "test_deleted_writer", "'open' != 'deleted'"),
             ("archived", veto, 'gate.state in ("deleted", "diverged", "archived")',
              "test_archived_writes", "archived recusou escrita"),
@@ -805,6 +806,57 @@ class DurableTransitions(c3c.DurableCases, unittest.TestCase):
                         self.assertEqual(replay["result"], receipt["result"])
 
 
+class Quarantine(c3c_delete.DeleteCases, unittest.TestCase):
+    projects = sandbox.ROOT / "projects"
+
+    def test_b13_process(self):
+        from app.lia import engine_process, local_server
+        from app.lia.env_contract import Profile, env_for
+
+        for point in ("T0", "T1", "T2", "T3", "T4", "T5"):
+            with self.subTest(point=point):
+                root = self.projects / uuid.uuid4().hex
+                root.mkdir()
+                command = [*sandbox.bench.BOOT, "tests/p05/test_kernel.py", "--crash", point]
+                env = env_for(Profile.OS_MIN, dict(os.environ, LIA_PROJECTS_DIR=str(root)))
+                result = engine_process.run_command(command, cwd=sandbox.ROOT, env=env, timeout=30)
+                self.assertEqual(result.returncode, 83, result.stderr)
+                with local_server.claim(root, ("127.0.0.1", 0)):
+                    store = storage.Storage(root)
+                    data = json.loads(store.kernel.registry.path.read_bytes())
+                    pid, = data["tombstones"]
+                    stone = data["tombstones"][pid]
+                    original, staged = Path(stone["original"]), Path(stone["staged"])
+                    before = point in ("T0", "T1")
+                    self.assertEqual(bool(store.get_entry(pid)), before, "indice na queda")
+                    self.assertEqual(original.exists(), point == "T0", "original na queda")
+                    self.assertEqual(staged.exists(), point in ("T1", "T2", "T3"), "quarentena na queda")
+                    self.assertEqual(stone["phase"], {"T3": "index_removed", "T4": "index_removed",
+                                                      "T5": "done"}.get(point, "staged"), "registro na queda")
+                    store.kernel.attach()
+                    self.assertFalse(staged.exists(), "quarentena apos attach")
+                    self.assertEqual(original.exists(), before, "original apos attach")
+                    self.assertEqual(bool(store.get_entry(pid)), before, "indice apos attach")
+                    current = store.kernel.current(pid)
+                    self.assertEqual(current["state"], "open" if before else "deleted")
+                    if before:
+                        self.assertEqual(store.read_doc(pid, "GDD.md"), "B13")
+                        self.assertEqual(current["token"], stone["from_token"])
+                        self.assertNotIn("crash", store.kernel._replay)
+                    else:
+                        replay = store.delete_project(pid, True, token=stone["from_token"], request_id="crash")
+                        self.assertTrue(replay["replayed"])
+                        self.assertEqual(replay["current"], current)
+                        self.assertTrue(current["token"].endswith(".1"), "epoca repetida")
+                    registry = store.kernel.registry
+                    paths = (registry.path, registry.backup, registry.reference, store._index_path)
+                    snapshot = [p.read_bytes() for p in paths]
+                    store.kernel.attach()
+                    self.assertEqual([p.read_bytes() for p in paths], snapshot, "attach nao idempotente")
+                    if before:
+                        store.archive_project(pid)
+
+
 class ProjectRevisions(unittest.TestCase):
     """C3c-1. Revisões de projetos descartáveis na bancada C0."""
 
@@ -848,6 +900,9 @@ class ProjectRevisions(unittest.TestCase):
         # recuperada idêntica. A primeira leitura apenas estabelece o SHA.
         with patch.object(storage, "_ROOT_STATES", {}):
             self.store = storage.Storage(self.index.parent)
+            initial = self.store._root_state.nonce
+            self.store.list_projects()
+            self.assertEqual(self.store._root_state.nonce, initial, "primeira leitura trocou nonce")
             self.store.kernel.attach()
             root = self.store._root_state
             nonce = root.nonce
@@ -941,7 +996,8 @@ class ProjectRevisions(unittest.TestCase):
     def test_token(self):
         original = self.index.read_bytes()
         self.store.kernel.current(self.pid)
-        with patch.object(storage, "_now", return_value=self.entry["updated"]):
+        # Isolar o token mesmo quando os bytes coincidem, independentemente de B10m.
+        with patch.object(storage, "monotonic_updated", return_value=self.entry["updated"]):
             self.store.archive_project(self.pid)
             reopened = self.store.reopen_project(self.pid)
         self.assertEqual(self.index.read_bytes(), original)
@@ -1157,6 +1213,20 @@ class ServerTransitions(unittest.TestCase):
         self.assertEqual(str(caught.exception), "ação de projeto inválida")
         self.assertIsNotNone(self.store.get_entry(self.pid))
         self.assertTrue(self.store.project_path(self.pid).is_dir())
+
+    def test_b13o_contains_project(self):
+        parent = self.store.project_path(self.pid)
+        nested = parent / "child"
+        child = self.store.create_project("child")
+        self.store.project_path(child["id"]).rename(nested)
+        idx = self.store._read_index()
+        idx["projects"][-1].update(folder=str(nested), location=str(nested))
+        self.store._write_index(idx)
+        before = self.store._index_path.read_bytes()
+        status, body = self.request("DELETE", "?confirm=true")
+        self.assertEqual((status, body["code"]), (409, "contains_project"), "exclusao de ancestral")
+        self.assertTrue(nested.is_dir())
+        self.assertEqual(self.store._index_path.read_bytes(), before)
 
     def test_probe_and_write_share_lock(self):
         lock = self.store.stage_lock
@@ -1946,6 +2016,10 @@ if __name__ == "__main__":
             hooks = fakes.Hooks()
             hooks.crash(sys.argv[2], code=83)
             store.kernel.registry.hook = hooks
+            if sys.argv[2].startswith("T"):
+                store.write_doc(pid, "GDD.md", "B13")
+                store.delete_project(pid, True, token=store.kernel.current(pid)["token"], request_id="crash")
+                raise AssertionError("ponto de queda T nao atingido")
             store.archive_project(pid, token=store.kernel.current(pid)["token"], request_id="crash")
             raise AssertionError("ponto de queda nao atingido")
     unittest.main()

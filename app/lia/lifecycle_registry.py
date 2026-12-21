@@ -525,7 +525,8 @@ class LifecycleRegistry:
         self._atomic(self.reference, _encode(snapshot))
         return registry
 
-    def _commit(self, data: dict | None, facts: _Facts, *, phase: str = "") -> _File:
+    def _commit(self, data: dict | None, facts: _Facts, *, phase: str = "",
+                discard_staged: str | None = None) -> _File:
         """Única saída para o disco. Sem dados novos, só repõe cópias do confirmado."""
         if facts.reference.version == CORRUPT:
             raise RegistryError("referência corrompida")
@@ -542,6 +543,10 @@ class LifecycleRegistry:
                     raise RegistryError("tentativa de remover exclusão terminal")
             data["schema_version"] = 2
             data["tombstones"] = _stones([data, {"tombstones": facts.tombstones}])
+            if discard_staged is not None:
+                if data["tombstones"][discard_staged]["phase"] != "staged" or discard_staged in facts.terminal:
+                    raise RegistryError("descarte de exclusão já confirmada")
+                del data["tombstones"][discard_staged]
             data["deleted"] = collect_terminal([data]) | facts.terminal
             for pid in data["deleted"]:
                 if pid not in projects:
@@ -553,6 +558,10 @@ class LifecycleRegistry:
                 pending = next(p["transition"] for p in projects.values() if "transition" in p)
                 pending["sha256"] = _digest(_encode(data))
             current = self._write_json(data, facts)
+            if discard_staged is not None:
+                # Só após a restauração física. Uma queda entre as trocas
+                # reencontra staged no backup e repete o descarte por identidade.
+                self._atomic(self.backup, current.raw)
         elif current.data is None or current.data.get("deleted") != facts.terminal:
             raise RegistryError("registro não reconciliado")
         if phase in ("P1", "P3"):
@@ -713,11 +722,52 @@ class LifecycleRegistry:
         data.update(seq=facts.next_seq, sha_prev=registry.version.sha)
         self._commit(data, facts)
 
+    def advance_delete(self, stone: dict, action: str, *, indexed_state=None) -> dict:
+        """T0, T3, T5 ou resolução de uma pendência. O Storage detém L1."""
+        facts = self._facts()
+        registry = facts.registry
+        if decide_recovery(registry.version, None, facts.reference.version).action != "keep":
+            raise RegistryError("reconciliação necessária")
+        self._check_reference(registry, facts)
+        data = deepcopy(registry.data)
+        pid = stone["pid"]
+        project = data["projects"].get(pid)
+        previous = facts.tombstones.get(pid)
+        if not project or pid in facts.terminal or previous != data["tombstones"].get(pid):
+            raise RegistryError("exclusão incompatível com o registro")
+        data.update(seq=facts.next_seq, sha_prev=registry.version.sha)
+        if action == "staged":
+            if (previous is not None or stone["phase"] != "staged" or project["state"] not in _PROJECTIONS
+                    or project["state"] != indexed_state or token(project) != stone["from_token"]):
+                raise RegistryError("exclusão incompatível com o projeto")
+            data["tombstones"][pid] = dict(stone)
+        elif previous != stone or previous["phase"] not in ("staged", "index_removed"):
+            raise RegistryError("a exclusão pendente mudou")
+        elif action == "discard":
+            return self._commit(data, facts, discard_staged=pid).data
+        elif action == "done" and previous["phase"] == "index_removed":
+            data = mark_deleted(data, pid)
+            if "request_id" in stone:
+                target = token(data["projects"][pid])
+                record = dict(pid=pid, action="delete", request_id=stone["request_id"],
+                              from_token=stone["from_token"], to_token=target,
+                              result=dict(pid=pid, state="deleted", token=target))
+                data["replay"][pid] = [*data["replay"].get(pid, []), record][-64:]
+        elif action == "blocked" or (action == "index_removed" and previous["phase"] == "staged"):
+            data["tombstones"][pid]["phase"] = action
+        else:
+            raise RegistryError("fase de exclusão incompatível")
+        return self._commit(data, facts).data
+
     def _reconcile(self, registry: _File, states: dict, facts: _Facts, *, refresh: bool = False) -> _File:
         data = deepcopy(registry.data)
         projects = data["projects"]
         for pid in sorted(projects.keys() | states.keys() | facts.terminal.keys() | facts.tombstones.keys()):
             project = projects.get(pid)
+            # T2 já retirou a entrada. Só T5 avança a época dessa transição.
+            if (project and pid not in states and pid not in facts.terminal
+                    and facts.tombstones.get(pid, {}).get("phase") in ("staged", "index_removed", "blocked")):
+                continue
             base = project["state"] if project else None
             outcome = decide("attach", View(pid in facts.terminal, base, states.get(pid)))
             if project is None:

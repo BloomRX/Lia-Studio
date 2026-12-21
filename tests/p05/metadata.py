@@ -139,10 +139,16 @@ class Paths:
                     if (isinstance(target, Path) and path in target.parents
                             and (target in self.tools or target.is_relative_to(self.root))):
                         return _lstat(self.root)
+                if name in ("app.lia.project_folders", "app.lia.project_folders_mutant"):
+                    target = caller.f_locals.get("path")
+                    if (caller.f_code.co_name == "_regular_component" and target == path
+                            and path in self.root.parents):
+                        return _lstat(self.root)
                 if name == "app.lia.run_history" and path in self.parents:
                     return _lstat(self.root)
             if (path.name == ".git" and path.parent in self.root.parents
-                    and sys._getframe(1).f_globals.get("__name__") == "app.lia.codex_transport"):
+                    and sys._getframe(1).f_globals.get("__name__") in (
+                        "app.lia.codex_transport", "app.lia.project_folders", "app.lia.project_folders_mutant")):
                 # Equivale ao limite de descoberta GIT_CEILING_DIRECTORIES.
                 raise FileNotFoundError
             return lstat(path)

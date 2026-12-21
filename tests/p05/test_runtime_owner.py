@@ -685,7 +685,13 @@ class Integrated(Fixture):
 
     def test_b19c_delete_blocked(self):
         store, pid, path = self.project()
-        store.create_project("inside", str(store.project_path(pid) / "inside"))
+        # Índice legado. A criação normal já recusa o aninhamento.
+        child = store.create_project("inside")
+        folder = store.project_path(pid) / "inside"
+        store.project_path(child["id"]).rename(folder)
+        index = store._read_index()
+        index["projects"][-1].update(folder=str(folder), location=str(folder))
+        store._write_index(index)
         self.refused("delete_blocked", path)
 
     def refused(self, reason, *paths):
