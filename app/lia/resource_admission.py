@@ -88,7 +88,19 @@ class Busy(StorageError):
         self.pressure = pressure
 
 
-def _sample():
+def cpu_times():
+    """Ponto inicial opcional para uma janela de admissão independente do cache."""
+    if os.name != "nt":
+        return None
+    import ctypes as ct
+    kernel = ct.WinDLL("kernel32", winmode=0x800)
+    idle, system, user = ct.c_uint64(), ct.c_uint64(), ct.c_uint64()
+    if kernel.GetSystemTimes(ct.byref(idle), ct.byref(system), ct.byref(user)):
+        return monotonic(), idle.value, system.value + user.value
+    return None
+
+
+def _sample(*, cpu_since=None):
     global _cpu_previous, _cpu_percent
     if os.name != "nt":
         return Sample()
@@ -103,23 +115,23 @@ def _sample():
     kernel = ct.WinDLL("kernel32", winmode=0x800)
     memory = MemoryStatus(length=ct.sizeof(MemoryStatus))
     memory_status = kernel.GlobalMemoryStatusEx(ct.byref(memory))
-    idle, system, user = wt.FILETIME(), wt.FILETIME(), wt.FILETIME()
-    if kernel.GetSystemTimes(ct.byref(idle), ct.byref(system), ct.byref(user)):
-        def ticks(value):
-            return (value.dwHighDateTime << 32) | value.dwLowDateTime
-        now = (monotonic(), ticks(idle), ticks(system) + ticks(user))
-        if _cpu_previous and now[0] - _cpu_previous[0] >= .5:
-            total = now[2] - _cpu_previous[2]
-            inactive = now[1] - _cpu_previous[1]
-            _cpu_percent = round(100 * (total - inactive) / total, 1) if total > 0 and 0 <= inactive <= total else None
-            _cpu_previous = now
-        elif _cpu_previous is None:
-            _cpu_previous = now
+    now = cpu_times()
+    fresh = cpu_since is not None
+    previous = cpu_since if fresh else _cpu_previous
+    percent = None if fresh else _cpu_percent
+    if not now or not previous:
+        percent = None
+    elif now[0] - previous[0] >= .5:
+        total = now[2] - previous[2]
+        inactive = now[1] - previous[1]
+        percent = round(100 * (total - inactive) / total, 1) if total > 0 and 0 <= inactive <= total else None
     else:
-        _cpu_previous = _cpu_percent = None
+        now = previous
+    if not fresh:
+        _cpu_previous, _cpu_percent = now, percent
     from . import windows_graphics_pressure
-    graphics = windows_graphics_pressure.sample()
-    return Sample(memory.total if memory_status else None, memory.available if memory_status else None, _cpu_percent,
+    graphics = windows_graphics_pressure.sample(fresh=fresh)
+    return Sample(memory.total if memory_status else None, memory.available if memory_status else None, percent,
                   graphics.gpu_busy_percent, graphics.vram_available_bytes, graphics.as_dict())
 
 
@@ -134,9 +146,9 @@ def _pressure(sample, now):
             "active_by_kind": dict(Counter(kind for kind, _, _ in _leases.values()))}
 
 
-def status():
+def status(*, cpu_since=None):
     with _lock:
-        return _pressure(_sample(), monotonic())
+        return _pressure(_sample(cpu_since=cpu_since), monotonic())
 
 
 def _denial(kind, pressure, estimate):

@@ -207,7 +207,7 @@ class ReviewTest(b.PhaseB):
                                       "cwd": str(self.root), "heavy": False, "timeout_seconds": 8}
         self.config["tasks"]["R"] = {"gate": "raw"}
         self.save()
-        self.cli("add-gate", "R", "--gate", "raw", "--authorized")
+        harness.register_fixture(self, "R", "raw")
         self.assertEqual(self.query()["dispatch"], {})
         self.assertEqual(self.query()["waiting"]["R"], "gate_sem_aprovacao_valida")
 
@@ -275,7 +275,7 @@ class ReviewTest(b.PhaseB):
                     "cwd": str(self.root), "heavy": False, "timeout_seconds": 8}
                 self.config["tasks"][name] = {"gate": gate_id}
                 self.save()
-                self.cli("add-gate", name, "--gate", gate_id, "--authorized")
+                harness.register_fixture(self, name, gate_id)
                 r = self.query()
                 self.assertNotIn(name, r["dispatch"])
                 self.assertEqual(r["waiting"][name], "gate_sem_aprovacao_valida")

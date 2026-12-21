@@ -121,19 +121,48 @@ def markdown(report):
     for name, state in report["tasks"].items():
         if name not in seen:
             lines.append(f"| {name} | {state} | — | — | — | — | — |")
-    if row := report["ledger"]:
-        sample = row["resources"]
-        lines.extend(["", "## Última medição local", "",
+    if sample := report.get("resources"):
+        lines.extend(["", "## Medição atual", "",
                       f"RAM livre {show(sample['ram_mib'])} MiB · Commit disponível {show(sample['commit_mib'])} MiB · "
                       f"Disco livre {show(sample['disk_mib'])} MiB · CPU {show(sample['cpu_percent'])}% · "
-                      f"Processos {show(sample['processes'])}", "",
-                      f"Decisões locais {row['after']['calls_avoided']} · "
+                      f"Processos {show(sample['processes'])} · Idade {show(sample.get('age_seconds'))} s"])
+        if sample.get("vram_mib") is None:
+            lines.append("VRAM livre global desconhecida · " + (sample.get("vram_reason") or "sem leitura"))
+        else:
+            lines.append(f"VRAM livre global {sample['vram_mib']} MiB")
+        for adapter in sample.get("vram_adapters", []):
+            used = sum(node["dedicated_usage_bytes"] for node in adapter["dedicated_usage"])
+            lines.append(f"- VRAM {adapter['id']} · {show(used if adapter['dedicated_usage'] else None)} bytes em uso")
+        for group, top in (sample.get("consumers") or {}).items():
+            for field, unit in (("ram_bytes", "bytes"), ("cpu_percent", "% de um núcleo")):
+                values = [f"{r['image']} (PID {r['pid']}, {r[field]} {unit})" for r in top[field]]
+                if values:
+                    lines.append(f"- {group} · " + ", ".join(values))
+    if alert := report.get("divergence"):
+        lines.extend(["", "## Divergência entre host e fila", "",
+                      "Em execução na fila · " + (", ".join(alert["running"]) or "nenhuma"),
+                      "Sem processo confirmado · " + (", ".join(alert["without_process"]) or "nenhuma")])
+        for item in alert["outside_queue"]:
+            label = "sem vínculo confirmado" if item["unverified_activity"] else item["role"]
+            lines.append(f"- PID {item['pid']} · {label} · pai {item['ppid']} · idade {item['age_seconds']} s · "
+                         f"CPU {show(item['cpu_percent'])}% ({item['cpu_seconds']} s) · {item['verdict']}")
+    if row := report["ledger"]:
+        lines.extend(["", f"Decisões locais {row['after']['calls_avoided']} · "
                       f"Espera acumulada {row['idle_seconds']:.2f} s"])
     return "\n".join(lines)
 
 
 def _hash(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _signal_hash(item):
+    # A idade e a CPU mudam mesmo sem mudança de identidade ou de veredito.
+    if item["kind"] == "divergencia_host":
+        stable = [{k: r[k] for k in ("pid", "birth", "ppid", "task", "role", "verdict")}
+                  for r in item["outside_queue"]]
+        return _hash({**item, "outside_queue": stable})
+    return _hash(item)
 
 
 def digest(tasks, rules, previous, *, gate_conflict=None, projection=None):
@@ -172,7 +201,10 @@ def digest(tasks, rules, previous, *, gate_conflict=None, projection=None):
                          {"humano", "sem_autorizacao", "revisao", "dependencias", "tentativas_esgotadas"})
         current.extend({"kind": "ociosidade", "code": reason, "count": count}
                        for reason, count in sorted(causes.items()))
+    if projection and projection.get("divergence"):
+        current.append(projection["divergence"])
     current.sort(key=lambda item: (item.get("id", "~"), item["kind"]))
     known = set(previous)
-    delta = [item for item in current if _hash(item) not in known]
-    return {"hash": _hash(delta), "items": delta}, [_hash(item) for item in current]
+    hashes = [_signal_hash(item) for item in current]
+    delta = [item for item, key in zip(current, hashes) if key not in known]
+    return {"hash": _hash(delta), "items": delta}, hashes

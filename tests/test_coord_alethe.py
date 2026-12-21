@@ -10,12 +10,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app.lia import agent_cli, agent_runtime, codex_transport, headless
-from app.lia.coord import alethe, dispatcher, history, ledger, planning, telemetry
+from app.lia.coord import alethe, dispatcher, history, ledger, planning, processes, telemetry
 from app.lia.coord.__main__ import main
-from tests.test_coord import HEALTHY, NOW, profile
+from tests.test_coord import HEALTHY, NOW, binding, process, profile
 
 SCRIPT = os.environ.get("ALETHE_QUEUE_PY")
 WORKER = """import pathlib, sys, time
@@ -30,6 +30,16 @@ sys.exit(int(sys.argv[1]))
 
 def forbidden(*args, **kwargs):
     raise AssertionError("processo, leitura de sessão ou inferência não autorizada")
+
+
+def register_fixture(case, name, gate_id, deps=(), authorized=True):
+    if os.environ.get(case.api.alethe.WORKER_ENV_FLAG):
+        # Fixture da API como em test_queue.py. A CLI operacional continua recusando workers.
+        with case.api.queue_lock(case.directory, timeout=5):
+            case.api.Queue(case.directory).add_gate(name, gate_id, case.allowlist, deps, authorized)
+    else:
+        options = [arg for dep in deps for arg in ("--depends-on", dep)]
+        case.cli("add-gate", name, "--gate", gate_id, *options, *(["--authorized"] if authorized else []))
 
 
 @unittest.skipUnless(SCRIPT and os.name == "nt", "informe ALETHE_QUEUE_PY no Windows")
@@ -91,13 +101,7 @@ class AletheTest(unittest.TestCase):
             "cwd": str(self.root), "heavy": False, "timeout_seconds": 8}
         self.config["tasks"][name] = {"gate": gate_id, **rule}
         self.save()
-        if os.environ.get(self.api.alethe.WORKER_ENV_FLAG):
-            # Fixture da API como em test_queue.py. A CLI operacional continua recusando workers.
-            with self.api.queue_lock(self.directory, timeout=5):
-                self.api.Queue(self.directory).add_gate(name, gate_id, self.allowlist, deps, authorized)
-        else:
-            options = [arg for dep in deps for arg in ("--depends-on", dep)]
-            self.cli("add-gate", name, "--gate", gate_id, *options, *(["--authorized"] if authorized else []))
+        register_fixture(self, name, gate_id, deps, authorized)
 
     def query(self, command="plan", **kwargs):
         return alethe.execute(self.api, self.directory, command, path=self.path, allowlist=self.allowlist,
@@ -265,6 +269,110 @@ class AletheTest(unittest.TestCase):
         self.assertEqual(self.query()["decision"], "segurar")
         self.assertFalse((self.root / "calls").exists())
         self.assertEqual(json.loads(self.cli("status"))["tasks"]["A"]["attempts"], 0)
+
+    def test_fresh_per_candidate_and_before_start(self):
+        self.add("A")
+        self.add("B")
+        readings = [dict(HEALTHY, ram_mib=2000), HEALTHY, HEALTHY, dict(HEALTHY, commit_mib=10)]
+        sample = Mock(side_effect=readings)
+        with self.api.queue_lock(self.directory, timeout=5), patch.object(dispatcher, "guard"):
+            result = alethe._tick(self.api, self.directory, self.path, self.allowlist, sample, lambda: self.now)
+        self.assertEqual(sample.call_count, 4)
+        self.assertEqual([(r["task"], r["decision"]) for r in result["checks"]],
+                         [("A", "segurar"), ("B", "admitir"), ("B", "admitir"), ("B", "segurar")])
+        self.assertEqual(result["waiting"], {"A": "recursos", "B": "recursos"})
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_gate_rejects_and_records_stdin_and_timeout(self):
+        self.add("A")
+        gate = self.gates["gates"]["check0"]
+        original = gate["argv"]
+        gate["argv"] = [sys.executable, "-"]
+        self.save()
+        self.assertEqual(self.tick()["waiting"]["A"], "gate_stdin")
+        gate["argv"] = original
+        del gate["timeout_seconds"]
+        self.save()
+        self.assertEqual(self.tick()["waiting"]["A"], "gate_timeout_invalido")
+        self.assertEqual(self.query("digest")["items"][0]["code"], "gate_timeout_invalido")
+        self.assertFalse((self.root / "calls").exists())
+
+    def test_process_pass_guard_and_ledger(self):
+        target = process(now=dt.datetime.now(dt.UTC))
+        source = Mock()
+        source.command.return_value = ("a" * 64, True)
+        source.snapshot.return_value = {29: target}
+        self.config["processes"] = {"max_age_seconds": 1, "bindings": [binding(target)]}
+        self.save()
+        timer = self.enterContext(patch.object(processes, "time"))
+        timer.monotonic.side_effect = range(100)
+        def run(**kw):
+            return self.query("processes", pid=29, process_source=source, **kw)
+        preview = run()
+        self.assertTrue(preview["dry_run"])
+        self.assertEqual(preview["rows"][0]["verdict"], "candidato")
+        self.assertFalse((self.directory / ledger.FILE).exists())
+        with patch.object(alethe, "is_worker", return_value=False), self.assertRaises(PermissionError):
+            run(apply=True)
+        self.config["processes"]["allow_terminate"] = True
+        self.save()
+        with patch.object(alethe, "is_worker", return_value=True), self.assertRaises(PermissionError):
+            run(apply=True)
+        self.enterContext(patch.object(alethe, "is_worker", return_value=False))
+        with self.assertRaises(PermissionError):
+            self.query("processes", apply=True, process_source=source)
+        source.command.side_effect = [("a"*64, True), ("b"*64, True), ("b"*64, True)]
+        with self.assertRaises(PermissionError):
+            run(apply=True)
+        source.command.side_effect = None
+        revoked = dict(self.config, processes={"allow_terminate": False})
+        with (patch.object(alethe.policy, "read_policy", side_effect=[self.config, revoked]),
+              self.assertRaises(PermissionError)):
+            run(apply=True)
+        source.terminate.assert_not_called()
+        source.terminate.side_effect = lambda _: setattr(source.snapshot, "return_value", {})
+        receipt = run(apply=True)
+        source.terminate.assert_called_once()
+        self.assertEqual(receipt["model_calls"], 0)
+        self.assertEqual(receipt["details"]["target"]["pid"], 29)
+        self.assertEqual(receipt["recovered"]["count"], 1)
+        self.assertEqual(receipt["details"]["released_ram_bytes"], 2000)
+        self.assertEqual(receipt["details"]["released_cpu_percent"], 0)
+        self.assertEqual(receipt, self.query("ledger"))
+        self.assertFalse(run()["rows"])
+
+    def test_processes_outside_empty_queue(self):
+        target = process(now=dt.datetime.now(dt.UTC))
+        source = Mock()
+        source.command.return_value = ("a"*64, True)
+        source.snapshot.return_value = {29: target}
+        self.config["processes"] = {"bindings": [binding(target)]}
+        self.save()
+        timer = self.enterContext(patch.object(processes, "time"))
+        timer.monotonic.side_effect = range(100)
+        report = self.query("report", process_source=source)
+        self.assertIn("PID 29", history.markdown(report))
+        self.assertIn("VRAM livre global desconhecida", history.markdown(report))
+        digest = self.query("digest", process_source=source, apply=True)
+        self.assertEqual(history._signal_hash(digest["items"][0]), history._signal_hash(report["divergence"]))
+        self.assertFalse(self.query("digest", process_source=source)["items"])
+        source.terminate.assert_not_called()
+
+    def test_process_cli_is_read_only_by_default(self):
+        out = StringIO()
+        args = ["processes", "--queue-py", SCRIPT, "--dir", str(self.directory), "--policy", str(self.path)]
+        with redirect_stdout(out), patch.object(processes.Windows, "terminate", forbidden):
+            self.assertEqual(main(args), 0)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report["dry_run"])
+        self.assertTrue(any(r["pid"] == os.getpid() for r in report["rows"]))
+        self.assertIn("vram_adapters", report["resources"])
+        self.assertIn("age_seconds", report["resources"])
+        self.assertNotIn(str(self.root), out.getvalue())
+        self.assertFalse((self.directory / ledger.FILE).exists())
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as err:
+            main([*args, "--apply"])
+        self.assertEqual(err.exception.code, 2)
 
     def test_bad_account_map_preserves_unrelated_local_gate(self):
         self.profiles("P1")

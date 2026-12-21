@@ -86,12 +86,25 @@ def graph(tasks, rules):
     return available, waiting, issues
 
 
-def local_gate(api, directory, task, rule, allowlist):
+def local_gate(api, directory, task, rule, allowlist, *, issues=None):
     if not allowlist or rule.get("gate") != task.get("gate_id"):
         return None
     try:
         gate = api.gate_definition(directory, allowlist, task["gate_id"])
     except (OSError, ValueError, RuntimeError):
+        # O parser original já rejeita a falta de timeout. Só recuperar a causa,
+        # sem autorizar, publicar argumentos ou contornar o validador do Alethe.
+        try:
+            data, _ = api.load_gate_policy(directory, allowlist)
+            raw = data["gates"].get(task["gate_id"])
+            if issues is not None and isinstance(raw, dict) and (reason := policy.child_issue(raw)):
+                issues[task["id"]] = reason
+        except (OSError, ValueError, RuntimeError):
+            pass
+        return None
+    if reason := policy.child_issue(gate):
+        if issues is not None:
+            issues[task["id"]] = reason
         return None
     # Os dois formatos operacionais exigem também o digest explícito na política.
     argv = gate["argv"]
@@ -186,10 +199,13 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
     if labels is None:
         labels = account_map(api, queue, config)
     busy = set()
-    slots = max(api.COSTS["large"].cpu_slots, (snapshot.get("cores") or 1) // 2)
+    # Uma fonte por chamada em produção. Testes puros também aceitam uma leitura fixa.
+    read = snapshot if callable(snapshot) else lambda: snapshot
+    latest, checks = None, []
+    used_slots = 0
     heavy = queue.data.get("gate_lease") is not None or queue.data.get("plan_lease") is not None
     for task in active:
-        slots -= api.COSTS[task.get("cost", "small")].cpu_slots
+        used_slots += api.COSTS[task.get("cost", "small")].cpu_slots
         heavy |= task["heavy"] or task.get("kind") == "gate"
         if task.get("kind") != "gate":
             name = labels.get(Path(task.get("env", {}).get("CODEX_HOME") or "."))
@@ -209,16 +225,13 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
         is_gate = task.get("kind") == "gate"
         candidates = rule.get("profiles")
         if is_gate:
-            gate = local_gate(api, queue.directory, task, rule, allowlist)
+            gate = local_gate(api, queue.directory, task, rule, allowlist, issues=conflicts)
             if gate is None:
-                waiting[name] = conflicts[name] = "gate_sem_aprovacao_valida"
+                waiting[name] = conflicts.setdefault(name, "gate_sem_aprovacao_valida")
                 continue
             memory = max(cost.memory_mib, gate["min_memory_mib"])
             if queue.data.get("heavy_lock", gate["heavy_lock"]) != gate["heavy_lock"]:
                 waiting[name] = conflicts[name] = "lock_divergente"
-                continue
-            if api.gate_headroom(gate, queue.directory):
-                waiting[name] = "slot_pesado" if Path(gate["heavy_lock"]).exists() else "recursos"
                 continue
         else:
             homes = task.get("codex_homes", [task.get("env", {}).get("CODEX_HOME")])
@@ -237,13 +250,19 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
             if reason:
                 waiting[name] = reason
                 continue
-        pressure = resources.decision(snapshot, limits, reserved + memory)
-        if (pressure == "segurar" or cost.cpu_slots > slots
-                or pressure == "reduzir" and (dispatch or proposals)):
+        latest = read()
+        headroom = is_gate and api.gate_headroom(gate, queue.directory)
+        pressure = resources.decision(latest, limits, reserved + memory)
+        slots = max(api.COSTS["large"].cpu_slots, (latest.get("cores") or 1) // 2) - used_slots
+        if headroom:
+            waiting[name] = "slot_pesado" if Path(gate["heavy_lock"]).exists() else "recursos"
+        elif (pressure == "segurar" or cost.cpu_slots > slots
+              or pressure == "reduzir" and (dispatch or proposals)):
             waiting[name] = "recursos"
-            continue
-        if heavy and (is_gate or task["heavy"]):
+        elif heavy and (is_gate or task["heavy"]):
             waiting[name] = "slot_pesado"
+        checks.append(resources.check(name, latest, "segurar" if name in waiting else pressure))
+        if name in waiting:
             continue
         if is_gate:
             dispatch[name] = account
@@ -253,12 +272,14 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
         if account:
             busy.add(account)
         reserved += memory
-        slots -= cost.cpu_slots
+        used_slots += cost.cpu_slots
         heavy |= task["heavy"] or is_gate
     for name, rule in rules.items():
         if rule.get("review") and tasks.get(name, {}).get("state") == "succeeded":
             waiting[name] = "revisao"
-    decision = resources.decision(snapshot, limits)
+    if latest is None:
+        latest = read()
+    decision = resources.decision(latest, limits)
     if not dispatch and not proposals and "recursos" in waiting.values():
         decision = "segurar"
     profiles = {}
@@ -267,5 +288,5 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
                     "roles": role_status(api, queue, config, now, active_accounts, decision),
                     "executors": {name: config["studio_executors"][label] for name, label in proposals.items()}}
     return {**profiles, "available": available, "waiting": waiting, "conflicts": conflicts,
-            "dispatch": dispatch, "proposals": proposals, "resources": snapshot,
+            "dispatch": dispatch, "proposals": proposals, "resources": latest, "checks": checks,
             "decision": decision}

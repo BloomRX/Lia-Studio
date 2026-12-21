@@ -40,12 +40,20 @@ def record(directory, last, start, end, projections, before, after, dispatched, 
     if (not dispatched and (action == "admit" or not projections.get("dispatch"))
             and not projections.get("proposals")):
         idle = "sem trabalho autorizado: aguardando " + (", ".join(sorted(waiting)) or "novas tarefas")
+    if action == "processes":
+        idle = prior.get("idle")
     # Uma decisão por tarefa avaliada no passe, ou uma pela fila vazia.
     count = (max(1, len(set(projections["available"]) | set(projections["waiting"])))
              if action in ("admit", "tick") else int(action == "digest" and not details["items"]))
     cumulative = prior.get("after", {}).get("calls_avoided", 0)
+    recovered = dict(prior.get("recovered", {"count": 0, "ram_bytes": 0, "idle_seconds": 0}))
+    if action == "processes" and details["confirmed"]:
+        recovered["count"] += 1
+        recovered["ram_bytes"] += details["target"]["ram_bytes"]
+        recovered["idle_seconds"] += details["target"]["idle_seconds"]
     row = {"at": end.isoformat(), "started": start.isoformat(), "model_calls": 0,
            "action": action, "details": details,
+           "checks": projections.get("checks", []), "recovered": recovered,
            "decisions": count, "dispatched": dispatched, "idle": idle,
            "notification": idle if idle != prior.get("idle") else None,
            "waiting": waiting, "resources": projections["resources"], "decision": projections["decision"],
@@ -85,4 +93,6 @@ def compare(directory):
     for k in ("accounts", "tokens_by_account"):
         delta[k] = {name: value - before[k].get(name, 0) for name, value in after[k].items()}
     delta["idle_seconds"] = final["idle_seconds"] - baseline["idle_seconds"]
+    delta["recovered"] = {k: value - baseline.get("recovered", {}).get(k, 0)
+                          for k, value in final.get("recovered", {}).items()}
     return {"before": baseline, "after": final, "delta": delta, "queries": counts}
