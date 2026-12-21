@@ -88,3 +88,15 @@ bash -n docs/adaptadores/vigia-fila.sh
 ```
 
 **HOMOLOGAÇÃO NO WINDOWS REAL e uso efetivo pendentes.** O coordenador deve executar os gates completos no código integrado, inclusive `test_queue.py` da dist e as dez partes do Studio em série, validar Git e locks entre processos, drenagem e retomada, conferir a sombra com gates reais, obter a decisão do dono e só então trocar os gatilhos e os adaptadores. Comprovar 24 horas de decisões guiadas pelo digest com o ledger e o comparativo. Nenhum agendamento foi alterado, nenhuma migração foi ativada e a proposta para o Hub aguarda revisão no repositório de destino. Consulte o [procedimento de operação e rollback](COORDENACAO-DETERMINISTICA.md).
+
+## Revisão independente
+
+A revisão independente (candidato `53ad1be`) aplicou 34 mutantes direcionados; 15 sobreviveram à suíte original. Os testes permanentes estão em `tests/test_coord_review.py`.
+
+- Mortos agora (31 de 34): tentativas esgotadas no grafo e no digest, reserva como último recurso, direção do backoff, lacuna na sombra, ativar após a sequência da fila mudar, marcador do lease, divergência de `heavy_lock`, `mapping != initial_labels` entre plano e partida, validade `observed <= end <= now` em `generate`, `-I -B` no argv do gate e a guarda de worker em `execute` (sem variável opt-in).
+- Sobreviventes equivalentes ou de baixo risco (3), sem teste por decisão:
+  - `ledger.record` sem `os.fsync`: durabilidade só é observável com queda real do sistema; o conteúdo gravado é o mesmo.
+  - `resources.decision` sem `commit_mib` na validação: a ausência vira `TypeError` adiante, nunca uma admissão; o efeito observável é idêntico.
+  - `_tick.revalidate` sem `authorized is not True`: o plano já exclui tarefas não autorizadas e o `queue_lock` impede alteração entre plano e partida; a checagem é defesa em profundidade e o comportamento externo está coberto por `test_x8`.
+
+
