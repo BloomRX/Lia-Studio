@@ -125,6 +125,26 @@ de ambiente. A suíte completa de travas não foi repetida em conjunto.
 python -I -B -X utf8 -c "import sys; sys.path.insert(0,'.'); import verify_alpha as v; sys.exit(0 if v.check('B20',[sys.executable,'tests/p05/test_locks.py','BarrierTests.test_b20_policy_and_accounts','-v']) else 1)"
 ```
 
+## Mutantes remanescentes: fechamento (lacunas de oraculo)
+
+Revisao dos mutantes sobreviventes da C3c-3 e da re-revisao do ciclo de vida.
+Cada um foi aplicado por substituicao de texto em uma copia, antes (testes antigos: sobrevive) e depois (testes novos).
+
+| Mutante | Teste novo | Resultado |
+|---|---|---|
+| `has_active(self, "x")` Godot e Unreal | `test_engine_precedence` (stub considera o pid) | morto |
+| `("archive" "delete")` sem virgula | `test_unknown_action` ("archiv", "delet", "") | morto |
+| M07 raiz movida sem comparar campos | `test_moved_root_fields_differ` | morto |
+| M17 `internal` sempre verdadeiro | `test_moved_root_external_folder` | morto |
+| M24 exportacao sem `quarantined` | `test_export_quarantined` | morto |
+| M06 auto-aceite sem `facts.terminal` | `test_terminal_witness_in_backup` | equivalente |
+
+M06 e equivalente: o auto-aceite exige registro confiavel (`registry is facts.registry`). Antes disso, `_reconcile` so recebe o
+registro sem reescrita se `deleted == facts.terminal`, e a validacao exige `state == "deleted"` para todo PID terminal. Um PID
+terminal tem entao base `deleted`, fora de `_PROJECTIONS`, e `pid not in facts.terminal` nunca decide sozinho. Em um cenario com
+testemunha terminal so no `.bak`, o registro e reescrito como `deleted` antes do auto-aceite e o mutante tem o mesmo efeito. O teste
+fica como regressao de comportamento.
+
 ## Coordenação
 
 Após identificar a árvore exata da integração, execute cada linha em uma

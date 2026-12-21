@@ -509,6 +509,59 @@ class RecoveryCases:
         fresh.write_doc(self.pid, "GDD.md", "depois")
         fresh.archive_project(other)
 
+    def moved_reconcile(self, pid, **fields):
+        """Raiz trocada (restauracao do par) com reabertura por escritor antigo. Devolve o estado final."""
+        store = self.store
+        store.archive_project(pid)
+        with store.stage_lock:
+            registry = store.kernel.registry
+            facts = registry._facts()
+            anchor = facts.registry.data["anchor"]
+            self.assertIn("confirmed", anchor)
+            self.assertIn(pid, anchor["entries"])
+            store._update_entry(pid, {"archived": False, "status": "ativo", **fields})
+            projection = storage._IndexProjection(store)
+            observed = projection.evidence({})
+            observed.update(root=[0, 0], previous=anchor["confirmed"])
+            data = registry._reconcile(facts.registry, reg._entries(projection), facts,
+                                       observed=observed, legacy=True).data
+        return data["projects"][pid]["state"], data
+
+    def test_moved_root_proof(self):
+        """Raiz movida aceita a reabertura so com os mesmos campos (M07) e pasta interna (M17)."""
+        state, data = self.moved_reconcile(self.pid)
+        self.assertEqual(state, "open", "raiz movida nao aceitou reabertura comprovada")
+        self.assertEqual(data["recovery_log"][-2]["action"], "restore-pair")
+        self.assertEqual(data["recovery_log"][-1]["evidence"], "restored-pair")
+
+    def test_moved_root_fields_differ(self):
+        state, _ = self.moved_reconcile(self.pid, name="Outro")
+        self.assertEqual(state, "diverged", "raiz movida aceitou campos diferentes")
+
+    def test_moved_root_external_folder(self):
+        outside = self.store.projects_dir.parent / "externa-g11"
+        other = self.store.create_project("Externo", str(outside))["id"]
+        with self.store.stage_lock:
+            entry = self.store._read_index()["projects"][-1]
+        self.assertNotEqual(self.store.project_path(other).parent, self.store.projects_dir, "fixture interna")
+        state, _ = self.moved_reconcile(other)
+        self.assertEqual(state, "diverged", "raiz movida aceitou pasta externa")
+
+    def test_terminal_witness_in_backup(self):
+        """Um PID terminal visto so no .bak nao e revivido pela reabertura do indice (cenario do M06)."""
+        store = self.store
+        original = store._index_path.read_bytes()
+        store.archive_project(self.pid)
+        registry = store.kernel.registry
+        data = json.loads(registry.path.read_bytes())
+        forged = reg.mark_deleted(data, self.pid)
+        forged["seq"] = forged["deleted"][self.pid]["seq"] = data["seq"] - 1
+        registry.backup.write_bytes(reg._encode(forged))
+        self.assertEqual(reg._read(registry.backup).version.seq, data["seq"] - 1, "fixture do .bak invalida")
+        store._index_path.write_bytes(original)
+        store.kernel.attach()
+        self.assertNotEqual(store.kernel.current(self.pid)["state"], "open", "revive PID terminal")
+
     def test_terminal_restore(self):
         root = self.store.projects_dir
         saved = root.with_name(root.name + "-saved")
@@ -684,6 +737,25 @@ class RecoveryCases:
         self.assertEqual(self.post(route, body)[0], 409)
         self.change(name="Divergente")
         self.assertEqual(self.post(route, body)[0], 409)
+
+    def test_export_quarantined(self):
+        """M24: o registro em quarentena barra a exportacao mesmo sem delete_blocked atualizado."""
+        store = self.store
+        route = f"/api/projects/{self.pid}/export"
+        body = dict(documents=["GDD.md"], confirm=True)
+        store.write_doc(self.pid, "GDD.md", "texto")
+        store.archive_project(self.pid)
+        store.reopen_project(self.pid)
+        self.assertEqual(self.post(route, body)[0], 200, "fixture sem exportar")
+        with store.stage_lock:
+            registry = store.kernel.registry
+            facts = registry._facts()
+            data = deepcopy(facts.registry.data)
+            data.update(quarantined=[self.pid], seq=facts.next_seq, sha_prev=facts.registry.version.sha)
+            registry._commit(data, facts)
+            self.assertNotIn(self.pid, store._root_state.delete_blocked, "fixture ja bloqueada")
+        status, error = self.post(route, body)
+        self.assertEqual((status, error.get("code")), (409, "diverged"), "exportou projeto em quarentena")
 
     def test_export_identity(self):
         store = self.store

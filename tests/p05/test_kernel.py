@@ -1217,7 +1217,8 @@ class ServerTransitions(ProjectHTTP, unittest.TestCase):
         original = self.store.get_entry(self.pid)
         for engine in (self.server.godot_runs, self.server.editor_runs, self.server.unreal_adapter):
             with self.subTest(engine=engine.__name__), patch.object(
-                    engine, "has_active", side_effect=lambda store, pid: store.stage_lock.held_by_me()):
+                    engine, "has_active",
+                    side_effect=lambda store, pid: pid == self.pid and store.stage_lock.held_by_me()):
                 for method, suffix, verb in (("POST", "/archive", "arquivar"),
                                              ("DELETE", "", "excluir"), ("DELETE", "?confirm=true", "excluir")):
                     self.assertEqual(self.request(method, suffix),
@@ -1225,9 +1226,12 @@ class ServerTransitions(ProjectHTTP, unittest.TestCase):
                 self.assertEqual(self.store.get_entry(self.pid), original)
 
     def test_unknown_action(self):
-        with self.assertRaises(storage.StorageError) as caught:
-            self.store.transition(self.pid, "purge", confirm=True)
-        self.assertEqual(str(caught.exception), "ação de projeto inválida")
+        # "archiv", "delet" e "" sao substrings de uma tupla sem virgula ("archive" "delete").
+        for action in ("purge", "archiv", "delet", ""):
+            with self.subTest(action=action), self.assertRaises(storage.StorageError) as caught:
+                self.store.transition(self.pid, action, confirm=True)
+            self.assertEqual(str(caught.exception), "ação de projeto inválida")
+            self.assertIsNotNone(self.store.get_entry(self.pid))
         self.assertIsNotNone(self.store.get_entry(self.pid))
         self.assertTrue(self.store.project_path(self.pid).is_dir())
 
