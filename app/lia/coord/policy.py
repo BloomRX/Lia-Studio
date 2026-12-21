@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import re
 
+from .. import agent_budget
 from .resources import Limits
 
 PRIMARY = ("P1", "P2", "P3", "P4")
@@ -45,13 +46,18 @@ def read_policy(path):
     for name, rule in data.get("tasks", {}).items():
         if (not ID.fullmatch(name) or type(rule) is not dict
                 or rule.keys() - {"key", "gate", "profiles", "superseded_by", "review", "conflict",
-                                  "legacy_digest"}
+                                  "legacy_digest", "budget", "estimated_prompt_tokens"}
                 or ("legacy_digest" in rule and not re.fullmatch("[a-f0-9]{64}", rule["legacy_digest"]))
                 or any(not ID.fullmatch(rule[k]) for k in ("key", "gate", "superseded_by") if k in rule)
                 or any(type(rule[k]) is not bool for k in ("review", "conflict") if k in rule)):
             raise ValueError("escopo inválido")
         if "profiles" in rule and not _labels(rule["profiles"]):
             raise ValueError("nenhum candidato")
+        if "budget" in rule:
+            agent_budget.validate(rule["budget"])
+        if "estimated_prompt_tokens" in rule and (type(rule["estimated_prompt_tokens"]) is not int
+                                                  or rule["estimated_prompt_tokens"] < 0):
+            raise ValueError("estimativa inválida")
     return data
 
 
@@ -85,6 +91,8 @@ def quota(profile, now, ttl):
 
 
 def accounts(api, directory, policy):
+    if "studio_labels" in policy:
+        return policy["studio_labels"]
     labels = api.account_labels(directory) or {}
     if "reserve_home" in policy:
         home = Path(policy["reserve_home"])
@@ -102,6 +110,9 @@ def select(api, queue, policy, labels, now, busy, candidates, cost):
     reasons = []
     ttl = Limits(**policy.get("limits", {})).quota_ttl_seconds
     for label in dict.fromkeys(candidates):
+        if label in policy.get("studio_blocked", {}):
+            reasons.append("conta_indisponivel")
+            continue
         profile = policy.get("profiles", {}).get(label, {})
         if (label in policy.get("deny", []) or profile.get("allowed") is not True
                 or profile.get("revoked", False) is not False):

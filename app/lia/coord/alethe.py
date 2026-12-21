@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import dispatcher, history, ledger, planning, policy, resources, telemetry
+from . import accounts, dispatcher, history, ledger, planning, policy, resources, telemetry
 
 QUEUE_SHA = "e80cca07208b2b4ca16080e0a955075029fc02363b8b72d9e24d66ece9571b1b"
 RUNNER_SHA = "0e9ec62fec92df6f243fd36289a1ac773cf98d80c64c3004432ece3b7a776e05"
@@ -75,6 +75,8 @@ def _tick(api, directory, path, allowlist, sample, clock, *, reconcile_only=Fals
     if not reconcile_only:
         dispatcher.guard(api, directory, path, allowlist)
     config = policy.read_policy(path)
+    if accounts.adopted(directory):
+        accounts.verify(directory, config, start)
     limits = resources.Limits(**config.get("limits", {}))
     last = ledger.latest(directory)
 
@@ -133,7 +135,7 @@ def _tick(api, directory, path, allowlist, sample, clock, *, reconcile_only=Fals
                          action="tick" if reconcile_only else "admit")
 
 
-def execute(api, directory, command, *, path=None, allowlist=None, apply=False,
+def execute(api, directory, command, *, path=None, allowlist=None, apply=False, studio=None,
             sample=resources.sample, clock=_clock, source=None, reset=False, cycles=1, ids=()):
     directory = Path(directory).resolve(strict=True)
     if not (directory / ".queue.lock").is_file():
@@ -149,7 +151,7 @@ def execute(api, directory, command, *, path=None, allowlist=None, apply=False,
     with api.queue_lock(directory, timeout=10):
         start = clock()
         queue = api.Queue(directory, read_only=True)
-        if type(queue.data.get("version")) is not int:
+        if type(queue.data.get("version")) is not int or queue.data["version"] != 1:
             raise ValueError("versão inválida")
         planning.graph(queue.tasks, {})
         if apply and command in ("admit", "tick"):
@@ -171,7 +173,23 @@ def execute(api, directory, command, *, path=None, allowlist=None, apply=False,
         if command == "report":
             return {**history.summarize(queue.tasks), "ledger": ledger.latest(directory)}
         config = policy.read_policy(path) if path else {}
+        if command in ("accounts-migrate", "accounts-derive"):
+            if apply and is_worker():
+                raise PermissionError("adoção reservada ao operador")
+            return accounts.migrate(api, queue, config, start, studio, apply=apply,
+                                    refresh=command == "accounts-derive")
+        if command == "accounts-check":
+            contract, link, expected = accounts.verify(directory, config, start, root=studio)
+            return {"version": 1, "labels": sorted(expected), "sha256": link["sha256"],
+                    "contract_sha256": contract["sha256"]}
         if command == "quota":
+            if accounts.adopted(directory):
+                if apply or source is not None:
+                    raise ValueError("franquia do Studio é somente leitura")
+                current = telemetry.attach(api, queue, config, start)
+                return {"dry_run": True, "status": {
+                    label: "observada" if "codex-" + api.profile_key(home)[:16] in current["observations"]
+                    else "desconhecida" for home, label in current["studio_labels"].items()}}
             cache, status = telemetry.generate(api, queue, config, start, source)
             if apply:
                 api.alethe.atomic_write_json(directory / telemetry.FILE, cache)
@@ -197,6 +215,8 @@ def execute(api, directory, command, *, path=None, allowlist=None, apply=False,
             previous = [] if initial else api.read_record(cursor)
             delta, current = history.digest(queue.tasks, config.get("tasks", {}), previous,
                                             projection=projection)
+            if "roles" in projection and delta["items"]:
+                delta["coordinator"] = projection["roles"]["coordinator"]
             if command == "baseline" and initial:
                 current = [history._hash(item) for item in delta["items"]
                            if item["kind"] in ("falha", "bloqueio_humano")]

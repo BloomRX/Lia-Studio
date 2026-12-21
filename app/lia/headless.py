@@ -47,6 +47,8 @@ OWNER_ACTION = {
 
 def coordinator_route(method, parts):
     """A closed set of operations exposed by the coordinator listener."""
+    if parts == ["api", "preferences", "roles"]:
+        return method in ("GET", "PUT")  # Exige também a autorização do proprietário.
     if method == "GET" and parts in (["api", "health"], ["api", "headless", "status"]):
         return True
     if method == "POST" and parts in (["api", "headless", "projects"], ["api", "headless", "stop"]):

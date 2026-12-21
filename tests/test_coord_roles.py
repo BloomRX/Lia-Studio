@@ -1,0 +1,447 @@
+"""Registros, CLI e fila inteiramente sintéticos. Nenhuma operação de IA ou perfil real."""
+from contextlib import redirect_stderr, redirect_stdout
+import datetime as dt
+import hashlib
+from io import BytesIO, StringIO
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from app.lia import agent_accounts as registry, agent_runtime, coordination_profiles as profiles
+from app.lia import headless, local_model_discovery, local_server
+from app.lia.coord import accounts, alethe, planning, policy, resources, telemetry
+from app.lia.coord import __main__ as cli
+from app.lia.kernel import KernelError
+from app.lia.storage import CAPABILITIES_FILE, ROLES_FILE, FieldError, Storage, StorageError
+from tests.test_coord import HEALTHY, task
+
+SCRIPT = os.environ.get("ALETHE_QUEUE_PY")
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.temp / "studio"
+        self.store = Storage(self.root)
+        self.enterContext(patch.object(Path, "home", return_value=self.temp))
+        self.enterContext(patch.object(registry, "_local_profile_base", return_value=self.temp / "profiles"))
+        self.enterContext(patch.object(registry, "_AUTH", {}))
+        self.enterContext(patch.object(registry, "probe", side_effect=AssertionError("probe")))
+        self.enterContext(patch.object(agent_runtime, "run", side_effect=AssertionError("run")))
+        self.enterContext(patch.object(local_model_discovery, "probe_local_model", side_effect=AssertionError("probe local")))
+        self.sample = self.enterContext(patch.object(resources, "sample", return_value=HEALTHY))
+        self.clis = {}
+        for agent in ("codex", "claude"):
+            exe = self.temp / (agent + ".exe")
+            exe.touch()
+            self.clis[agent] = str(exe)
+        self.enterContext(patch.object(agent_runtime, "discover_clis", return_value=self.clis))
+        self.first = self.add("codex")
+        self.external = self.add("claude")
+        self.chat = dict(agent="codex", account_id=self.first, model="fixture", effort="high")
+        self.lead = dict(agent="claude", account_id=self.external, model="sonnet", effort="medium")
+        self.now = dt.datetime.now(dt.UTC)
+
+    def add(self, agent):
+        aid = registry.create(self.store, {"agent": agent, "name": "NOME_PRIVADO"})["id"]
+        row = registry._load(self.store)["accounts"][aid]
+        registry.profile_path(self.store, row["profile"]).mkdir(parents=True)
+        self.confirm(aid, agent)
+        self.allow(aid)
+        return aid
+
+    def allow(self, aid, enabled=True, subscription=True):
+        registry.update(self.store, aid, dict(name="NOME_PRIVADO", enabled=enabled,
+                                              subscription_only=subscription, default=False))
+
+    def confirm(self, aid, agent="codex", **changes):
+        status = {"state": "connected", "_identity": "a" * 64,
+                  "_cli_stamp": registry._executable_stamp(self.clis[agent])}
+        if agent == "codex":
+            status.update(models=[{"id": "fixture", "efforts": ["low", "high"], "raw": "PRIVADO"}],
+                          limits=[dict(label="codex", used_percent=15, window_minutes=m,
+                                       resets_at=int(dt.datetime.now(dt.UTC).timestamp()) + 7200)
+                                  for m in (300, 10080)], extra_credits_reported=False)
+        registry._remember_identity(self.store, aid, {**status, **changes})
+
+    def body(self, **roles):
+        return dict(version=1, revision=profiles.preferences(self.store)["revision"], roles=roles)
+
+    def put(self, **roles):
+        return profiles.preferences(self.store, self.body(**roles))
+
+    def command(self, command, *args, data=None, code=0):
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err), patch.object(sys, "stdin", StringIO(json.dumps(data))):
+            self.assertEqual(cli.main([command, "--studio", str(self.root), *args]), code, err.getvalue())
+        self.assertNotIn("PRIVADO", out.getvalue() + err.getvalue())
+        return json.loads(out.getvalue()) if not code else None
+
+
+class Roles(Fixture):
+    def test_defaults(self):
+        self.assertIsNone(profiles.defaults({self.first: {"agent": "codex", "enabled": True}})["coordinator"])
+
+    def test_observation(self):
+        saved = registry._load(self.store)["accounts"][self.first]["last_verification"]
+        sample = profiles.observation(saved)
+        self.assertEqual(set(sample), {"5h", "week", "observed_at"})
+        self.assertEqual(sample["week"]["remaining_percent"], 85)
+        self.assertEqual(sample["observed_at"], saved["verified_at"])
+        self.assertFalse(profiles.observation(dict(saved, limits=saved["limits"] * 2)))
+
+    def test_contract(self):
+        self.assertEqual(profiles.digest({"b": 1, "a": 2}), profiles.digest({"a": 2, "b": 1}))
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        data = self.command("accounts-export")
+        self.assertEqual(data, profiles.export(self.store, self.now))
+        self.assertEqual(data["version"], 1)
+        self.assertEqual(set(data), {"version", "accounts", "preferences", "sha256"})
+        self.assertNotIn("a" * 64, json.dumps(data))
+        self.assertNotIn(str(self.root), str(data))
+        self.assertEqual(set(accounts.homes(self.store, data)), {self.first})
+        reported = data.pop("sha256")
+        self.assertEqual(reported, hashlib.sha256(json.dumps(data, separators=(",", ":"), sort_keys=True).encode()).hexdigest())
+        self.assertEqual({p.name: p.read_bytes() for p in self.root.iterdir()}, before)
+        data["sha256"] = reported
+        data["accounts"][self.first]["enabled"] = False
+        with self.assertRaises(ValueError):
+            accounts.homes(self.store, data)
+        self.allow(self.first, enabled=False)
+        self.assertNotEqual(reported, self.command("accounts-export")["sha256"])
+
+    def test_independent_restart(self):
+        original = (self.root / registry.NAME).read_bytes()
+        initial = profiles.preferences(self.store)
+        self.assertEqual(initial["roles"]["chat"]["selection"]["agent"], "ollama")
+        self.assertEqual(initial["roles"]["coordinator"]["selection"]["agent"], "claude")
+        self.assertEqual(len(initial["roles"]["executors"]), 2)
+        self.assertFalse((self.root / ROLES_FILE).exists())
+        workers = [dict(self.chat, effort="low"), self.lead]
+        self.put(coordinator=self.lead, executors=workers)
+        saved = self.put(chat=self.chat)
+        registry._AUTH.clear()
+        restored = profiles.preferences(Storage(self.root))
+        self.assertEqual(saved, restored)
+        self.assertTrue(restored["roles"]["chat"]["available"])
+        self.assertEqual(restored["roles"]["chat"]["selection"], self.chat)
+        self.assertEqual(restored["roles"]["coordinator"]["selection"], self.lead)
+        self.assertEqual([e["selection"] for e in restored["roles"]["executors"]], workers)
+        self.assertEqual(self.put(coordinator=self.chat)["roles"]["chat"], restored["roles"]["chat"])
+        self.assertEqual((self.root / registry.NAME).read_bytes(), original)
+        self.assertNotIn("PRIVADO", (self.root / ROLES_FILE).read_text())
+        self.assertNotIn("PRIVADO", (self.root / CAPABILITIES_FILE).read_text())
+
+    def test_capability_and_revision(self):
+        pending = self.body(coordinator=self.lead)
+        self.put(chat=self.chat)
+        with self.assertRaises(FieldError):
+            profiles.preferences(self.store, pending)
+        for change in ({"effort": "medium"}, {"model": "other"}, {"agent": "claude"},
+                       {"model": "", "effort": "low"}, {"effort": 1}, {"raw": "PRIVADO"}):
+            with self.subTest(change=change), self.assertRaises(StorageError):
+                self.put(chat={**self.chat, **change})
+        with self.assertRaises(StorageError):
+            self.put(executors=[self.chat, self.chat])
+        with self.assertRaises(StorageError):
+            self.put(other=self.chat)
+        with self.assertRaises(StorageError):
+            self.put(coordinator=dict(self.lead, effort="minimal"))
+        with self.assertRaises(StorageError):
+            profiles.preferences(self.store, dict(pending, version=True))
+        for agent in profiles.PENDING:
+            choice = dict(agent=agent, account_id=agent, model="", effort="")
+            self.assertFalse(self.put(executors=[choice])["roles"]["executors"][0]["available"])
+        self.assertEqual(self.put(executors=[])["roles"]["executors"], [])
+
+    def test_absence_and_local(self):
+        self.put(chat=self.chat, coordinator=self.lead)
+        del self.clis["claude"]
+        current = profiles.preferences(self.store)["roles"]
+        self.assertFalse(current["coordinator"]["available"])
+        self.assertTrue(current["chat"]["available"])
+        self.clis.clear()
+        local = dict(agent="ollama", account_id="local", model="tiny:1", effort="")
+        with self.assertRaises(StorageError):
+            self.put(chat=local)
+        with patch.object(local_model_discovery, "probe_local_model", return_value={"models": ["tiny:1"]}):
+            view = profiles.preferences(self.store, self.body(chat=local), probe_local=True)
+            self.assertTrue(view["roles"]["chat"]["available"])
+            with self.assertRaises(StorageError):
+                profiles.preferences(self.store, self.body(coordinator=local), probe_local=True)
+        status = profiles.preferences(self.store)["roles"]["chat"]
+        self.assertFalse(status["available"])
+        self.assertEqual(status["selection"], local)
+        self.assertTrue(status["reason"])
+
+    def test_revoke_and_identity(self):
+        self.put(chat=self.chat, coordinator=self.lead)
+        for enabled, subscription in ((False, True), (True, False)):
+            self.allow(self.first, enabled, subscription)
+            status = profiles.preferences(self.store)["roles"]
+            self.assertFalse(status["chat"]["available"])
+            self.assertTrue(status["coordinator"]["available"])
+            with self.assertRaises(StorageError):
+                self.put(chat=self.chat)
+        self.allow(self.first)
+        registry.acquire(self.store, self.first, "codex")
+        try:
+            self.assertFalse(profiles.preferences(self.store)["roles"]["chat"]["available"])
+        finally:
+            registry.release(self.store, self.first)
+        self.confirm(self.first, _identity="b" * 64)
+        self.allow(self.first)
+        self.assertIn("Identidade", profiles.preferences(self.store)["roles"]["chat"]["reason"])
+
+    def test_extra_expiration_and_stamp(self):
+        self.put(chat=self.chat)
+        later = self.now + dt.timedelta(seconds=600)
+        self.assertFalse(profiles.roles(profiles.export(self.store, later))["chat"]["available"])
+        self.confirm(self.first, extra_credits_reported=True)
+        registry._AUTH.clear()
+        self.assertFalse(profiles.preferences(self.store)["roles"]["chat"]["available"])
+        self.confirm(self.first)
+        self.assertTrue(profiles.preferences(self.store)["roles"]["chat"]["available"])
+        Path(self.clis["codex"]).write_bytes(b"changed")
+        self.assertFalse(profiles.preferences(self.store)["roles"]["chat"]["available"])
+        self.confirm(self.first, limits=[])
+        self.assertIn("Franquia", profiles.preferences(self.store)["roles"]["chat"]["reason"])
+        self.confirm(self.first)
+        self.sample.return_value = {**HEALTHY, "ram_mib": 1}
+        self.assertIn("Recursos", profiles.preferences(self.store)["roles"]["chat"]["reason"] or "")
+
+    def test_recovery_and_kernel(self):
+        self.put(chat=self.chat)
+        self.put(coordinator=self.lead)
+        path = self.root / ROLES_FILE
+        path.write_text("{", encoding="utf-8")
+        with self.assertRaises(StorageError):
+            profiles.preferences(self.store)
+        self.store.recover_json(ROLES_FILE, confirm=True)
+        self.assertEqual(profiles.preferences(self.store)["roles"]["chat"]["selection"], self.chat)
+        path.write_text('{"schema_version":2,"data":{"version":2,"roles":{}}}', encoding="utf-8")
+        with self.assertRaises(StorageError):
+            self.store.recover_json(ROLES_FILE, confirm=True)
+        self.store.kernel.close_admissions()
+        with self.assertRaises(KernelError):
+            profiles.preferences(self.store)
+
+    def test_http(self):
+        from app import server
+        path = "/api/preferences/roles"
+        def request(method, authorized=True, host="127.0.0.1", peer="127.0.0.1", body=None):
+            handler = SimpleNamespace(path=path, command=method, _body=body, headers={},
+                                      server=SimpleNamespace(server_address=(host, 0)), client_address=(peer, 1))
+            with patch.object(server, "storage", self.store), patch.object(local_server, "owner_authorized", return_value=authorized):
+                return server.Handler._dispatch_api(handler)
+        for method in ("GET", "PUT"):
+            self.assertTrue(headless.coordinator_route(method, ["api", "preferences", "roles"]))
+            self.assertEqual(request(method, authorized=False)[1], 403)
+            self.assertEqual(request(method, host="0.0.0.0")[1], 403)
+            self.assertEqual(request(method, peer="192.0.2.1")[1], 403)
+        self.assertFalse(headless.coordinator_route("POST", ["api", "preferences", "roles"]))
+        body = self.body(chat=self.chat)
+        self.assertEqual(request("PUT", body=body)[1], 200)
+        self.assertEqual(request("GET")[0]["roles"]["chat"]["selection"], self.chat)
+        self.assertEqual(request("PUT", body=body)[1], 409)
+        self.assertEqual(request("PUT", body=dict(body, other=True))[1], 400)
+        raw = b'{"version":1,"roles":{},"roles":{}}'
+        duplicate = SimpleNamespace(path=path, headers={"Content-Length": str(len(raw))}, rfile=BytesIO(raw))
+        with self.assertRaises(StorageError):
+            server._read_body(duplicate)
+
+    def test_cli(self):
+        self.assertEqual(self.command("roles-get")["configured"], [])
+        body = self.body(coordinator=self.lead)
+        with patch.object(alethe, "is_worker", return_value=True):
+            self.command("roles-put", "--apply", data=body, code=2)
+        with patch.object(alethe, "is_worker", return_value=False):
+            self.command("roles-put", data=body, code=2)
+            with local_server.claim(self.root, ("127.0.0.1", 0)):
+                self.command("roles-put", "--apply", data=body, code=2)
+            result = self.command("roles-put", "--apply", data=body)
+            self.assertEqual(result["roles"]["coordinator"]["selection"], self.lead)
+            (self.root / ROLES_FILE).write_text("{}", encoding="utf-8")
+            self.assertEqual(self.command("roles-recover", "--apply"), result)
+
+
+@unittest.skipUnless(SCRIPT, "integração com distribuição conferida por SHA")
+class Projection(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.api = alethe.load(Path(SCRIPT))
+        self.directory = self.temp / "queue"
+        self.directory.mkdir()
+        (self.directory / ".queue.lock").touch()
+        self.ids = [self.first] + [self.add("codex") for _ in range(3)]
+        self.now = dt.datetime.now(dt.UTC)
+        self.labels = dict(zip(policy.PRIMARY, reversed(self.ids)))
+        paths = accounts.homes(self.store, profiles.export(self.store, self.now))
+        self.mapping = {label: paths[aid] for label, aid in self.labels.items()}
+        self.map = self.directory / accounts.MAP
+        self.map.write_text(json.dumps(self.mapping), encoding="utf-8")
+        self.raw_map = self.map.read_bytes()
+        self.path = self.temp / "policy.json"
+        self.config = {"version": 1, "profiles": {label: dict(allowed=True, billing="subscription", credits=False)
+                                                  for label in policy.PRIMARY}}
+        self.source = self.directory / "queue.json"
+        self.tasks = {"plan": task("plan", heavy=False, env={}, codex_homes=list(self.mapping.values())),
+                      "bad": task("bad", state="failed", attempts=1)}
+        self.source.write_text(json.dumps({"version": 1, "tasks": self.tasks}), encoding="utf-8")
+        self.before = self.source.read_bytes()
+        self.enterContext(patch.object(self.api.Queue, "save", side_effect=AssertionError("save")))
+        self.enterContext(patch.object(self.api.Queue, "dispatch", side_effect=AssertionError("dispatch")))
+        self.enterContext(patch.object(alethe, "is_worker", return_value=False))
+
+    def run_pass(self, command="plan", **kwargs):
+        self.path.write_text(json.dumps(self.config), encoding="utf-8")
+        return alethe.execute(self.api, self.directory, command, studio=self.root, path=self.path,
+                              sample=self.sample, clock=lambda: self.now, **kwargs)
+
+    def test_migration(self):
+        preview = self.run_pass("accounts-migrate")
+        self.assertTrue(preview["dry_run"])
+        self.assertFalse(accounts.adopted(self.directory))
+        self.assertEqual(self.map.read_bytes(), self.raw_map)
+        result = self.run_pass("accounts-migrate", apply=True)
+        self.assertEqual(result["sha256"], preview["sha256"])
+        self.assertEqual(result["sha256"], self.run_pass("accounts-check")["sha256"])
+        self.assertEqual(accounts.read(self.map), self.mapping)
+        self.assertEqual(self.api.account_labels(self.directory), {Path(v): k for k, v in self.mapping.items()})
+        self.assertEqual((self.directory / accounts.BACKUP).read_bytes(), self.raw_map)
+        self.assertEqual(accounts.read(self.directory / accounts.LINK)["bindings"], self.labels)
+        self.assertEqual(self.source.read_bytes(), self.before)
+        with self.assertRaises(ValueError):
+            self.run_pass("accounts-migrate", apply=True)
+        self.assertEqual(self.run_pass("quota")["status"]["P4"], "observada")
+        with self.assertRaises(ValueError):
+            self.run_pass("quota", apply=True)
+        with self.assertRaises(ValueError):
+            telemetry.generate(self.api, self.api.Queue(self.directory, read_only=True), self.config, self.now)
+
+    def test_divergence(self):
+        self.run_pass("accounts-migrate", apply=True)
+        self.map.write_text(json.dumps({**self.mapping, "P1": self.mapping["P2"]}), encoding="utf-8")
+        for name in ("accounts-check", "accounts-derive", "plan", "digest", "admit"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.run_pass(name)
+        self.assertEqual(self.source.read_bytes(), self.before)
+        (self.directory / accounts.LINK).unlink()
+        with self.assertRaises(ValueError):
+            self.run_pass()
+
+    def test_rotation(self):
+        initial = self.run_pass("accounts-migrate", apply=True)
+        data = registry._load(self.store)
+        data["accounts"][self.first]["profile"] = "f" * 32
+        registry._save(self.store, data)
+        with self.assertRaises(ValueError):
+            self.run_pass("accounts-check")
+        refreshed = self.run_pass("accounts-derive", apply=True)
+        self.assertNotEqual(initial["sha256"], refreshed["sha256"])
+        self.assertEqual(self.run_pass("accounts-check")["sha256"], refreshed["sha256"])
+        self.assertNotEqual(self.mapping["P4"], accounts.read(self.map)["P4"])
+
+    def test_bad_inputs(self):
+        self.map.write_text('{"P1":"a","P1":"b"}')
+        with self.assertRaises(ValueError):
+            accounts.read(self.map)
+        self.map.write_text(json.dumps({"P1": str(self.temp / "unknown")}))
+        with self.assertRaises(ValueError):
+            self.run_pass("accounts-migrate", apply=True)
+        self.map.write_text(json.dumps({"P1": self.mapping["P1"], "P2": self.mapping["P1"]}))
+        with self.assertRaises(ValueError):
+            self.run_pass("accounts-migrate", apply=True)
+        self.assertFalse((self.directory / accounts.BACKUP).exists())
+
+    def test_consumers(self):
+        self.put(chat=self.lead, coordinator=self.lead, executors=[self.chat])
+        self.run_pass("accounts-migrate", apply=True)
+        (self.directory / telemetry.FILE).write_text("INVALID")
+        preview = self.run_pass()
+        self.assertEqual(preview["proposals"], {"plan": "P4"})
+        self.assertEqual(preview["executors"], {"plan": self.chat})
+        self.assertEqual(preview["waiting"]["plan"], "runtime_desligado")
+        self.assertEqual(self.run_pass("digest")["coordinator"]["selection"], self.lead)
+        self.config["deny"] = ["P4"]
+        self.assertFalse(self.run_pass()["proposals"])
+        self.put(coordinator=self.chat)
+        lead = self.run_pass("digest")["coordinator"]
+        self.assertFalse(lead["available"])
+        self.assertEqual(lead["reason"], "revogada")
+        self.config["deny"] = []
+        self.assertTrue(self.run_pass("digest")["coordinator"]["available"])
+        self.allow(self.first, enabled=False)
+        self.assertFalse(self.run_pass()["proposals"])
+        self.allow(self.first)
+        self.sample.return_value = dict(HEALTHY, ram_mib=500)
+        self.assertFalse(self.run_pass()["proposals"])
+        self.assertFalse(self.run_pass("digest")["coordinator"]["available"])
+        self.sample.return_value = HEALTHY
+        self.now += dt.timedelta(seconds=601)
+        self.assertFalse(self.run_pass()["proposals"])
+        self.assertEqual(self.source.read_bytes(), self.before)
+
+    def test_lease_and_cli(self):
+        self.run_pass("plan")
+        args = ("--dir", str(self.directory), "--policy", str(self.path))
+        with patch.object(alethe, "load", return_value=self.api):
+            self.source.write_text(json.dumps({"version": 1, "tasks": self.tasks, "gate_lease": {"id": "busy"}}))
+            self.command("accounts-migrate", *args, "--apply", code=2)
+            self.assertFalse(accounts.adopted(self.directory))
+            self.source.write_bytes(self.before)
+            adopted = self.command("accounts-migrate", *args, "--apply")
+            self.assertEqual(adopted["sha256"], self.command("accounts-check", *args)["sha256"])
+            self.assertEqual(self.source.read_bytes(), self.before)
+            link = accounts.read(self.directory / accounts.LINK)
+            link["bindings"]["P1"], link["bindings"]["P2"] = link["bindings"]["P2"], link["bindings"]["P1"]
+            (self.directory / accounts.LINK).write_text(json.dumps(link))
+            self.command("accounts-derive", *args, "--apply", code=2)
+
+    def test_gate_rechecks_studio(self):
+        self.config["tasks"] = {"check": {"gate": "check", "profiles": ["P4"]}}
+        self.run_pass("accounts-migrate", apply=True)
+        gate = {"min_memory_mib": 1, "heavy_lock": "fixture"}
+
+        def fixture(api, directory, revalidate):
+            row = task("check", kind="gate", heavy=True)
+            def prepare(item, allowlist):
+                self.assertEqual(queue.account, "P4")
+                self.assertTrue(revalidate(queue, item, gate))
+                self.allow(self.first, subscription=False)
+                self.assertFalse(revalidate(queue, item, gate))
+            queue = SimpleNamespace(directory=directory, tasks={"check": row}, data={},
+                                    tick=lambda **kw: None, remember_heavy_lock=lambda _: None, dispatch_gate=prepare)
+            return queue
+
+        with (self.api.queue_lock(self.directory, timeout=5),
+              patch.object(alethe, "_gate_queue", side_effect=fixture),
+              patch.object(alethe.dispatcher, "guard"),
+              patch.object(planning, "local_gate", return_value=gate),
+              patch.object(self.api, "gate_headroom", return_value=False)):
+            record = alethe._tick(self.api, self.directory, self.path, None, self.sample, lambda: self.now)
+        self.assertEqual(record["model_calls"], 0)
+        self.assertEqual(record["dispatched"], [])
+        self.assertEqual(record["waiting"]["check"], "politica_alterada")
+        self.assertEqual(self.source.read_bytes(), self.before)
+
+    def test_budget_and_usage(self):
+        self.put(executors=[self.chat])
+        self.run_pass("accounts-migrate", apply=True)
+        rule = {"budget": {"maxEstimatedPromptTokens": 10}}
+        self.config["tasks"] = {"plan": rule}
+        self.assertEqual(self.run_pass()["waiting"]["plan"], "agent_budget_unknown")
+        rule["estimated_prompt_tokens"] = 11
+        self.assertEqual(self.run_pass()["waiting"]["plan"], "agent_budget_prompt")
+        rule["estimated_prompt_tokens"] = 10
+        self.assertTrue(self.run_pass()["proposals"])
+        self.assertEqual(planning.budget_reason(task("A", attempts=1), {"budget": {"maxCalls": 1}}), "agent_budget_calls")
+        key = "codex-" + self.api.profile_key(Path(self.mapping["P4"]))[:16]
+        self.tasks["bad"]["history"] = [{"event": "dispatch", "profile": key, "at": (self.now + dt.timedelta(seconds=1)).isoformat()}]
+        self.source.write_text(json.dumps({"version": 1, "tasks": self.tasks}), encoding="utf-8")
+        self.assertFalse(self.run_pass()["proposals"])

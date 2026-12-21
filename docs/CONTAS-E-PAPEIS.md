@@ -1,0 +1,116 @@
+# Contas e papéis no Lia Studio
+
+## Autoridade e limites
+
+O Studio mantém a identidade, o estado da conta, a confirmação de assinatura e as leituras de franquia em `agent_accounts.json`. O formato de `78de37e` permanece intacto. Selecionar uma conta para um papel não altera a conta padrão nem concede acesso a um projeto.
+
+O Conductor lê o registro pelo contrato local v1. A fila durável continua no AletheFila `68ab9d7`. O passe faz propostas, sem chamar modelos. Somente gates locais já autorizados seguem o fluxo de [coordenação determinística](COORDENACAO-DETERMINISTICA.md). A adoção abaixo não instala nada, não muda agendamentos e não libera despacho de planos.
+
+## Papéis e configuração
+
+Em **Configurações → Contas e agentes → Contas e modelos por papel**, carregue os papéis com a autorização do proprietário. Confira o motivo de cada indisponibilidade. Escolha conta, modelo e esforço de raciocínio e salve. A autorização vale para uma operação e o campo é limpo antes do envio.
+
+| Papel | Campo | Sem preferência salva |
+| --- | --- | --- |
+| Principal / chat | `chat` | Ollama local, sem modelo pré-selecionado |
+| Coordenador | `coordinator` | Claude externo temporário se houver uma única conta habilitada dele ou uma padrão. Sem escolha ambígua |
+| Executores e subagentes | `executors` | Lista das contas habilitadas, sujeita à admissão |
+
+Uma seleção tem `agent`, `account_id`, `model` e `effort`. Modelo e esforço vazios indicam o padrão do cliente. Informar esforço exige modelo. Cada conta aparece no máximo uma vez na lista de executores. Use `null` para desmarcar chat ou coordenador e `[]` para retirar todos os executores. Alterar um papel preserva os outros, inclusive uma escolha temporariamente indisponível. Nenhum papel procura um fornecedor pago alternativo.
+
+- **Codex** usa o catálogo verificado para aquela conta e aquele executável. O resumo antigo não comprova a ausência de créditos extras. Se a prova faltar ou vencer, use a verificação oficial de Contas e agentes em ambiente autorizado. A ausência de prova bloqueia a seleção. Não preencha saldos à mão.
+- **Claude Code** usa os aliases do Studio e os esforços aceitos pelo contrato do cliente. A disponibilidade no plano do provedor continua sujeita à conferência pelo operador. O Studio não inventa janelas de franquia para Claude.
+- **Ollama** usa `agent=ollama`, `account_id=local`, um nome listado e esforço vazio. Marque a consulta local ao carregar e salvar. A consulta explícita usa o diagnóstico de tags em loopback, sem inferência. A presença na lista não comprova execução gratuita. O adaptador atual só oferece chat.
+- **Agy, Copilot e OpenCode** podem ser declarados como executores, com `agent` e `account_id` iguais a `agy`, `copilot` ou `opencode`, modelo e esforço vazios. Permanecem indisponíveis até homologação.
+
+### HTTP e CLI
+
+`GET /api/preferences/roles` e `PUT /api/preferences/roles` exigem servidor e cliente em `127.0.0.1` e autorização Bearer do proprietário, inclusive no listener headless. O coordenador sozinho não recebe acesso administrativo. O cabeçalho opcional `X-Lia-Probe-Local: 1` confirma a consulta ao Ollama. A resposta contém `version`, `revision`, `configured`, `roles` e `options`. Cada entrada resolvida indica `selection`, `available` e `reason`. O PUT recebe a revisão do GET e apenas os papéis alterados. Respostas possíveis incluem 200, 400 para seleção inválida, 403 para autorização ou origem recusada e 409 para revisão desatualizada.
+
+Exemplo de corpo com valores ilustrativos. Use o ID e o catálogo devolvidos pelo Studio.
+
+```json
+{
+  "version": 1,
+  "revision": "<revision do GET>",
+  "roles": {
+    "coordinator": {
+      "agent": "claude",
+      "account_id": "0123456789abcdef0123456789abcdef",
+      "model": "sonnet",
+      "effort": "medium"
+    }
+  }
+}
+```
+
+Na raiz do checkout, com Python 3.11, defina `$studio` como a raiz absoluta local do armazenamento privado, onde está o registro. A CLI não presume a pasta pessoal padrão. O operador local pode consultar sem servidor. Para alterações diretas, feche o Studio e use a CLI fora de worker. Ela toma a trava exclusiva da raiz. Com o Studio aberto, use a rota autenticada. O exemplo apenas grava uma preferência.
+
+```powershell
+$estado = python -B -m app.lia.coord roles-get --studio $studio | ConvertFrom-Json
+$alteracao = @{version=1; revision=$estado.revision; roles=@{coordinator=$null}}
+$alteracao | ConvertTo-Json -Depth 8 -Compress | python -B -m app.lia.coord roles-put --studio $studio --apply
+```
+
+Use `--probe-local` em `roles-get` e `roles-put` para confirmar a consulta local. O corpo de atualização entra por stdin. Mantenha credenciais fora dos argumentos, JSON e logs.
+
+## Contrato de leitura v1
+
+`python -B -m app.lia.coord accounts-export --studio $studio` produz na saída padrão a mesma visão privada usada em processo pelo passe. Não requer Alethe. O consumidor relê o registro a cada passe e antes da partida de gates. Uma exportação guardada não substitui a leitura atual.
+
+- `version` é o inteiro 1. `accounts` indexa IDs opacos do Studio. Cada entrada traz agente, referência opaca de perfil, habilitação, preferência padrão, condição de assinatura, modelos e esforços, observação e motivo de bloqueio. `preferences` guarda a versão e as escolhas explícitas.
+- `sha256` cobre o objeto sem esse campo. A serialização canônica é `json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii")`. A soma verifica integridade e divergências. A confiança vem do armazenamento local protegido e da leitura direta do registro. SHA-256 sem chave não autentica autoria.
+- `observation` contém o instante original e as janelas `5h` e `week` em percentual restante e instante de renovação, ou fica vazia. O Studio recusa crédito adicional, identidade divergente, conta desabilitada, limite atingido, amostra futura, parcial, vencida ou renovada. O passe aplica ainda a validade da política, o uso posterior à amostra, a margem e o custo do Alethe, a ocupação e o recuo da fila.
+- A exportação omite caminhos, nomes das contas, dados de autenticação, identidade, prompts e respostas brutas. Trate os IDs e metadados como privados. Não versione as saídas.
+
+`coordination_profiles.json` e `agent_capabilities.json` usam o envelope global de Storage, `schema_version=2`, dados v1, validação, escrita atômica e backup. O segundo guarda somente os modelos e esforços Codex aprovados na verificação e o hash que vincula esse catálogo à conta, perfil, identidade, resumo e executável. Não contém saldos. Uma prova ausente ou divergente não autoriza a conta. A leitura sem preferências calcula padrões em memória. A gravação usa requisição do kernel, trava da raiz e revisão otimista. Não cria projeto ou lease de execução.
+
+## Migração sob a trava da fila
+
+Execute primeiro em uma cópia privada e descartável da fila inicializada. Defina `$fila`, `$politica`, `$gates` (allowlist) e `$env:ALETHE_QUEUE_PY` com caminhos absolutos. Aponte a última variável para o script da distribuição conferida. Use o mesmo armazenamento e usuário do Studio. O operador verifica as correspondências na prévia. Antes de aplicar, suspenda os gatilhos e cadastros concorrentes na janela autorizada e espere a drenagem. Tarefas em execução ou leases de gate ou plano impedem a adoção.
+
+```powershell
+$opcoes = @('--dir', $fila, '--policy', $politica, '--studio', $studio)
+python -B -m app.lia.coord accounts-migrate @opcoes
+if ($LASTEXITCODE -ne 0) { throw 'Prévia recusada' }
+# Após revisão e autorização da coordenação
+python -B -m app.lia.coord accounts-migrate @opcoes --apply
+if ($LASTEXITCODE -ne 0) { throw 'Adoção incompleta. Mantenha a fila parada.' }
+python -B -m app.lia.coord accounts-check @opcoes
+if ($LASTEXITCODE -ne 0) { throw 'Mapa divergente. Mantenha a fila parada.' }
+python -B -m app.lia.coord quota --dir $fila --policy $politica
+python -B -m app.lia.coord plan --dir $fila --policy $politica --gate-allowlist $gates
+```
+
+A primeira vinculação compara cada caminho legado de P1–P4 com o caminho do perfil Codex calculado pelo Studio. Nomes de exibição e ordem do cadastro não participam. Rótulo estranho, duplicação ou correspondência ausente impedem a adoção. Se houver `reserve_home`, inclua a política desde a prévia. A reserva também precisa corresponder ao registro e fica fora do mapa P1–P4.
+
+1. O migrador preserva os bytes originais em `accounts.pre-studio.json`, sem sobrescrever um backup anterior.
+2. Gera `accounts.json` no formato do Alethe e `coord-accounts.json` com versão, raiz, referências rótulo → ID e hashes canônicos do vínculo e do mapa. Esses arquivos ficam na fila privada. Cada substituição é atômica. Uma interrupção entre arquivos exige conferência antes de retomar.
+3. O passe recalcula o mapa a partir do contrato e compara conteúdo e SHA-256. Divergência é erro. `accounts-check` retorna os rótulos, `sha256` do mapa e `contract_sha256` da visão atual. Uma mudança de permissão afeta a elegibilidade mesmo se os caminhos permanecerem iguais. Após rotação legítima do perfil da mesma conta, use `accounts-derive @opcoes` em prévia, confira, repita com `--apply` e rode `accounts-check`. O arquivo anterior deve conferir com o hash registrado.
+4. Após adoção, o passe ignora `coord-quota.json` e recusa `quota --apply` e `--telemetry`. Retire o coletor legado dessa operação. A compatibilidade E1 continua disponível para filas ainda sem adoção. A política privada só pode restringir o registro. Mantenha as autorizações por tarefa e perfil e os bloqueios.
+
+### Consumo pelo Conductor
+
+`plan` e `admit --dry-run` retornam `roles`, os dois hashes e `executors` por tarefa proposta. O Alethe fixado admite planos com perfis Codex. Somente a interseção entre esses perfis, o papel executor, as permissões e a franquia concorre. O passe reutiliza a admissão de recursos e `agent_budget`. Cada regra de tarefa pode incluir `budget` com os limites suportados pelo Studio e `estimated_prompt_tokens` inteiro não negativo. O padrão é uma chamada. Limites de tokens sem estimativa ou cobertura necessária bloqueiam a proposta. O passe não abre o plano para estimar texto.
+
+O `digest` com itens inclui `coordinator` e a disponibilidade atual. A escolha não altera o cursor dos sinais. O chat principal fica no contrato de papéis. Os transportes atuais continuam exigindo as confirmações da conversa e do projeto. Preferências não iniciam chat, sessão ou execução. O executor deve revalidar o contrato do projeto, a identidade, a franquia e as permissões no lançamento real. Uma leitura externa não vê reservas em memória de outro processo.
+
+A fila em memória de `agent_runtime` e suas cadeias não recebem missões novas por este fluxo. A convergência prevista em E6 usa `Queue.add` sob a mesma trava. O despacho de planos no passe continua pendente de E9. O `tick` original independente não aplica as validações do Studio. A troca de autoridade de agendamento exige homologação separada.
+
+## Recuperação e rollback
+
+- Preferências corrompidas com backup válido podem ser recuperadas pelo operador com `python -B -m app.lia.coord roles-recover --studio $studio --apply`. Storage preserva o original e recusa versões futuras. Para voltar aos padrões, com o Studio fechado, retire o arquivo de preferências e seu backup juntos para guarda privada. A versão anterior ignora os dois arquivos globais novos.
+- Para reverter a adoção, mantenha a fila drenada e os gatilhos parados. Preserve os arquivos da tentativa. Confira o backup original, restaure seus bytes em `accounts.json` e retire da fila o vínculo e o backup de adoção. Confira rótulos e caminhos antes de reativar o fluxo anterior. Em caso de backup parcial, restaure a cópia privada conferida antes da operação. Não edite `queue.json`, históricos ou locks.
+- O retorno ao fluxo E1 requer leitura válida de franquia pelo processo anterior. Não reaproveite uma medição antiga como se fosse nova.
+
+## Verificação isolada
+
+Com Python 3.11, TEMP curto e `ALETHE_QUEUE_PY` na distribuição conferida, rode em série. As fixtures criam contas, executáveis vazios e fila sintética em diretório temporário. Os mutantes são aplicados em memória. Sem a distribuição, os testes de projeção são omitidos.
+
+```powershell
+python -B -m unittest tests.test_coord_roles tests.test_coord_roles_mutants
+node tests/test_coord_roles.cjs
+node tests/test_agent_accounts_ui.cjs
+node tests/test_agent_account_selection.cjs
+node tests/test_v2_ui.cjs
+```
