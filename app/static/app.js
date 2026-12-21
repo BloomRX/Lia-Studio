@@ -45,7 +45,7 @@ async function requestJson(method, path, body, headers) {
   if (!res.ok) {
     const lifecycle = {
       diverged: "Estado divergente. Abra Dados locais e confira a Integridade.",
-      recovery_required: "Reinicie o Studio para concluir a recuperação pendente.",
+      recovery_required: "Gravações bloqueadas. Verifique o espaço e as permissões, reinicie o Studio e confira a Integridade em Dados locais antes de repetir a ação.",
       lifecycle_stale: "O estado mudou. Confira novamente a Integridade.",
     };
     const error = new Error(lifecycle[data?.code] || data?.error || `HTTP ${res.status}`);

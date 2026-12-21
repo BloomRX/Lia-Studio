@@ -11,7 +11,8 @@ O aviso de encerramento sujo pode existir antes da primeira transição.
 
 1. Abra **Configurações → Dados locais → Integridade**. Veja o ID, a causa e
    o estado proposto. Feche operações em andamento. Se aparecer
-   `recovery_required`, reinicie o Studio para retomar a transição.
+   `recovery_required`, preserve o rascunho, verifique espaço e permissões,
+   reinicie o Studio e confira a Integridade antes de repetir a ação.
 2. Em `diverged`, compare o projeto, a pasta e o índice com a cópia que deseja
    manter. Se a projeção estiver correta, use **Aceitar estado do índice**,
    informe a credencial local do proprietário e confirme. Aceitar
@@ -32,6 +33,31 @@ identificador de backup. As cópias ficam locais e podem conter caminhos.
 Controle o acesso como faria com os próprios projetos. O Studio não as envia
 nem remove automaticamente.
 
+### Falha de gravação do registro
+
+Durante uma gravação do ciclo de vida, o Storage mantém a trava da raiz
+e tenta novamente só a troca atômica que falhou com `OSError`. São no
+máximo três tentativas por arquivo, com esperas de 20 e 50 ms. A cada
+espera, relê o registro, o backup, a referência e o índice. Confere a raiz,
+os bytes das três fontes, o formato e o hash do índice e a unicidade dos IDs.
+Se a troca já ocorreu, continua da fase seguinte. Se nada mudou, repete a
+troca com os mesmos bytes. Antes de liberar a operação, revalida o resultado.
+Um aceite, uma projeção no índice ou uma remoção de pasta não são reenviados.
+
+A retomada bem-sucedida gera um evento `registry-retry` em `recovery_log`,
+com o número de esperas em `retries`. No journal P1 a auditoria segue para
+a confirmação, preservando o checksum. Nas outras fases a auditoria pode
+avançar a sequência sem alterar a época do projeto. A tentativa e a recusa
+também geram avisos locais sem caminhos ou conteúdo dos arquivos. Uma queda
+antes da confirmação pode deixar só o aviso.
+
+Se a gravação continuar falhando ou a releitura mostrar outra versão,
+o Studio mantém as escritas de projeto bloqueadas com `recovery_required`.
+Uma fase anterior pode ter sido concluída. Preserve os arquivos e confira o
+estado ao reabrir. A retomada limitada não se aplica a falhas da cópia de
+preservação do aceite, da escrita do índice, da limpeza de quarentena ou
+dos demais documentos.
+
 ## Matriz de compatibilidade
 
 O antigo é o armazenamento de `c653bb5494a84b42bab8d6c1fcd2431370bbfff2`.
@@ -51,8 +77,12 @@ sequência cresce a partir da maior sequência conhecida. A mudança automática
 exige o par confirmado, pasta segura com a mesma identidade e os mesmos
 campos da entrada, exceto `archived`, `status` e `updated`. Os pares aceitos
 são `false/ativo` e `true/arquivado`. A data não pode preceder a criação.
-Esse teste confirma consistência local e não identifica o programa que
-gravou a alteração. Versões sem testemunhas, alterações simultâneas de
+Uma reversão isolada de `lia_index.json` com a mesma identidade e campos
+também satisfaz esse teste. O Studio aceita a projeção, inclusive uma
+reabertura, e registra `legacy-index` com `prior`, `target`,
+`evidence: "same-directory"` e `origin: "unknown"`. A prova de restauração
+do par usa `evidence: "restored-pair"`. Nenhuma dessas provas identifica
+o programa que gravou a alteração. Versões sem testemunhas, alterações simultâneas de
 metadados, encerramento sujo e casos ambíguos exigem revisão se houver
 divergência. Uma exclusão terminal prevalece mesmo que o ID volte ao índice.
 
@@ -92,8 +122,12 @@ ilegível exige restaurar o par. Nunca apague o registro para liberar escrita.
 
 ## Contratos HTTP
 
-- `GET /api/storage/health` preserva `issues` e acrescenta `quarantine_count`.
-  Em loopback, uma divergência elegível informa `target` e `revision`.
+- `GET /api/storage/health` mantém `issues` e `quarantine_count`. Em loopback,
+  uma divergência elegível informa `target` e `revision`. A lista adicional
+  `legacy_index_evidence` mostra decisões automáticas do histórico retido
+  com `project_id`, `seq`, `prior`, `target`, `evidence` e `origin`. Não
+  acrescenta bloqueios a `issues`. Eventos antigos sem prova explícita são
+  omitidos. Fora do loopback a lista é vazia e `revision` é omitida.
 - `POST /api/storage/accept-index` recebe exatamente
   `{"project_id":"ID","revision":"<64 hex>","confirm":true}`.
   A revisão vincula registro, índice, raiz e pasta. É também a chave de
@@ -104,15 +138,39 @@ ilegível exige restaurar o par. Nunca apague o registro para liberar escrita.
   `{"documents":["GDD.md","SCOPE.md"],"confirm":true}` e devolve em 200 um
   JSON `{"schema_version":1,"project_id":"ID","documents":{"GDD.md":"…","SCOPE.md":"…"}}`.
   Salve a resposta em local privado. Também são aceitos `PROJECT_BRIEF.md`,
-  `REFERENCIAS.md` e `RELEASE.md`. O limite conjunto é de 4 MiB em UTF-8.
+  `REFERENCIAS.md` e `RELEASE.md`. O limite conjunto de 4 MiB em UTF-8 é
+  aplicado aos originais antes das máscaras.
   Revise os textos antes de compartilhá-los. O conteúdo livre pode ser sensível.
 
 Os dois POSTs exigem servidor e cliente em `127.0.0.1` e autorização Bearer
 do proprietário. O modo coordenador não habilita essas operações. Falta de
 autorização retorna 403, corpo inválido ou falta de confirmação retorna 400,
 revisão malformada retorna 428, bloqueio de projeto retorna 409 e encerramento
-retorna 503. Em erro de persistência, reinicie e confira o estado antes de
-repetir. As respostas não incluem caminhos nem tokens internos.
+retorna 503. Falha persistente da gravação do registro ou mudança detectada
+na retomada retorna 409 com `code: "recovery_required"` e orientação em
+`error`, inclusive na operação que detectou a falha. Outras falhas de
+resultado incerto podem retornar 500. Confira a Integridade antes de repetir.
+As respostas não incluem caminhos nem tokens internos.
+
+### Máscaras no texto exportado
+
+Se detectar a credencial do proprietário, o Studio recusa a exportação
+inteira com 400. Para os demais padrões substitui o trecho por `[***]` na
+cópia entregue, mantendo o documento local intacto. A lista inclui
+
+- atribuições com `=` ou `:`, inclusive valores entre aspas, para chaves
+  de API, chaves de acesso, segredos, tokens e senhas, como `api_key`,
+  `X-API-Key`, `client_secret`, `AWS_SECRET_ACCESS_KEY` e `password`
+- Bearer e JWT de três segmentos com cabeçalho iniciado por `eyJ`
+- identificadores AWS com prefixos `AKIA` e `ASIA`, Google `AIza`, GitHub
+  `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_` e `github_pat_`, chaves iniciadas
+  por `sk-`, inclusive `sk-proj-` e `sk-ant-`, GitLab `glpat-` e Slack `xox…-`
+- blocos PEM, inclusive certificados. Se faltar o fechamento, o restante
+  do documento também fica oculto.
+
+O filtro é heurístico. Pode mascarar exemplos, texto comum e até nomes de
+campos. Segredos sem rótulo, fragmentados ou com codificação diferente podem
+passar. Revise a cópia antes de compartilhá-la.
 
 ### Por que o formato de exportação mudou
 
@@ -129,11 +187,22 @@ arbitrários ou o caminho de origem. O contrato antigo com `dest_dir` recebe
 
 ## Desempenho observado
 
+O revisor independente mediu a criação de **200 projetos** com Python 3.11,
+em duas rodadas alternadas com a máquina ociosa.
+
+| Versão | Rodada 1 | Rodada 2 |
+|---|---:|---:|
+| `78de37e` | 19,97 s | 17,70 s |
+| `a3c9d397` | 7,91 s | 7,44 s |
+
+### Medição própria do Codex
+
 Medição de 21/12/2026 em Windows x64 build 26200, Ryzen 5 5500, 12
 processadores lógicos, temporários em NTFS, Python 3.11.0 de 64 bits.
 Antes corresponde a `78de37e776d3aae00cbf19df56a9fdf062bcf310`. Depois
-corresponde às alterações locais desta entrega. Não compare diretamente
-com a medição do parecer em outra versão do Python.
+corresponde a `a3c9d397`. Para 200 projetos o Codex mediu 20,25 s e 7,26 s
+em uma rodada separada. As tabelas abaixo detalham essa medição própria.
+Nenhuma dessas rodadas mede o custo da autocura desta revisão.
 
 Uma execução por versão, uma raiz descartável por N, sem registro materializado
 e sem projetos externos. Cada criação é uma amostra, do primeiro projeto até N.

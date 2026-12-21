@@ -3,13 +3,13 @@
 Não descobre projetos, não abre o índice e não adquire travas. A integração
 fornece o índice, o instante do claim (relógio de parede, ns) e, quando há
 chat, a operação idempotente que marca tentativas em aberto como incertas.
-Falhas de E/S propagam para o chamador. Antes de voltar a admitir efeitos,
-ele deve executar attach novamente.
+O Storage fornece a revisão do índice para retomar uma troca interrompida.
+Em caso de incerteza, o chamador precisa executar attach novamente.
 """
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import time
 from typing import Callable, Iterable, NamedTuple, Protocol
 import uuid
 
@@ -30,6 +31,10 @@ class Index(Protocol):
 
 class RegistryError(Exception):
     """Estado não reconciliado ou operação incompatível com o ciclo de vida."""
+
+
+class RegistryWriteError(RegistryError):
+    """Falha persistente ou alteração concorrente durante a retomada."""
 
 
 _PROJECTIONS = {
@@ -359,6 +364,7 @@ class _File:
     version: Version | None
     raw: bytes | None = None
     data: dict | None = None
+    retries: int = 0  # Só entre P1 e P3, fora do checksum do journal.
 
 
 def _plain_file(path: Path) -> os.stat_result:
@@ -462,6 +468,68 @@ def _audit(data, action, **details):
     data["recovery_log"] = [*data.get("recovery_log", []), event][-64:]
 
 
+class _CommitWrites:
+    """Repete só a troca interrompida. Nunca repete P2, uma exclusão ou um aceite."""
+
+    def __init__(self, registry, facts):
+        self.registry = registry
+        self.expected = self._contents(facts)
+        self.index = registry.index_revision() if registry.index_revision else None
+        self.retries = 0
+
+    def _contents(self, facts):
+        r = self.registry
+        return {r.path: facts.registry.raw, r.backup: facts.backup.raw, r.reference: facts.reference.raw}
+
+    def verify(self, pending=None):
+        r = self.registry
+        try:
+            facts = r._facts()
+            actual = self._contents(facts)
+            if r.index_revision(refresh=True) != self.index:
+                raise RegistryWriteError("índice alterado durante a retomada")
+            if actual != self.expected and actual != pending:
+                raise RegistryWriteError("registro alterado durante a retomada")
+            return facts
+        except (RegistryError, OSError) as error:
+            _LOG.warning("Retomada do registro interrompida na revalidação.")
+            raise RegistryWriteError("não foi possível revalidar a gravação") from error
+
+    def write(self, path, raw, *, exclusive_hook=None):
+        # As exceções dos pontos de queda não são falhas de gravação.
+        in_hook = False
+
+        def observe(point):
+            nonlocal in_hook
+            in_hook = True
+            exclusive_hook(point)
+            in_hook = False
+
+        after = {**self.expected, path: raw}
+        for delay in (0.02, 0.05, None):
+            try:
+                if exclusive_hook is None:
+                    self.registry._atomic(path, raw)
+                else:
+                    self.registry._atomic(path, raw, exclusive_hook=observe)
+                self.expected = after
+                return
+            except OSError as error:
+                if in_hook or not self.registry.index_revision:
+                    raise
+                if delay is None:
+                    _LOG.warning("Gravação do registro bloqueada após três tentativas.")
+                    raise RegistryWriteError("falha persistente ao gravar o registro") from error
+                self.retries += 1
+                _LOG.warning("Revalidando a gravação do registro após falha de E/S.")
+                time.sleep(delay)
+                current = self.verify(after)
+                if self._contents(current) == after:
+                    # A substituição já ocorreu. Nunca trocar de novo às cegas.
+                    self.expected = after
+                    return
+
+
 def accept_revision(pid, evidence, registry_sha):
     return _digest(_encode([pid, registry_sha, evidence["root"], evidence["index"], evidence["entries"].get(pid)]))
 
@@ -500,7 +568,7 @@ class LifecycleRegistry:
 
     def __init__(self, root: Path, *, local_app_data: Path | None = None,
                  hook: Callable[[str], None] = lambda name: None,
-                 mark_uncertain: Callable[[str], None] | None = None):
+                 mark_uncertain: Callable[[str], None] | None = None, index_revision=None):
         if local_app_data is None:
             local_app_data = Path(os.environ["LOCALAPPDATA"])
         if not root.is_absolute() or not local_app_data.is_absolute():
@@ -514,6 +582,7 @@ class LifecycleRegistry:
             raise RegistryError("a referência precisa ficar fora da raiz de projetos")
         self.hook = hook
         self.mark_uncertain = mark_uncertain
+        self.index_revision = index_revision
 
     def _check_root(self):
         try:
@@ -552,15 +621,15 @@ class LifecycleRegistry:
             raise RegistryError("registro alterado durante o backup")
         return key
 
-    def _write_json(self, data: dict, facts: _Facts) -> _File:
+    def _write_json(self, data: dict, facts: _Facts, writes: _CommitWrites) -> _File:
         previous = facts.registry
         _validate(data, reference=False)
         raw = _encode(data)
         if previous.version is None:
-            self._atomic(self.path, raw, exclusive_hook=self.hook)
-            self._atomic(self.backup, raw)
+            writes.write(self.path, raw, exclusive_hook=self.hook)
+            writes.write(self.backup, raw)
         elif previous.version == CORRUPT:
-            self._atomic(self.path, raw)
+            writes.write(self.path, raw)
         else:
             # Se só o .bak guarda um fato, não o substituir antes que a
             # união esteja durável. Uma queda entre as trocas deve ser segura.
@@ -569,13 +638,13 @@ class LifecycleRegistry:
                       or facts.tombstones != previous.data["tombstones"]
                       or facts.terminal != collect_terminal([previous.data])))
             if not defer:
-                self._atomic(self.backup, previous.raw)
-            self._atomic(self.path, raw)
+                writes.write(self.backup, previous.raw)
+            writes.write(self.path, raw)
             if defer:
-                self._atomic(self.backup, previous.raw)
+                writes.write(self.backup, previous.raw)
         return _File(Version(data["seq"], _digest(raw)), raw, data)
 
-    def _publish(self, registry: _File) -> _File:
+    def _publish(self, registry: _File, writes: _CommitWrites) -> _File:
         # O callback de incerteza pode ter avançado os livros-razão sob L1.
         reference = _read(self.reference, reference=True)
         data = registry.data
@@ -602,15 +671,19 @@ class LifecycleRegistry:
         if blocked:
             snapshot["quarantined"] = sorted(blocked)
         _validate(snapshot, reference=True)
-        self._atomic(self.reference, _encode(snapshot))
+        if writes.retries and reference.raw != writes.expected[self.reference]:
+            raise RegistryWriteError("referência alterada durante a retomada")
+        writes.expected[self.reference] = reference.raw
+        writes.write(self.reference, _encode(snapshot))
         return registry
 
     def _commit(self, data: dict | None, facts: _Facts, *, phase: str = "",
-                discard_staged: str | None = None) -> _File:
+                discard_staged: str | None = None, auditing=False) -> _File:
         """Única saída para o disco. Sem dados novos, só repõe cópias do confirmado."""
         if facts.reference.version == CORRUPT:
             raise RegistryError("referência corrompida")
         current = facts.registry
+        writes = _CommitWrites(self, facts)
         if data is not None:
             if data["seq"] != facts.max_seq + 1:
                 raise RegistryError("sequência diferente do máximo mais um")
@@ -637,22 +710,30 @@ class LifecycleRegistry:
             if phase == "P1":
                 pending = next(p["transition"] for p in projects.values() if "transition" in p)
                 pending["sha256"] = _digest(_encode(data))
-            current = self._write_json(data, facts)
+            current = self._write_json(data, facts, writes)
             if discard_staged is not None:
                 # Só após a restauração física. Uma queda entre as trocas
                 # reencontra staged no backup e repete o descarte por identidade.
-                self._atomic(self.backup, current.raw)
+                writes.write(self.backup, current.raw)
         elif current.data is None or current.data.get("deleted") != facts.terminal:
             raise RegistryError("registro não reconciliado")
         if phase in ("P1", "P3"):
             self.hook(phase)
         if phase not in ("P1", "keep"):
-            current = self._publish(current)
+            current = self._publish(current, writes)
             if phase == "P3":
                 self.hook("P4")
         # Queda entre o rename exclusivo e o primeiro backup.
         if not self.backup.exists():
-            self._atomic(self.backup, current.raw)
+            writes.write(self.backup, current.raw)
+        if writes.retries or auditing:
+            verified = writes.verify()
+            if phase == "P1":
+                return replace(current, retries=writes.retries)
+            if not auditing:
+                audited = {**current.data, "seq": verified.next_seq, "sha_prev": current.version.sha}
+                _audit(audited, "registry-retry", retries=writes.retries)
+                return self._commit(audited, verified, auditing=True)
         return current
 
     def _reset(self, index: Index, states: dict, facts: _Facts, action: str,
@@ -713,6 +794,8 @@ class LifecycleRegistry:
         if facts.reference.version == CORRUPT:
             raise RegistryError("referência corrompida")
         data = deepcopy(pending.data)
+        if pending.retries:
+            _audit(data, "registry-retry", retries=pending.retries)
         project = data["projects"][pid]
         t = project["transition"]
         states = _entries(index)
@@ -919,7 +1002,10 @@ class LifecycleRegistry:
             if moved:
                 _audit(data, "restore-pair")
             for pid, prior, target in accepted:
-                _audit(data, "legacy-index", pid=pid, prior=prior, target=target)
+                # Uma reversão isolada do índice deixa a mesma prova que um
+                # escritor antigo. Registrar o que foi observado, sem atribuir autoria.
+                _audit(data, "legacy-index", pid=pid, prior=prior, target=target,
+                       evidence="restored-pair" if moved else "same-directory", origin="unknown")
             return self._commit(data, facts)
         ref = facts.reference.data or {}
         if (refresh or ref.get("deleted") != facts.terminal or ref.get("schema_version") != 2

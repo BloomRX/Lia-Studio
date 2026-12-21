@@ -560,7 +560,7 @@ CORPUS = (
     ("NESTED", storage, " or other.is_relative_to(staged)", "", "indexed_staged", "quarentena contem projeto"),
     ("NAME", project_folders, "not staged.name.startswith(prefix)", "False", "quarantine_name", "aceitou caminho livre"),
     ("UNDO", storage, 'os.replace(stone["staged"], stone["original"])', "pass", "rollback", "T1 sem desfazer"),
-    ("BACKUP", reg, "self._atomic(self.backup, current.raw)\n        elif current.data", "pass\n        elif current.data",
+    ("BACKUP", reg, "writes.write(self.backup, current.raw)\n        elif current.data", "pass\n        elif current.data",
      "rollback", "backup revive staged"),
     ("TERMINAL", storage, "root.deleted_folders = folders", "pass", "terminal", "caminho terminal livre"),
     ("BLOCKED", storage, 'if stone["phase"] == "blocked":', "if False:", "swapped", "bloqueio so em disco"),

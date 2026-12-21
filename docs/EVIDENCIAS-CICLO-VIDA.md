@@ -1,10 +1,44 @@
 # Verificação do ciclo de vida
 
 Receita de reprodução local em Windows, 21/12/2026, Python 3.11.0 x64.
-Base `78de37e776d3aae00cbf19df56a9fdf062bcf310`, branch
+Base `a3c9d397c460e40bfd8bd96a156045db6d4dfb78`, branch
 `studio/c3c-ciclo-vida`, com alterações locais sem commit. O SHA da base
 isolado não identifica o conteúdo modificado. Confira também os arquivos
 novos antes de revisar ou repetir os gates.
+
+## Revisão independente e reprodução
+
+Na criação de **200 projetos**, Python 3.11, duas rodadas alternadas, o
+revisor mediu **19,97 s e 17,70 s** em `78de37e` e **7,91 s e 7,44 s** em
+`a3c9d397`. A medição própria do Codex, **20,25 s → 7,26 s**, é uma rodada
+separada sobre as mesmas versões. Não houve nova medição de desempenho
+para as alterações locais de recuperação.
+
+O conjunto `LifecycleRecovery` exercita falhas antes e depois da troca
+atômica, repetição com o mesmo recibo, concorrência simulada, falha
+persistente, reversão isolada do índice, máscaras e os contratos HTTP.
+`test_recovery_mutants` compila uma substituição por vez em memória e
+exige a falha de asserção indicada. Erro de execução, alvo ambíguo ou
+teste pulado não contam como detecção.
+
+| Efeito da revisão | Oráculo em `tests/p05/recovery.py` |
+|---|---|
+| M20, revisão malformada | `test_precondition` exige 428 e `precondition_required` |
+| M22, credencial do proprietário | `test_export_owner` usa verificador sintético e exige 400 |
+| M26, limite por arquivo | `test_export_total` recusa 3 + 3 MiB e permite 3 + 1 MiB |
+| M28, revisão fora de loopback | `test_health_loopback` compara a mesma divergência nas duas condições |
+| M10, backup interno | `test_backup_location` exige recusa antes de criar o diretório |
+| M09, alteração durante o backup | `test_backup_race` exige recusa e preservação dos bytes alterados |
+| M01, restauração com campos alterados | `test_previous_fields` exige zero projetos restaurados automaticamente |
+
+As provas adicionais isolam geração, identidade, exclusão terminal,
+quarentena, aliases, aninhamento, relógio, confirmação, recibo, vínculo da
+revisão, troca de arquivo, autorização da CLI e revalidação do índice.
+Em `test_legacy_trust`, sincronizar o hash da referência após marcar o
+encerramento sujo permite testar essa guarda separadamente das demais.
+O relatório não especifica as substituições de M03, M07, M11, M13–M19,
+M21, M23, M29, M33 e M34. A correspondência exata desses IDs requer o
+corpus do revisor. Os testes locais não atribuem equivalência por inferência.
 
 Para comparar o conteúdo local antes de adicionar arquivos ao índice Git,
 calcule o SHA-256 do conjunto de caminhos modificados e novos em ordem
@@ -49,7 +83,7 @@ python -I -B tests/p05/perf_200.py
 python -I -B tests/p05/perf_200.py --profile
 ```
 
-## Suítes individuais
+## Suítes individuais da entrega anterior (`a3c9d397`)
 
 O comando abaixo reproduz uma suíte por vez na bancada do repositório.
 Substitua `core-all` pela chave da tabela. As contagens são por execução,

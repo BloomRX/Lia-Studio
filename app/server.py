@@ -24,7 +24,7 @@ from .lia import agent_accounts, agent_budget, animation_authoring, forge_animat
 from .lia import hygiene_report, preferences
 from .lia.env_contract import owner_guard, redact
 from .lia.kernel import KernelError
-from .lia.storage import (FieldError, PREFERENCES_FILE, ProjectTransitionError, Storage, StorageError,
+from .lia.storage import (FieldError, PREFERENCES_FILE, ProjectTransitionError, RECOVERY_ACTION, Storage, StorageError,
                           resolve_root, storage_id)
 from .lia import resource_admission, runtime_owner
 
@@ -878,11 +878,14 @@ class Handler(BaseHTTPRequestHandler):
                     raise StorageError("informe nota e confirmação da aprovação local")
                 return animation_authoring.approve_local(storage, parts[3], body["note"], body["confirm"]), 200
             if parts == ["api", "storage", "health"] and method == "GET":
-                issues = storage.inspect_storage_issues()
-                if not _local_engine_access(self):
+                local = _local_engine_access(self)
+                evidence = []
+                issues = storage.inspect_storage_issues(legacy_index_evidence=evidence if local else None)
+                if not local:
                     for issue in issues:
                         issue.pop("revision", None)
-                return {"issues": issues, "quarantine_count": sum(i.get("code") == "quarantine" for i in issues)}, 200
+                return {"issues": issues, "quarantine_count": sum(i.get("code") == "quarantine" for i in issues),
+                        "legacy_index_evidence": evidence}, 200
             if parts == ["api", "storage", "accept-index"] and method == "POST":
                 _require_local_owner(self)
                 if set(body) != {"project_id", "revision", "confirm"}:
@@ -1035,6 +1038,8 @@ class Handler(BaseHTTPRequestHandler):
             }.get(e.code, "não foi possível concluir a operação do projeto")
             return {"error": message, "code": e.code}, e.status
         except ProjectTransitionError as e:
+            if e.code == "recovery_required":
+                return {"error": RECOVERY_ACTION, "code": e.code}, e.status
             return {"error": str(e), "code": e.code}, e.status
         except FieldError as e:
             return e.payload, e.status

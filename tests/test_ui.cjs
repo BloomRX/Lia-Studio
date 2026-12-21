@@ -119,6 +119,9 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   assert.equal(ownerField.value, '');
   assert.deepEqual(repairs, [{url: '/api/storage/accept-index', auth: true,
     body: {project_id: '<P>', revision: 'r', confirm: true}}]);
+  context.fetch = async () => ({ok: false, status: 409, json: async () => ({code: 'recovery_required'})});
+  await context.archiveProject('p', false);
+  assert.match(toast.textContent, /espaço e as permissões.*reinicie o Studio.*Integridade em Dados locais/);
   context.document.querySelectorAll = () => [];
   context.location.hash = '#/home';
   let finish;

@@ -26,12 +26,15 @@ from typing import Any, Callable, Dict, List, NoReturn, Optional
 
 from . import project_folders
 from .env_contract import ContractError, owner_guard, redact
+from .export_redaction import redact_document
 from .kernel import Kernel, KernelError, _Gate
-from .lifecycle_registry import (LifecycleRegistry, RegistryError, _PROJECTIONS, _state, accept_revision,
+from .lifecycle_registry import (LifecycleRegistry, RegistryError, RegistryWriteError, _PROJECTIONS, _state, accept_revision,
                                  decide_tombstone, monotonic_updated)
 
 INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
+RECOVERY_ACTION = ("Gravações bloqueadas. Verifique o espaço e as permissões, reinicie o Studio "
+                   "e confira a Integridade em Dados locais antes de repetir a ação.")
 SCHEMA_VERSION = 2
 PREFERENCES_FILE = "preferences.json"
 PROJECT_TYPES = ("game", "app", "sdk", "research", "art", "other")
@@ -281,7 +284,21 @@ class _StorageKernel(Kernel):
 
     @cached_property
     def registry(self):
-        return LifecycleRegistry(self.storage.projects_dir)
+        return LifecycleRegistry(self.storage.projects_dir, index_revision=self._index_revision)
+
+    def _index_revision(self, *, refresh=False):
+        """Sob L1, vincula a retomada aos bytes validados antes da falha."""
+        if refresh:
+            try:
+                index = self.storage._read_index()
+            except StorageError as error:
+                raise RegistryError("índice ilegível durante a retomada") from error
+            if not isinstance(index, _Index):
+                return None
+            ids = [p["id"] for p in index["projects"]]
+            if not all(ids) or len(set(ids)) != len(ids):
+                raise RegistryError("identidade de projeto inválida ou repetida")
+        return self.storage._root_state.index_sha
 
     @contextmanager
     def _admission(self, pid, token):
@@ -344,6 +361,8 @@ class _StorageKernel(Kernel):
                                         initial_lineages=lineages, initialize=initialize, restored=restored,
                                         initial_timeout=Lifecycle._initial_timeout())
             data = store._recover_deletes(data)
+        except RegistryWriteError as exc:
+            raise ProjectTransitionError("recovery_required", None) from exc
         except RegistryError as exc:
             raise StorageError(str(exc)) from exc
         if data is not None:
@@ -859,6 +878,9 @@ class Storage:
                                                   index=_IndexProjection(self))
                     self.kernel.publish(pid, "open")
                     self.kernel.recovery_required = False
+            except RegistryWriteError as exc:
+                # A entrada já foi publicada no índice. Preservar pasta e ID.
+                raise ProjectTransitionError("recovery_required", pid) from exc
             except Exception:
                 # O diretório acaba de ser criado. Só remover se o índice
                 # legível NÃO o referenciar e ele continuar vazio; nunca apagar
@@ -961,7 +983,7 @@ class Storage:
             raise
         except Exception as exc:
             k.recovery_required = True
-            if isinstance(exc, _DeletePending):
+            if isinstance(exc, (_DeletePending, RegistryWriteError)):
                 raise
             # Até um KernelError de gancho após P1 tem desfecho desconhecido.
             raise StorageError("falha ao persistir a transição") from exc
@@ -1041,7 +1063,13 @@ class Storage:
                 entry = self.get_entry(pid)
                 if entry is None or _state(entry) not in _PROJECTIONS:
                     raise ProjectTransitionError("diverged", pid)
-            outcome = k.commit_locked(self, pid, action, token, request_id)
+            try:
+                outcome = k.commit_locked(self, pid, action, token, request_id)
+            except KernelError as exc:
+                # O kernel já fechou o portão incerto e liberou a reserva.
+                if isinstance(exc.__cause__, RegistryWriteError):
+                    raise ProjectTransitionError("recovery_required", pid) from exc
+                raise
             if legacy and action == "delete":
                 return True
             return self.get_entry(pid) if legacy else outcome
@@ -1056,18 +1084,28 @@ class Storage:
         return self._transition(project_id, "accept-index", token, request_id)
 
     @_under_stage_lock
-    def lifecycle_issues(self):
+    def lifecycle_issues(self, *, legacy_index_evidence=None):
         """Diagnóstico sem attach, sem retomar exclusões e sem expor caminhos ou tokens."""
         issues = []
         kernel = self.kernel
         facts = kernel.registry._facts()
         data = facts.registry.data or {}
         projects = data.get("projects", {})
+        if legacy_index_evidence is not None:
+            for event in data.get("recovery_log", []):
+                if (isinstance(event, dict) and event.get("action") == "legacy-index"
+                        and event.get("evidence") in ("same-directory", "restored-pair")
+                        and isinstance(event.get("pid"), str) and event["pid"] in projects
+                        and type(event.get("seq")) is int and 0 <= event["seq"] <= data["seq"]
+                        and event.get("prior") in ("open", "archived") and event.get("target") in ("open", "archived")):
+                    legacy_index_evidence.append(dict(project_id=event["pid"], seq=event["seq"],
+                                                      prior=event["prior"], target=event["target"],
+                                                      evidence=event["evidence"], origin="unknown"))
         index = self.list_projects()
         entries = {e["id"]: e for e in index}
         if kernel.recovery_required:
             issues.append(dict(name="Ciclo de vida", project_id=None, code="recovery_required",
-                               message="Reinicie o Studio para concluir a recuperação pendente."))
+                               message=RECOVERY_ACTION))
         evidence = None
         for pid, project in projects.items():
             if project["state"] != "diverged":
@@ -1107,6 +1145,8 @@ class Storage:
             raise KernelError("precondition_required", 428)
         request_id = "accept-index-" + revision
         with self.kernel.transition_lock(pid, 5):
+            if self.kernel.recovery_required:
+                raise ProjectTransitionError("recovery_required", pid)
             with self.kernel.G:
                 receipt = self.kernel._replay.get(request_id)
             if receipt:
@@ -1579,7 +1619,7 @@ class Storage:
         return issues
 
     @_under_stage_lock
-    def inspect_storage_issues(self) -> List[Dict[str, Any]]:
+    def inspect_storage_issues(self, *, legacy_index_evidence=None) -> List[Dict[str, Any]]:
         """Amplia diagnóstico JSON com documentos simbólicos/ilegíveis (sem recuperação automática)."""
         issues = self.inspect_json_issues()
         try:
@@ -1587,7 +1627,7 @@ class Storage:
         except StorageError:
             return issues
         try:
-            issues.extend(self.lifecycle_issues())
+            issues.extend(self.lifecycle_issues(legacy_index_evidence=legacy_index_evidence))
         except (RegistryError, OSError):
             issues.append(dict(name="Ciclo de vida", project_id=None, code="recovery_required",
                                message="Não foi possível conferir o registro. Preserve o backup e revise a raiz."))
@@ -1715,7 +1755,7 @@ class Storage:
                         text = raw.decode("utf-8")
                         if redact(text) != text:
                             raise ValueError
-                        documents[name] = text
+                        documents[name] = redact_document(text)
                     after = project_folders.directory(folder)
                     if not after or not os.path.samestat(before, after) or self.get_entry(pid) != entry:
                         raise ValueError

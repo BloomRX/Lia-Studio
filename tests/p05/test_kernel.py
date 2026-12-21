@@ -1317,6 +1317,8 @@ class ServerTransitions(ProjectHTTP, unittest.TestCase):
         for code in ("deleted", "diverged", "delete_blocked", "recovery_required"):
             error = storage.ProjectTransitionError(code, self.pid)
             message = f"projeto não encontrado: {self.pid}" if code == "deleted" else code
+            if code == "recovery_required":
+                message = storage.RECOVERY_ACTION
             with patch.object(self.store, "transition", side_effect=error):
                 self.assertEqual(self.request("POST", "/reopen"), (409, {"code": code, "error": message}),
                                  f"ProjectTransitionError {code}")
