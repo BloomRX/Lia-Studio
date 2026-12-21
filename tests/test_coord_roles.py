@@ -250,6 +250,16 @@ class Roles(Fixture):
         self.assertEqual(request("GET")[0]["roles"]["chat"]["selection"], self.chat)
         self.assertEqual(request("PUT", body=body)[1], 409)
         self.assertEqual(request("PUT", body=dict(body, other=True))[1], 400)
+        for odd in ("/api//preferences/roles", "/api/preferences//roles/"):
+            hidden = SimpleNamespace(path=odd, headers={}, wfile=BytesIO(), send_response=lambda *_: None,
+                                     send_header=lambda *a: sent.append(a), end_headers=lambda: None)
+            sent = []
+            server._send_json(hidden, {})
+            self.assertIn(("Cache-Control", "no-store"), sent)
+            raw = b'{"version":1,"roles":{},"roles":{}}'
+            twin = SimpleNamespace(path=odd, headers={"Content-Length": str(len(raw))}, rfile=BytesIO(raw))
+            with self.assertRaises(StorageError):
+                server._read_body(twin)
         raw = b'{"version":1,"roles":{},"roles":{}}'
         duplicate = SimpleNamespace(path=path, headers={"Content-Length": str(len(raw))}, rfile=BytesIO(raw))
         with self.assertRaises(StorageError):

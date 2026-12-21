@@ -90,13 +90,19 @@ def _drain_denied_body(handler):
         handler.connection.settimeout(timeout)
 
 
+def _is_roles_route(handler) -> bool:
+    # Mesma normalização do roteador: segmentos vazios ("/api//preferences/roles") são ignorados.
+    parts = [p for p in urlparse(getattr(handler, "path", "")).path.split("/") if p]
+    return parts == ["api", "preferences", "roles"]
+
+
 def _read_body(handler) -> Dict[str, Any]:
     length = _body_length(handler)
     if length == 0:
         return {}
     raw = handler.rfile.read(length)
     try:
-        if urlparse(getattr(handler, "path", "")).path.rstrip("/") == "/api/preferences/roles":
+        if _is_roles_route(handler):
             from .lia.coord.policy import _unique
             value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
         else:
@@ -112,7 +118,7 @@ def _send_json(handler, payload: Any, status: int = 200) -> None:
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
-    if urlparse(getattr(handler, "path", "")).path.rstrip("/") == "/api/preferences/roles":
+    if _is_roles_route(handler):
         handler.send_header("Cache-Control", "no-store")
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
