@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from app.lia import agent_cli, agent_runtime, codex_transport, headless
-from app.lia.coord import alethe, history, ledger, planning
+from app.lia.coord import alethe, dispatcher, history, ledger, planning, telemetry
 from app.lia.coord.__main__ import main
 from tests.test_coord import HEALTHY, NOW, profile
 
@@ -105,7 +105,7 @@ class AletheTest(unittest.TestCase):
 
     def tick(self):
         # Exercita a unidade sob lock com relógio e processos controlados, sem agendar a CLI.
-        with self.api.queue_lock(self.directory, timeout=5):
+        with self.api.queue_lock(self.directory, timeout=5), patch.object(dispatcher, "guard"):
             return alethe._tick(self.api, self.directory, self.path, self.allowlist,
                                 lambda _: self.sample, lambda: self.now)
 
@@ -114,8 +114,24 @@ class AletheTest(unittest.TestCase):
         (self.directory / "accounts.json").write_text(json.dumps(labels), encoding="utf-8")
         if "reserva" in names:
             self.config["reserve_home"] = str(self.root / "reserve")
-        self.config["profiles"] = {name: profile() for name in names}
+        self.config["profiles"] = {name: {"allowed": True, "billing": "subscription", "credits": False}
+                                   for name in names}
         self.save()
+        self.telemetry = {}
+        for name in names:
+            home = Path(labels.get(name, self.config.get("reserve_home")))
+            self.telemetry[name] = {
+                "profile": "codex-" + self.api.profile_key(home)[:16], "observed_at": NOW.isoformat(),
+                "result": {"rateLimits": {
+                    key: {"windowDurationMins": minutes, "usedPercent": 40,
+                          "resetsAt": int((NOW + dt.timedelta(minutes=minutes)).timestamp())}
+                    for key, minutes in [("primary", 300), ("secondary", 10080)]}}}
+        self.refresh()
+
+    def refresh(self):
+        source = self.root / "telemetry.json"
+        source.write_text(json.dumps(self.telemetry), encoding="utf-8")
+        return self.query("quota", source=source, apply=True)
 
     def test_block_three_independent_then_release_and_review(self):
         self.add("H")
@@ -202,15 +218,22 @@ class AletheTest(unittest.TestCase):
         self.save()
         self.assertEqual(self.query()["dispatch"], {"A": "reserva"})
         reserve = self.config["profiles"]["reserva"]
-        for mutation in ({"credits": True}, {"billing": "api_paid"}, {"allowed": False},
-                         {"week": None}, {"5h": None}):
+        original = dict(reserve)
+        for mutation in ({"credits": True}, {"billing": "api_paid"}, {"allowed": False}):
             reserve.clear()
-            reserve.update({**profile(), **mutation})
+            reserve.update({**original, **mutation})
             self.save()
             self.assertFalse(self.tick()["dispatched"])
-        self.assertIn("franquia_desconhecida", self.query()["waiting"]["A"])
-        reserve.update(profile())
+        reserve.update(original)
         self.save()
+        windows = self.telemetry["reserva"]["result"]["rateLimits"]
+        for key in ("primary", "secondary"):
+            temp = windows.pop(key)
+            self.refresh()
+            self.assertFalse(self.tick()["dispatched"])
+            windows[key] = temp
+        self.assertIn("franquia_desconhecida", self.query()["waiting"]["A"])
+        self.refresh()
         self.assertEqual(self.tick()["after"]["accounts"], {"reserva": 1})
 
     def test_revoke_after_checkout_check_before_launch(self):
@@ -296,10 +319,11 @@ class AletheTest(unittest.TestCase):
                      "--codex-home", str(self.root / "P1"), "--codex-home", str(self.root / "P2"),
                      "--cost", "medium", "--authorized")
         self.assertEqual(self.query()["proposals"], {"A": "P1", "B": "P2"})
-        for window in ("5h", "week"):
-            self.config["profiles"]["P2"] = profile()
-            self.config["profiles"]["P2"][window]["remaining_percent"] = 15
-            self.save()
+        for window in ("primary", "secondary"):
+            sample = self.telemetry["P2"]["result"]["rateLimits"][window]
+            sample["usedPercent"] = 85
+            self.refresh()
+            sample["usedPercent"] = 40
             self.assertEqual(self.query()["proposals"], {"A": "P1"})
         self.config["deny"] = ["P1"]
         self.save()
@@ -309,9 +333,15 @@ class AletheTest(unittest.TestCase):
             queue = self.api.Queue(self.directory, read_only=True)
             # Mutante em memória apenas. A fila persistida permanece intocada.
             queue.tasks["A"].update(state="running", env={"CODEX_HOME": str(self.root / "P1")})
-            config = {"profiles": {"P1": profile(), "P2": profile()}}
+            config = telemetry.attach(self.api, queue, {"profiles": self.config["profiles"]}, NOW)
+            for row in config["observations"].values():
+                row.update(profile())
             low = dict(HEALTHY, ram_mib=1000)
             self.assertFalse(planning.plan(self.api, queue, config, None, low, NOW)["proposals"])
             self.assertEqual(queue.tasks["A"]["state"], "running")
             result = planning.plan(self.api, queue, config, None, HEALTHY, NOW)
             self.assertEqual(result["proposals"], {"B": "P2"})
+
+
+if __name__ == "__main__":
+    unittest.main()

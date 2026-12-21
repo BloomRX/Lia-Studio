@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from app.lia.coord import history, planning, policy, resources
+from app.lia.coord import alethe, history, planning, policy, resources
 
 NOW = dt.datetime(2026, 12, 21, 15, tzinfo=dt.UTC)
 HEALTHY = dict(ram_mib=8192, reserved_mib=0, commit_mib=9000, disk_mib=16000,
@@ -91,6 +91,10 @@ class GraphTest(unittest.TestCase):
 
 
 class HostTest(unittest.TestCase):
+    def test_worker_environment(self):
+        with patch.dict("os.environ", ALETHE_ORCHESTRATE_WORKER="1"):
+            self.assertTrue(alethe.is_worker())
+
     def test_limits_and_in_flight_reservations(self):
         limits = resources.Limits()
         self.assertEqual(resources.decision(HEALTHY, limits, 256), "admitir")
@@ -120,3 +124,7 @@ class HostTest(unittest.TestCase):
                          {"week": {"remaining_percent": 100, "resets_at": NOW.isoformat()}}):
             with self.subTest(mutation=mutation):
                 self.assertIsNone(policy.quota({**profile(), **mutation}, NOW, 60))
+
+
+if __name__ == "__main__":
+    unittest.main()

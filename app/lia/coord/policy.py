@@ -1,4 +1,4 @@
-"""Política privada do operador e cache de observações, sem sondar perfis."""
+"""Autorizações privadas. As observações vêm exclusivamente da projeção gerada."""
 from __future__ import annotations
 
 import datetime as dt
@@ -39,12 +39,14 @@ def read_policy(path):
         raise ValueError("contas inválidas")
     for profile in profiles.values():
         if type(profile) is not dict or profile.keys() - {
-            "allowed", "revoked", "billing", "credits", "observed_at", "5h", "week"
+            "allowed", "revoked", "billing", "credits"
         }:
             raise ValueError("perfil inválido")
     for name, rule in data.get("tasks", {}).items():
         if (not ID.fullmatch(name) or type(rule) is not dict
-                or rule.keys() - {"key", "gate", "profiles", "superseded_by", "review", "conflict"}
+                or rule.keys() - {"key", "gate", "profiles", "superseded_by", "review", "conflict",
+                                  "legacy_digest"}
+                or ("legacy_digest" in rule and not re.fullmatch("[a-f0-9]{64}", rule["legacy_digest"]))
                 or any(not ID.fullmatch(rule[k]) for k in ("key", "gate", "superseded_by") if k in rule)
                 or any(type(rule[k]) is not bool for k in ("review", "conflict") if k in rule)):
             raise ValueError("escopo inválido")
@@ -117,7 +119,7 @@ def select(api, queue, policy, labels, now, busy, candidates, cost):
         if retry and (_timestamp(retry.get("until")) or dt.datetime.max.replace(tzinfo=dt.UTC)) > now:
             reasons.append("backoff")
             continue
-        sample = quota(profile, now, ttl)
+        sample = quota(policy.get("observations", {}).get(opaque, {}), now, ttl)
         if sample is None:
             reasons.append("franquia_desconhecida")
             continue

@@ -92,10 +92,28 @@ def local_gate(api, directory, task, rule, allowlist):
         gate = api.gate_definition(directory, allowlist, task["gate_id"])
     except (OSError, ValueError, RuntimeError):
         return None
-    # O operador aprova somente scripts locais auditados. Nunca -c, -m ou outro CLI.
+    # Os dois formatos operacionais exigem também o digest explícito na política.
     argv = gate["argv"]
-    if (api.gate_digest(gate) != task.get("gate_digest")
-            or Path(argv[0]) != Path(sys.executable).resolve()
+    digest = api.gate_digest(gate)
+    if digest != task.get("gate_digest"):
+        return None
+    if "legacy_digest" in rule:
+        if rule["legacy_digest"] != digest or Path(argv[0]).name.lower() != "python.exe":
+            return None
+        controls = {Path(row["path"]) for row in gate.get("control_hashes", {}).values()}
+        if (len(argv) == 4 and argv[1] == "-B" and Path(argv[2]).name == "studio_gate.py"
+                and Path(argv[2]) in controls and Path(argv[3]).is_absolute()
+                and any(p.name == "verify_alpha.py" for p in controls)):
+            return gate
+        if (len(argv) == 9 and argv[1:6] == ["-B", "-m", "unittest", "discover", "-s"]
+                and argv[7:] == ["-p", "test_queue.py"] and Path(argv[6]) == api.SCRIPT.parent
+                and {api.SCRIPT, api.SCRIPT.with_name("test_queue.py")} <= controls):
+            return gate
+        return None
+    interpreter = Path(sys.executable).resolve()
+    if interpreter.name.lower() == "pythonw.exe":
+        interpreter = interpreter.with_name("python.exe")
+    if (Path(argv[0]) != interpreter
             or len(argv) < 4 or argv[1:3] != ["-I", "-B"]
             or not Path(argv[3]).is_absolute() or Path(argv[3]).suffix.lower() != ".py"
             or argv[3] not in gate.get("control_hashes", {})):
@@ -131,7 +149,7 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
         slots -= api.COSTS[task.get("cost", "small")].cpu_slots
         heavy |= task["heavy"] or task.get("kind") == "gate"
         if task.get("kind") != "gate":
-            name = labels.get(Path(task["env"]["CODEX_HOME"]))
+            name = labels.get(Path(task.get("env", {}).get("CODEX_HOME") or "."))
             busy.update([name] if name else policy.LABELS)
         for event in task["history"]:
             if event.get("coord_account") in policy.LABELS:
@@ -152,6 +170,12 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
                 waiting[name] = conflicts[name] = "gate_sem_aprovacao_valida"
                 continue
             memory = max(cost.memory_mib, gate["min_memory_mib"])
+            if queue.data.get("heavy_lock", gate["heavy_lock"]) != gate["heavy_lock"]:
+                waiting[name] = conflicts[name] = "lock_divergente"
+                continue
+            if api.gate_headroom(gate, queue.directory):
+                waiting[name] = "slot_pesado" if Path(gate["heavy_lock"]).exists() else "recursos"
+                continue
         else:
             homes = task.get("codex_homes", [task["env"].get("CODEX_HOME")])
             candidates = [labels[Path(p)] for p in homes if p and Path(p) in labels

@@ -1,0 +1,92 @@
+diff --git a/src/lia_agenthub/adapters/higiene.py b/src/lia_agenthub/adapters/higiene.py
+--- a/src/lia_agenthub/adapters/higiene.py
++++ b/src/lia_agenthub/adapters/higiene.py
+@@ -740,7 +740,8 @@ def executar(pasta, caminho_cfg, coletar, terminar, *, limpar=False, dry_run=False):
+         atuais, registros_invalidos = ler_registros(pasta)
+         if registros_invalidos or registros != atuais:
+             return "condicao_mudou"
+-        return terminar(candidato, snap, novo, cfg, atuais)
++        from .fila_higiene import proteger
++        return proteger(candidato, lambda: terminar(candidato, snap, novo, cfg, atuais))
+
+     falha = aplicar(resumo, candidatos, cfg, verificar_e_encerrar)
+     novo["avisos"] = decidir_alerta(resumo, anterior.get("avisos", {}), cfg, falha)
+diff --git a/src/lia_agenthub/adapters/fila_higiene.py b/src/lia_agenthub/adapters/fila_higiene.py
+new file mode 100644
+--- /dev/null
++++ b/src/lia_agenthub/adapters/fila_higiene.py
+@@ -0,0 +1,74 @@
++"""Proteção opt-in da fila Alethe v1. Sem prova de segurança, preservar."""
++import json
++import os
++from pathlib import Path
++
++
++def em_uso(fila, dados, candidato):
++    if (type(dados.get("version")) is not int or dados["version"] != 1
++            or not isinstance(dados["tasks"], dict)
++            or dados.get("gate_lease") is not None or dados.get("plan_lease") is not None):
++        return True
++    trava = Path(dados.get("heavy_lock", fila / "heavy.lock"))
++    if not trava.is_absolute():
++        return True
++    try:
++        trava.lstat()
++        return True
++    except FileNotFoundError:
++        pass
++    saida = candidato.registro and candidato.registro.saida_path
++    usados = [fila, trava]
++    for tarefa in dados["tasks"].values():
++        estado = tarefa["state"]
++        tentativa = tarefa.get("attempt") or {}
++        # O Hub não prova a independência dos descendentes de uma execução
++        # ativa. Na dúvida, adiar o encerramento, inclusive de consoles.
++        if (estado not in {"queued", "blocked", "interrupted", "succeeded", "failed",
++                           "timeout", "skipped", "cancelled"}
++                or tentativa.get("cleanup") not in (None, "empty", "not_started", "reboot")
++                or tentativa.get("cleanup_unconfirmed")):
++            return True
++        if estado in {"queued", "blocked", "interrupted"}:
++            if tarefa.get("run_dir") and not tentativa.get("cleanup"):
++                return True
++            usados.extend(tarefa[k] for k in ("cwd", "plan", "checkpoint", "run_dir", "log")
++                          if tarefa.get(k))
++            usados.extend(tentativa.get("worktrees", []))
++            usados.extend(tarefa.get("evidence_paths", []))
++    if saida:
++        if not Path(saida).is_absolute():
++            return True
++        alvo = Path(saida).resolve()
++        for valor in usados:
++            if not Path(valor).is_absolute():
++                return True
++            caminho = Path(valor).resolve()
++            if alvo.is_relative_to(caminho) or caminho.is_relative_to(alvo):
++                return True
++    return False
++
++
++def proteger(candidato, encerrar):
++    validado = False
++    try:
++        fila = Path(os.environ["ALETHE_QUEUE_DIR"])
++        if not fila.is_absolute():
++            return "condicao_mudou"
++        with (fila / ".queue.lock").open("r+b") as arquivo:
++            if os.name == "nt":
++                import msvcrt
++                msvcrt.locking(arquivo.fileno(), msvcrt.LK_NBLCK, 1)
++            else:
++                import fcntl
++                fcntl.flock(arquivo, fcntl.LOCK_EX | fcntl.LOCK_NB)
++            dados = json.loads((fila / "queue.json").read_text(encoding="utf-8"))
++            if em_uso(fila, dados, candidato):
++                return "condicao_mudou"
++            # O fechamento libera a trava só depois da revalidação do Hub.
++            validado = True
++            return encerrar()
++    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
++        if validado:
++            raise
++        return "condicao_mudou"

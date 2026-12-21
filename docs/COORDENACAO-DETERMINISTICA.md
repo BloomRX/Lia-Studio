@@ -1,19 +1,19 @@
 # Coordenação determinística no Lia Studio
 
-## Fase A
+## Fases A e B
 
 `python -B -m app.lia.coord` executa um passe local em Python 3.11. A fila privada do Alethe é a fonte de tarefas, tentativas e resultados. A única operação que inicia trabalho é `admit --apply`, limitada a um gate Python local já autorizado. Planos de agentes aparecem como propostas de alocação. O Agent Runtime permanece desligado.
 
 | Componente existente | Reutilizado como | Delta |
 |---|---|---|
 | AletheFila `68ab9d7` · `queue.py`, `README.md`, `test_queue.py` | `queue_lock`, `Queue`, `tick`, `block/unblock`, histórico de `queue.json` e reconstrução de `events.jsonl` | Seleção sob a mesma trava, grafo, chave idempotente no evento de despacho e testes com fila temporária |
-| Alethe · `dispatch_gate`, `recover`, `studio_gate.py` | Allowlist, hashes de controles, slot pesado, Job Object, recibos, recuperação pelo operador e verificação serial do Studio | O adaptador confere a política novamente antes do filho. A execução integral de `studio_gate.py` fica para a Fase B |
-| Alethe · `accounts.json`, `COSTS`, `assess_quota`, `quota_backoff`, `quota_before/after` | Identidade de P1–P4, custos small/medium/large, margem em ambas as janelas e percentuais históricos | Cache fornecido pelo operador, validade, revogação, ausência explícita e reserva separada |
+| Alethe · `dispatch_gate`, `recover`, `studio_gate.py` | Allowlist, hashes de controles, slot pesado, Job Object, recibos, recuperação pelo operador e verificação serial do Studio | Revalidação da política e da autoridade antes do filho. A execução de `studio_gate.py` permanece pendente no Windows do operador |
+| Alethe · `accounts.json`, `COSTS`, `assess_quota`, `quota_backoff`, `quota_before/after` | Identidade de P1–P4, custos small/medium/large, margem em ambas as janelas e percentuais históricos | Cache gerado sob demanda, validade, revogação, ausência explícita e reserva separada |
 | Studio · `resource_admission.py`, `agent_budget.py` | `status()` para RAM e CPU, reservas do processo e `totals()` sobre recibos | Commit, disco, processos, piso de RAM e cobertura dos valores observados |
 | Studio · `kernel.py`, `headless.py`, `headless_request_cli.py`, `agent_runtime.py` | Contratos de admissão, identidade do pedido, escopo, autoridade vigente e uma execução por conta | Preserva os contratos descritos em [Uso headless](USO-HEADLESS.md) e [Orquestração](AI-EXECUTION-ORCHESTRATION.md). Nenhuma chamada HTTP, concessão ou aceite pelo adaptador |
 | Agent Hub · recibos, envelope e higiene | Identidade estável, projeção sem duplicação, ausência explícita e coleta local em um passe | Hashes por sinal e contadores agregados. Sem instalar o Hub ou habilitar limpeza |
-| LR-STUDIO-012 · Mr. Mak | Fronteira entre decisão e trabalho operacional | Só falha, bloqueio humano, conflito ou revisão pronta entram no digest |
-| Operação · `tick.sh`, `vigia-fila.sh`, `despachar.py`, `perfis_locais.py` | IDs, dependências, cadastro com autorização e perfis dedicados | CLI de passe único com aviso local. Integração dos scripts reservada à Fase B |
+| LR-STUDIO-012 · Mr. Mak | Fronteira entre decisão e trabalho operacional | Digest de falha, bloqueio humano, conflito, revisão pronta e ociosidade com causa |
+| Operação · `tick.sh`, `vigia-fila.sh`, `despachar.py`, `perfis_locais.py` | IDs, dependências, cadastro com autorização e perfis dedicados | [Adaptadores candidatos](adaptadores/) para homologação |
 | Operação · `franquia-real.py`, `inventario-ambiente.py` | Duas janelas de franquia e princípio de observação local | Entrada por cache e métricas do SO. Nenhuma consulta periódica por processo de IA |
 
 Referências locais do Hub para [#19](https://github.com/BloomRX/Lia-AgentHub/pull/19) e [#21](https://github.com/BloomRX/Lia-AgentHub/pull/21) incluem `9553a42`, `4d7b8fe` (recibo de contexto), `66bbb8e` (envelope) e `23ecb64` (higiene). A integração usa os contratos, sem copiar árvores ou presumir aceite remoto.
@@ -35,13 +35,13 @@ python -B -m app.lia.coord ledger --dir $fila
 ```
 
 - `plan` e `admit` sem `--apply` são prévias. `available` lista os IDs liberados no grafo e autorizados, `dispatch` mostra a seleção local, `proposals` as alocações simuladas de planos e `waiting` os impedimentos. A reserva de um plano simulado jamais tem precedência sobre um gate.
-- `admit --apply` exige Windows, operador fora de worker, política e allowlist. Código 0 da CLI indica que o passe terminou. Confira o resultado do gate em `report`. Erro de acesso ou validação da entrada retorna 2.
+- `admit --apply` exige Windows, operador fora de worker, política, allowlist e lease ativo. Código 0 da CLI indica que o passe terminou. Confira o resultado do gate em `report`. Erro de acesso ou validação da entrada retorna 2.
 - `digest` consome as novidades e registra só as impressões digitais em `coord-digest.json`. Use `--dry-run` para inspecionar sem avançar. Mantenha as mesmas fontes de política e allowlist entre consultas. O hash cobre os itens entregues. Uma lista vazia dispensa contato com o coordenador.
 - `report` usa histórico e última medição, inclusive para tarefas legadas. JSON é o padrão. `ledger` devolve a última linha confirmada ou `null`.
 
 ### Política privada v1
 
-Exemplo de estrutura. Os valores de franquia são fictícios e deliberadamente antigos. Substitua apenas por observações do responsável, com fuso explícito. O próprio arquivo é o cache sob demanda. Ausência de leitura válida segura a seleção do perfil.
+Exemplo de autorização. Retire os antigos campos manuais `observed_at`, `5h` e `week` de cada perfil antes de migrar. A política recusa esses campos. Uma conta sem leitura válida fica indisponível.
 
 ```json
 {
@@ -53,10 +53,7 @@ Exemplo de estrutura. Os valores de franquia são fictícios e deliberadamente a
   "deny": ["P4"],
   "profiles": {
     "P1": {
-      "allowed": true, "revoked": false, "billing": "subscription", "credits": false,
-      "observed_at": "2000-01-01T00:00:00Z",
-      "5h": {"remaining_percent": 65, "resets_at": "2000-01-01T05:00:00Z"},
-      "week": {"remaining_percent": 42, "resets_at": "2000-01-07T00:00:00Z"}
+      "allowed": true, "revoked": false, "billing": "subscription", "credits": false
     }
   },
   "tasks": {
@@ -83,27 +80,66 @@ O passe usa `Queue.tick(gates_only=True)` sem allowlist para reconciliar reserva
 - Um despacho registrado consome a chave mesmo após reinício. Se o resultado ficar incerto, preserve a reserva e use a recuperação documentada do Alethe. Uma nova execução intencional exige novo cadastro autorizado e nova chave. O ledger não decide se um processo já iniciou.
 - O adaptador não concede autoridade headless, não faz merge, publicação nem ações externas e não aprova decisões artísticas. O `tick` original executado à parte não consulta esta política. Não alterne despachantes na mesma fila.
 
-### Medição
+### E1 · Gerar a franquia sob demanda
+
+Na raiz do Studio, com Python 3.11 base, use `py -3.11 -B -m app.lia.coord quota @opcoes --apply`. O arquivo derivado `coord-quota.json` recebe apenas chaves opacas de perfil, origem, carimbos e janelas. Sem `--apply` o comando mostra a cobertura. O passe consome esse arquivo e a autorização vigente. Não há leitura de sessões nem processo periódico de IA.
+
+O gerador usa o último `quota_after` do histórico para cada perfil do mapa. Usa o início da tentativa como limite conservador da idade da observação. Para aproveitar uma resposta mais recente do coletor oficial, acrescente `--telemetry $exportacao`. A exportação privada é um objeto por rótulo com `profile` igual a `"codex-" + api.profile_key(home)[:16]`, `observed_at` ISO com fuso na hora da coleta e `result` contendo os limites de `account/rateLimits/read`. O parser do Studio verifica créditos e percentuais. O texto resumido do coletor antigo perde informações e não deve ser transcrito. Ausência, leitura parcial, vencimento, renovação, conflito de perfil ou timestamp futuro impedem o uso daquela leitura. A validade termina no primeiro reset ou no TTL, o que chegar primeiro.
+
+### E2 · Sombra e troca de autoridade
+
+Somente o operador autorizado faz a troca. Rode os comandos da seção primeiro em bancada isolada com agendador simulado. Nunca aponte o Agendador do host para uma cópia de produção. No host real, reserve uma janela sem tick manual ou outro cadastro durante a troca. Mantenha o agendamento de planos intacto.
+
+1. Audite as tarefas e os controles. Além do formato isolado da fase A, duas formas legadas admitem aprovação explícita por tarefa. Defina `legacy_digest` com o SHA-256 integral de `api.gate_digest(gate)` conferido pelo operador, igual ao registrado pela fila. São aceitos `python.exe -B studio_gate.py DIRETORIO` com script absoluto e controle de `verify_alpha.py`, ou `python.exe -B -m unittest discover -s DIRETORIO -p test_queue.py` restrito à distribuição fixada com os dois controles. Audite também o Python e o ambiente desses gates sem `-I`.
+2. Rode `shadow --apply` antes do primeiro ciclo e depois de cada execução concluída de `Lia-Alethe-Gates`. O passe guarda a previsão e a sequência. A próxima consulta compara os eventos de gate posteriores com essa previsão. O contador do Agendador impede contabilizar duas vezes a mesma execução. O legado não identifica o autor no evento. Atribuição requer desativar outros chamadores de gates durante a medição. A fila antiga pode realizar vários gates no mesmo tick. O passe limita um por vez e registra qualquer diferença.
+3. Examine `details` no ledger. Exija N ciclos, ao menos um despacho concordante, nenhuma divergência e configuração idêntica. Após investigar uma diferença, reinicie a série com `shadow --apply --reset-shadow`. O histórico permanece. O exemplo usa três ciclos.
+4. Após autorização do dono, desabilite o gatilho antigo, deixe os processos terminarem e só então ative o passe. Os comandos abaixo são instruções de operação. A entrega não executa a troca.
+
+```powershell
+py -3.11 -B -m app.lia.coord shadow @opcoes --apply
+# Repetir após cada ciclo. Somente após revisão e autorização do dono
+schtasks.exe /Change /TN Lia-Alethe-Gates /Disable
+if ($LASTEXITCODE -ne 0) { throw 'Gatilho anterior não desativado' }
+py -3.11 -B -m app.lia.coord activate @opcoes --cycles 3 --apply
+```
+
+O passe usa o XML do Alethe, identidade interativa, privilégio mínimo, `pythonw.exe` base, cinco minutos e `IgnoreNew`. A ativação recusa tarefa antiga ativa, instâncias pendentes, alteração na sequência, ação de outra fila e agendamento divergente. Só concede `coord-dispatcher.json` após verificar o XML instalado. Cada despacho revalida esse lease e o Agendador sob `queue_lock`, inclusive após preparar o checkout. Falha de consulta impede a partida. O Windows não oferece uma transação entre as tarefas. Se a troca parar no meio, preserve a fila e use o rollback.
+
+Para reverter, execute `py -3.11 -B -m app.lia.coord rollback @opcoes --apply` com os mesmos caminhos. O comando desativa o passe verificado, exige drenagem, retira o lease e reativa o gatilho anterior. Se houver instância em curso, aguarde a saída e repita. Não remova locks manualmente.
+
+### E3 · Consulta do coordenador e medição
+
+```powershell
+py -3.11 -B -m app.lia.coord baseline @opcoes --apply
+py -3.11 -B -m app.lia.coord digest @opcoes
+py -3.11 -B -m app.lia.coord compare --dir $fila
+```
+
+Confira as pendências históricas com `digest --dry-run` antes do primeiro `baseline --apply`. Se o cursor ainda não existir, o baseline marca somente falhas e bloqueios humanos anteriores como conhecidos e informa a quantidade em `historical_signals`. Revisões, conflitos e ociosidade continuam visíveis. Repetir o baseline começa outra janela de medição e preserva o cursor. Depois, só a consulta central de digest consome as novidades. O cursor não depende do modelo. A CLI retorna `items` e seu SHA-256, sem motivos livres, logs ou planos. Uma consulta vazia encerra a intervenção. Use `--dry-run` para prévia sem consumo nem medição. `compare` usa o último baseline e a última linha completa confirmada, com deltas e contagem por operação. Não mede o host novamente.
 
 `coord-ledger.jsonl` fica junto da fila, sob a trava do Alethe. Cada linha contém recursos, decisões, IDs, motivos e totais antes/depois. `calls_avoided` conta uma decisão determinística por tarefa avaliada no passe ou uma decisão de ociosidade se a lista estiver vazia. É um contador operacional, sem equivalência comprovada em tokens ou dinheiro. `model_calls` da coordenação é zero.
 
 A utilização por conta conta tentativas com resultado e rótulo conhecido. Tokens vêm apenas de `worker_receipts`, com cobertura explícita. Ausência total é `null`, zero informado é zero. Os percentuais antes/depois podem incluir atividade externa. O intervalo entre o fim de um passe ocioso e o início do próximo alimenta `idle_seconds`. Esse intervalo mede a espera da coordenação, inclusive entre reinícios.
 
-A própria linha do ledger é o canal local. Consuma `notification` somente quando preenchida. O aviso aparece ao entrar na espera ou mudar a lista de IDs. Não há daemon, agendamento, polling de conta ou chamada do coordenador.
+Cada consulta consumida registra hash e número de itens. Uma consulta vazia acrescenta uma decisão evitada. O baseline inclui lacunas entre intervalos de tentativas concluídas (`history_idle_seconds` e cobertura `timed_attempts`). As lacunas podem incluir tentativas sem carimbo. São distintas do tempo ocioso medido entre passes. As amostras de recursos começam na coleta. Não se infere RAM histórica a partir dos recibos.
+
+Nos [adaptadores](adaptadores/), configure caminhos absolutos em `COORD_STUDIO`, `COORD_PYTHON`, `COORD_POLICY`, `COORD_GATES`, `ALETHE_QUEUE_PY` e `ALETHE_QUEUE_DIR`. O cadastro usa também `DESPACHO_HOMES` e `DESPACHO_ORIGINAL` apontando à cópia privada intacta do cadastrador verificado. Preserve seu SHA-256 e separe-o do adaptador. O cadastro reutiliza `_verificar_escrita`, o limite de uma chamada e `Queue.add` na mesma seção crítica. Nenhum teste cadastra planos na fila operacional.
+
+- `bash tick.sh` reconcilia com lançamento proibido. `bash tick.sh status --id ID` consulta estados.
+- `bash vigia-fila.sh ID ...` usa lock por conjunto de IDs, reconcilia e filtra a prévia do digest sem avançar o cursor central. `--seco DIRETORIO ID ...` apenas consulta a fila inicializada em `DIRETORIO/fila`.
+- `franquia-real.py` encaminha a importação sob demanda. A cópia do coletor pode acumular `(f"P{n}", B/h, dt.datetime.now(dt.timezone.utc), r)` imediatamente após cada resposta `r = wait(2)` e chamar `publicar(leituras)` uma única vez. A resposta fica em memória. Só as janelas normalizadas vão ao cache. O operador troca os originais somente após homologação.
+- A [proposta de higiene](propostas/higiene-leases.patch) se destina ao Hub `f5a9e59`. Configure `ALETHE_QUEUE_DIR` no ambiente do processo de higiene. A ausência da fila ou de uma leitura segura suspende o encerramento. O Hub conserva a revalidação própria e mantém o mesmo lock da fila até o fim da ação. A dist permanece inalterada.
 
 ## Verificação reproduzível
 
 No Windows, use Python 3.11, `TEMP` e `TMP` fora do checkout e `ALETHE_QUEUE_PY` apontando para a distribuição fixada. Execute em série, com prazo externo de 120 segundos.
 
 ```powershell
-python -B -m unittest -v tests.test_coord tests.test_coord_alethe tests.test_coord_mutants tests.test_resource_admission
+py -3.11 -B -m unittest -v tests.test_coord tests.test_coord_alethe tests.test_coord_b tests.test_coord_copy tests.test_coord_mutants tests.test_resource_admission
 ```
 
 O harness usa a CLI original em processo, uma fila temporária nova por caso e filhos Python com prazo de oito segundos. O Git da fixture é simulado. Em contexto de worker, o cadastro de gates da fixture usa a API de teste e a CLI operacional deve recusar o despacho. A suíte de mutação altera funções somente em memória. Sem Windows ou distribuição configurada, os casos de integração são omitidos e o gate completo permanece pendente.
 
-## Fase B pendente
+## Aceite operacional pendente
 
-1. Integrar o passe aos pontos de entrada de `_ops`, substituir a leitura direta da fila pelo vigia e eliminar caminhos de despacho concorrentes. Preservar a verificação de sobreposição de escrita de `despachar.py`.
-2. Fazer o responsável pela franquia atualizar o cache sob demanda com hora, validade, ambas as janelas e revogações. Não abrir um cliente de IA em ciclo.
-3. Validar no Windows do operador, fora de worker, o cadastro, a revisão Git real, os locks entre processos, a retomada com prova de drenagem e os gates locais aprovados, incluindo as partes do Studio em série. Registrar as evidências em destino externo autorizado.
-4. Manter planos de agentes desligados até decisão do dono sobre transporte, escopo e orçamento. A política de coordenação não substitui a autorização do Studio.
+Consulte os [comandos, resultados e limites da bancada](COORDENACAO-DETERMINISTICA-EVIDENCIAS.md). A fase B exige homologação no Windows real, sombra, troca autorizada e 24 horas de uso efetivo comprovado pelo ledger. O passe mantém desligado o despacho de planos até decisão do dono sobre transporte, escopo e orçamento.

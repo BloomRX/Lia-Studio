@@ -30,18 +30,22 @@ def latest(directory):
     return json.loads(tail.splitlines()[-1])
 
 
-def record(directory, last, start, end, projections, before, after, dispatched, waiting):
+def record(directory, last, start, end, projections, before, after, dispatched, waiting,
+           *, action="admit", details=None):
     prior = last or {}
     elapsed = 0
     if prior.get("idle"):
         elapsed = max(0, (start - dt.datetime.fromisoformat(prior["at"])).total_seconds())
     idle = None
-    if not dispatched:
+    if (not dispatched and (action == "admit" or not projections.get("dispatch"))
+            and not projections.get("proposals")):
         idle = "sem trabalho autorizado: aguardando " + (", ".join(sorted(waiting)) or "novas tarefas")
     # Uma decisão por tarefa avaliada no passe, ou uma pela fila vazia.
-    count = max(1, len(set(projections["available"]) | set(projections["waiting"])))
+    count = (max(1, len(set(projections["available"]) | set(projections["waiting"])))
+             if action in ("admit", "tick") else int(action == "digest" and not details["items"]))
     cumulative = prior.get("after", {}).get("calls_avoided", 0)
     row = {"at": end.isoformat(), "started": start.isoformat(), "model_calls": 0,
+           "action": action, "details": details,
            "decisions": count, "dispatched": dispatched, "idle": idle,
            "notification": idle if idle != prior.get("idle") else None,
            "waiting": waiting, "resources": projections["resources"], "decision": projections["decision"],
@@ -54,3 +58,31 @@ def record(directory, last, start, end, projections, before, after, dispatched, 
         stream.flush()
         os.fsync(stream.fileno())
     return row
+
+
+def compare(directory):
+    """Amostras fechadas do último baseline até o último passe confirmado."""
+    baseline = final = None
+    counts = {}
+    with (directory / FILE).open("rb") as stream:
+        for raw in stream:
+            if not raw.endswith(b"\n"):
+                raise ValueError("ledger truncado")
+            row = json.loads(raw)
+            if row.get("action") == "baseline":
+                baseline, counts = row, {}
+            elif baseline:
+                action = row["action"]
+                counts[action] = counts.get(action, 0) + 1
+            final = row
+    if not baseline or final is baseline:
+        raise ValueError("faltam baseline e coleta posterior")
+    before, after = baseline["after"], final["after"]
+    delta = {k: after[k] - before[k] for k in
+             ("attempts", "failures", "measured", "receipts_expected", "calls_avoided")}
+    delta["tokens"] = ((after["tokens"] or 0) - (before["tokens"] or 0)
+                       if delta["measured"] else None)
+    for k in ("accounts", "tokens_by_account"):
+        delta[k] = {name: value - before[k].get(name, 0) for name, value in after[k].items()}
+    delta["idle_seconds"] = final["idle_seconds"] - baseline["idle_seconds"]
+    return {"before": baseline, "after": final, "delta": delta, "queries": counts}
