@@ -1860,7 +1860,9 @@ class TestHttpApi(Base):
         archived = project_bytes()
         self.assertEqual(api(runs)["runs"], observed)
         self.assertEqual(api(detail), observed[0])
-        self.assertIn("arquivado", api(confirm, "POST", {"confirm": True}, 400)["error"])
+        blocked = api(confirm, "POST", {"confirm": True}, 409)
+        self.assertEqual(blocked["code"], "project_archived")
+        self.assertIn("arquivado", blocked["error"])
         self.assertEqual(project_bytes(), archived)
         api(base + "/reopen", "POST", {})
 

@@ -42,9 +42,8 @@ def preview(storage: Storage, project_id: str, data: Any) -> Dict[str, Any]:
         raise StorageError("escolha Task, tipo de asset e pedido para o brief")
     request = _line(data["request"], 400, required=True)
     with storage.stage_lock:
-        entry = storage.get_entry(project_id)
-        if not entry or entry.get("archived"):
-            raise StorageError("projeto não encontrado ou arquivado")
+        if not storage.get_entry(project_id):
+            raise StorageError("projeto não encontrado")
         modules = planning.get_modules(storage, project_id)
         planning.validate_dependencies(modules)
         mod = next((m for m in modules if m["id"] == data["module_id"]), None)

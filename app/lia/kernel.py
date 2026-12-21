@@ -198,9 +198,13 @@ class Kernel:
         return gate
 
     @contextmanager
-    def admit(self, pid, kind, token=None):
+    def _admission(self, pid, token):
         with self.G:
-            gate = self._admissible(pid, token)
+            yield self._admissible(pid, token)
+
+    @contextmanager
+    def admit(self, pid, kind, token=None):
+        with self._admission(pid, token) as gate:
             gate.inflight += 1
         try:
             yield
@@ -212,8 +216,7 @@ class Kernel:
 
     @contextmanager
     def lease(self, pid, kind, cancel, token=None):
-        with self.G:
-            gate = self._admissible(pid, token)
+        with self._admission(pid, token) as gate:
             lease = Lease(self, gate, kind, cancel)
             gate.leases.add(lease)
         try:

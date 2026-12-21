@@ -188,7 +188,26 @@ def _inspect_forge_source(handler) -> None:
     _send_json(handler, result)
 
 
-def api_projects(handler, pid: Optional[str], sub: list, method: str, body, query) -> Any:
+_PROJECT_READ_POSTS = {
+    ("handoff", "preview"), ("forge-brief", "preview"), ("export",),
+    ("engine-inspection",), ("engine-inspection", "external"),
+}
+
+
+def _project_admission(pid, sub, method):
+    # A transição fecha o próprio portão. Admiti-la como mutação faria
+    # a drenagem esperar pela própria requisição.
+    if method == "GET" or (method == "DELETE" and not sub):
+        return nullcontext()
+    if method == "POST" and (tuple(sub) in _PROJECT_READ_POSTS or sub in (["archive"], ["reopen"])):
+        return nullcontext()
+    if method == "POST" and len(sub) == 4 and sub[0] == "tasks" and sub[3] in ("draft", "draft-jobs"):
+        kind = "preview" if sub[3] == "draft" else "draft-job"
+        return draft_jobs.reservation(storage, pid, kind)
+    return storage.kernel.admit(pid, "mutation")
+
+
+def api_projects(handler, pid: Optional[str], sub: list, method: str, body, query, *, reserved=None) -> Any:
     if method == "GET" and pid is None:
         return {"projects": [project_source.project_details(p) for p in storage.list_projects()]}
 
@@ -372,13 +391,14 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                              {"path", "model", "confirm_send", "skill_id"}):
             raise StorageError("envie arquivo, modelo, Skill opcional e confirmação")
         return draft_jobs.start(storage, pid, sub[1], sub[2], body["path"], body["model"],
-                                body.get("skill_id"), body["confirm_send"]), 202
+                                body.get("skill_id"), body["confirm_send"], reserved=reserved), 202
     if method == "POST" and len(sub) == 4 and sub[0] == "tasks" and sub[3] == "draft":
         if set(body) not in ({"path", "model", "confirm_send"},
                              {"path", "model", "confirm_send", "skill_id"}):
             raise StorageError("envie arquivo, modelo, Skill opcional e confirmação do envio")
         return code_drafts.preview(storage, pid, sub[1], sub[2], body["path"],
-                                   body["model"], body["confirm_send"], body.get("skill_id"))
+                                   body["model"], body["confirm_send"], body.get("skill_id"),
+                                   cancel=reserved[0] if reserved else None)
     if method == "POST" and sub == ["code-changes", "apply"]:
         if set(body) != {"proposal_id", "confirm"}:
             raise StorageError("envie proposta e confirmação")
@@ -858,8 +878,9 @@ class Handler(BaseHTTPRequestHandler):
             if parts == ["api", "storage", "recover"] and method == "POST":
                 if body.get("name") == PREFERENCES_FILE and not _local_engine_access(self):
                     return {"error": "recupere as preferências no Studio local"}, 403
-                return storage.recover_json(body.get("name"), body.get("project_id"),
-                                            confirm=body.get("confirm")), 200
+                pid = body.get("project_id")
+                with storage.kernel.admit(pid, "recover") if isinstance(pid, str) else nullcontext():
+                    return storage.recover_json(body.get("name"), pid, confirm=body.get("confirm")), 200
             if parts == ["api", "projects"]:
                 return api_projects(self, None, [], method, self._body, query)
             if parts == ["api", "engines", "unreal", "installs"] and method == "GET":
@@ -869,7 +890,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) >= 3 and parts[0] == "api" and parts[1] == "projects":
                 pid = parts[2]
                 sub = parts[3:]
-                return api_projects(self, pid, sub, method, self._body, query)
+                with _project_admission(pid, sub, method) as reserved:
+                    return api_projects(self, pid, sub, method, self._body, query, reserved=reserved)
             if parts == ["api", "apps", "discover"] and method == "POST":
                 if not _local_engine_access(self):
                     return {"error": "busca de apps exige o Studio local em loopback"}, 403
@@ -992,6 +1014,9 @@ class Handler(BaseHTTPRequestHandler):
         except KernelError as e:
             # O diagnóstico interno pode incluir o token do portão.
             message = {
+                "project_archived": "reabra o projeto arquivado antes de alterá-lo",
+                "transition_in_progress": "aguarde o fim da transição do projeto",
+                "inflight": "aguarde o término das operações em andamento no projeto",
                 "project_busy": "encerre a atividade do projeto antes de continuar",
                 "restore_deferred": "a restauração do índice com registro de projetos está adiada",
             }.get(e.code, "não foi possível concluir a operação do projeto")

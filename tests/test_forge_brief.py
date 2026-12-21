@@ -63,9 +63,13 @@ class TestForgeBrief(unittest.TestCase):
                 forge_brief.preview(self.store, self.pid, body)
         with self.assertRaises(StorageError):
             forge_brief.preview(self.store, "ffffffffffff", self.body)
+
+    def test_archived_preview_is_still_read_only(self):
+        expected = forge_brief.preview(self.store, self.pid, self.body)
         self.store.archive_project(self.pid)
-        with self.assertRaises(StorageError):
-            forge_brief.preview(self.store, self.pid, self.body)
+        before = self.store.get_entry(self.pid)
+        self.assertEqual(forge_brief.preview(self.store, self.pid, self.body), expected)
+        self.assertEqual(self.store.get_entry(self.pid), before)
 
     def test_user_text_cannot_inject_markdown_sections(self):
         result = forge_brief.preview(self.store, self.pid,

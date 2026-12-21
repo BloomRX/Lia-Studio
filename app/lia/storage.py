@@ -282,6 +282,22 @@ class _StorageKernel(Kernel):
     def registry(self):
         return LifecycleRegistry(self.storage.projects_dir)
 
+    @contextmanager
+    def _admission(self, pid, token):
+        # Recusar uma transição já visível mesmo se um escritor ainda detiver L1.
+        with self.G:
+            self._check_accepting()
+            gate = self._gates.get(pid)
+            if self.recovering or (gate and gate.state in ("closing", "committing")):
+                raise KernelError("transition_in_progress")
+        # A primeira admissão pode preceder o primeiro registro durável. L1
+        # protege a descoberta e G torna a decisão e a reserva indivisíveis.
+        with self.stage_lock:
+            self.storage._authorize_write(pid)
+            self.current(pid)
+            with super()._admission(pid, token) as gate:
+                yield gate
+
     def _preflight(self, identity, request_id):
         if self.recovering:
             raise KernelError("transition_in_progress")
@@ -360,6 +376,8 @@ class _StorageKernel(Kernel):
                 else:
                     self._lifecycle.projects = data["projects"]
             self.storage._root_state.renew_nonce()
+            with self.G:
+                self.accepting = True
 
     def check_preparation(self, pid):
         with self.stage_lock:
@@ -367,6 +385,62 @@ class _StorageKernel(Kernel):
             if self.registered:
                 self._lifecycle.projects = {pid: self.current(pid)}
             self._lifecycle.check_preparation(pid)
+
+    def transition(self, pid, action, token, request_id, cancel_inflight=False, deadline_total=5, *, confirm=False):
+        # Com um adaptador de atividades, o kernel coordena sondas e cancelamento.
+        # Na fachada local a sonda real e o commit pertencem à mesma posse de L1.
+        # Um lease impede a transição, inclusive sem registro durável anterior.
+        if self.activity is not None:
+            return super().transition(pid, action, token, request_id, cancel_inflight, deadline_total)
+        if self.stage_lock.held_by_me():
+            raise KernelError("transition_under_stage_lock", 500)
+        with self.G:
+            self._check_accepting()
+        if not token or not request_id:
+            raise KernelError("precondition_required", 428)
+        if deadline_total <= 0:
+            raise KernelError("transition_timeout")
+        return self.storage.transition(pid, action, confirm=confirm, token=token, request_id=request_id,
+                                       deadline_total=deadline_total)
+
+    @contextmanager
+    def transition_lock(self, pid, deadline_total):
+        """Drenar antes de passar L1 à fachada que inclui a sonda e o commit."""
+        deadline = time.monotonic() + deadline_total
+        with self.G:
+            self._check_accepting()
+            gate = self._gates.get(pid)
+            if self.recovering or (gate and gate.state in ("closing", "committing")):
+                raise KernelError("transition_in_progress")
+            if gate and gate.leases:
+                raise KernelError("inflight")
+            drain = gate and gate.state == "open" and gate.inflight
+            if drain:
+                if self.stage_lock.held_by_me():
+                    raise KernelError("inflight")
+                owner = object()
+                gate.state, gate.transition_id = "closing", owner
+        if not drain:
+            with self._stage(deadline):
+                yield
+            return
+
+        def restore():
+            with self.G:
+                if gate.transition_id is owner:
+                    gate.state, gate.transition_id = "open", None
+                    self.G.notify_all()
+
+        try:
+            self._drain(gate, deadline)
+            self.hook("after_drain_before_commit")
+            with self._stage(deadline):
+                # L1 impede novas admissões até a publicação. A primeira
+                # transição pode agora inicializar o registro em repouso.
+                restore()
+                yield
+        finally:
+            restore()
 
     def commit_locked(self, store, pid, action, token, request_id):
         """A fachada local já detém L1 desde a sonda da engine. Sem drenagem."""
@@ -380,6 +454,8 @@ class _StorageKernel(Kernel):
             if replay is not None:
                 return replay
             gate = self._gate(pid)
+            if gate.leases or gate.inflight:
+                raise KernelError("inflight")
             previous = gate.state
             self._pending[request_id] = identity
             gate.state = "committing"
@@ -446,8 +522,10 @@ class RootState:
         self.delete_blocked = set()
         # Caminhos já obtidos por escritores podem sobreviver à remoção do índice.
         self.deleted_folders = {}
-        # Admissões do kernel continuam fechadas até integrar as sondas.
+        # Storage avulso também atende a API. O dono fecha as admissões no
+        # encerramento e só as reabre após um novo attach bem-sucedido.
         self.kernel = _StorageKernel(store, activity=None)
+        self.kernel.accepting = True
 
     def renew_nonce(self):
         if not self.stage_lock.held_by_me():
@@ -831,7 +909,8 @@ class Storage:
                     return
             raise StorageError("projeto não encontrado")
 
-    def transition(self, pid: str, action: str, *, confirm: bool = False, token=None, request_id=None):
+    def transition(self, pid: str, action: str, *, confirm: bool = False, token=None, request_id=None,
+                   deadline_total=5):
         """Mantém o contrato HTTP da C3c. O aceite do índice é interno e exige CAS."""
         from . import editor_runs, godot_runs, unreal_adapter
 
@@ -843,7 +922,7 @@ class Storage:
             raise StorageError("ação de projeto inválida")
         # A sonda e a gravação continuam sob a mesma L1. A engine ativa
         # tem precedência até sobre a falta de confirmação da exclusão.
-        with self.stage_lock:
+        with self.kernel.transition_lock(pid, deadline_total):
             if (godot_runs.has_active(self, pid) or editor_runs.has_active(self, pid)
                     or unreal_adapter.has_active(self, pid)):
                 verb = "arquivar" if action == "archive" else "excluir"
@@ -861,6 +940,10 @@ class Storage:
             if not legacy and not all(isinstance(v, str) and v for v in (token, request_id)):
                 raise KernelError("precondition_required", 428)
             if not k.registered:
+                with k.G:
+                    gate = k._gates.get(pid)
+                    if gate and (gate.inflight or gate.leases):
+                        raise KernelError("inflight")
                 with k.recovery():
                     k.reconcile(self, initialize=True)
             if action != "accept-index":

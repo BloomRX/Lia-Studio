@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import uuid
+from contextlib import contextmanager, ExitStack
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,6 +31,15 @@ OUTCOMES = {"running": ("none", False), "cancel_requested": ("none", False),
 _lock = threading.RLock()
 _active: Dict[Tuple[str, str, str], local_model_chat.CancelHandle] = {}
 _results: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+
+
+@contextmanager
+def reservation(storage: Storage, project_id: str, kind: str):
+    """O pedido conserva o lease até a resposta ou a transferência ao worker."""
+    handle = local_model_chat.CancelHandle()
+    with ExitStack() as scope:
+        scope.enter_context(storage.kernel.lease(project_id, kind, handle.cancel))
+        yield handle, scope
 
 
 def _now() -> str:
@@ -157,7 +167,7 @@ def _finish(storage: Storage, project_id: str, job_id: str, handle: local_model_
 
 def _worker(storage: Storage, project_id: str, module_id: str, task_id: str,
             path: str, model: str, skill_id: Optional[str], job_id: str,
-            handle: local_model_chat.CancelHandle) -> None:
+            handle: local_model_chat.CancelHandle, scope: ExitStack) -> None:
     preview = None
     state = "failed"
     try:
@@ -180,16 +190,17 @@ def _worker(storage: Storage, project_id: str, module_id: str, task_id: str,
         with _lock:
             _results.pop(_key(storage, project_id, job_id), None)
     finally:
-        with _lock:
+        with scope, _lock:
             _active.pop(_key(storage, project_id, job_id), None)
 
 
 def start(storage: Storage, project_id: str, module_id: str, task_id: str,
-          path: str, model: str, skill_id: Optional[str], confirmed: bool) -> Dict[str, Any]:
+          path: str, model: str, skill_id: Optional[str], confirmed: bool, *, reserved=None) -> Dict[str, Any]:
     if (confirmed is not True or type(model) is not str or not 1 <= len(model) <= 200
         or not model.isprintable() or model != model.strip()):
         raise StorageError("confirme o modelo e o envio do contexto deste Job")
-    with storage.stage_lock:
+    with ExitStack() as setup, storage.stage_lock:
+        handle, scope = reserved or setup.enter_context(reservation(storage, project_id, "draft-job"))
         runtime_policy.require(storage, project_id, module_id, task_id, "project.python.read", confirmed)
         runtime_policy.require(storage, project_id, module_id, task_id, "model.local.infer", confirmed)
         source, task = code_drafts._snapshot(storage, project_id, module_id, task_id, path)
@@ -219,18 +230,21 @@ def start(storage: Storage, project_id: str, module_id: str, task_id: str,
         records.append(record)
         validate_entries(records, expected_project_id=project_id)
         storage.write_structured(project_id, NAME, records)
-        handle = local_model_chat.CancelHandle()
         with _lock:
             _active[_key(storage, project_id, job_id)] = handle
-        thread = threading.Thread(target=_worker,
-                  args=(storage, project_id, module_id, task_id, path, model, skill_id, job_id, handle),
-                  daemon=True, name="lia-draft-" + job_id[:8])
+        worker_scope = scope.pop_all()
         try:
+            thread = threading.Thread(target=_worker,
+                      args=(storage, project_id, module_id, task_id, path, model, skill_id, job_id, handle, worker_scope),
+                      daemon=True, name="lia-draft-" + job_id[:8])
             thread.start()
-        except RuntimeError as exc:
-            with _lock:
-                _active.pop(_key(storage, project_id, job_id), None)
-            _finish(storage, project_id, job_id, handle, "failed", None)
+        except BaseException as exc:
+            with worker_scope:
+                with _lock:
+                    _active.pop(_key(storage, project_id, job_id), None)
+                _finish(storage, project_id, job_id, handle, "failed", None)
+            if not isinstance(exc, RuntimeError):
+                raise
             raise StorageError("não foi possível iniciar worker local de rascunho") from exc
         return _view(storage, project_id, record, False)
 
