@@ -266,7 +266,7 @@ def synthetic_parent(folder, root):
         "Godot_Executable": str(folder / "outside" / "godot.exe"),
         "LIA_RESOURCE_CATALOG_DB": str(folder / "catalog.sqlite"), "LIA_PROJECTS_DIR": str(root),
         "TEMP": str(folder), "TMP": str(folder), "HOME": str(folder), "USERPROFILE": str(folder),
-        "LANG": "C", "HTTP_PROXY": "http://proxy.invalid:8000", "HTTPS_PROXY": "https://proxy.invalid:8443",
+        "LANG": "C", "LC_ALL": "C", "LC_CTYPE": "C", "HTTP_PROXY": "http://proxy.invalid:8000", "HTTPS_PROXY": "https://proxy.invalid:8443",
         "GIT_DIR": "foreign", "GIT_CONFIG_GLOBAL": "foreign", "CODEX_HOME": "foreign",
         "USERNAME": "fixture", "HOST": "127.0.0.1", "PORT": "8118",
     }
