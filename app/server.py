@@ -713,9 +713,6 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
 
 
 def create_example_project() -> Dict[str, Any]:
-    entry = storage.create_project("Exemplo — Lia Demo (demonstrativo)")
-    storage.update_entry(entry["id"], phase="plan",
-                        next_step="Explore os fluxos: docs, plano, tarefas, QA e release.")
     answers = {
         "idea": "Um jogo calmo onde você cultiva ilhas flutuantes à noite e resolve pequenos mistérios.",
         "experience": "Sentimento de paz, curiosidade e descoberta tranquila.",
@@ -726,15 +723,19 @@ def create_example_project() -> Dict[str, Any]:
         "references": [{"name": "Stardew Valley", "origin": "ConcernedApe", "use": "referência de loop calmo"}],
         "vertical_slice": "Demo: uma ilha, colher, um mistério resolvel. [proposto]",
     }
-    bootstrap.run_bootstrap(storage, entry["id"], answers)
-    planning.create_module(storage, entry["id"], {
-        "name": "Slice de validação",
-        "description": "Primeira fatia demonstrável.",
-        "depends_on": [],
-        "acceptance": ["Ilha carrega", "Colheita funciona", "Mistério resolvel"],
-        "status": "em andamento",
-    })
-    return storage.get_entry(entry["id"])
+    pid = storage.create_project("Exemplo — Lia Demo (demonstrativo)")["id"]
+    with storage.kernel.admit(pid, "mutation"):
+        storage.update_entry(pid, phase="plan",
+                             next_step="Explore os fluxos: docs, plano, tarefas, QA e release.")
+        bootstrap.run_bootstrap(storage, pid, answers)
+        planning.create_module(storage, pid, {
+            "name": "Slice de validação",
+            "description": "Primeira fatia demonstrável.",
+            "depends_on": [],
+            "acceptance": ["Ilha carrega", "Colheita funciona", "Mistério resolvel"],
+            "status": "em andamento",
+        })
+        return storage.get_entry(pid)
 
 
 # ---------- handler ----------

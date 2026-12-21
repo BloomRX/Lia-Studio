@@ -797,8 +797,13 @@ class Storage:
             return self._root_state.entry_view(entry)
 
     def bind_project_source(self, project_id: str, source: dict) -> Dict[str, Any]:
-        with self.stage_lock:
+        with self.kernel.admit(project_id, "mutation"), self.stage_lock:
             self._authorize_write(project_id)
+            # Um lease pode estar usando a origem anterior. Sob L1 nenhum
+            # outro lease entra entre esta conferência e a troca do índice.
+            with self.kernel.G:
+                if self.kernel._gate(project_id).leases:
+                    raise KernelError("inflight")
             idx = self._read_index()
             for entry in idx["projects"]:
                 if entry["id"] == project_id:

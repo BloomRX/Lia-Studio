@@ -6,7 +6,7 @@ import json
 import re
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from pathlib import Path
 from time import monotonic
 
@@ -609,7 +609,7 @@ def development_policy(storage, body):
         raise StorageError("a raiz Git e o armazenamento do Studio devem estar em pastas separadas")
     if body["engine_actions"] and kind != "unreal":
         raise StorageError("nesta política, as operações de engine exigem projeto Unreal")
-    with storage.stage_lock:
+    with storage.stage_lock, ExitStack() as admission:
         generation = _owner_generation(storage)
         if generation is _NO_OWNER:
             raise StorageError("configure a credencial do proprietário antes de definir a política")
@@ -618,9 +618,12 @@ def development_policy(storage, body):
                                     "account_ids": sorted(aid for aid, _ in accounts),
                                     "write_roots": runtime.write_paths(body["write_roots"]), "engine_actions": body["engine_actions"]})
         existing = project_source.find_link(storage, descriptor, kind)
+        pid = existing["id"] if existing else None
+        # Mesmo com a origem já vinculada, a confirmação grava a concessão e o contrato.
+        if apply and existing:
+            admission.enter_context(storage.kernel.admit(pid, "mutation"))
         if existing and existing.get("archived"):
             raise StorageError("reabra o projeto antes de definir a política")
-        pid = existing["id"] if existing else None
         current = runtime._load_config(storage, pid) if pid else runtime._default_config()
         initial = _development_revision(current) == _development_revision(runtime._default_config())
         if initial:
@@ -647,7 +650,9 @@ def development_policy(storage, body):
             raise FieldError("revision", "a política ou o projeto mudou", "revisão SHA-256 da prévia vigente",
                              "gere e confira outra prévia antes de confirmar", status=409)
         linked = project_source.link(storage, {"path": str(descriptor)}, expected_digest=descriptor_hash)
-        pid = linked["project_id"]
+        if pid != linked["project_id"]:
+            pid = linked["project_id"]
+            admission.enter_context(storage.kernel.admit(pid, "mutation"))
         # The grant is written before the initial contract. Until the matching contract exists it cannot authorize a run.
         grant, _ = _write_development_grant(storage, pid, scope, git_root, config, generation, from_policy=True)
         if initial:
