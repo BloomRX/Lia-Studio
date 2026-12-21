@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
+import stat
 import tempfile
 import threading
 import time
@@ -133,6 +135,10 @@ class StorageError(Exception):
 
 class _DeleteRefused(KernelError):
     """Sem efeito pendente. A fachada preserva o erro original do Storage."""
+
+
+class _DeletePending(StorageError):
+    """T3 confirmado. A limpeza da quarentena ainda precisa de recuperação."""
 
 
 class ProjectTransitionError(StorageError):
@@ -796,6 +802,8 @@ class Storage:
             raise
         except Exception as exc:
             k.recovery_required = True
+            if isinstance(exc, _DeletePending):
+                raise
             # Até um KernelError de gancho após P1 tem desfecho desconhecido.
             raise StorageError("falha ao persistir a transição") from exc
 
@@ -900,6 +908,12 @@ class Storage:
                 return self._transition(project_id, "delete", token, request_id)
             except _DeleteRefused as exc:
                 raise exc.__cause__ from None
+            except KernelError as exc:
+                # O kernel já fechou o portão como divergente. Em T4 é possível
+                # explicar o efeito confirmado sem expor o caminho do arquivo.
+                if isinstance(exc.__cause__, _DeletePending):
+                    raise exc.__cause__ from None
+                raise
 
     def _delete_action(self, stone):
         """Mesma decisão antes de cada troca e na retomada. Ausência não é erro de leitura."""
@@ -935,6 +949,15 @@ class Storage:
         except (ValueError, OSError, StorageError):
             return "blocked"
 
+    def _retry_readonly(self, stone, operation, name, exc_info):
+        error = exc_info[1]
+        self._check_root()
+        if (operation is not os.unlink or not isinstance(error, PermissionError)
+                or not project_folders.readonly_in_quarantine(stone, Path(name))):
+            raise error
+        os.chmod(name, stat.S_IWRITE)
+        operation(name)
+
     def _resume_delete(self, stone, *, rollback_only=False):
         registry = self.kernel.registry
         action = self._delete_action(stone)
@@ -952,7 +975,11 @@ class Storage:
             action = self._delete_action(stone)
         if action == "remove":
             self._check_root()
-            shutil.rmtree(Path(stone["staged"]))
+            try:
+                shutil.rmtree(Path(stone["staged"]), onerror=partial(self._retry_readonly, stone))
+            except OSError as exc:
+                raise _DeletePending("Projeto removido do índice. A limpeza da quarentena ficou pendente. "
+                                     "Verifique as permissões e feche os arquivos antes de reabrir o Studio.") from exc
             registry.hook("T4")
             action = self._delete_action(stone)
         if action not in ("discard", "done"):
@@ -1022,7 +1049,14 @@ class Storage:
         if data is not None:
             for pid, stone in data["tombstones"].items():
                 if pid not in data["deleted"] and stone["phase"] in ("staged", "index_removed"):
-                    data = self._resume_delete(stone)
+                    try:
+                        data = self._resume_delete(stone)
+                    except (OSError, _DeletePending):
+                        # Preservar a fase no disco para o próximo attach. Abaixo,
+                        # reservar os dois caminhos mesmo se a remoção foi parcial.
+                        blocked.add(pid)
+                        logging.getLogger(__name__).warning(
+                            "Exclusão pendente por falha de E/S. O Studio tentará retomá-la na próxima abertura.")
             for pid, stone in data["tombstones"].items():
                 if stone["phase"] == "blocked":
                     blocked.add(pid)

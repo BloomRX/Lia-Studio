@@ -139,6 +139,172 @@ class DeleteCases:
         self.assertEqual(fresh.kernel.current(self.pid)["state"], "deleted", "T4 sem T5")
         self.assertTrue(fresh.kernel.current(self.pid)["token"].endswith(".1"), "epoca duplicada")
 
+    def delete_readonly(self, relative):
+        target = self.folder / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"fixture")
+        target.chmod(stat.S_IREAD)
+        try:
+            self.assertFalse(target.stat().st_mode & stat.S_IWRITE, "fixture gravavel")
+            self.assertTrue(self.store.delete_project(self.pid, confirm=True))
+            stone = self.data()["tombstones"][self.pid]
+            self.assertEqual(stone["phase"], "done", "T5 ausente")
+            self.assertFalse(self.folder.exists() or Path(stone["staged"]).exists(), "sobrou pasta")
+            self.assertIsNone(self.store.get_entry(self.pid))
+            self.assertEqual(self.restart().kernel.current(self.pid)["state"], "deleted")
+        finally:
+            # A limpeza da bancada também usa rmtree sem callback no Windows.
+            staged = self.folder.parent.glob(f".{self.folder.name}.pending-delete-*")
+            for folder in (self.folder, *staged):
+                leftover = folder / relative
+                if leftover.is_file():
+                    leftover.chmod(stat.S_IWRITE)
+
+    def test_readonly_file(self):
+        self.delete_readonly("arquivo.bin")
+
+    def test_readonly_nested(self):
+        self.delete_readonly(".git/objects/ab/cdef")
+
+    def test_readonly_retry(self):
+        # Exercitar o callback do Windows inclusive onde unlink aceita arquivos RO.
+        (self.folder / "sub").mkdir()
+        (self.folder / "sub" / "obj").touch()
+        staged = self.interrupt("T3")
+        target = staged / "sub" / "obj"
+        remove, lstat = storage.shutil.rmtree, Path.lstat
+        readonly = stat.FILE_ATTRIBUTE_READONLY
+        attrs = {target: (readonly, 1), self.index: (readonly, 1)}
+        info = staged.stat()
+        identity = SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev, st_ino=info.st_ino)
+
+        def observed(path):
+            if path == staged:
+                return identity
+            info = lstat(path)
+            if path not in attrs:
+                return info
+            flags, links = attrs[path]
+            return SimpleNamespace(st_mode=info.st_mode, st_file_attributes=flags, st_nlink=links)
+
+        def check(folder, onerror=None):
+            self.assertIsNotNone(onerror, "T4 sem callback")
+            error = (PermissionError, PermissionError("negado"), None)
+            with (patch.object(Path, "lstat", observed), patch.object(storage.os, "chmod") as chmod,
+                  patch.object(storage.os, "unlink") as unlink):
+                onerror(unlink, str(target), error)
+                self.assertEqual(chmod.call_count, 1, "faltou chmod")
+                self.assertEqual(chmod.call_args.args, (str(target), stat.S_IWRITE), "chmod incorreto")
+                self.assertEqual(unlink.call_count, 1, "faltou repetir unlink")
+                self.assertEqual(unlink.call_args.args, (str(target),), "unlink incorreto")
+                chmod.reset_mock()
+                unlink.reset_mock()
+                with self.assertRaises(PermissionError, msg="operacao indevida"):
+                    onerror(lambda name: None, str(target), error)
+                with self.assertRaises(OSError, msg="erro sem relacao com permissao"):
+                    onerror(unlink, str(target), (OSError, OSError("E/S"), None))
+                with self.assertRaises(PermissionError, msg="arquivo externo"):
+                    onerror(unlink, str(self.index), error)
+                for flags, links, reason in ((0, 1, "gravavel"), (readonly, 2, "hardlink"),
+                                             (readonly | stat.FILE_ATTRIBUTE_REPARSE_POINT, 1, "reparse")):
+                    attrs[target] = (flags, links)
+                    with self.assertRaises(PermissionError, msg=reason):
+                        onerror(unlink, str(target), error)
+                attrs[target] = (readonly, 1)
+                attrs[target.parent] = (stat.FILE_ATTRIBUTE_REPARSE_POINT, 1)
+                with self.assertRaises(PermissionError, msg="pai reparse"):
+                    onerror(unlink, str(target), error)
+                del attrs[target.parent]
+                escaped = staged / ".." / staged.name / "sub" / "obj"
+                attrs[escaped] = (readonly, 1)
+                with self.assertRaises(PermissionError, msg="fora da quarentena"):
+                    onerror(unlink, str(escaped), error)
+                identity.st_dev += 1
+                with self.assertRaises(PermissionError, msg="volume trocado"):
+                    onerror(unlink, str(target), error)
+                identity.st_dev -= 1
+                identity.st_ino += 1
+                with self.assertRaises(PermissionError, msg="pasta trocada"):
+                    onerror(unlink, str(target), error)
+                self.assertFalse(chmod.called or unlink.called, "alterou alvo recusado")
+            remove(folder)
+
+        with patch.object(storage.shutil, "rmtree", check):
+            self.restart()
+        self.assertFalse(staged.exists(), "callback nao exercitado")
+
+    def test_delete_pending(self):
+        other = self.store.create_project("B")["id"]
+        with ExitStack() as locked:
+            if sys.platform == "win32":
+                def hold(point):
+                    # Abrir antes de T1 impediria a própria renomeação.
+                    if point == "T3":
+                        staged = Path(self.data()["tombstones"][self.pid]["staged"])
+                        locked.enter_context((staged / "GDD.md").open("rb"))
+
+                locked.enter_context(patch.object(self.registry, "hook", hold))
+            else:
+                locked.enter_context(patch.object(storage.shutil, "rmtree", side_effect=PermissionError("negado")))
+            fresh = self.check_pending(other)
+        fresh.kernel.attach()
+        stone = self.data()["tombstones"][self.pid]
+        self.assertFalse(Path(stone["staged"]).exists(), "nao retomou T4")
+        self.assertNotIn(self.pid, fresh._root_state.delete_blocked)
+        self.assertEqual(stone["phase"], "done")
+        self.assertEqual(fresh.kernel.current(self.pid)["state"], "deleted")
+        self.assertIn(stone["request_id"], fresh.kernel._replay, "sem recibo T5")
+
+    def check_pending(self, other):
+        try:
+            with self.assertRaisesRegex(storage.StorageError, "quarentena", msg="sem diagnostico"):
+                self.store.delete_project(self.pid, confirm=True)
+        except kernel.KernelError:
+            self.fail("sem diagnostico")
+        stone = self.data()["tombstones"][self.pid]
+        staged = Path(stone["staged"])
+        self.assertEqual(stone["phase"], "index_removed", "perdeu retomada")
+        self.assertTrue(self.store.kernel.recovery_required, "raiz liberada antes do attach")
+        try:
+            with self.assertLogs(storage.__name__, level="WARNING") as warnings:
+                self.store.kernel.attach()
+                fresh = self.restart()
+        except (OSError, storage.StorageError):
+            self.fail("T4 derrubou attach")
+        self.assertEqual(len(warnings.records), 2, "aviso de pendencia ausente")
+        self.assertNotIn(str(staged), str(warnings.output), "caminho no aviso")
+        self.assertFalse(fresh.kernel.recovery_required, "raiz indisponivel")
+        self.assertIsNone(fresh.get_entry(self.pid))
+        self.assertNotIn(self.pid, self.data()["deleted"], "T5 prematuro")
+        self.assertEqual(self.data()["tombstones"][self.pid], stone, "pendencia alterada")
+        self.assertIn(self.pid, fresh._root_state.delete_blocked, "pendencia sem bloqueio")
+        for folder in (self.folder, staged):
+            with self.assertRaisesRegex(storage.ProjectTransitionError, "delete_blocked"):
+                fresh._atomic_write(folder / "late", "tarde")
+        fresh.write_doc(other, "GDD.md", "ok")
+        self.assertEqual(fresh.read_doc(other, "GDD.md"), "ok")
+        return fresh
+
+    def test_recovery_oserror(self):
+        staged = self.interrupt("T1")
+        with (patch.object(storage.os, "replace", side_effect=OSError("ocupado")),
+              self.assertLogs(storage.__name__, level="WARNING")):
+            try:
+                fresh = self.restart()
+            except OSError:
+                self.fail("E/S derrubou attach")
+        self.assertIn(self.pid, fresh._root_state.delete_blocked)
+        self.assertTrue(staged.exists())
+        fresh.kernel.attach()
+        self.assertEqual(fresh.read_doc(self.pid, "GDD.md"), "preservar")
+
+    def test_recovery_integrity(self):
+        staged = self.interrupt("T2")
+        with patch.object(storage.LifecycleRegistry, "advance_delete", side_effect=reg.RegistryError("integridade")):
+            with self.assertRaisesRegex(storage.StorageError, "integridade", msg="integridade ignorada"):
+                self.restart()
+        self.assertTrue(staged.exists())
+
     def test_terminal(self):
         self.store.delete_project(self.pid, True)
         path = self.folder / "x" / "late"
@@ -335,7 +501,10 @@ class DeleteCases:
     def test_delete_mutants(self):
         expected = {"M18", "GENERAL", "STAGE", "M19", "ANCESTOR", "WORKTREE", "ATTACH", "CONTAINS",
                     "DEV", "INO", "PARENT", "REPARSE", "TREE", "NAME", "UNDO", "BACKUP", "TERMINAL",
-                    "BLOCKED", "EPOCH", "SCAN", "NESTED", "T0", "T1", "T2", "T3", "T4", "T5"}
+                    "BLOCKED", "EPOCH", "SCAN", "NESTED", "T0", "T1", "T2", "T3", "T4", "T5",
+                    "ONERROR", "CHMOD", "UNLINK", "READONLY", "HARDLINK", "RO_PARENT", "RO_PATH",
+                    "RO_DEV", "RO_INO", "RO_OPERATION", "RO_ERROR", "DIAG", "PENDING", "RETRY", "OSERROR",
+                    "INTEGRITY"}
         self.assertEqual({row[0] for row in CORPUS}, expected, "corpus incompleto")
         self.assertEqual(len(CORPUS), len(expected), "mutante duplicado")
         sources = {mod: Path(mod.__file__).read_text(encoding="utf-8") for mod in (storage, reg, project_folders)}
@@ -383,7 +552,7 @@ CORPUS = (
     ("INO", storage, ' and info.st_ino == stone["ino"]', "", "swapped", "apagou pasta trocada"),
     ("PARENT", project_folders, "for parent in reversed(path.parents):", "for parent in ():",
      "parent_reparse", "aceitou pai reparse"),
-    ("REPARSE", project_folders, 'getattr(info, "st_file_attributes", 0)', "0",
+    ("REPARSE", project_folders, 'getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT', "0",
      "internal_reparse", "aceitou reparse interno"),
     ("TREE", storage, "project_folders.check_tree(tree)", "pass",
      "staged_reparse", "retomada seguiu reparse"),
@@ -394,8 +563,29 @@ CORPUS = (
     ("BACKUP", reg, "self._atomic(self.backup, current.raw)\n        elif current.data", "pass\n        elif current.data",
      "rollback", "backup revive staged"),
     ("TERMINAL", storage, "root.deleted_folders = folders", "pass", "terminal", "caminho terminal livre"),
-    ("BLOCKED", storage, "blocked.add(pid)", "pass", "swapped", "bloqueio so em disco"),
+    ("BLOCKED", storage, 'if stone["phase"] == "blocked":', "if False:", "swapped", "bloqueio so em disco"),
     ("EPOCH", reg, "if (project and pid not in states and pid not in facts.terminal", "if (False",
      "partial_remove", "epoca duplicada"),
     *((f"T{n}", storage, f'registry.hook("T{n}")', "pass", "phases", "ordem T0-T5") for n in range(6)),
+    ("ONERROR", storage, ", onerror=partial(self._retry_readonly, stone)", "", "readonly_retry", "T4 sem callback"),
+    ("CHMOD", storage, "os.chmod(name, stat.S_IWRITE)", "pass", "readonly_retry", "faltou chmod"),
+    ("UNLINK", storage, "        operation(name)\n", "        pass\n", "readonly_retry", "faltou repetir unlink"),
+    ("READONLY", project_folders, 'bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY)',
+     "True", "readonly_retry", "gravavel"),
+    ("HARDLINK", project_folders, " and info.st_nlink == 1", "", "readonly_retry", "hardlink"),
+    ("RO_PARENT", project_folders, "_regular_component(current)", "pass", "readonly_retry", "pai reparse"),
+    ("RO_PATH", project_folders, ' or ".." in path.parts', "", "readonly_retry", "fora da quarentena"),
+    ("RO_DEV", project_folders, ' or folder.st_dev != stone["dev"]', "", "readonly_retry", "volume trocado"),
+    ("RO_INO", project_folders, ' or folder.st_ino != stone["ino"]', "", "readonly_retry", "pasta trocada"),
+    ("RO_OPERATION", storage, "operation is not os.unlink or ", "", "readonly_retry", "operacao indevida"),
+    ("RO_ERROR", storage, " or not isinstance(error, PermissionError)", "",
+     "readonly_retry", "erro sem relacao com permissao"),
+    ("DIAG", storage, "if isinstance(exc.__cause__, _DeletePending):", "if False:", "delete_pending", "sem diagnostico"),
+    ("PENDING", storage, "                        blocked.add(pid)", "                        pass",
+     "delete_pending", "pendencia sem bloqueio"),
+    ("RETRY", storage, "except (OSError, _DeletePending):", "except OSError:", "delete_pending", "T4 derrubou attach"),
+    ("OSERROR", storage, "except (OSError, _DeletePending):", "except _DeletePending:",
+     "recovery_oserror", "E/S derrubou attach"),
+    ("INTEGRITY", storage, "except (OSError, _DeletePending):", "except (OSError, _DeletePending, RegistryError):",
+     "recovery_integrity", "integridade ignorada"),
 )

@@ -69,6 +69,27 @@ def check_tree(path: Path) -> None:
                 pending.append(child)
 
 
+def readonly_in_quarantine(stone: dict, path: Path) -> bool:
+    """Revalidar a cadeia até o arquivo sem repetir a varredura por objeto do Git."""
+    staged = Path(stone["staged"])
+    if staged not in path.parents or ".." in path.parts:
+        return False
+    try:
+        folder = directory(staged)
+        if folder is None or folder.st_dev != stone["dev"] or folder.st_ino != stone["ino"]:
+            return False
+        current = staged
+        for part in path.parent.relative_to(staged).parts:
+            current = current / part
+            _regular_component(current)
+        info = _regular_component(path)
+    except ValueError:
+        return False
+    # chmod também alteraria o atributo nos outros nomes de um hardlink.
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_READONLY))
+
+
 def quarantine_paths(stone: dict, root: Path, reference: Path) -> tuple[Path, Path]:
     """O registro pode ter sido restaurado. Nunca interpretar um caminho livre como alvo de remoção."""
     original, staged = Path(stone["original"]), Path(stone["staged"])
