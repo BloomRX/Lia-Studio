@@ -201,9 +201,9 @@ class DurableCases:
 
     def test_b12_writer(self):
         self.store.archive_project(self.pid)
-        # Escritor legado de 80e9b54. Só altera os campos no índice, sem registro.
+        # Alteração ambígua. Além da projeção, o nome também mudou sem registro.
         with self.store.stage_lock:
-            self.store._update_entry(self.pid, {"archived": False, "status": "ativo"})
+            self.store._update_entry(self.pid, {"archived": False, "status": "ativo", "name": "Outro"})
         before = self.index.read_bytes()
         self.k.attach()
         token = self.confirmed(self.store, "diverged")
@@ -512,7 +512,7 @@ class DurableCases:
     def test_stale_writer(self):
         self.store.archive_project(self.pid)
         with self.store.stage_lock:
-            self.store._update_entry(self.pid, {"archived": False, "status": "ativo"})
+            self.store._update_entry(self.pid, {"archived": False, "status": "ativo", "name": "Outro"})
         with patch.object(storage, "_ROOT_STATES", {}):
             fresh = storage.Storage(self.index.parent)
             with self.assertRaisesRegex(storage.ProjectTransitionError, "diverged", msg="primeira escrita livre"):
@@ -621,7 +621,7 @@ MUTANTS = (
      "phases", "ordem P1-P4"),
     (reg, "if restored:", "if False:", "b12_backup", "restauracao e P2"),
     (reg, "if restored:", "if True:", "b12_writer", "estado persistido"),
-    (reg, "states[pid] = state\n            registry = self._reconcile", "pass\n            registry = self._reconcile",
+    (reg, "states[pid] = state\n            moved =", "pass\n            moved =",
      "b12_backup", "estado persistido"),
     (reg, "self._finish(index, pid, registry, facts)", "return registry.data", "b11_pending", "hash P4"),
     (reg, "if plan.action == \"create\" and not initialize:", "if False:", "legacy", "materializou raiz"),

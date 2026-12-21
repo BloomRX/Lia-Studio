@@ -28,7 +28,7 @@ from unittest.mock import call, patch
 import uuid
 
 from app.lia import animation_authoring, kernel, lifecycle_registry, planning, resource_admission, runtime_owner, skills, storage
-from p05 import c3c, c3c_delete, c4, fakes, lockdep
+from p05 import c3c, c3c_delete, c4, fakes, lockdep, recovery
 
 PID, TOKEN = "alpha", "a.0"
 ARCHIVE = (PID, "archive", TOKEN, "request")
@@ -701,7 +701,7 @@ class SharedRoot(unittest.TestCase):
              'self.kernel = _StorageKernel(store, activity=None)\n'
              '        self.kernel._gates = globals().setdefault("_shared_gates", {})',
              "test_isolation", "portão vazou entre raízes"),
-            ("path", "info.st_dev, info.st_ino", "0, 0", "test_isolation", "identical"),
+            ("path", "info.st_dev, info.st_ino)", "0, 0)", "test_isolation", "identical"),
             ("stale", "OwnedRLock(self._check_root)", "OwnedRLock()",
              "test_root_check_owns_lock", "StorageError not raised"),
             ("raw_root", "self._check_root()\n        return self._projects_dir", "return self._projects_dir",
@@ -742,7 +742,7 @@ class SharedRoot(unittest.TestCase):
              "test_write_after_delete_without_prior_gate", "caminho recriou pasta excluída"),
             ("deleted_parent", "target.is_relative_to(folder)", "target.parent == folder",
              "test_nested_path_after_delete", "subpasta excluída aceita"),
-            ("indexed_parent", 'target.is_relative_to(root / entry["folder"])', 'target.parent == root / entry["folder"]',
+            ("indexed_parent", "root / folder in parents", "target.parent == root / folder",
              "test_nested_path_after_delete", "subpasta divergente aceita"),
             ("late_structured", "self._authorize_write(project_id)\n            proj_dir = self.project_path(project_id)\n"
              "            proj_dir.mkdir", "proj_dir = self.project_path(project_id)\n            proj_dir.mkdir",
@@ -1161,6 +1161,10 @@ class ProjectAdmissions(c4.AdmissionCases, ProjectHTTP, unittest.TestCase):
     pass
 
 
+class LifecycleRecovery(recovery.RecoveryCases, ProjectHTTP, unittest.TestCase):
+    pass
+
+
 class AdmissionMutants(c4.CorpusCases, unittest.TestCase):
     case = ProjectAdmissions
 
@@ -1322,11 +1326,10 @@ class ServerContract(unittest.TestCase):
     def test_routes_72cda21(self):
         from app import server
 
-        # Assinaturas geradas de git show 72cda21:app/server.py. A bancada
-        # não precisa do histórico Git. Preservar ordem e aninhamento dos testes.
+        # Base 72cda21 mais POST /api/storage/accept-index. Preservar ordem e aninhamento.
         expected = {
             "api_projects": (143, "70bfd538a077dc248b8d690675c377b5300012a80d810f60a50103975a1e9c4f"),
-            "_dispatch_api": (58, "3b1ecd7507f5fa815274cd5f4c1e0bedda7069bb98f36bb46a1fe2f4bf1a9f05"),
+            "_dispatch_api": (59, "abcfaef7802af356d78606ead57768e3808dca3e2fed647c5e52eb952f933ad0"),
             "_route_admitted": (7, "853994eeac5c3d3b38a4a614d1ef398f8993dd1aa97b086eaf7d31e3931762f6"),
         }
         tree = ast.parse(Path(server.__file__).read_bytes())

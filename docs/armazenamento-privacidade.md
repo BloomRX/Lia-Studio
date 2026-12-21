@@ -61,17 +61,16 @@
   esteja ilegível ou a pasta tenha conteúdo, preserva-a para revisão manual.
 
 ## Backup e recuperação
-- **O candidato V2 não oferece exportação da árvore do projeto.** A rota legada
-  `POST /api/projects/<id>/export` só responde com uma recusa, sem revelar
-  caminhos, percorrer a árvore ou criar o destino. A resposta é HTTP 400 em
-  loopback e HTTP 403 fora dele. Nenhuma variável de ambiente, configuração,
-  opção da interface ou campo da requisição habilita a cópia.
+- **Exportação de documentos**. O proprietário local pode obter um JSON com
+  documentos Markdown selecionados e confirmados por `POST /api/projects/<id>/export`.
+  A cópia integral da árvore por `dest_dir` continua bloqueada. Confira o
+  [contrato, a recuperação de divergências e o rollback](CICLO-DE-VIDA-RECUPERACAO.md).
 - A pesquisa sobre exportação fica no ramo `studio/v2-exportacao-experimental`
   (base `6fbd09d`). O candidato mantém os backups locais de JSON, o handoff
   revisado e o backup interno de animação. Cada um tem seu próprio formato e
   nenhum deles copia a pasta inteira.
 - **Dados → Integridade** consulta `GET /api/storage/health` e mostra problemas
-  JSON, Markdown e de pasta de projeto. Se um JSON estiver inválido ou desaparecer
+  de ciclo de vida, quarentena, JSON, Markdown e pasta de projeto. Se um JSON estiver inválido ou desaparecer
   tendo backup, o app **não** cria um estado vazio nem sobrescreve o arquivo.
   Outras partes ainda íntegras podem continuar acessíveis. Markdown e pastas
   problemáticos requerem revisão manual; não há recuperação automática para eles.

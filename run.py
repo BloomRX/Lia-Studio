@@ -242,9 +242,7 @@ def _policy_summary(policy, state, token):
     return summary
 
 
-def development_policy(args):
-    root = default_projects_dir()
-    port = _policy_port(root, args.port)
+def _private_owner_token():
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
@@ -255,6 +253,39 @@ def development_policy(args):
         raise ValueError("não foi possível ler a credencial local no terminal") from None
     if not OWNER_TOKEN.fullmatch(token):
         raise ValueError("credencial local em formato inválido")
+    return token
+
+
+def _accept_index(root, pid):
+    from app.lia import local_server
+    from app.lia.runtime_owner import owned_runtime
+
+    token = _private_owner_token()
+    if not local_server.owner_authorized("Bearer " + token, local_server.owner_verifier(root)):
+        raise StorageError("operação reservada ao proprietário local")
+    with owned_runtime(root, None, "cli") as owner:
+        store = owner.storage
+        if not local_server.owner_authorized("Bearer " + token, local_server.owner_verifier(root)):
+            raise StorageError("a autorização mudou")
+        issue = next((i for i in store.lifecycle_issues() if i["project_id"] == pid and i.get("revision")), None)
+        if issue is None:
+            if store.get_entry(pid) and store.kernel.current(pid)["state"] in ("open", "archived"):
+                print("O estado do projeto já está confirmado. Nenhum aceite necessário.")
+                return 0
+            raise StorageError("sem divergência recuperável para este projeto. Confira a Integridade.")
+        state = "ativo" if issue["target"] == "open" else "arquivado"
+        print(redact(f"Projeto {pid}. O Studio fará um backup e aceitará o estado {state} do índice."))
+        if input("Digite ACEITAR para confirmar: ") != "ACEITAR":
+            return 1
+        store.recover_index_state(pid, issue["revision"], confirm=True)
+        print("Estado do índice aceito. Backup e decisão registrados.")
+        return 0
+
+
+def development_policy(args):
+    root = default_projects_dir()
+    port = _policy_port(root, args.port)
+    token = _private_owner_token()
     body = {"path": str(Path(args.development_policy).absolute()), "accounts": args.account,
             "write_roots": args.write_root, "engine_actions": args.engine_action or []}
     # Recheck the original store after waiting for private input.
@@ -339,6 +370,7 @@ def main() -> int:
     modes.add_argument("--stop", action="store_true", help="encerra o serviço do coordenador quando ocioso")
     modes.add_argument("--init-owner", action="store_true", help="gera a credencial local do proprietário antes de iniciar o serviço")
     modes.add_argument("--reset-owner", action="store_true", help="redefine a credencial local com confirmação e Windows Hello")
+    modes.add_argument("--accept-index", metavar="ID", help="confirma o estado de um projeto divergente com o Studio fechado")
     modes.add_argument("--development-policy", metavar="PASTA", help="configura a política de desenvolvimento no serviço local ativo")
     modes.add_argument("--delegate", metavar="PASTA", help="delega um objetivo à conta selecionada conforme a política vigente")
     modes.add_argument("--result", metavar="PASTA", help="consulta o resultado usando os mesmos argumentos da delegação")
@@ -407,6 +439,17 @@ def main() -> int:
         return 1
     if args.account or args.write_root or args.engine_action:
         parser.error("use --account, --write-root e --engine-action com --development-policy")
+    if args.accept_index is not None:
+        from app.lia.kernel import KernelError
+        if not sys.stdin.isatty() or not sys.stdout.isatty():
+            parser.error("execute a operação no terminal privado do proprietário")
+        try:
+            return _accept_index(root, args.accept_index)
+        except (EOFError, KeyboardInterrupt):
+            emit_error("Recuperação cancelada.")
+        except (OSError, ValueError, StorageError, KernelError) as error:
+            emit_error(str(error))
+        return 1
     if args.prepare_unattended:
         import signal
         from threading import Event

@@ -92,6 +92,34 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
     assert.deepEqual(calls.splice(0), paths.map(path => ['GET', path, undefined]));
   }
   assert.equal(focused, 6);
+  const ownerField = {value: 'X'.repeat(43)};
+  const recover = {dataset: {i: '0'}, parentElement: {querySelector: () => ownerField}};
+  context.document.querySelectorAll = selector => selector.endsWith('.accept-index-btn') ? [recover] : [];
+  const repairs = [];
+  context.fetch = async (url, opts) => {
+    if (opts.method === 'POST') repairs.push({url, body: JSON.parse(opts.body), auth: !!opts.headers.Authorization});
+    return {ok: true, json: async () => ({quarantine_count: 2, issues: [
+      {name: 'Ciclo de vida', code: 'diverged', message: 'diverged', project_id: '<P>', target: 'open', revision: 'r'},
+      {name: 'Quarentena', code: 'quarantine', message: 'blocked'},
+    ]})};
+  };
+  await context.renderRecovery();
+  assert.match(view.innerHTML, /diverged/);
+  assert.match(view.innerHTML, /&lt;P&gt;/);
+  assert.match(view.innerHTML, /pendente: 2/);
+  assert.match(view.innerHTML, /blocked/);
+  assert.match(view.innerHTML, /Aceitar estado do índice/);
+  context.confirm = () => false;
+  await recover.onclick();
+  assert.equal(ownerField.value, '');
+  assert.equal(repairs.length, 0);
+  ownerField.value = 'X'.repeat(43);
+  context.confirm = () => true;
+  await recover.onclick();
+  assert.equal(ownerField.value, '');
+  assert.deepEqual(repairs, [{url: '/api/storage/accept-index', auth: true,
+    body: {project_id: '<P>', revision: 'r', confirm: true}}]);
+  context.document.querySelectorAll = () => [];
   context.location.hash = '#/home';
   let finish;
   context.fetch = () => new Promise(resolve => { finish = resolve; });

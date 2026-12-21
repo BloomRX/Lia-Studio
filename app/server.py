@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import os
 import re
 import socket
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, ExitStack, nullcontext
 from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -281,7 +281,10 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if method == "POST" and sub == ["export"]:
         if not _local_engine_access(handler):
             return {"error": "exportação exige o Studio local em loopback"}, 403
-        return storage.export_project(pid, body.get("dest_dir"))
+        if set(body) != {"documents", "confirm"}:
+            return storage.export_project(pid, body.get("dest_dir"))
+        _require_local_owner(handler)
+        return handler.response_stack.enter_context(storage.export_documents(pid, body["documents"], confirm=body["confirm"]))
 
     if method == "POST" and sub == ["engine-inspection", "external"]:
         if not _local_engine_access(handler):
@@ -875,7 +878,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise StorageError("informe nota e confirmação da aprovação local")
                 return animation_authoring.approve_local(storage, parts[3], body["note"], body["confirm"]), 200
             if parts == ["api", "storage", "health"] and method == "GET":
-                return {"issues": storage.inspect_storage_issues()}, 200
+                issues = storage.inspect_storage_issues()
+                if not _local_engine_access(self):
+                    for issue in issues:
+                        issue.pop("revision", None)
+                return {"issues": issues, "quarantine_count": sum(i.get("code") == "quarantine" for i in issues)}, 200
+            if parts == ["api", "storage", "accept-index"] and method == "POST":
+                _require_local_owner(self)
+                if set(body) != {"project_id", "revision", "confirm"}:
+                    raise StorageError("informe somente projeto, revisão e confirmação")
+                return storage.recover_index_state(body["project_id"], body["revision"], confirm=body["confirm"]), 200
             if parts == ["api", "storage", "recover"] and method == "POST":
                 if body.get("name") == PREFERENCES_FILE and not _local_engine_access(self):
                     return {"error": "recupere as preferências no Studio local"}, 403
@@ -1080,7 +1092,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if parts and parts[0] == "api":
             guard = _coordinator_mutation(self.server, parts) if coordinator_only and self.command in ("POST", "PUT") else nullcontext()
-            with guard:
+            # A exportação mantém o lease até a escrita da resposta ou desconexão.
+            with guard, ExitStack() as self.response_stack:
                 if (coordinator_only and getattr(self.server, "coordinator_stopping", False)
                         and parts != ["api", "headless", "status"]):
                     _err(self, 503, "serviço headless em encerramento")

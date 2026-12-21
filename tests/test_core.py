@@ -2319,7 +2319,7 @@ class TestHttpApi(Base):
         with urlopen(self.base + "/api/projects") as response:
             self.assertEqual(json.load(response)["projects"][0]["id"], e["id"])
 
-    def test_export_api_always_refuses_without_disclosing_paths(self):
+    def test_tree_export_api_always_refuses_without_disclosing_paths(self):
         from urllib.error import HTTPError
         from urllib.request import Request, urlopen
 
@@ -2340,7 +2340,7 @@ class TestHttpApi(Base):
                             urlopen(request)
                         self.assert_http_status(error.exception, 400)
                         self.assertEqual(json.load(error.exception), {
-                            "error": "Exportação da pasta do projeto desabilitada neste candidato."})
+                            "error": "Cópia da árvore desabilitada para proteger dados privados. Selecione documentos e confirme a exportação."})
                         self.assertFalse(destination.exists())
 
     def test_storage_recovery_api_requires_confirmation(self):

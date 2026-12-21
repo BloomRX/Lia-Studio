@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import stat
 import tempfile
@@ -26,7 +27,7 @@ from typing import Any, Callable, Dict, List, NoReturn, Optional
 from . import project_folders
 from .env_contract import ContractError, owner_guard, redact
 from .kernel import Kernel, KernelError, _Gate
-from .lifecycle_registry import (LifecycleRegistry, RegistryError, _PROJECTIONS, _state,
+from .lifecycle_registry import (LifecycleRegistry, RegistryError, _PROJECTIONS, _state, accept_revision,
                                  decide_tombstone, monotonic_updated)
 
 INDEX_FILE = "lia_index.json"
@@ -568,6 +569,66 @@ class _IndexProjection:
             raise RegistryError("projeção inválida")
         return self._store._update_entry(project_id, fields)
 
+    def evidence(self, stones, *, only=None, moved=False, manual=False):
+        """Identidades observadas sob L1. Nunca abrir conteúdo ou seguir uma quarentena."""
+        store = self._store
+        root = store.projects_dir
+        entries = store._read_index()["projects"]
+        paths = [root / e["folder"] for e in entries]
+        reserved = [Path(s[k]) for s in stones.values() for k in ("original", "staged")]
+        witnesses = {}
+        for entry, folder in zip(entries, paths):
+            pid = entry["id"]
+            if (only and pid != only) or pid in stones or _state(entry) not in _PROJECTIONS:
+                continue
+            try:
+                if root.is_relative_to(folder) or any(".pending-delete-" in part.casefold() for part in folder.parts):
+                    continue
+                if not manual and (not entry.get("created") or not entry.get("updated")
+                                   or datetime.fromisoformat(entry["updated"]) < datetime.fromisoformat(entry["created"])):
+                    continue
+                info = project_folders.directory(store._project_folder(entry))
+                if info is None or (reserved and project_folders.overlaps(folder, reserved)):
+                    continue
+                stable = {"project_type": "game", **entry}
+                for key in ("archived", "status", "updated"):
+                    stable.pop(key)
+                witnesses[pid] = {"disk": [info.st_dev, info.st_ino],
+                                  "fields": project_revision(stable), "internal": folder.parent == root}
+            except (StorageError, ValueError, TypeError, OSError):
+                continue  # Falta de prova não permite aceitar uma diferença.
+        if only and only in witnesses:
+            folder = next(path for path, e in zip(paths, entries) if e["id"] == only)
+            siblings = project_folders.ordinary_children(root) if folder.parent == root else set()
+            others = (path for path, e in zip(paths, entries) if e["id"] != only
+                      and (e["folder"] not in siblings or path == folder))
+            if project_folders.overlaps(folder, others):
+                witnesses.clear()
+        elif witnesses:
+            physical = [project_folders.canonical(path) for path in paths]
+            parents = {parent for path in physical for parent in path.parents}
+            seen = {}
+            for path, entry in zip(physical, entries):
+                pid = entry["id"]
+                if path in seen:
+                    witnesses.pop(seen[path], None)
+                    witnesses.pop(pid, None)
+                seen[path] = pid
+            for path, pid in seen.items():
+                if path in parents or any(p in seen for p in path.parents):
+                    witnesses.pop(pid, None)
+        evidence = {"root": list(store._root_key[2:]), "index": (store._root_state.index_sha or bytes(32)).hex(),
+                    "entries": witnesses}
+        if moved:
+            # A versão antiga grava CRLF e deixa o índice imediatamente anterior no .bak.
+            backup = store._backup_path(store._index_path)
+            try:
+                before = store._read_json(backup).original
+                evidence["previous"] = hashlib.sha256(before.replace("\r\n", "\n").encode()).hexdigest()
+            except StorageError:
+                pass
+        return evidence
+
 
 def _root_key(path: Path):
     info = path.stat()
@@ -652,8 +713,17 @@ class Storage:
             if target.is_relative_to(folder):
                 self._authorize_write(pid)
         # Num índice legado aninhado, o filho não herda o bloqueio do ancestral.
-        matches = [entry for entry in self._read_index()["projects"]
-                   if target.is_relative_to(root / entry["folder"])]
+        parents = set(target.parents) | {target}
+        siblings = {p.name.lower() for p in parents if p.parent == root}
+        matches = []
+        for entry in self._read_index()["projects"]:
+            folder = entry["folder"]
+            # Um nome simples só alcança um filho direto. Caminhos absolutos,
+            # normalizações especiais e aliases mantêm a comparação completa.
+            if folder.lower() not in siblings and re.fullmatch("[a-zA-Z0-9_-]+", folder):
+                continue
+            if root / folder in parents:
+                matches.append(entry)
         if matches:
             closest = max(matches, key=lambda entry: len((root / entry["folder"]).parts))
             self._authorize_write(closest["id"])
@@ -745,7 +815,8 @@ class Storage:
         with self.stage_lock:
             self._authorize_write(None)
             idx = self._read_index()  # falhar antes de criar qualquer pasta se o índice estiver danificado
-            base_dir = Path(location).expanduser().resolve() if location else self.projects_dir
+            root = self.projects_dir
+            base_dir = Path(location).expanduser().resolve() if location else root
             pid = uuid.uuid4().hex[:12]
             reserved = self.kernel._gates.keys() | {p["id"] for p in idx["projects"]}
             while pid in reserved:
@@ -755,7 +826,11 @@ class Storage:
             while proj_dir.exists() or proj_dir in self._root_state.deleted_folders:
                 folder = f"{_slug(name)}-{uuid.uuid4().hex[:6]}"
                 proj_dir = base_dir / folder
-            reserved_folders = [self.projects_dir / p["folder"] for p in idx["projects"]]
+            # Só o caso plano e interno tem irmãos disjuntos por construção.
+            # Aliases, ausências, subpastas, vínculos e quarentenas seguem o caminho completo.
+            siblings = project_folders.ordinary_children(root) if base_dir == root else set()
+            reserved_folders = [root / p["folder"] for p in idx["projects"]
+                                if p["folder"] not in siblings or p["folder"] == folder]
             reserved_folders.extend(self._root_state.deleted_folders)
             if (project_folders.overlaps(proj_dir, reserved_folders)
                     or project_folders.inside_worktree(proj_dir)
@@ -780,7 +855,8 @@ class Storage:
                 self._write_index(idx)
                 if self.kernel.registered:
                     self.kernel.recovery_required = True
-                    self.kernel.registry.register(pid, self._root_state.initial_lineages[pid])
+                    self.kernel.registry.register(pid, self._root_state.initial_lineages[pid],
+                                                  index=_IndexProjection(self))
                     self.kernel.publish(pid, "open")
                     self.kernel.recovery_required = False
             except Exception:
@@ -979,6 +1055,69 @@ class Storage:
     def accept_index(self, project_id: str, token: str, request_id: str) -> dict:
         return self._transition(project_id, "accept-index", token, request_id)
 
+    @_under_stage_lock
+    def lifecycle_issues(self):
+        """Diagnóstico sem attach, sem retomar exclusões e sem expor caminhos ou tokens."""
+        issues = []
+        kernel = self.kernel
+        facts = kernel.registry._facts()
+        data = facts.registry.data or {}
+        projects = data.get("projects", {})
+        index = self.list_projects()
+        entries = {e["id"]: e for e in index}
+        if kernel.recovery_required:
+            issues.append(dict(name="Ciclo de vida", project_id=None, code="recovery_required",
+                               message="Reinicie o Studio para concluir a recuperação pendente."))
+        evidence = None
+        for pid, project in projects.items():
+            if project["state"] != "diverged":
+                continue
+            issue = dict(name="Ciclo de vida", project_id=pid, code="diverged",
+                         message="Estado divergente (diverged). Confira o índice e a pasta antes de continuar.")
+            entry = entries.get(pid)
+            if (entry and len(index) == len(entries) and _state(entry) in _PROJECTIONS and not kernel.recovery_required
+                    and pid not in facts.terminal and pid not in self._root_state.delete_blocked
+                    and pid not in self._root_state.pending_deletes and facts.registry.version == facts.reference.version):
+                if evidence is None:
+                    evidence = _IndexProjection(self).evidence(facts.tombstones, manual=True)
+                if pid in evidence["entries"]:
+                    issue.update(target=_state(entry), revision=accept_revision(pid, evidence, facts.registry.version.sha))
+            issues.append(issue)
+        staged = set()
+        for pid in data.get("quarantined", ()):
+            issues.append(dict(name="Quarentena", project_id=pid, code="quarantine", phase="blocked",
+                               message="Falta o registro da exclusão. Restaure a raiz e a referência em conjunto."))
+        for pid, stone in facts.tombstones.items():
+            if stone["phase"] != "done":
+                staged.add(Path(stone["staged"]))
+                issues.append(dict(name="Quarentena", project_id=pid, code="quarantine", phase=stone["phase"],
+                                   message=f"Exclusão em quarentena ({stone['phase']}). "
+                                           "Feche arquivos em uso e reabra o Studio. Bloqueios exigem revisão."))
+        for path in self.projects_dir.iterdir():
+            if path not in staged and re.fullmatch(r"\..+\.pending-delete-[a-f0-9]{8}", path.name):
+                issues.append(dict(name="Quarentena", project_id=None, code="quarantine", phase="untracked",
+                                   message="Quarentena sem registro ativo. Preserve a pasta para revisão."))
+        return issues
+
+    def recover_index_state(self, pid, revision, *, confirm):
+        """A revisão exibida também identifica uma repetição após perda da resposta."""
+        if confirm is not True or not isinstance(pid, str) or not pid:
+            raise StorageError("confirme explicitamente o projeto a recuperar")
+        if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
+            raise KernelError("precondition_required", 428)
+        request_id = "accept-index-" + revision
+        with self.kernel.transition_lock(pid, 5):
+            with self.kernel.G:
+                receipt = self.kernel._replay.get(request_id)
+            if receipt:
+                source = receipt["from_token"]
+            else:
+                if not any(i["project_id"] == pid and i.get("revision") == revision for i in self.lifecycle_issues()):
+                    raise KernelError("lifecycle_stale")
+                source = self.kernel.current(pid)["token"]
+            result = self.accept_index(pid, source, request_id)
+            return {"project_id": pid, "state": result["current"]["state"], "replayed": result["replayed"]}
+
     def delete_project(self, project_id: str, confirm: bool = False, *, token=None, request_id=None) -> bool | dict:
         if confirm is not True:
             raise StorageError("exclusão requer confirmação explícita (confirm=true)")
@@ -1135,6 +1274,7 @@ class Storage:
         folders = {folder: pid for folder, pid in root.deleted_folders.items()
                    if pid in self.kernel._gates and self.kernel._gates[pid].state == "deleted"}
         if data is not None:
+            blocked.update(data.get("quarantined", ()))
             for pid, stone in data["tombstones"].items():
                 if pid not in data["deleted"] and stone["phase"] in ("staged", "index_removed"):
                     try:
@@ -1309,7 +1449,10 @@ class Storage:
                 previous = self._json_text(path)
                 if expected is not None and previous != expected:
                     raise _project_conflict()
-                _decode_json(previous, name)  # jamais encobrir corrupção ou versão futura
+                # Sob L1 só reutilizar a validação da última leitura pelos bytes
+                # exatos. Qualquer alteração externa exige decodificação completa.
+                if name != INDEX_FILE or hashlib.sha256(previous.encode()).digest() != self._root_state.index_sha:
+                    _decode_json(previous, name)
                 self._atomic_write(backup, previous)
             elif expected is not None:
                 raise _project_conflict()
@@ -1443,6 +1586,11 @@ class Storage:
             entries = self._read_index()["projects"]
         except StorageError:
             return issues
+        try:
+            issues.extend(self.lifecycle_issues())
+        except (RegistryError, OSError):
+            issues.append(dict(name="Ciclo de vida", project_id=None, code="recovery_required",
+                               message="Não foi possível conferir o registro. Preserve o backup e revise a raiz."))
         for entry in entries:
             try:
                 base = self._project_folder(entry)
@@ -1517,7 +1665,64 @@ class Storage:
             return {"restored": name, "preserved": saved.name if saved else ""}
 
     def export_project(self, project_id: str, dest_dir: str) -> NoReturn:
-        raise StorageError("Exportação da pasta do projeto desabilitada neste candidato.")
+        raise StorageError("Cópia da árvore desabilitada para proteger dados privados. Selecione documentos e confirme a exportação.")
+
+    @contextmanager
+    def export_documents(self, pid, names, *, confirm):
+        """Snapshot local limitado aos textos escolhidos. Nenhum destino fornecido pelo cliente."""
+        allowed = {"PROJECT_BRIEF.md", "GDD.md", "SCOPE.md", "REFERENCIAS.md", "RELEASE.md"}
+        if (confirm is not True or not isinstance(names, list) or not 1 <= len(names) <= len(allowed)
+                or any(not isinstance(n, str) or n not in allowed for n in names) or len(set(names)) != len(names)):
+            raise StorageError("confirme uma lista de documentos permitidos, sem repetições")
+        with self.kernel.lease(pid, "export", lambda: None) as lease, lease.transmit():
+            with self.stage_lock:
+                self._authorize_write(pid)
+                entry = self.get_entry(pid)
+                if entry is None or _state(entry) != "open":
+                    raise ProjectTransitionError("diverged", pid)
+                folder = self._project_folder(entry)
+                documents = {}
+                limit = 4 * 1024 * 1024
+                try:
+                    facts = self.kernel.registry._facts()
+                    before = project_folders.directory(folder)
+                    observed = _IndexProjection(self).evidence(facts.tombstones, only=pid)["entries"].get(pid)
+                    if (not before or not observed or pid in self._root_state.delete_blocked
+                            or pid in facts.terminal or facts.registry.version != facts.reference.version):
+                        raise ProjectTransitionError("delete_blocked", pid)
+                    if self.kernel.registered:
+                        data = facts.registry.data or {}
+                        witness = data.get("anchor", {}).get("entries", {}).get(pid)
+                        if (not witness or witness["disk"] != observed["disk"]
+                                or data.get("projects", {}).get(pid, {}).get("state") != "open"
+                                or pid in data.get("quarantined", ())):
+                            raise ProjectTransitionError("diverged", pid)
+                    elif facts.registry.version is not None or facts.backup.version is not None:
+                        raise ProjectTransitionError("recovery_required", pid)
+                    for name in names:
+                        path = folder / name
+                        info = project_folders._regular_component(path)
+                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_ino:
+                            raise ValueError
+                        with path.open("rb") as stream:
+                            opened = os.fstat(stream.fileno())
+                            if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+                                raise ValueError
+                            raw = stream.read(limit + 1)
+                        limit -= len(raw)
+                        if limit < 0 or b"\0" in raw or not os.path.samestat(info, project_folders._regular_component(path)):
+                            raise ValueError
+                        text = raw.decode("utf-8")
+                        if redact(text) != text:
+                            raise ValueError
+                        documents[name] = text
+                    after = project_folders.directory(folder)
+                    if not after or not os.path.samestat(before, after) or self.get_entry(pid) != entry:
+                        raise ValueError
+                except (OSError, ValueError, RegistryError):
+                    raise StorageError("confira os documentos, vínculos e o limite total de 4 MiB") from None
+                self._check_root()
+            yield {"schema_version": 1, "project_id": pid, "documents": documents}
 
     # ---- helpers ----
     def _touch(self, project_id: str) -> None:

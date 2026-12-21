@@ -189,7 +189,7 @@ class TestAssets(unittest.TestCase):
                         os.environ["LIA_ENABLE_TREE_EXPORT"] = value
                     with self.assertRaises(StorageError) as error:
                         self.store.export_project(self.pid, str(destination))
-                    self.assertEqual(str(error.exception), "Exportação da pasta do projeto desabilitada neste candidato.")
+                    self.assertEqual(str(error.exception), "Cópia da árvore desabilitada para proteger dados privados. Selecione documentos e confirme a exportação.")
                     self.assertFalse(destination.exists())
             lookup.assert_not_called()
 

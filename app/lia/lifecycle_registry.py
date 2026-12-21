@@ -277,6 +277,29 @@ def _validate(data: dict, *, reference: bool) -> None:
     _require(_number(schema) and schema in (1, 2))
     projects = data["projects"]
     _require(isinstance(projects, dict))
+    if "anchor" in data:
+        anchor = data["anchor"]
+        _require(isinstance(anchor, dict) and _SHA.fullmatch(anchor["index"])
+                 and ("confirmed" not in anchor or _SHA.fullmatch(anchor["confirmed"]))
+                 and re.fullmatch("[0-9a-f]{32}", anchor["generation"])
+                 and isinstance(anchor["root"], list) and len(anchor["root"]) == 2
+                 and all(_number(n) for n in anchor["root"]) and isinstance(anchor["entries"], dict))
+        for key, item in anchor["entries"].items():
+            _require(key in projects and isinstance(item, dict) and _SHA.fullmatch(item["fields"])
+                     and type(item["internal"]) is bool and isinstance(item["disk"], list)
+                     and len(item["disk"]) == 2 and all(_number(n) for n in item["disk"]))
+    if "recovery_log" in data:
+        _require(isinstance(data["recovery_log"], list) and len(data["recovery_log"]) <= 64)
+    if "quarantined" in data:
+        _require(isinstance(data["quarantined"], list) and
+                 all(isinstance(pid, str) and pid in projects for pid in data["quarantined"]))
+    if "tombstones" in data:
+        _require(not reference and isinstance(data["tombstones"], dict))
+        for pid, stone in data["tombstones"].items():
+            _require(pid in projects and stone["pid"] == pid
+                     and stone["phase"] in ("staged", "index_removed", "blocked", "done")
+                     and _number(stone["dev"]) and _number(stone["ino"])
+                     and all(isinstance(stone[k], str) and stone[k] for k in ("original", "staged")))
     deleted = data["deleted"] if schema == 2 else data.get("deleted", {})
     _require(isinstance(deleted, dict))
     for pid, fact in deleted.items():
@@ -323,11 +346,6 @@ def _validate(data: dict, *, reference: bool) -> None:
                              for k in ("request_id", "action", "from_token", "to_token"))
                          and "result" in record and record["request_id"] not in seen)
                 seen.add(record["request_id"])
-        for pid, stone in data["tombstones"].items():
-            _require(pid in projects and stone["pid"] == pid
-                     and stone["phase"] in ("staged", "index_removed", "blocked", "done")
-                     and _number(stone["dev"]) and _number(stone["ino"])
-                     and all(isinstance(stone[k], str) and stone[k] for k in ("original", "staged")))
 
 
 def _unique(pairs: list) -> dict:
@@ -439,6 +457,44 @@ class _Facts:
         return self.max_seq + 1
 
 
+def _audit(data, action, **details):
+    event = dict(seq=data["seq"], at=datetime.now(timezone.utc).isoformat(), action=action, **details)
+    data["recovery_log"] = [*data.get("recovery_log", []), event][-64:]
+
+
+def accept_revision(pid, evidence, registry_sha):
+    return _digest(_encode([pid, registry_sha, evidence["root"], evidence["index"], evidence["entries"].get(pid)]))
+
+
+def _restored_projects(facts, observed):
+    """Só uma geração conhecida pode explicar uma cópia anterior ou sem registro."""
+    ref = facts.reference.data or {}
+    anchor = ref.get("anchor")
+    current = facts.registry.data
+    if not anchor or not observed:
+        return set()
+    replaced = observed["root"] != anchor["root"]
+    empty = facts.registry.version is None and facts.backup.version is None
+    initial = empty and observed["index"] == anchor["index"]
+    previous = (current and current["seq"] < ref["seq"]
+                and current.get("anchor", {}).get("generation") == anchor["generation"]
+                and all("transition" not in p for p in current["projects"].values()))
+    if not (initial or replaced and (previous or empty and observed["index"] == anchor.get("confirmed"))):
+        return set()
+    known = current["anchor"]["entries"] if previous else anchor["entries"]
+    result = set()
+    for pid, evidence in observed["entries"].items():
+        prior = known.get(pid)
+        if (prior and prior["fields"] == evidence["fields"]
+                and (prior["disk"] == evidence["disk"]
+                     or (initial or replaced) and prior["internal"] and evidence["internal"])
+                and ref["projects"].get(pid, {}).get("state") in _PROJECTIONS
+                and pid not in ref.get("quarantined", ())
+                and pid not in facts.terminal and pid not in facts.tombstones):
+            result.add(pid)
+    return result
+
+
 class LifecycleRegistry:
     """Persistência sem cache. Chamadas da mesma raiz são serializadas por L1."""
 
@@ -479,6 +535,22 @@ class LifecycleRegistry:
         terminal = collect_terminal(sources)
         maximum = max((s["seq"] for s in sources if s is not None), default=-1)
         return _Facts(registry, backup, reference, terminal, _stones(sources), maximum)
+
+    def _preserve(self, facts):
+        """Cópias exatas fora da raiz, exclusivas e completas antes da decisão P1."""
+        self._check_root()
+        key = uuid.uuid4().hex
+        directory = self.reference.parent / f"{self.reference.stem}.recovery-{key}"
+        if directory.resolve().is_relative_to(self.path.parent.resolve()):
+            raise RegistryError("backup de recuperação dentro da raiz")
+        directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+        for name, source in (("registry.json", facts.registry), ("reference.json", facts.reference),
+                             ("registry.json.bak", facts.backup)):
+            if source.raw is not None:
+                self._atomic(directory / name, source.raw)
+        if self._facts() != facts:
+            raise RegistryError("registro alterado durante o backup")
+        return key
 
     def _write_json(self, data: dict, facts: _Facts) -> _File:
         previous = facts.registry
@@ -521,6 +593,14 @@ class LifecycleRegistry:
         snapshot = {"schema_version": 2, "seq": data["seq"], "sha256": registry.version.sha,
                     "projects": data["projects"], "deleted": deleted,
                     "ledgers": (reference.data or {}).get("ledgers", {})}
+        for key in ("anchor", "recovery_log"):
+            if key in data:
+                snapshot[key] = data[key]
+        # A referência nunca fornece caminhos para remover ou restaurar pastas.
+        blocked = set(data.get("quarantined", ()))
+        blocked.update(pid for pid, stone in data["tombstones"].items() if stone["phase"] != "done")
+        if blocked:
+            snapshot["quarantined"] = sorted(blocked)
         _validate(snapshot, reference=True)
         self._atomic(self.reference, _encode(snapshot))
         return registry
@@ -588,12 +668,14 @@ class LifecycleRegistry:
             if latest.reference.version != facts.reference.version:
                 raise RegistryError("a referência mudou durante a recuperação")
             facts = latest
+        observed = index.evidence(facts.tombstones) if hasattr(index, "evidence") else None
+        restored_pids = _restored_projects(facts, observed)
         projects = {}
         for pid in sorted(trusted.keys() | states.keys() | facts.terminal.keys() | facts.tombstones.keys()):
             prior = trusted.get(pid, {})
             base = "diverged"
             target = None
-            if action == "create":
+            if action == "create" or pid in restored_pids:
                 base = states[pid]
             elif action == "regression":
                 base = prior.get("state", "diverged")
@@ -607,6 +689,18 @@ class LifecycleRegistry:
                 projects[pid]["lineage"] = initial_lineages[pid]
         data = {"seq": facts.next_seq, "sha_prev": ref.get("sha256"), "projects": projects,
                 "deleted": facts.terminal.copy(), "replay": {}, "tombstones": facts.tombstones}
+        if observed:
+            data["anchor"] = dict(observed, generation=uuid.uuid4().hex)
+            if action != "create":
+                orphaned = set(ref.get("quarantined", ())) - facts.tombstones.keys() - facts.terminal.keys()
+                if orphaned:
+                    data["quarantined"] = sorted(orphaned)
+                    for pid in orphaned:
+                        projects[pid]["state"] = "diverged"
+                data["recovery_log"] = ref.get("recovery_log", [])
+                key = self._preserve(facts)
+                _audit(data, "restore-root" if restored_pids else action,
+                       recovered=len(restored_pids), backup=key)
         return self._commit(data, facts)
 
     @staticmethod
@@ -622,6 +716,14 @@ class LifecycleRegistry:
         project = data["projects"][pid]
         t = project["transition"]
         states = _entries(index)
+        if t["action"] == "accept-index" and "revision" in t:
+            observed = index.evidence(facts.tombstones, only=pid, manual=True)
+            if accept_revision(pid, observed, data["sha_prev"]) != t["revision"]:
+                # Após uma queda em P1, a confirmação não vale para outra versão.
+                del project["transition"]
+                data.update(seq=facts.next_seq, sha_prev=_digest(pending.raw))
+                _audit(data, "accept-stale", pid=pid, backup=t["backup"])
+                return self._commit(data, facts)
         view = View(pid in facts.terminal, project["state"], states.get(pid), t["target"])
         outcome = decide(_FINISH[t["action"]], view)
         if outcome.state == "deleted":
@@ -640,6 +742,14 @@ class LifecycleRegistry:
         data["projects"][pid] = after
         data["replay"][pid] = [*data["replay"].get(pid, []), replay][-64:]
         data.update(seq=facts.next_seq, sha_prev=_digest(pending.raw))
+        if t["action"] == "accept-index":
+            _audit(data, "accept-index", pid=pid, target=outcome.state, backup=t.get("backup"))
+        if "anchor" in data and hasattr(index, "evidence"):
+            observed = index.evidence(facts.tombstones, only=pid)
+            witness = observed["entries"].get(pid)
+            data["anchor"]["confirmed"] = observed["index"]
+            if witness:
+                data["anchor"]["entries"][pid] = witness
         return self._commit(data, facts, phase="P3")
 
     @staticmethod
@@ -703,12 +813,15 @@ class LifecycleRegistry:
                     if outcome.projection_action == "apply":
                         self._project_index(index, pid, state)
                         states[pid] = state
-            registry = self._reconcile(registry, states, facts, refresh=plan.action == "refresh")
+            moved = registry.data.get("anchor", {}).get("root") != [self._root_info.st_dev, self._root_info.st_ino]
+            observed = (index.evidence(facts.tombstones, moved=moved) if hasattr(index, "evidence") else None)
+            registry = self._reconcile(registry, states, facts, refresh=plan.action == "refresh",
+                                       observed=observed, legacy=plan.action == "keep" and not restored)
         data = registry.data
         indexed = sorted(data["deleted"].keys() & states.keys())
         return {**data, "indexed_after_delete": indexed} if indexed else data
 
-    def register(self, pid: str, lineage: str) -> None:
+    def register(self, pid: str, lineage: str, *, index=None) -> None:
         """Só para o PID recém-criado pelo dono sob L1, nunca para descoberta."""
         facts = self._facts()
         registry = facts.registry
@@ -719,6 +832,10 @@ class LifecycleRegistry:
         if pid in data["projects"] or pid in facts.terminal:
             raise RegistryError("identidade já reservada")
         data["projects"][pid] = {"state": "open", "lineage": lineage, "epoch": 0}
+        if "anchor" in data and index is not None:
+            witness = index.evidence(facts.tombstones, only=pid)["entries"].get(pid)
+            if witness:
+                data["anchor"]["entries"][pid] = witness
         data.update(seq=facts.next_seq, sha_prev=registry.version.sha)
         self._commit(data, facts)
 
@@ -759,9 +876,16 @@ class LifecycleRegistry:
             raise RegistryError("fase de exclusão incompatível")
         return self._commit(data, facts).data
 
-    def _reconcile(self, registry: _File, states: dict, facts: _Facts, *, refresh: bool = False) -> _File:
+    def _reconcile(self, registry: _File, states: dict, facts: _Facts, *, refresh: bool = False,
+                   observed=None, legacy=False) -> _File:
         data = deepcopy(registry.data)
         projects = data["projects"]
+        anchor = data.get("anchor")
+        trusted = (legacy and observed and anchor and anchor == (facts.reference.data or {}).get("anchor")
+                   and registry is facts.registry and facts.max_seq == data["seq"] and not data.get("unclean_shutdown"))
+        moved = (trusted and anchor["root"] != observed["root"] and "confirmed" in anchor
+                 and anchor["confirmed"] in (observed["index"], observed.get("previous")))
+        accepted = []
         for pid in sorted(projects.keys() | states.keys() | facts.terminal.keys() | facts.tombstones.keys()):
             project = projects.get(pid)
             # T2 já retirou a entrada. Só T5 avança a época dessa transição.
@@ -769,15 +893,33 @@ class LifecycleRegistry:
                     and facts.tombstones.get(pid, {}).get("phase") in ("staged", "index_removed", "blocked")):
                 continue
             base = project["state"] if project else None
+            if (trusted and base in _PROJECTIONS and states.get(pid) in _PROJECTIONS
+                    and states[pid] != base and pid not in facts.terminal and pid not in facts.tombstones
+                    and pid in anchor["entries"] and pid in observed["entries"]
+                    and ((anchor["root"] == observed["root"] and anchor["entries"][pid] == observed["entries"][pid])
+                         or (moved and anchor["entries"][pid]["internal"] and observed["entries"][pid]["internal"]
+                             and anchor["entries"][pid]["fields"] == observed["entries"][pid]["fields"]))):
+                projects[pid] = _project(states[pid], project["epoch"] + 1)
+                accepted.append((pid, base, states[pid]))
+                continue
             outcome = decide("attach", View(pid in facts.terminal, base, states.get(pid)))
             if project is None:
                 projects[pid] = _project(outcome.state)
             elif outcome.state != base:
                 project.update(state=outcome.state, epoch=project["epoch"] + 1)
+        if moved:
+            data["anchor"] = dict(root=observed["root"], generation=uuid.uuid4().hex, entries=observed["entries"],
+                                  index=anchor["index"], confirmed=observed["index"])
+        elif observed and not anchor:
+            data["anchor"] = dict(observed, generation=uuid.uuid4().hex)
         if (registry is not facts.registry or data["seq"] < facts.max_seq
                 or data.get("schema_version") != 2 or data.get("deleted") != facts.terminal
                 or data["tombstones"] != facts.tombstones or data != registry.data):
             data.update(seq=facts.next_seq, sha_prev=_digest(registry.raw))
+            if moved:
+                _audit(data, "restore-pair")
+            for pid, prior, target in accepted:
+                _audit(data, "legacy-index", pid=pid, prior=prior, target=target)
             return self._commit(data, facts)
         ref = facts.reference.data or {}
         if (refresh or ref.get("deleted") != facts.terminal or ref.get("schema_version") != 2
@@ -814,9 +956,18 @@ class LifecycleRegistry:
         project["transition"] = {"phase": "pending", "request_id": request_id, "pid": pid,
                                  "action": action, "from_token": from_token,
                                  "base_seq": data["seq"], "target": target, "lineage": lineage}
+        if action == "accept-index":
+            project["transition"]["backup"] = self._preserve(facts)
+            if hasattr(index, "evidence"):
+                observed = index.evidence(facts.tombstones, only=pid, manual=True)
+                revision = accept_revision(pid, observed, registry.version.sha)
+                if (pid not in observed["entries"] or
+                        request_id.startswith("accept-index-") and request_id != "accept-index-" + revision):
+                    raise RegistryError("índice alterado antes do aceite")
+                project["transition"]["revision"] = revision
         data["seq"] = facts.next_seq
         pending = self._commit(data, facts, phase="P1")
         committed = self._finish(index, pid, pending, self._facts())
-        if pid in committed.data["deleted"]:
+        if pid in committed.data["deleted"] or committed.data["projects"][pid]["state"] == "diverged":
             raise RegistryError("transição incompatível")
         return committed.data["replay"][pid][-1]

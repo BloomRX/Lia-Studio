@@ -43,7 +43,12 @@ async function requestJson(method, path, body, headers) {
   let data = null;
   try { data = await res.json(); } catch (e) { /* no json */ }
   if (!res.ok) {
-    const error = new Error((data && data.error) || `HTTP ${res.status}`);
+    const lifecycle = {
+      diverged: "Estado divergente. Abra Dados locais e confira a Integridade.",
+      recovery_required: "Reinicie o Studio para concluir a recuperação pendente.",
+      lifecycle_stale: "O estado mudou. Confira novamente a Integridade.",
+    };
+    const error = new Error(lifecycle[data?.code] || data?.error || `HTTP ${res.status}`);
     if (res.status === 409) error.current = data?.current;
     throw error;
   }
@@ -602,18 +607,44 @@ async function renderSkills(selected, mode) {
 async function renderRecovery() {
   const current = beginRender();
   try {
-    const { issues } = await api("GET", "/api/storage/health");
+    const { issues, quarantine_count } = await api("GET", "/api/storage/health");
     if (!current()) return;
     const items = issues.length ? issues.map((issue, i) => `<div class="card">
       <h3>${esc(issue.name)} ${issue.project_id ? `(projeto ${esc(issue.project_id)})` : "(global)"}</h3>
       <p>${esc(issue.message)}</p>
+      ${issue.code === "diverged" && issue.revision ? `
+        <p>Estado no índice <b>${issue.target === "open" ? "ativo" : "arquivado"}</b>. O Studio salvará uma cópia do registro e da referência.</p>
+        <label>Credencial do proprietário <input type="password" autocomplete="new-password" required /></label>
+        <button class="accept-index-btn" data-i="${i}">Aceitar estado do índice</button>` : issue.code ? "" : `
       <p>Backup válido: <b>${issue.backup_available ? "disponível" : "não disponível"}</b>.</p>
       ${issue.backup_available ? `<button class="recover-btn" data-i="${i}">Restaurar backup</button>`
-        : '<p class="muted">Não altere este arquivo pelo app; faça uma cópia e revise manualmente.</p>'}
+        : '<p class="muted">Não altere este arquivo pelo app; faça uma cópia e revise manualmente.</p>'}`}
     </div>`).join("") : '<div class="banner ok">Nenhum problema de integridade JSON/Markdown detectado.</div>';
     view.innerHTML = `<h1>Integridade dos dados</h1>
       <div class="banner warn">Para JSON, backups contêm a versão anterior e podem perder a última alteração; restauração exige confirmação. Markdown inválido, links simbólicos ou pasta ausente exigem revisão manual — não há restauração automática desses itens. Backups não substituem cópia externa.</div>
+      ${quarantine_count ? `<p>Pastas em quarentena ou com exclusão pendente: ${esc(quarantine_count)}</p>` : ""}
       ${items}`;
+    document.querySelectorAll("#view .accept-index-btn").forEach(button => {
+      button.onclick = async () => {
+        const issue = issues[Number(button.dataset.i)];
+        const field = button.parentElement.querySelector('input[type="password"]');
+        const headers = { Authorization: `Bearer ${field.value}` };
+        field.value = "";
+        if (!confirm(`Aceitar o estado ${issue.target === "open" ? "ativo" : "arquivado"} do índice para o projeto ${issue.project_id}?`)) return;
+        button.disabled = true;
+        try {
+          await api("POST", "/api/storage/accept-index", {
+            project_id: issue.project_id, revision: issue.revision, confirm: true,
+          }, headers);
+          if (current()) {
+            toast("Estado do índice aceito. Backup e decisão registrados.");
+            await renderRecovery();
+          }
+        } catch (e) {
+          if (current()) toast("Recuperação falhou. " + e.message);
+        } finally { button.disabled = false; }
+      };
+    });
     document.querySelectorAll("#view .recover-btn").forEach(button => {
       button.onclick = async () => {
         const issue = issues[Number(button.dataset.i)];

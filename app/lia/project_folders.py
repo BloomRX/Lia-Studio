@@ -13,9 +13,22 @@ def canonical(path: Path) -> Path:
 
 def ancestors(entries: list[dict], root: Path) -> set[str]:
     """Inclui os dois PIDs se apontarem para a mesma pasta física."""
-    paths = [(p["id"], canonical(root / p["folder"])) for p in entries]
-    return {pid for pid, parent in paths
-            if any(child.is_relative_to(parent) for other, child in paths if other != pid)}
+    paths = {}
+    for entry in entries:
+        paths.setdefault(canonical(root / entry["folder"]), set()).add(entry["id"])
+    blocked = {pid for ids in paths.values() if len(ids) > 1 for pid in ids}
+    for child in paths:
+        for parent in child.parents:
+            blocked.update(paths.get(parent, ()))
+    return blocked
+
+
+def ordinary_children(root: Path) -> set[str]:
+    """Só irmãos reais observados nesta chamada podem dispensar realpath individual."""
+    with os.scandir(root) as children:
+        return {item.name for item in children if item.is_dir(follow_symlinks=False)
+                and not getattr(item.stat(follow_symlinks=False), "st_file_attributes", 0)
+                & stat.FILE_ATTRIBUTE_REPARSE_POINT}
 
 
 def overlaps(path: Path, reserved) -> bool:
