@@ -302,7 +302,7 @@ _last_read = None
 _previous = GraphicsSample()
 
 
-def sample():
+def sample(*, fresh=False):
     """Return measurements, with a nonblocking first PDH sample and no PID exposure."""
     global _query, _last_read, _previous
     if os.name != "nt":
@@ -310,7 +310,7 @@ def sample():
                               vram_available_reason="telemetria DXGI disponível apenas no Windows")
     with _lock:
         now = monotonic()
-        if _last_read is not None and now - _last_read < _INTERVAL_SECONDS:
+        if not fresh and _last_read is not None and now - _last_read < _INTERVAL_SECONDS:
             return _previous
         _last_read = now
         try:

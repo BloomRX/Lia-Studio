@@ -46,7 +46,7 @@ def studio_command(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="python -m app.lia.coord", description=__doc__,
                                      allow_abbrev=False)
-    parser.add_argument("command", choices=("plan", "admit", "digest", "report", "ledger",
+    parser.add_argument("command", choices=("plan", "admit", "digest", "report", "ledger", "processes",
                         "status", "tick", "quota", "shadow", "activate", "rollback", "baseline", "compare",
                         *STUDIO, *PROJECTION))
     parser.add_argument("--queue-py", type=Path, default=os.environ.get("ALETHE_QUEUE_PY"))
@@ -59,6 +59,7 @@ def main(argv=None):
     parser.add_argument("--reset-shadow", action="store_true")
     parser.add_argument("--cycles", type=int, default=1)
     parser.add_argument("--id", action="append", default=[])
+    parser.add_argument("--pid", type=int, help="um único processo a conferir")
     parser.add_argument("--format", choices=("json", "markdown"), default="json")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="prévia sem despachar ou consumir o digest")
@@ -75,7 +76,10 @@ def main(argv=None):
     if args.apply and args.command in ("plan", "status", "report", "ledger", "compare",
                                       "accounts-check", "accounts-export", "roles-get"):
         parser.error("comando de leitura")
+    if args.command == "processes" and args.apply and (not args.policy or args.pid is None):
+        parser.error("encerramento exige --policy e --pid")
     if ((args.telemetry and args.command != "quota") or (args.id and args.command != "status")
+            or (args.pid is not None and (args.command != "processes" or not 4 < args.pid <= 0xffffffff))
             or (args.reset_shadow and args.command != "shadow")):
         parser.error("opções incompatíveis com o comando")
     if args.format == "markdown" and args.command != "report":
@@ -86,7 +90,7 @@ def main(argv=None):
         else:
             api = alethe.load(args.queue_py)
             result = alethe.execute(api, args.dir, args.command, path=args.policy, studio=args.studio,
-                                    allowlist=args.gate_allowlist,
+                                    allowlist=args.gate_allowlist, pid=args.pid,
                                     source=args.telemetry, reset=args.reset_shadow, cycles=args.cycles, ids=args.id,
                                     apply=args.apply or (args.command == "digest" and not args.dry_run))
         if sys.stdout is not None:

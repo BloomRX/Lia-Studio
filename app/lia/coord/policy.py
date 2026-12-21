@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 
 from .. import agent_budget
@@ -28,11 +28,66 @@ def _labels(values):
     return values
 
 
+def process_rules(rules):
+    if type(rules) is not dict or rules.keys() - {
+            "allow_terminate", "max_age_seconds", "cpu_percent", "bindings"}:
+        raise ValueError("política de processos inválida")
+    age, cpu = rules.get("max_age_seconds", 3600), rules.get("cpu_percent", 80)
+    bindings = rules.get("bindings", [])
+    if (type(rules.get("allow_terminate", False)) is not bool
+            or type(age) is not int or age <= 0 or type(cpu) is not int or not 0 < cpu <= 100
+            or type(bindings) is not list):
+        raise ValueError("limites de processos inválidos")
+    seen = set()
+    for item in bindings:
+        if (type(item) is not dict or item.keys() - {
+                "pid", "birth", "command_sha256", "session", "agent", "role", "task",
+                "agent_done", "lease_until"}
+                or type(item.get("pid")) is not int or not 4 < item["pid"] <= 0xffffffff
+                or item["pid"] in seen or type(item.get("birth")) is not int or item["birth"] <= 0
+                or not re.fullmatch("[a-f0-9]{64}", item.get("command_sha256", ""))
+                or item.get("role") not in ("coordenacao", "agente", "gate", "shell", "worker")
+                or not ID.fullmatch(item.get("session", ""))
+                or any(not ID.fullmatch(item[k]) for k in ("agent", "task") if k in item)
+                or type(item.get("agent_done", False)) is not bool
+                or item.get("agent_done") and "agent" not in item
+                or "lease_until" in item and not _timestamp(item["lease_until"])):
+            raise ValueError("vínculo de processo inválido")
+        seen.add(item["pid"])
+    return rules
+
+
+def child_issue(gate):
+    """Contrato do filho direto. O prazo do Job abrange todos os descendentes."""
+    argv = gate.get("argv")
+    if isinstance(argv, (list, tuple)) and argv and isinstance(argv[0], str):
+        exe = PureWindowsPath(argv[0].strip('"')).name.lower().removesuffix(".exe")
+        if re.fullmatch(r"python(?:3(?:\.\d+)?)?w?|py", exe):
+            args = iter(argv[1:])
+            for arg in args:
+                if not isinstance(arg, str):
+                    break
+                if arg.strip('"') == "-":
+                    return "gate_stdin"
+                if arg in ("-X", "-W", "--check-hash-based-pycs"):
+                    next(args, None)
+                    continue
+                if not arg.startswith("-") or arg in ("-m", "-c"):
+                    break
+            else:
+                return "gate_stdin"
+    timeout = gate.get("timeout_seconds")
+    if type(timeout) is not int or not 0 < timeout <= 4294967:
+        return "gate_timeout_invalido"
+    return None
+
+
 def read_policy(path):
     data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
     if (type(data) is not dict or type(data.get("version")) is not int or data["version"] != 1
-            or data.keys() - {"version", "limits", "profiles", "deny", "tasks", "reserve_home"}):
+            or data.keys() - {"version", "limits", "profiles", "deny", "tasks", "reserve_home", "processes"}):
         raise ValueError("política inválida")
+    process_rules(data.get("processes", {}))
     Limits(**data.get("limits", {}))
     _labels(data.get("deny", []))
     profiles = data.get("profiles", {})

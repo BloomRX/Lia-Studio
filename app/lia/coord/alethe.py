@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sys
 
-from . import accounts, dispatcher, history, ledger, planning, policy, resources, telemetry
+from . import accounts, dispatcher, history, ledger, planning, policy, processes, resources, telemetry
 
 QUEUE_SHA = "e80cca07208b2b4ca16080e0a955075029fc02363b8b72d9e24d66ece9571b1b"
 RUNNER_SHA = "0e9ec62fec92df6f243fd36289a1ac773cf98d80c64c3004432ece3b7a776e05"
@@ -57,7 +57,7 @@ def _gate_queue(api, directory, revalidate):
 
         def approved_gate(self, task, allowlist, *, migrate=False):
             gate = super().approved_gate(task, allowlist, migrate=False)
-            if gate is not None and revalidate(self, task, gate):
+            if gate is not None and not policy.child_issue(gate) and revalidate(self, task, gate):
                 return gate
             return None
 
@@ -69,7 +69,7 @@ def _gate_queue(api, directory, revalidate):
     return LocalQueue(directory)
 
 
-def _tick(api, directory, path, allowlist, sample, clock, *, reconcile_only=False):
+def _tick(api, directory, path, allowlist, sample, clock, *, reconcile_only=False, process_source=None):
     """O chamador possui queue_lock. No máximo uma reserva pesada por passe."""
     start = clock()
     if not reconcile_only:
@@ -99,8 +99,9 @@ def _tick(api, directory, path, allowlist, sample, clock, *, reconcile_only=Fals
                 waiting[task["id"]] = reason
                 return False
         memory = max(api.COSTS["small"].memory_mib, gate["min_memory_mib"])
-        projection["resources"] = sample(directory)
+        projection["resources"] = read()
         projection["decision"] = resources.decision(projection["resources"], limits, memory)
+        projection["checks"].append(resources.check(task["id"], projection["resources"], projection["decision"]))
         if projection["decision"] == "segurar":
             waiting[task["id"]] = "recursos"
             return False
@@ -111,9 +112,9 @@ def _tick(api, directory, path, allowlist, sample, clock, *, reconcile_only=Fals
     # Na versão fixada, gates_only sem allowlist faz só a reconciliação.
     queue.tick(launch=_forbid, gates_only=True)
     config = telemetry.attach(api, queue, config, start)
-    snapshot = sample(directory)
+    read = telemetry.reader(queue, config, sample, source=process_source)
     initial_labels = planning.account_map(api, queue, config)
-    projection = planning.plan(api, queue, config, allowlist, snapshot, clock(), labels=initial_labels)
+    projection = planning.plan(api, queue, config, allowlist, read, clock(), labels=initial_labels)
     waiting = dict(projection["waiting"])
     dispatched = []
     for name, account in (() if reconcile_only else projection["dispatch"].items()):
@@ -135,8 +136,59 @@ def _tick(api, directory, path, allowlist, sample, clock, *, reconcile_only=Fals
                          action="tick" if reconcile_only else "admit")
 
 
+def _process_pass(queue, config, path, pid, apply, sample, clock, source):
+    start = clock()
+    view = {}
+    if source is None:
+        if os.name != "nt":
+            raise PermissionError("inventário exige Windows")
+        source = processes.Windows()
+    read = telemetry.reader(queue, config, sample, source=source, inventory=view, pid=pid)
+    current = read()
+    alert = telemetry.divergence(queue.tasks, view)
+    if not apply:
+        return {"dry_run": True, "resources": current, "divergence": alert, **view}
+    if (is_worker() or os.name != "nt" or not path or type(pid) is not int
+            or config.get("processes", {}).get("allow_terminate") is not True):
+        raise PermissionError("encerramento sem autorização explícita")
+    last = ledger.latest(queue.directory)
+    totals = history.summarize(queue.tasks)["totals"]
+
+    def candidate():
+        target = next((r for r in view["rows"] if r["pid"] == pid), None)
+        if not target or target["verdict"] != "candidato" or target["owner"] != "coordenacao":
+            raise PermissionError("abandono sem comprovação")
+        return target
+
+    initial = candidate()
+    current = read()
+    target = candidate()
+    if (any(target[k] != initial[k] for k in ("birth", "command_sha256", "io_bytes", "ppid"))
+            or policy.read_policy(path) != config or is_worker()):
+        raise PermissionError("identidade ou autoridade alterada")
+    source.terminate(target)
+    try:
+        after = read()
+    except OSError:
+        after = {}
+    delta = {key: after[key] - current[key] if after.get(key) is not None
+             and current.get(key) is not None else None for key in ("ram_mib", "cpu_percent")}
+    details = {"confirmed": True, "target": target, "host_delta": delta,
+               "released_cpu_percent": target["cpu_percent"], "released_ram_bytes": target["ram_bytes"],
+               "after": {k: after.get(k) for k in ("observed_at", "ram_mib", "cpu_percent")}}
+    projection = {"decision": "encerrado", "resources": current}
+    return ledger.record(queue.directory, last, start, clock(), projection, totals, totals,
+                         [], {}, action="processes", details=details)
+
+
 def execute(api, directory, command, *, path=None, allowlist=None, apply=False, studio=None,
-            sample=resources.sample, clock=_clock, source=None, reset=False, cycles=1, ids=()):
+            sample=None, clock=_clock, source=None, reset=False, cycles=1, ids=(),
+            pid=None, process_source=None):
+    if sample is None:
+        sample = resources.sample
+    if command == "processes" and apply and (os.name != "nt" or is_worker() or not path
+                                              or type(pid) is not int or not 4 < pid <= 0xffffffff):
+        raise PermissionError("encerramento exige operador Windows, política e PID")
     directory = Path(directory).resolve(strict=True)
     if not (directory / ".queue.lock").is_file():
         raise ValueError("inicialize a fila com a CLI do Alethe")
@@ -155,7 +207,8 @@ def execute(api, directory, command, *, path=None, allowlist=None, apply=False, 
             raise ValueError("versão inválida")
         planning.graph(queue.tasks, {})
         if apply and command in ("admit", "tick"):
-            return _tick(api, directory, path, allowlist, sample, clock, reconcile_only=command == "tick")
+            return _tick(api, directory, path, allowlist, sample, clock, reconcile_only=command == "tick",
+                         process_source=process_source)
         if command in ("activate", "rollback"):
             return dispatcher.switch(api, queue, path, allowlist, rollback=command == "rollback", cycles=cycles)
         if command == "compare":
@@ -170,9 +223,14 @@ def execute(api, directory, command, *, path=None, allowlist=None, apply=False, 
                                   and queue.tasks[name]["attempts"] >= queue.tasks[name]["max_attempts"]]}
         if command == "ledger":
             return ledger.latest(directory)
-        if command == "report":
-            return {**history.summarize(queue.tasks), "ledger": ledger.latest(directory)}
         config = policy.read_policy(path) if path else {}
+        if command == "processes":
+            return _process_pass(queue, config, path, pid, apply, sample, clock, process_source)
+        view = {}
+        if command == "report":
+            current = telemetry.reader(queue, config, sample, source=process_source, inventory=view)()
+            return {**history.summarize(queue.tasks), "ledger": ledger.latest(directory),
+                    "resources": current, "divergence": telemetry.divergence(queue.tasks, view)}
         if command in ("accounts-migrate", "accounts-derive"):
             if apply and is_worker():
                 raise PermissionError("adoção reservada ao operador")
@@ -195,7 +253,9 @@ def execute(api, directory, command, *, path=None, allowlist=None, apply=False, 
                 api.alethe.atomic_write_json(directory / telemetry.FILE, cache)
             return {"generated_at": cache["generated_at"], "status": status, "dry_run": not apply}
         config = telemetry.attach(api, queue, config, start)
-        projection = planning.plan(api, queue, config, allowlist, sample(directory), start)
+        read = telemetry.reader(queue, config, sample, source=process_source,
+                                inventory=view if command in ("digest", "baseline") else None)
+        projection = planning.plan(api, queue, config, allowlist, read, start)
         if command in ("plan", "admit"):
             return {"dry_run": True, **projection}
         totals = history.summarize(queue.tasks)["totals"]
@@ -210,6 +270,7 @@ def execute(api, directory, command, *, path=None, allowlist=None, apply=False, 
                 api.alethe.atomic_write_json(directory / dispatcher.FILE, state)
             return {**comparison, **{k: state[k] for k in ("cycles", "matches", "differences")}}
         if command in ("digest", "baseline"):
+            projection["divergence"] = telemetry.divergence(queue.tasks, view)
             cursor = directory / "coord-digest.json"
             initial = not cursor.exists()
             previous = [] if initial else api.read_record(cursor)

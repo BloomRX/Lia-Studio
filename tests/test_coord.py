@@ -1,11 +1,16 @@
 """Mutantes de dados e transições sem runner, rede, credenciais ou subprocessos."""
 import datetime as dt
 import json
+import os
 from pathlib import Path
+import sys
+import tempfile
+import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from app.lia.coord import alethe, history, planning, policy, resources
+from app.lia.coord import alethe, history, planning, policy, processes, resources, telemetry
 
 NOW = dt.datetime(2026, 12, 21, 15, tzinfo=dt.UTC)
 HEALTHY = dict(ram_mib=8192, reserved_mib=0, commit_mib=9000, disk_mib=16000,
@@ -124,6 +129,225 @@ class HostTest(unittest.TestCase):
                          {"week": {"remaining_percent": 100, "resets_at": NOW.isoformat()}}):
             with self.subTest(mutation=mutation):
                 self.assertIsNone(policy.quota({**profile(), **mutation}, NOW, 60))
+
+
+def process(pid=29, parent=21, age=60, now=NOW, **extra):
+    birth = int(((now - processes.EPOCH).total_seconds() - age) * processes.TICKS)
+    return dict({"pid": pid, "ppid": parent, "birth": birth, "image": "python.exe",
+                 "cpu_ticks": 0, "ram_bytes": 2000, "io_bytes": 10,
+                 "system": False, "foreign": False}, **extra)
+
+
+def binding(row, **extra):
+    return dict({"pid": row["pid"], "birth": row["birth"], "command_sha256": "a" * 64,
+                 "session": "run1", "role": "worker", "agent": "a1"}, **extra)
+
+
+def observe(rows, bindings=(), *, rates=(92, 93), progress=False, tasks=None, data=None, **rules):
+    queue = SimpleNamespace(tasks=tasks or {}, data=data or {})
+    source = Mock()
+    source.command.return_value = ("a" * 64, True)
+    frames = []
+    for index, total in enumerate((0, rates[0], sum(rates))):
+        frame = {r["pid"]: dict(r, cpu_ticks=total*100000,
+                                io_bytes=r["io_bytes"] + index * int(progress)) for r in rows}
+        frames.append((index, frame))
+    config = {"processes": dict(bindings=list(bindings), **rules)}
+    return processes.inventory(frames, source, NOW, queue=queue, config=config)
+
+
+class ProcessTest(unittest.TestCase):
+    def test_combined_evidence(self):
+        target = process()
+        parent = process(21, 4, 120)
+        def check(expected, *, rows=None, **options):
+            with self.subTest(expected=expected, options=options):
+                view = observe(rows or [target], [binding(target)], **options)
+                self.assertEqual(view["rows"][-1]["verdict"], expected)
+        check("candidato")
+        check("sem_desligamento", rows=[parent, target])
+        check("sem_pressao_ou_idade", rates=(100, 0))
+        check("sem_pressao_ou_idade", rates=(0, 0), max_age_seconds=60)
+        check("candidato", rates=(0, 0), max_age_seconds=59)
+        check("progresso_ou_amostra_incompleta", progress=True)
+        check("lease_ativo", data={"gate_lease": {"child": target}})
+        for state, expected in (("succeeded", "candidato"), ("running", "lease_ativo"),
+                                ("queued", "sem_desligamento")):
+            view = observe([parent, target], [binding(target, task="A")], tasks={"A": task("A", state=state)})
+            self.assertEqual(view["rows"][-1]["verdict"], expected)
+        done = binding(target, agent_done=True)
+        self.assertEqual(observe([parent, target], [done])["rows"][-1]["verdict"], "candidato")
+        lease = binding(target, lease_until=(NOW + dt.timedelta(hours=1)).isoformat())
+        self.assertEqual(observe([target], [lease])["rows"][0]["verdict"], "lease_ativo")
+        # A sessão permanece reservada mesmo depois da saída de quem obteve o lease.
+        view = observe([target], [dict(lease, pid=40), binding(target)])
+        self.assertEqual(view["rows"][0]["verdict"], "lease_ativo")
+        self.assertEqual(observe([target], [dict(lease, lease_until=NOW.isoformat())])
+                         ["rows"][0]["verdict"], "candidato")
+
+    def test_never_user_or_system(self):
+        target = process()
+        for row, links in ((target, []), (target, [binding(target, birth=1)]),
+                           (target, [binding(target, command_sha256="0"*64)]),
+                           (dict(target, image="editor.exe"), [binding(target)]),
+                           (dict(target, system=True), [binding(target)]),
+                           (dict(target, foreign=True), [binding(target)])):
+            result = observe([row], links)["rows"][0]
+            self.assertIn(result["owner"], ("usuario", "sistema"))
+            self.assertEqual(result["verdict"], "protegido")
+            self.assertIsNone(result["command_sha256"])
+        valid = observe([target], [binding(target)])["rows"][0]
+        for owner in ("usuario", "sistema"):
+            self.assertEqual(processes.verdict(dict(valid, owner=owner), {}), "protegido")
+        clue = telemetry.divergence({}, observe([target]))["outside_queue"][0]
+        self.assertTrue(clue["unverified_activity"])
+        self.assertEqual(clue["verdict"], "protegido")
+
+    def test_tree_lease_and_pid_reuse(self):
+        root = process(11, 9, 500, image="claude.exe")
+        shell = process(21, 11, 200, image="pwsh.exe")
+        worker = process()
+        attempt = {"runner_pid": 11, "runner_birth": root["birth"]}
+        tasks = {"A": task("A", state="running", attempt=attempt)}
+        view = observe([root, shell, worker], [binding(root, role="agente")],
+                       tasks=tasks, data={"plan_lease": {"task": "A"}})
+        a, b, c = view["rows"]
+        self.assertEqual([r["role"] for r in view["rows"]], ["agente", "shell", "worker"])
+        self.assertEqual((a["children"], b["children"], c["ancestors"]), ([21], [29], [21, 11]))
+        self.assertEqual((c["agent"], c["session"], c["task"]), ("a1", "run1", "A"))
+        self.assertIn("plan_lease", c["leases"])
+        self.assertTrue(c["stdin"])
+        self.assertIsNone(telemetry.divergence(tasks, view))
+        reused = dict(shell, birth=worker["birth"]+1)
+        row = observe([root, reused, worker], tasks=tasks)["rows"][-1]
+        self.assertEqual((row["ancestors"], row["owner"], row["parent_dead"]), ([], "usuario", True))
+
+    def test_divergence_cursor_stable_and_current_consumers(self):
+        target = process()
+        view = observe([target], [binding(target)])
+        alert = telemetry.divergence({}, view)
+        self.assertEqual(alert["running"], [])
+        entry = alert["outside_queue"][0]
+        self.assertEqual((entry["pid"], entry["ppid"], entry["age_seconds"], entry["verdict"]),
+                         (29, 21, 60, "candidato"))
+        projection = dict(divergence=alert, dispatch={}, proposals={}, conflicts={}, waiting={})
+        first, cursor = history.digest({}, {}, [], projection=projection)
+        self.assertEqual(first["items"], [alert])
+        entry.update(age_seconds=80, cpu_seconds=55, cpu_percent=96)
+        self.assertFalse(history.digest({}, {}, cursor, projection=projection)[0]["items"])
+        entry.update(verdict="lease_ativo")
+        self.assertTrue(history.digest({}, {}, cursor, projection=projection)[0]["items"])
+        self.assertEqual(processes.consumers(view["rows"])["coordenacao"]["ram_bytes"][0]["pid"], 29)
+        self.assertNotIn("coordenacao", processes.consumers([]))
+        self.assertEqual(telemetry.divergence({"A": task("A", state="running")},
+                                             {"rows": []})["without_process"], ["A"])
+
+    def test_child_contract_and_limits(self):
+        for exe in ("python", "python3", "PYTHON.EXE", "python3.exe"):
+            for flags in ([], ["-I", "-B"], ["-X", "utf8"]):
+                self.assertEqual(policy.child_issue(dict(argv=[exe, *flags, "-"], timeout_seconds=10)),
+                                 "gate_stdin")
+        for value in (None, 0, False, -1, "1", 2**32):
+            self.assertEqual(policy.child_issue(dict(timeout_seconds=value)), "gate_timeout_invalido")
+        self.assertIsNone(policy.child_issue(dict(argv=["python", "script.py", "-"], timeout_seconds=5)))
+        self.assertEqual(resources.decision(dict(HEALTHY, age_seconds=10), resources.Limits()), "segurar")
+        self.assertEqual(resources.decision(dict(HEALTHY, consumers=None), resources.Limits()), "segurar")
+        self.assertEqual(resources.decision(HEALTHY, resources.Limits(vram_mib=256)), "segurar")
+        for invalid in (dict(allow_terminate=1), dict(max_age_seconds=-1),
+                        dict(bindings=[binding(process(), lease_until="ontem")])):
+            with self.assertRaises(ValueError):
+                policy.process_rules(invalid)
+
+    def test_runner_reports_running_until_block(self):
+        from tools import gate_runner as gate
+        options = SimpleNamespace(command=["fixture"], limits=resources.Limits(),
+                                  venv=Path.cwd(), node=Path.cwd(), evidence=Path.cwd())
+        states = []
+        with (patch.object(gate, "save", side_effect=lambda _, report: states.append(report["status"])),
+              patch.object(gate.shutil, "which", return_value="git.exe"),
+              patch.object(gate, "exclusive", side_effect=gate.Blocked("mutex ocupado")),
+              patch.object(gate.engine_process, "start", side_effect=AssertionError)):
+            report = gate.run(options, {})
+            self.assertEqual(states, ["RUNNING"])
+            self.assertEqual(report["status"], "BLOCKED")
+            if os.name == "nt":
+                self.assertEqual(report["reason"], "mutex ocupado")
+            with self.assertRaisesRegex(gate.Blocked, "gate_stdin"):
+                gate.supervise(["python3", "-"], {}, 5, {})
+            with self.assertRaisesRegex(gate.Blocked, "gate_timeout_invalido"):
+                gate.supervise(["python", "script.py"], {}, None, {})
+
+    @unittest.skipUnless(os.name == "nt", "sensores Windows")
+    def test_current_read_bypasses_both_caches(self):
+        from app.lia import windows_graphics_pressure as gpu
+        graphics = gpu.GraphicsSample(vram_available_bytes=2048 * 1024**2)
+        with (patch.object(resources.host, "_cpu_percent", 99),
+              patch.object(resources.host, "cpu_times", side_effect=[(0, 500, 1000), (.55, 580, 1100)]),
+              patch.object(gpu, "sample", return_value=graphics) as query,
+              patch.object(processes, "observe", return_value=observe([process()]))):
+            # Simula a data atual da leitura, mantendo o relógio determinístico das fixtures.
+            processes.observe.return_value["observed_at"] = dt.datetime.now(dt.UTC).isoformat()
+            current = resources.sample(Path.cwd())
+            query.assert_called_once_with(fresh=True)
+        self.assertEqual((current["cpu_percent"], current["vram_mib"]), (20, 2048))
+        self.assertLess(current["age_seconds"], 2)
+        self.assertTrue(current["consumers"]["python"]["cpu_percent"])
+        stale = dict(current, observed_at=(dt.datetime.now(dt.UTC)-dt.timedelta(minutes=1)).isoformat())
+        self.assertEqual(resources.decision(stale, resources.Limits()), "segurar")
+
+    @unittest.skipUnless(os.name == "nt", "Job e handles Windows")
+    def test_controlled_windows(self):
+        from app.lia import engine_process
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        guard = engine_process.owner_guard
+        if guard.root is None:
+            self.enterContext(patch.object(guard, "_state", None))
+            guard.arm(folder / "projects", (), {}, "")
+        native = processes.Windows()
+        children = []
+        for program in ("import time; time.sleep(15)", "import time; time.sleep(15)",
+                        "import time\nend=time.monotonic()+15\nwhile time.monotonic()<end: pass"):
+            child = engine_process.start([str(Path(sys.base_prefix) / "python.exe"), "-I", "-B", "-c", program],
+                                         folder, engine_process.minimal_env())
+            self.addCleanup(child.close)
+            children.append(child)
+        user, leased, loop = children
+        first = native.snapshot()
+        def pin(child, **extra):
+            row = first[child.pid]
+            self.assertEqual(row["ppid"], os.getpid())
+            self.assertGreater(row["birth"], 0)
+            return binding(row, command_sha256=native.command(row)[0], **extra)
+
+        class Controlled:
+            command = native.command
+            def snapshot(self):
+                host = native.snapshot()
+                return {p.pid: dict(host[p.pid], ppid=0xfffffffe) for p in children}
+
+        later = (dt.datetime.now(dt.UTC) + dt.timedelta(minutes=5)).isoformat()
+        config = {"processes": {"bindings": [pin(loop), pin(leased, session="run2", lease_until=later)],
+                                "cpu_percent": 1}}
+        # A leitura de módulos durante o boot é progresso observável.
+        deadline = time.monotonic() + 5
+        while native.snapshot()[loop.pid]["cpu_ticks"] < processes.TICKS // 5:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.05)
+        view = processes.observe(source=Controlled(), config=config)
+        rows = {item["pid"]: item for item in view["rows"]}
+        self.assertNotIn("time.monotonic", json.dumps(view))
+        self.assertEqual(rows[user.pid]["verdict"], "protegido")
+        self.assertEqual(rows[leased.pid]["verdict"], "lease_ativo")
+        target = rows[loop.pid]
+        self.assertGreater(target["cpu_seconds"], 0)
+        self.assertGreater(target["ram_bytes"], 0)
+        self.assertEqual(target["verdict"], "candidato")
+        with self.assertRaises(PermissionError):
+            native.terminate(dict(target, command_sha256="0"*64))
+        self.assertTrue(loop.is_running())
+        native.terminate(target)
+        self.assertFalse(loop.is_running())
+        self.assertTrue(user.is_running() and leased.is_running())
 
 
 if __name__ == "__main__":

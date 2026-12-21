@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from app.lia.coord import alethe, dispatcher, history, ledger, legacy, planning, policy, resources, telemetry
+from app.lia.coord import alethe, dispatcher, history, ledger, legacy, planning, policy, processes, resources, telemetry
 from tests import test_coord as unit
 from tests import test_coord_alethe as harness
 from tests import test_coord_b as phase
@@ -112,6 +112,21 @@ class Mutants(unittest.TestCase):
         for args in cases:
             with self.subTest(function=args[1], mutation=args[2]):
                 self.check(*args)
+
+    def test_abandonment_mutants(self):
+        for old, new, test in [
+            ('row["owner"] != "coordenacao"', 'row["owner"] == "sistema"', "never_user_or_system"),
+            ('row["owner"] != "coordenacao"', 'row["owner"] == "usuario"', "never_user_or_system"),
+            ('if row["leases"]:', "if False:", "combined_evidence"),
+            ('row["parent_dead"] or row["completed"]', 'True', "combined_evidence"),
+            ('row["parent_dead"] or row["completed"]', 'row["parent_dead"]', "combined_evidence"),
+            ('not row["no_progress"]', 'False', "combined_evidence"),
+            ('min(row["cpu_samples"])', 'max(row["cpu_samples"])', "combined_evidence"),
+            ('sustained or row["age_seconds"]', 'sustained and row["age_seconds"]', "combined_evidence"),
+            ('row["age_seconds"] >', 'row["age_seconds"] >=', "combined_evidence")
+        ]:
+            with self.subTest(mutation=new):
+                self.check(processes, "verdict", old, new, unit.ProcessTest("test_" + test))
 
     @unittest.skipUnless(harness.SCRIPT and os.name == "nt", "harness Windows opt-in")
     def test_queue_mutants(self):

@@ -21,7 +21,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from app.lia import engine_process
-from app.lia.coord import resources
+from app.lia.coord import policy, resources
 from app.lia.env_contract import Profile, env_for, owner_guard
 
 TEMP_LIMIT = 40
@@ -247,6 +247,8 @@ def capacity(sample, limits, requested):
 
 
 def supervise(argv, parent, timeout, record):
+    if reason := policy.child_issue({"argv": argv, "timeout_seconds": timeout}):
+        raise Blocked(reason)
     out, err = bytearray(), bytearray()
     samples = record["samples"] = []
     start = time.monotonic()
@@ -369,6 +371,9 @@ def preflight(options, tools, report, name, retry):
         info["active"] = processes(env)
         if any(info["active"].values()):
             raise Blocked("gate ou engine ativo no worktree, ou comando relativo ambíguo")
+        info["git"] = revision(tools[2], env)
+        if info["git"] != report["before"]:
+            raise Blocked("worktree sujo ou HEAD divergente antes da partida")
         snapshot = info["resources"] = resources.sample(ROOT)
         disks = info["free_mib"] = {
             "worktree": snapshot["disk_mib"], "temp": shutil.disk_usage(folder).free // 2**20,
@@ -377,9 +382,6 @@ def preflight(options, tools, report, name, retry):
         snapshot["disk_mib"] = min(disks.values())
         slots = capacity(snapshot, options.limits, options.jobs)
         info["slots"] = slots if name in DIRECT and not retry else 1
-        info["git"] = revision(tools[2], env)
-        if info["git"] != report["before"]:
-            raise Blocked("worktree sujo ou HEAD divergente antes da partida")
     return info["slots"]
 
 
@@ -439,10 +441,11 @@ def schedule(options, tools, plan, report):
 
 
 def run(options, plan):
-    report = {"status": "BLOCKED", "root": str(ROOT), "command": options.command,
+    report = {"status": "RUNNING", "root": str(ROOT), "command": options.command,
               "limits": vars(options.limits), "preflight": [],
               "parts": {name: {"status": NOT_RUN, "attempts": []} for name in plan}}
     try:
+        save(options.evidence, report)
         if os.name != "nt":
             raise Blocked("supervisão e medição de commit exigem Windows")
         git = shutil.which("git.exe")
@@ -474,6 +477,8 @@ def run(options, plan):
         report["classification"] = UNKNOWN
     except KeyboardInterrupt:
         report["reason"] = "interrompido"
+    if "reason" in report:
+        report["status"] = "BLOCKED"
     return report
 
 

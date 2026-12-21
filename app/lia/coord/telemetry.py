@@ -5,9 +5,37 @@ import datetime as dt
 import json
 
 from .. import agent_accounts
-from . import accounts, policy, resources
+from . import accounts, policy, processes, resources
 
 FILE = "coord-quota.json"
+
+
+def reader(queue, config, sample, *, source=None, inventory=None, pid=None):
+    """O plano solicita uma nova medição para cada avaliação, sob a trava da fila."""
+    def read():
+        if sample is resources.sample:
+            return sample(queue.directory, queue=queue, config=config, source=source,
+                          inventory=inventory, pid=pid)
+        if inventory is not None and source is not None:
+            inventory.update(processes.observe(queue=queue, config=config, source=source, pid=pid))
+        return sample(queue.directory)
+    return read
+
+
+def divergence(tasks, inventory):
+    if "rows" not in inventory:
+        return None
+    running = sorted(k for k, task in tasks.items() if task["state"] == "running")
+    activities = [row for row in inventory["rows"] if row["owner"] == "coordenacao"]
+    missing = sorted(set(running) - {row["task"] for row in activities})
+    extra = [{k: row[k] for k in ("pid", "birth", "ppid", "owner", "role", "task", "age_seconds",
+                                 "cpu_seconds", "cpu_percent", "verdict", "unverified_activity")}
+             for row in inventory["rows"] if row["unverified_activity"]
+             or row["owner"] == "coordenacao" and row["task"] not in running]
+    if missing or extra:
+        return {"kind": "divergencia_host", "running": running, "without_process": missing,
+                "outside_queue": extra}
+    return None
 
 
 def official(api, result):
