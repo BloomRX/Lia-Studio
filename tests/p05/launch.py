@@ -21,6 +21,15 @@ test_process_cleanup test_resource_archive_access test_unreal_adapter test_unrea
 test_unreal_worker_inputs test_validation_sessions test_windows_evidence test_worker_engine
 """.split())
 
+# Processos inertes da prova de propriedade Windows (tests/test_coord.py). O programa é fixado por inteiro.
+SENTINELS = ("import time; time.sleep(15)",
+             "import time\nend=time.monotonic()+15\nwhile time.monotonic()<end: pass")
+
+
+def sentinel(suite, exe, args):
+    return (suite == "test_coord" and len(args) == 4 and args[:3] == ["-I", "-B", "-c"]
+            and args[3] in SENTINELS and Path(exe) == Path(sys.base_prefix) / "python.exe")
+
 
 class LaunchPolicy:
     def __init__(self, root, suite, deny, ports):
@@ -182,9 +191,8 @@ class LaunchPolicy:
             command = self._python(args, cwd, env)
         elif Path(exe) in {self.root / "bin" / (n + SUFFIX) for n in FAKES}:
             command = [*BOOT, "--fake", Path(exe).stem, *args]
-        elif (os.name == "nt" and self.suite == "test_coord" and len(args) == 4 and args[:3] == ["-I", "-B", "-c"]
-              and Path(exe) == Path(sys.base_prefix) / "python.exe"):
-            return argv, cwd, env  # processos sentinela da prova de propriedade Windows
+        elif os.name == "nt" and sentinel(self.suite, exe, args):
+            return argv, cwd, env
         elif os.name == "nt" and self._system_fixture(Path(exe), args, cwd, env, contained):
             return argv, cwd, env
         elif (self.suite == "test_hygiene_report" and Path(exe).name == "hub-ausente" + SUFFIX

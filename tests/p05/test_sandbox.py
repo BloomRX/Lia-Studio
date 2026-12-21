@@ -644,6 +644,17 @@ class Isolation(unittest.TestCase):
         if os.name == "nt":
             self.probe("N-2-native")
 
+    def test_coord_sentinel_is_exact(self):
+        exe = str(Path(sys.base_prefix) / "python.exe")
+        args = ["-I", "-B", "-c", launch.SENTINELS[0]]
+        self.assertTrue(launch.sentinel("test_coord", exe, args))
+        for suite, program, argv in (
+                ("test_sandbox", exe, args), ("test_coord", str(sandbox.ROOT / "python.exe"), args),
+                ("test_coord", exe, [*args[:3], "import os"]), ("test_coord", exe, [*args, "extra"]),
+                ("test_coord", exe, ["-B", "-c", args[3]]), ("test_coord", exe, ["-I", "-B", "-m", "pip"])):
+            with self.subTest(suite=suite, argv=argv[:3]):
+                self.assertFalse(launch.sentinel(suite, program, argv))
+
     def test_git_rejects_outside_destinations_and_unknown_options_before_spawn(self):
         policy = launch.LaunchPolicy(sandbox.ROOT, "test_sandbox", refuse, set())
         target = sandbox.ROOT / "tmp"
