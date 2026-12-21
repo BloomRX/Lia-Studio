@@ -62,7 +62,8 @@ class Rules(unittest.TestCase):
                 with gate.scratch(BASE / ("a" * 41)):
                     pass
             mkdir.assert_not_called()
-        with (patch.object(Path, "mkdir"), patch.object(Path, "stat", return_value=SimpleNamespace(st_ino=2, st_dev=1)),
+        with (patch.object(Path, "mkdir"), patch.object(gate, "grant_user"),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_ino=2, st_dev=1)),
               patch.object(Path, "resolve", lambda p, **kw: p),
               patch.object(Path, "write_bytes", side_effect=PermissionError) as write,
               patch.object(gate.shutil, "rmtree") as cleanup):
@@ -71,6 +72,36 @@ class Rules(unittest.TestCase):
                     self.fail("TEMP sem permissão foi admitido")
             write.assert_called_once()
             cleanup.assert_called_once()
+
+    def test_scratch_grants_owner_rights(self):
+        # Raiz fora do perfil so concede Modificar: sem WRITE_OWNER o icacls /setintegritylevel
+        # da bancada falha com codigo 5 (partes 7 e 8). A pasta da tentativa precisa do grant.
+        order = []
+        with (patch.object(Path, "mkdir", lambda p, **kw: order.append(("mkdir", p.name))),
+              patch.object(gate, "grant_user", lambda folder: order.append(("grant", folder.name))),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_ino=2, st_dev=1)),
+              patch.object(Path, "resolve", lambda p, **kw: p),
+              patch.object(Path, "write_bytes"), patch.object(Path, "unlink"),
+              patch.object(gate.os.path, "samestat", return_value=True), patch.object(gate.shutil, "rmtree")):
+            with gate.scratch(BASE) as folder:
+                pass
+        self.assertEqual([step for step, _ in order[-2:]], ["mkdir", "grant"])
+        self.assertEqual(order[-1][1], folder.name)
+
+    def test_grant_user(self):
+        sid = "S-1-5-21-1-2-3-1001"
+        done = lambda rc, out=b"": SimpleNamespace(returncode=rc, stdout=out)
+        with patch.object(gate.subprocess, "run", side_effect=[done(0, f'"pc\\u","{sid}"\r\n'.encode()), done(0)]) as run:
+            gate.grant_user(BASE / "g1")
+        who, icacls = (call.args[0] for call in run.call_args_list)
+        self.assertEqual(Path(who[0]).name, "whoami.exe")
+        self.assertEqual(Path(icacls[0]).name, "icacls.exe")
+        self.assertEqual(icacls[1:], [str(BASE / "g1"), "/grant", f"*{sid}:(OI)(CI)F"])
+        for first, second, reason in ((done(1), done(0), "SID"), (done(0, b"sem sid"), done(0), "SID"),
+                                      (done(0, f'"u","{sid}"'.encode()), done(5), "recusado")):
+            with self.subTest(reason=reason), patch.object(gate.subprocess, "run", side_effect=[first, second]):
+                with self.assertRaisesRegex(gate.EnvironmentFault, reason):
+                    gate.grant_user(BASE / "g1")
 
     def test_exclusive(self):
         from app.lia import windows_process_launch
@@ -412,6 +443,8 @@ class Mutants(unittest.TestCase):
             ("inventory", '"tests/p05/" + file', '"tests/p05/recovery.py"', Rules.test_inventory),
             ("external", "or any(", "or False and any(", Rules.test_external),
             ("scratch", "probe.write_bytes(b\"ok\")", "raise PermissionError", Rules.test_temp_length_and_write),
+            ("scratch", "    grant_user(folder)\n", "    pass\n", Rules.test_scratch_grants_owner_rights),
+            ("grant_user", "(OI)(CI)F", "(OI)(CI)M", Rules.test_grant_user),
             ("exclusive", "== 183", "== 0", Rules.test_exclusive),
             ("environment", '"TEMP", "TMP"', '"TEMP", "TMP", "GEMINI_API_KEY"', Rules.test_environment),
             ("query", "if result.returncode:", "if False:", Rules.test_git_and_processes),

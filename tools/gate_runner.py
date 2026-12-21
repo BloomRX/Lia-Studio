@@ -78,6 +78,23 @@ def external(value):
     return path
 
 
+def grant_user(folder):
+    # A bancada rebaixa a integridade das pastas de trabalho (icacls /setintegritylevel),
+    # o que exige WRITE_OWNER. O %TEMP% do usuario concede Controle Total a ele; uma raiz
+    # fora do perfil so concede Modificar e os testes de AppContainer falham com codigo 5.
+    # A pasta e exclusiva desta tentativa: o grant vale so para o usuario que a criou.
+    system = Path(os.environ.get("SYSTEMROOT", "")) / "System32"
+    who = subprocess.run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True,
+                         stdin=subprocess.DEVNULL, timeout=30, check=False)
+    sid = re.search(r'"(S-1-[0-9-]+)"', who.stdout.decode("ascii", "replace"))
+    if who.returncode or not sid:
+        raise EnvironmentFault("SID do usuario indisponivel")
+    grant = subprocess.run([str(system / "icacls.exe"), str(folder), "/grant", f"*{sid[1]}:(OI)(CI)F"],
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=30, check=False)
+    if grant.returncode:
+        raise EnvironmentFault(f"icacls /grant recusado (rc={grant.returncode})")
+
+
 @contextmanager
 def scratch(root):
     # mkdir exclusivo herda a ACL do pai no Windows, como em bench._temporary_root.
@@ -87,6 +104,7 @@ def scratch(root):
         raise EnvironmentFault(f"TEMP com {length} unidades UTF-16, limite {TEMP_LIMIT}")
     root.mkdir(parents=True, exist_ok=True)
     folder.mkdir()
+    grant_user(folder)
     identity = folder.stat()
     try:
         if folder.resolve(strict=True) != folder:

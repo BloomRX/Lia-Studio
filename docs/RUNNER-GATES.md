@@ -80,6 +80,11 @@ O prazo interno de 180 s do B20 permanece inalterado.
   Reserve até 30 unidades UTF-16 para a raiz. O sufixo exclusivo ocupa até dez.
   Cada tentativa usa TEMP e TMP iguais, com limite de 40 no caminho final,
   validação de escrita e remoção após conferir a identidade. A raiz permanece.
+  A pasta da tentativa recebe Controle Total só para o usuário que a criou:
+  a bancada rebaixa a integridade das pastas de trabalho (`icacls
+  /setintegritylevel`) e isso exige WRITE_OWNER, que uma raiz fora do perfil
+  não herda (o `%TEMP%` do usuário herda). Sem isso as partes 7 e 8 falham com
+  código 5.
 - Um mutex global com o caminho normalizado reserva o worktree. Antes de cada
   rodada, o PowerShell consulta o CIM local por contagens de verificadores,
   scripts diretos e engines vinculados ao caminho. Uma chamada relativa sem
