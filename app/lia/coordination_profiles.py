@@ -13,8 +13,12 @@ from .storage import CAPABILITIES_FILE, ROLES_FILE, FieldError, StorageError
 ROLES = ("chat", "coordinator", "executors")
 PENDING = ("agy", "copilot", "opencode")
 LOCAL_MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}")
+CLAUDE_ALIASES = sorted(set(agent_brief.TIER_MODEL.values()))
+CLAUDE_FIXED = ("claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5",
+                "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")
+# O Studio valida --effort para a CLI independentemente de --model. O catálogo não atesta o plano.
 CLAUDE = {model: ["low", "medium", "high", "xhigh", "max", "ultracode"]
-          for model in sorted(set(agent_brief.TIER_MODEL.values()))}
+          for model in (*CLAUDE_ALIASES, *CLAUDE_FIXED)}
 
 
 def digest(value):
@@ -107,7 +111,7 @@ def account(store, aid, row, clis, catalogs, now, ttl):
     live = registry._AUTH.get(key, {})
     catalog = catalogs.get(aid, {})
     stamp = registry._executable_stamp(clis.get(agent))
-    models = catalog.get("models", {}) if agent == "codex" else CLAUDE
+    models = catalog.get("models", {}) if agent == "codex" else {m: levels.copy() for m, levels in CLAUDE.items()}
     expiry = registry._auth_date(saved.get("login_expires_at"))
     windows = observation(saved) if agent == "codex" else {}
     reason = None
@@ -152,7 +156,8 @@ def export(store, now, ttl=600):
     """Contrato privado determinístico. Não inclui nomes, caminhos, identidades ou respostas de CLI."""
     clis = agent_runtime.discover_clis()
     with store.kernel.request(), store.stage_lock:
-        return _snapshot(store, now, ttl, clis)
+        contract, _ = _snapshot(store, now, ttl, clis)
+        return contract
 
 
 def _snapshot(store, now, ttl, clis):
@@ -166,7 +171,43 @@ def _snapshot(store, now, ttl, clis):
                     for aid, row in sorted(rows.items())}
         preferences = store.read_structured_global(ROLES_FILE) or {"version": 1, "roles": {}}
         data = {"version": 1, "accounts": accounts, "preferences": preferences}
-        return {**data, "sha256": digest(data)}
+        scopes = {aid: (row["profile"], row["identity"]) for aid, row in rows.items()
+                  if row["agent"] == "claude" and row["identity"]}
+        return {**data, "sha256": digest(data)}, scopes
+
+
+def _claude_observations(store, scopes):
+    """Somente IDs em recibos locais. Não reabre sessões nem deduz a versão pelo pedido."""
+    observed = {}
+    counters = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
+    if not scopes:
+        return observed
+    try:
+        projects = store.list_projects()
+    except (StorageError, OSError):
+        return observed
+    for project in projects:
+        try:
+            runs = agent_runtime._load(store, project["id"])
+        except (StorageError, OSError):
+            continue
+        for run in runs:
+            owner = run.get("account")
+            result = run["result"]
+            if (run["agent"] != "claude" or run["state"] != "completed" or not owner
+                    or scopes.get(owner["id"]) != (owner["profile"], owner["identity"])
+                    or type(result) is not dict or result.get("identity_confirmed", True) is not True
+                    or result.get("reported_error") or result.get("is_error") or type(result.get("modelUsage")) is not dict):
+                continue
+            for model, usage in result["modelUsage"].items():
+                if (model not in CLAUDE_FIXED or type(usage) is not dict
+                        or not any(type(usage.get(k)) is int and usage[k] > 0 for k in counters)):
+                    continue
+                models = observed.setdefault(owner["id"], {})
+                models.setdefault(model, set()).add(model)
+                if not run["model"] or run["model"] in CLAUDE_ALIASES:
+                    models.setdefault(run["model"], set()).add(model)
+    return observed
 
 
 def resolve(choice, accounts, local_models=(), *, pressure=False):
@@ -209,7 +250,7 @@ def preferences(store, update=None, *, probe_local=False):
     pressure = resources.decision(resources.sample(store.projects_dir), resources.Limits()) == "segurar"
     clis = agent_runtime.discover_clis()
     with store.kernel.request(), store.stage_lock:
-        contract = _snapshot(store, dt.datetime.now(dt.UTC), resources.Limits().quota_ttl_seconds, clis)
+        contract, scopes = _snapshot(store, dt.datetime.now(dt.UTC), resources.Limits().quota_ttl_seconds, clis)
         accounts = contract["accounts"]
         saved = contract["preferences"]
         if update is not None:
@@ -229,6 +270,11 @@ def preferences(store, update=None, *, probe_local=False):
             contract["preferences"] = saved
         options = [{"agent": a["agent"], "account_id": aid, "models": a["models"], "reason": a["reason"]}
                    for aid, a in accounts.items()]
+        observed = _claude_observations(store, scopes)
+        for option in options:
+            if option["agent"] == "claude":
+                usage = observed.get(option["account_id"], {})
+                option.update(aliases=CLAUDE_ALIASES.copy(), observed_models={m: sorted(ids) for m, ids in usage.items()})
         options.append({"agent": "ollama", "account_id": "local", "models": local,
                         "reason": None if local else "Consulte os modelos locais."})
         options.extend({"agent": agent, "account_id": agent, "models": {}, "pending": True,

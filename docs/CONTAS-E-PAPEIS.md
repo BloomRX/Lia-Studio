@@ -19,9 +19,23 @@ Em **Configurações → Contas e agentes → Contas e modelos por papel**, carr
 Uma seleção tem `agent`, `account_id`, `model` e `effort`. Modelo e esforço vazios indicam o padrão do cliente. Informar esforço exige modelo. Cada conta aparece no máximo uma vez na lista de executores. Use `null` para desmarcar chat ou coordenador e `[]` para retirar todos os executores. Alterar um papel preserva os outros, inclusive uma escolha temporariamente indisponível. Nenhum papel procura um fornecedor pago alternativo.
 
 - **Codex** usa o catálogo verificado para aquela conta e aquele executável. O resumo antigo não comprova a ausência de créditos extras. Se a prova faltar ou vencer, use a verificação oficial de Contas e agentes em ambiente autorizado. A ausência de prova bloqueia a seleção. Não preencha saldos à mão.
-- **Claude Code** usa os aliases do Studio e os esforços aceitos pelo contrato do cliente. A disponibilidade no plano do provedor continua sujeita à conferência pelo operador. O Studio não inventa janelas de franquia para Claude.
+- **Claude Code** permite escolher um apelido ou uma versão fixa nos três papéis. A presença no catálogo indica que o Studio reconhece o modelo. A disponibilidade depende da conta e do plano.
 - **Ollama** usa `agent=ollama`, `account_id=local`, um nome listado e esforço vazio. Marque a consulta local ao carregar e salvar. A consulta explícita usa o diagnóstico de tags em loopback, sem inferência. A presença na lista não comprova execução gratuita. O adaptador atual só oferece chat.
 - **Agy, Copilot e OpenCode** podem ser declarados como executores, com `agent` e `account_id` iguais a `agy`, `copilot` ou `opencode`, modelo e esforço vazios. Permanecem indisponíveis até homologação.
+
+### Modelos do Claude Code
+
+| Seleção | Valor enviado ao cliente |
+| --- | --- |
+| Padrão | O Studio omite o modelo e o esforço. |
+| Apelido | `haiku`, `opus` ou `sonnet` acompanha a versão atual escolhida pelo cliente. |
+| Versão fixa | `claude-opus-5-6`, `claude-sonnet-5-6`, `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-haiku-5-5` ou `claude-fable-5-2` solicita o ID exato. |
+
+`coordination_profiles.CLAUDE` reúne os apelidos de `agent_brief.TIER_MODEL` e os IDs fixos. O contrato de contas v1 e os seletores usam esse catálogo. As preferências existentes mantêm o valor gravado, inclusive o texto vazio. O Studio valida `--effort` para o cliente Claude independentemente de `--model`. Aceita o padrão vazio ou `low`, `medium`, `high`, `xhigh`, `max` e `ultracode` para os dois tipos de seleção. O suporte de cada combinação no provedor permanece sem confirmação.
+
+Nas opções de Claude, `aliases` identifica os apelidos e `observed_models` relaciona cada seleção aos IDs conhecidos com tokens de entrada, saída ou cache em `result.modelUsage` de execuções concluídas da mesma conta, perfil e identidade. **Uso observado nesta conta** descreve o histórico. Uma execução pode incluir vários modelos. O histórico não garante acesso hoje nem prevê qual versão um apelido usará na próxima vez.
+
+Sem esse recibo, a interface indica **Não verificado nesta conta**. O terminal nativo atual registra a escolha e a confirmação de identidade, sem fornecer `modelUsage`. O Studio não consulta o provedor para descobrir versões, não reabre sessões e não transfere observações entre contas. Esses dados de exibição ficam fora das preferências gravadas, das janelas de franquia e do contrato v1 de exportação.
 
 ### HTTP e CLI
 
