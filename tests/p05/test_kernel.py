@@ -18,6 +18,7 @@ from functools import cached_property
 from hashlib import sha256
 from http.client import HTTPConnection
 import json
+import os
 import random
 import threading
 import time
@@ -27,7 +28,7 @@ from unittest.mock import call, patch
 import uuid
 
 from app.lia import animation_authoring, kernel, lifecycle_registry, planning, resource_admission, runtime_owner, skills, storage
-from p05 import fakes, lockdep
+from p05 import c3c, fakes, lockdep
 
 PID, TOKEN = "alpha", "a.0"
 ARCHIVE = (PID, "archive", TOKEN, "request")
@@ -179,10 +180,12 @@ class SharedRoot(unittest.TestCase):
         original = a.kernel.current(pid)
         self.assertEqual(original["state"], "open")
         self.assertEqual(b.kernel.current(pid), original)
-        with patch.object(b, "_write_index", side_effect=OSError), self.assertRaises(OSError):
+        # Antes do primeiro registro durável não há decisão para retomar.
+        with patch.object(b.kernel.registry, "_write_json", side_effect=OSError), self.assertRaises(OSError):
             b.archive_project(pid)
         self.assertEqual(a.kernel.current(pid), original)
         self.assertFalse(a.get_entry(pid)["archived"])
+        a.kernel.attach()
         b.archive_project(pid)
         archived = a.kernel.current(pid)
         self.assertEqual(archived["state"], "archived")
@@ -226,16 +229,15 @@ class SharedRoot(unittest.TestCase):
         pid = a.create_project("Plan")["id"]
         events = []
         ready = threading.Event()
-        registry = lifecycle_registry.LifecycleRegistry(self.root)
         k = a.kernel
-        with a.stage_lock:
-            data = registry.attach(b, claim_ns=time.time_ns())
+        registry = k.registry
+        with a.stage_lock, k.recovery():
+            data = k.reconcile(b, initialize=True)
             project = data["projects"][pid]
             token = lifecycle_registry.token(project)
             with k.G:
-                k._gates[pid] = kernel._Gate("open", project["lineage"], project["epoch"])
                 k.accepting = True
-        # Apenas a bancada liga as sondas e o adaptador do kernel ao registro.
+        # Só as sondas ainda são sintéticas. O adaptador e P1–P4 são reais.
         intermediate = []
 
         def observe_phase(phase):
@@ -249,7 +251,7 @@ class SharedRoot(unittest.TestCase):
 
         def commit(*args):
             events.append("commit")
-            return b._commit_projection(registry, *args)
+            return b.commit(*args)
 
         def observe(path, committed):
             if not committed:
@@ -264,7 +266,7 @@ class SharedRoot(unittest.TestCase):
 
         changes = []
         a.set_write_hook(observe)
-        with patch.object(k.storage, "commit", commit, create=True), ThreadPoolExecutor(1) as pool:
+        with patch.object(k.storage, "commit", commit), ThreadPoolExecutor(1) as pool:
             try:
                 module = planning.create_module(a, pid, {"name": "Mapa"})
             except storage.ProjectTransitionError as exc:
@@ -274,7 +276,7 @@ class SharedRoot(unittest.TestCase):
         # retorno do registro publica archived e avança o token no kernel.
         committing = {"state": "committing", "token": token}
         self.assertEqual(intermediate, [(phase, True, committing) for phase in ("P2", "P3", "P4")],
-                         "projeção publicou o portão antes do fim do commit")
+                         "projecao publicou o portao antes do fim do commit")
         self.assertEqual(final, {"state": "archived", "token": f"{project['lineage']}.{project['epoch'] + 1}"})
         self.assertEqual([e for e in events if e not in (storage.INDEX_FILE, storage.INDEX_FILE + ".bak")],
                          ["modules.json", "closing", "modules.json.bak", "MODULE_INDEX.md",
@@ -292,6 +294,11 @@ class SharedRoot(unittest.TestCase):
         with store.stage_lock:
             store.kernel.publish(pid, "diverged")
         projection = storage._IndexProjection(store)
+        seen = []
+        probe = SimpleNamespace(transition=lambda index, *args: seen.append(index))
+        with store.stage_lock:
+            store._commit_projection(probe, pid, "archive", "test.0", "test")
+        self.assertIsInstance(seen[0], storage._IndexProjection, "P2 recebeu a fachada publica")
         fields = dict(archived=True, status="arquivado")
         with store.stage_lock:
             with self.assertRaises(lifecycle_registry.RegistryError):
@@ -469,6 +476,9 @@ class SharedRoot(unittest.TestCase):
         replacement = storage.Storage(self.root)
         self.assertIsNot(first.stage_lock, replacement.stage_lock)
         self.assertIsNot(first.kernel, replacement.kernel)
+        # A guarda independente do registro também recusaria archive_project.
+        with self.assertRaisesRegex(storage.StorageError, "^storage_root_changed$"):
+            first._check_root()
         with self.assertRaisesRegex(kernel.KernelError, "project_not_found"):
             replacement.kernel.current(pid)
         fresh = replacement.create_project("New")["id"]
@@ -697,9 +707,12 @@ class SharedRoot(unittest.TestCase):
              "test_stale_root_readers", "StorageError not raised"),
             ("identity", "if _root_key(path) == key:", "if True:",
              "test_isolation", "StorageError not raised"),
-            ("always_open_archive", *always_open, "test_first_read_after_archive", "'open' != 'archived'"),
+            ("always_open_archive", "return self._commit_projection(k.registry, pid, action, token, request_id)",
+             'record = self._commit_projection(k.registry, pid, action, token, request_id)\n'
+             '            record["result"]["state"] = "open"\n            return record',
+             "test_first_read_after_archive", "'open' != 'archived'"),
             ("always_open_delete", *always_open, "test_first_read_after_delete", "'open' != 'deleted'"),
-            ("archive", "self.kernel.publish(project_id, _entry_state(p))", "pass",
+            ("archive", 'outcome = k.commit_locked(self, pid, action, token, request_id)', 'outcome = None',
              "test_confirmed_changes", "'open' != 'archived'"),
             ("delete", 'self.kernel.publish(project_id, "deleted")', "pass",
              "test_deleted_writer", "'open' != 'deleted'"),
@@ -734,7 +747,7 @@ class SharedRoot(unittest.TestCase):
              "            proj_dir.mkdir", "proj_dir = self.project_path(project_id)\n            proj_dir.mkdir",
              "test_structured_veto_before_mkdir", "recriou a pasta antes do veto"),
             ("projection_store", "registry.transition(_IndexProjection(self),", "registry.transition(self,",
-             "test_archive_during_module_write", "projeção publicou o portão antes do fim do commit"),
+             "test_projection_is_internal", "P2 recebeu a fachada publica"),
             ("public_p2", "self._store._update_entry(project_id, fields)",
              "self._store.update_entry(project_id, **fields)", "test_projection_is_internal",
              "P2 passou pela autorização pública"),
@@ -754,6 +767,42 @@ def check_storage_mutants(test, source, cases):
             test.assertFalse(result.errors or result.skipped, result.errors)
             test.assertEqual(len(result.failures), 1)
             test.assertIn(reason, result.failures[0][1].split("AssertionError: ")[-1])
+
+
+class DurableTransitions(c3c.DurableCases, unittest.TestCase):
+    projects = sandbox.ROOT / "projects"
+
+    def test_b11_process(self):
+        from app.lia import engine_process, local_server
+        from app.lia.env_contract import Profile, env_for
+
+        for point in ("before_rename", "after_rename", "P1", "P2", "P3", "P4"):
+            with self.subTest(point=point):
+                root = self.projects / uuid.uuid4().hex
+                root.mkdir()
+                command = [*sandbox.bench.BOOT, "tests/p05/test_kernel.py", "--crash", point]
+                env = env_for(Profile.OS_MIN, dict(os.environ, LIA_PROJECTS_DIR=str(root)))
+                result = engine_process.run_command(command, cwd=sandbox.ROOT, env=env, timeout=30)
+                self.assertEqual(result.returncode, 83, result.stderr)
+                with local_server.claim(root, ("127.0.0.1", 0)):
+                    store = storage.Storage(root)
+                    entry, = store.list_projects()
+                    self.assertEqual(entry["archived"], point in ("P2", "P3", "P4"))
+                    self.assertEqual(bool(list(root.glob("*.tmp"))), point == "before_rename" or
+                                     (point == "after_rename" and os.name != "nt"))
+                    store.kernel.attach()
+                    self.assertFalse(list(root.glob("*.tmp")))
+                    pid = entry["id"]
+                    archived = point.startswith("P")
+                    self.assertIs(store.get_entry(pid)["archived"], archived)
+                    current = store.kernel.current(pid)
+                    self.assertEqual(current["state"], "archived" if archived else "open")
+                    if archived:
+                        receipt = store.kernel._replay["crash"]
+                        self.assertEqual(receipt["to_token"], current["token"])
+                        replay = store.archive_project(pid, token=receipt["from_token"], request_id="crash")
+                        self.assertTrue(replay["replayed"])
+                        self.assertEqual(replay["result"], receipt["result"])
 
 
 class ProjectRevisions(unittest.TestCase):
@@ -964,11 +1013,11 @@ class ProjectRevisions(unittest.TestCase):
         cases = (
             *guards,
             ("attach_lock", "with self.stage_lock:\n            self._lifecycle =",
-             "with nullcontext():\n            self._lifecycle =", "test_l1", "troca de nonce sem L1"),
+             "with nullcontext():\n            self._lifecycle =", "test_l1", "recuperação sem L1"),
             ("get_lock", "@_under_stage_lock\n    def get_entry", "def get_entry", "test_l1", "revisão sem L1"),
             ("list_lock", "@_under_stage_lock\n    def list_projects", "def list_projects", "test_l1", "revisão sem L1"),
-            ("split", "self._lifecycle.attach()\n            self.storage._root_state.renew_nonce()",
-             "self._lifecycle.attach()\n        with self.stage_lock:\n            self.storage._root_state.renew_nonce()",
+            ("split", "            self.storage._root_state.renew_nonce()",
+             "        with self.stage_lock:\n            self.storage._root_state.renew_nonce()",
              "test_l1", "posse única de L1"),
             ("save_lock", "index = self._read_index()\n            matches =",
              "index = self._read_index()\n        with self.stage_lock:\n            matches =",
@@ -989,8 +1038,9 @@ class ProjectRevisions(unittest.TestCase):
              "test_replace", "substitui bytes sem comparar"),
             ("commit_nonce", "not committed and ", "", "test_token", "commit mudou nonce"),
             ("skip_restore", "if restored or (", "if (", "test_recover", "revisão vencida aceita"),
-            ("other_restore", "if name == INDEX_FILE:\n                self._atomic_write(path, content, on_replace=",
-             "if True:\n                self._atomic_write(path, content, on_replace=",
+            ("other_restore", "self._atomic_write(path, content)\n            if name == PREFERENCES_FILE",
+             "self._atomic_write(path, content, on_replace=partial(self._root_state.track_index, restored=True))\n"
+             "            if name == PREFERENCES_FILE",
              "test_recover", "recuperação alheia mudou revisão"),
             ("before_replace", "os.replace(tmp, path)", "if on_replace: on_replace(content)\n            os.replace(tmp, path)",
              "test_recover", "troca antes do replace"),
@@ -1886,4 +1936,16 @@ class Mutants(unittest.TestCase):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--crash"]:
+        from app.lia import local_server
+        root = Path(os.environ["LIA_PROJECTS_DIR"])
+        with local_server.claim(root, ("127.0.0.1", 0)):
+            store = storage.Storage(root)
+            store.kernel.attach()
+            pid = store.create_project("B11")["id"]
+            hooks = fakes.Hooks()
+            hooks.crash(sys.argv[2], code=83)
+            store.kernel.registry.hook = hooks
+            store.archive_project(pid, token=store.kernel.current(pid)["token"], request_id="crash")
+            raise AssertionError("ponto de queda nao atingido")
     unittest.main()

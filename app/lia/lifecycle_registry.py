@@ -566,7 +566,8 @@ class LifecycleRegistry:
             self._atomic(self.backup, current.raw)
         return current
 
-    def _reset(self, index: Index, states: dict, facts: _Facts, action: str) -> _File:
+    def _reset(self, index: Index, states: dict, facts: _Facts, action: str,
+               initial_lineages: dict | None = None) -> _File:
         ref = facts.reference.data or {}
         trusted = ref.get("projects", {})
         if action != "create" and self.mark_uncertain is not None:
@@ -593,6 +594,8 @@ class LifecycleRegistry:
             if outcome.projection_action == "apply":
                 self._project_index(index, pid, outcome.target)
             projects[pid] = _project(outcome.state, prior.get("epoch", 0))
+            if action == "create" and initial_lineages and pid in initial_lineages:
+                projects[pid]["lineage"] = initial_lineages[pid]
         data = {"seq": facts.next_seq, "sha_prev": ref.get("sha256"), "projects": projects,
                 "deleted": facts.terminal.copy(), "replay": {}, "tombstones": facts.tombstones}
         return self._commit(data, facts)
@@ -638,7 +641,8 @@ class LifecycleRegistry:
             if left.get(pid) != right.get(pid):
                 raise RegistryError("projeção da referência inválida")
 
-    def attach(self, index: Index, *, claim_ns: int) -> dict:
+    def attach(self, index: Index, *, claim_ns: int, restored=False,
+               initial_lineages=None, initialize=True, initial_timeout=None) -> dict | None:
         """Repara sob o claim. A anomalia do índice é transitória e não vai ao disco."""
         for path in (self.path, self.backup, self.reference):
             self._check_root()
@@ -646,11 +650,26 @@ class LifecycleRegistry:
         facts = self._facts()
         registry, backup, reference = facts.registry, facts.backup, facts.reference
         plan = decide_recovery(registry.version, backup.version, reference.version)
+        if (initial_timeout is not None and registry.data == initial_timeout
+                and backup.version is None and reference.version is None):
+            plan = Recovery("create")
+        # O envelope genérico da preparação C1 não é um registro C3a.
+        # Sem testemunha nativa, manter a leitura conservadora da C1.
+        if (not initialize and registry.version == CORRUPT and backup.data is None
+                and reference.version is None):
+            try:
+                legacy = json.loads(registry.raw)
+            except (ValueError, RecursionError):
+                legacy = None
+            if isinstance(legacy, dict) and set(legacy) == {"schema_version", "data"}:
+                return None
         if plan.action == "reject":
             raise RegistryError("referência corrompida")
+        if plan.action == "create" and not initialize:
+            return None  # O primeiro arquivamento materializa as raízes antigas.
         states = _entries(index)
         if plan.action in ("create", "regression", "diverge"):
-            registry = self._reset(index, states, facts, plan.action)
+            registry = self._reset(index, states, facts, plan.action, initial_lineages)
         else:
             if plan.use_backup:
                 registry = backup
@@ -665,10 +684,34 @@ class LifecycleRegistry:
                 states = _entries(index)
             elif plan.action == "keep":
                 self._check_reference(registry, facts)
+            # Só a restauração explícita de um backup autoriza reprojetar.
+            # Na abertura normal a mesma diferença denuncia um escritor antigo.
+            if restored:
+                for pid, project in registry.data["projects"].items():
+                    state = project["state"]
+                    view = View(pid in facts.terminal, state, states.get(pid), state)
+                    outcome = decide("attach", view)
+                    if outcome.projection_action == "apply":
+                        self._project_index(index, pid, state)
+                        states[pid] = state
             registry = self._reconcile(registry, states, facts, refresh=plan.action == "refresh")
         data = registry.data
         indexed = sorted(data["deleted"].keys() & states.keys())
         return {**data, "indexed_after_delete": indexed} if indexed else data
+
+    def register(self, pid: str, lineage: str) -> None:
+        """Só para o PID recém-criado pelo dono sob L1, nunca para descoberta."""
+        facts = self._facts()
+        registry = facts.registry
+        if decide_recovery(registry.version, None, facts.reference.version).action != "keep":
+            raise RegistryError("reconciliação necessária")
+        self._check_reference(registry, facts)
+        data = deepcopy(registry.data)
+        if pid in data["projects"] or pid in facts.terminal:
+            raise RegistryError("identidade já reservada")
+        data["projects"][pid] = {"state": "open", "lineage": lineage, "epoch": 0}
+        data.update(seq=facts.next_seq, sha_prev=registry.version.sha)
+        self._commit(data, facts)
 
     def _reconcile(self, registry: _File, states: dict, facts: _Facts, *, refresh: bool = False) -> _File:
         data = deepcopy(registry.data)

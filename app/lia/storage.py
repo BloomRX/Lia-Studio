@@ -11,17 +11,19 @@ import os
 import shutil
 import tempfile
 import threading
+import time
 import uuid
 import weakref
 from collections import defaultdict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
-from functools import partial, wraps
+from functools import cached_property, partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NoReturn, Optional
 
 from .env_contract import ContractError, owner_guard, redact
-from .kernel import Kernel, _Gate
+from .kernel import Kernel, KernelError, _Gate
+from .lifecycle_registry import LifecycleRegistry, RegistryError, _PROJECTIONS, _state
 
 INDEX_FILE = "lia_index.json"
 INDEX_VERSION = 2
@@ -258,20 +260,124 @@ class OwnedRLock:
 
 
 class _StorageKernel(Kernel):
-    """Portões da C3b. O dono ainda usa a preparação conservadora da C1."""
+    """L1 serializa o disco da raiz. G só protege portões e recibos em memória."""
 
     recovery_required = False
+    registered = None
+    recovering = False
+
+    @cached_property
+    def registry(self):
+        return LifecycleRegistry(self.storage.projects_dir)
+
+    def _preflight(self, identity, request_id):
+        if self.recovering:
+            raise KernelError("transition_in_progress")
+        return super()._preflight(identity, request_id)
+
+    def check_quiescent(self):
+        """Com G ou, antes do primeiro portão, sob L1 na primeira escrita."""
+        if self.recovering or any(g.state in ("closing", "committing") for g in self._gates.values()):
+            raise KernelError("transition_in_progress")
+
+    @contextmanager
+    def recovery(self, *, first_write=False):
+        """Reservar a raiz sem manter G durante leitura, cópia ou replace."""
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("recuperação sem L1")
+        # L1 serializa as reservas e a publicação do primeiro portão. Até lá
+        # não há transição nem drenagem que possa concorrer com a descoberta.
+        with self.G if self._gates or not first_write else nullcontext():
+            self.check_quiescent()
+            self.recovering = True
+        try:
+            yield
+        finally:
+            # A reconciliação pode ter publicado portões sob G durante o yield.
+            notify = bool(self._gates) or not first_write
+            with self.G if notify else nullcontext():
+                self.recovering = False
+                if notify:
+                    self.G.notify_all()
+
+    def reconcile(self, store, *, initialize=False, restored=False):
+        """Repor portões e replay apenas do confirmado, inclusive após P1 incompleto."""
+        from .runtime_owner import Lifecycle
+
+        if not self.stage_lock.held_by_me() or not self.recovering:
+            raise AssertionError("reconciliação sem L1")
+        root = store._root_state
+        lineages = dict(root.initial_lineages)
+        lineages.update((pid, gate.lineage) for pid, gate in self._gates.items())
+        self.recovery_required = True
+        try:
+            data = self.registry.attach(_IndexProjection(store), claim_ns=root.claim_ns,
+                                        initial_lineages=lineages, initialize=initialize, restored=restored,
+                                        initial_timeout=Lifecycle._initial_timeout())
+        except RegistryError as exc:
+            raise StorageError(str(exc)) from exc
+        if data is not None:
+            with self.G:
+                self._replay.clear()
+                for pid, project in data["projects"].items():
+                    gate = self._gates.get(pid)
+                    if gate is None:
+                        gate = self._gates[pid] = _Gate(project["state"], project["lineage"], project["epoch"])
+                    elif gate.state != "deleted":
+                        gate.state = project["state"]
+                        gate.lineage, gate.epoch = project["lineage"], project["epoch"]
+                    root.initial_lineages.pop(pid, None)
+                    gate.requests.clear()
+                    for record in data["replay"].get(pid, ()):
+                        self._remember(gate, record)
+        self.registered = data is not None
+        self.recovery_required = False
+        return data
 
     def attach(self):
         from .runtime_owner import Lifecycle
 
         with self.stage_lock:
             self._lifecycle = Lifecycle(self.storage)
-            self._lifecycle.attach()
+            with self.recovery():
+                self.storage._root_state.claim_ns = time.time_ns()
+                data = self.reconcile(self.storage)
+                if data is None:
+                    self._lifecycle.attach()
+                else:
+                    self._lifecycle.projects = data["projects"]
             self.storage._root_state.renew_nonce()
 
     def check_preparation(self, pid):
-        self._lifecycle.check_preparation(pid)
+        with self.stage_lock:
+            self.storage._authorize_write(pid)
+            if self.registered:
+                self._lifecycle.projects = {pid: self.current(pid)}
+            self._lifecycle.check_preparation(pid)
+
+    def commit_locked(self, store, pid, action, token, request_id):
+        """A fachada local já detém L1 desde a sonda da engine. Sem drenagem."""
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("transição sem L1")
+        with self.G:
+            if self._pending:
+                raise KernelError("transition_in_progress")
+            identity = (pid, action, token)
+            replay = self._preflight(identity, request_id)
+            if replay is not None:
+                return replay
+            gate = self._gate(pid)
+            previous = gate.state
+            self._pending[request_id] = identity
+            gate.state = "committing"
+        try:
+            return self._commit(gate, pid, action, token, request_id, store=store)
+        finally:
+            with self.G:
+                del self._pending[request_id]
+                if gate.state == "committing":
+                    gate.state = previous
+                    self.G.notify_all()
 
     def unclean_shutdown(self):
         # O prazo já venceu. Se o escritor travou em L1, o marcador de
@@ -317,6 +423,7 @@ def _entry_state(entry):
 class RootState:
     def __init__(self, store):
         self.stage_lock = store.stage_lock
+        self.claim_ns = time.time_ns()
         self.nonce = uuid.uuid4().hex
         self.index_sha = None
         # Ler o índice pode reservar a linhagem, mas só o kernel publica
@@ -340,6 +447,9 @@ class RootState:
         digest = hashlib.sha256(content.encode("utf-8")).digest()
         if restored or (not committed and self.index_sha is not None and self.index_sha != digest):
             self.renew_nonce()
+        if restored:
+            # Mesmo se o gancho pós-replace falhar, a raiz exige reconciliação.
+            self.kernel.recovery_required = True
         self.index_sha = digest
 
     def entry_view(self, entry):
@@ -363,8 +473,6 @@ class _IndexProjection:
         self.list_projects = store.list_projects
 
     def update_entry(self, project_id, **fields):
-        from .lifecycle_registry import RegistryError, _PROJECTIONS
-
         if fields not in _PROJECTIONS.values():
             raise RegistryError("projeção inválida")
         return self._store._update_entry(project_id, fields)
@@ -430,6 +538,9 @@ class Storage:
         root = self._root_state
         if self.kernel.recovery_required or pid in root.pending_deletes:
             raise ProjectTransitionError("recovery_required", pid)
+        if self.kernel.registered is None:
+            with self.kernel.recovery(first_write=True):
+                self.kernel.reconcile(self)
         if pid is None:
             return  # criação ainda não tem portão de projeto
         if pid in root.delete_blocked:
@@ -542,6 +653,9 @@ class Storage:
             base_dir = Path(location).expanduser().resolve() if location else self.projects_dir
             base_dir.mkdir(parents=True, exist_ok=True)
             pid = uuid.uuid4().hex[:12]
+            reserved = self.kernel._gates.keys() | {p["id"] for p in idx["projects"]}
+            while pid in reserved:
+                pid = uuid.uuid4().hex[:12]
             folder = f"{_slug(name)}-{pid[:6]}"
             proj_dir = base_dir / folder
             while proj_dir.exists():
@@ -564,6 +678,11 @@ class Storage:
             idx["projects"].append(entry)
             try:
                 self._write_index(idx)
+                if self.kernel.registered:
+                    self.kernel.recovery_required = True
+                    self.kernel.registry.register(pid, self._root_state.initial_lineages[pid])
+                    self.kernel.publish(pid, "open")
+                    self.kernel.recovery_required = False
             except Exception:
                 # O diretório acaba de ser criado. Só remover se o índice
                 # legível NÃO o referenciar e ele continuar vazio; nunca apagar
@@ -617,10 +736,13 @@ class Storage:
     def update_entry(self, project_id: str, **fields) -> Dict[str, Any]:
         with self.stage_lock:
             self._authorize_write(project_id)
-            p = self._update_entry(project_id, fields)
             if "archived" in fields or "status" in fields:
-                self.kernel.publish(project_id, _entry_state(p))
-            return self._root_state.entry_view(p)
+                if fields == _PROJECTIONS["archived"]:
+                    return self.archive_project(project_id)
+                if fields == _PROJECTIONS["open"]:
+                    return self.reopen_project(project_id)
+                raise StorageError("alteração de ciclo de vida inválida")
+            return self._root_state.entry_view(self._update_entry(project_id, fields))
 
     def _update_entry(self, project_id, fields):
         if not self.stage_lock.held_by_me():
@@ -641,6 +763,21 @@ class Storage:
         if not self.stage_lock.held_by_me():
             raise AssertionError("commit sem L1")
         return registry.transition(_IndexProjection(self), pid, action, token, request_id)
+
+    def commit(self, pid, action, token, request_id):
+        """Adaptador da C3b. Uma falha pode deixar P1 durável, mesmo antes de P2."""
+        if not self.stage_lock.held_by_me():
+            raise AssertionError("persistência sem L1")
+        k = self.kernel
+        with k.G:
+            if k._gate(pid).state != "committing" or k._pending.get(request_id) != (pid, action, token):
+                raise KernelError("transition_in_progress")
+        try:
+            return self._commit_projection(k.registry, pid, action, token, request_id)
+        except Exception as exc:
+            k.recovery_required = True
+            # Até um KernelError de gancho após P1 tem desfecho desconhecido.
+            raise StorageError("falha ao persistir a transição") from exc
 
     def record_stage_transition(self, project_id: str, expected: str, target: str,
                                 note: str, next_step: str) -> None:
@@ -666,12 +803,14 @@ class Storage:
                     return
             raise StorageError("projeto não encontrado")
 
-    def transition(self, pid: str, action: str, *, confirm: bool = False):
-        """Fachada das três ações HTTP enquanto a persistência usa as operações locais."""
+    def transition(self, pid: str, action: str, *, confirm: bool = False, token=None, request_id=None):
+        """Mantém o contrato HTTP da C3c. O aceite do índice é interno e exige CAS."""
         from . import editor_runs, godot_runs, unreal_adapter
 
+        if action == "accept-index":
+            return self.accept_index(pid, token, request_id)
         if action == "reopen":
-            return self.reopen_project(pid)
+            return self.reopen_project(pid, token=token, request_id=request_id)
         if action not in ("archive", "delete"):
             raise StorageError("ação de projeto inválida")
         # A sonda e a gravação continuam sob a mesma L1. A engine ativa
@@ -682,14 +821,45 @@ class Storage:
                 verb = "arquivar" if action == "archive" else "excluir"
                 raise StorageError(f"encerre a engine antes de {verb} este projeto")
             if action == "archive":
-                return self.archive_project(pid)
+                return self.archive_project(pid, token=token, request_id=request_id)
             return self.delete_project(pid, confirm=confirm)
 
-    def archive_project(self, project_id: str) -> Dict[str, Any]:
-        return self.update_entry(project_id, archived=True, status="arquivado")
+    def _transition(self, pid, action, token, request_id):
+        with self.stage_lock:
+            k = self.kernel
+            if k.recovery_required:
+                raise ProjectTransitionError("recovery_required", pid)
+            legacy = action != "accept-index" and token is None and request_id is None
+            if not legacy and not all(isinstance(v, str) and v for v in (token, request_id)):
+                raise KernelError("precondition_required", 428)
+            if not k.registered:
+                with k.recovery():
+                    k.reconcile(self, initialize=True)
+            if action != "accept-index":
+                self._authorize_write(pid)
+            if legacy:
+                current = k.current(pid)
+                token, request_id = current["token"], uuid.uuid4().hex
+                target = "archived" if action == "archive" else "open"
+                if current["state"] == target:
+                    return self.get_entry(pid)
+            if action == "accept-index":
+                if pid in self._root_state.pending_deletes or pid in self._root_state.delete_blocked:
+                    raise ProjectTransitionError("delete_blocked", pid)
+                entry = self.get_entry(pid)
+                if entry is None or _state(entry) not in _PROJECTIONS:
+                    raise ProjectTransitionError("diverged", pid)
+            outcome = k.commit_locked(self, pid, action, token, request_id)
+            return self.get_entry(pid) if legacy else outcome
 
-    def reopen_project(self, project_id: str) -> Dict[str, Any]:
-        return self.update_entry(project_id, archived=False, status="ativo")
+    def archive_project(self, project_id: str, *, token=None, request_id=None) -> Dict[str, Any]:
+        return self._transition(project_id, "archive", token, request_id)
+
+    def reopen_project(self, project_id: str, *, token=None, request_id=None) -> Dict[str, Any]:
+        return self._transition(project_id, "reopen", token, request_id)
+
+    def accept_index(self, project_id: str, token: str, request_id: str) -> dict:
+        return self._transition(project_id, "accept-index", token, request_id)
 
     def delete_project(self, project_id: str, confirm: bool = False) -> bool:
         if confirm is not True:
@@ -1043,7 +1213,10 @@ class Storage:
             raise StorageError("recuperação exige confirmação explícita")
         if not isinstance(name, str) or (project_id is not None and not isinstance(project_id, str)):
             raise StorageError("arquivo de recuperação inválido")
-        with self.stage_lock:
+        if name == INDEX_FILE:
+            with self.kernel.G:
+                self.kernel.check_quiescent()
+        with self.stage_lock, self.kernel.recovery() if name == INDEX_FILE else nullcontext():
             if project_id is None and name in GLOBAL_FILES | {INDEX_FILE}:
                 path = self.projects_dir / name
             elif project_id is not None and name in STRUCTURED_FILES:
@@ -1077,6 +1250,7 @@ class Storage:
                 saved = None
             if name == INDEX_FILE:
                 self._atomic_write(path, content, on_replace=partial(self._root_state.track_index, restored=True))
+                self.kernel.reconcile(self, restored=True)
             else:
                 self._atomic_write(path, content)
             if name == PREFERENCES_FILE and not backup.exists():

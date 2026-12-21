@@ -280,9 +280,9 @@ class Kernel:
                 lease._revoke()
             gate.state = "committing"
 
-    def _commit(self, gate, pid, action, token, request_id):
+    def _commit(self, gate, pid, action, token, request_id, *, store=None):
         try:
-            record = self.storage.commit(pid, action, token, request_id)
+            record = (self.storage if store is None else store).commit(pid, action, token, request_id)
             result = record["result"]
             lineage, epoch = record["to_token"].rsplit(".", 1)
             with self.G:
@@ -304,6 +304,29 @@ class Kernel:
                 self.G.notify_all()
             raise KernelError("commit_unknown", 500) from exc
 
+    def _preflight(self, identity, request_id):
+        """Sob G, mesmo replay e CAS para o adaptador local e para a drenagem."""
+        pid, action, token = identity
+        if not token or not request_id:
+            raise KernelError("precondition_required", 428)
+        record = self._replay.get(request_id)
+        if record:
+            if (record["pid"], record["action"], record["from_token"]) != identity:
+                raise KernelError("idempotency_conflict")
+            return {"result": dict(record["result"]), "replayed": True,
+                    "current": self._gate(pid).current()}
+        if request_id in self._pending:
+            if self._pending[request_id] != identity:
+                raise KernelError("idempotency_conflict")
+            raise KernelError("transition_in_progress")
+        gate = self._gate(pid)
+        if token != gate.token:
+            raise KernelError("lifecycle_stale", current=gate.current())
+        if action not in _SOURCES:
+            raise KernelError("invalid_action", 400)
+        if gate.state not in _SOURCES[action]:
+            raise KernelError(_STATE_ERRORS.get(gate.state, "project_open"), current=gate.current())
+
     def transition(self, pid, action, token, request_id, cancel_inflight=False, deadline_total=5):
         if self.stage_lock.held_by_me():
             raise KernelError("transition_under_stage_lock", 500)
@@ -318,25 +341,10 @@ class Kernel:
         identity = (pid, action, token)
         with self.G:
             self._check_accepting()
-            if not token or not request_id:
-                raise KernelError("precondition_required", 428)
-            record = self._replay.get(request_id)
-            if record:
-                if (record["pid"], record["action"], record["from_token"]) != identity:
-                    raise KernelError("idempotency_conflict")
-                return {"result": dict(record["result"]), "replayed": True,
-                        "current": self._gate(pid).current()}
-            if request_id in self._pending:
-                if self._pending[request_id] != identity:
-                    raise KernelError("idempotency_conflict")
-                raise KernelError("transition_in_progress")
+            replay = self._preflight(identity, request_id)
+            if replay is not None:
+                return replay
             gate = self._gate(pid)
-            if token != gate.token:
-                raise KernelError("lifecycle_stale", current=gate.current())
-            if action not in _SOURCES:
-                raise KernelError("invalid_action", 400)
-            if gate.state not in _SOURCES[action]:
-                raise KernelError(_STATE_ERRORS.get(gate.state, "project_open"), current=gate.current())
             previous = gate.state
             # B3 decide no fechamento, mesmo que o envio termine durante as sondas.
             had_leases = bool(gate.leases)

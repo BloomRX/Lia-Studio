@@ -249,7 +249,7 @@ def assert_no_owner(data, sink):
     raw = data if isinstance(data, bytes) else data.encode("utf-8")
     lowered = raw.lower()
     if any(marker in lowered for marker in OWNER_MARKERS):
-        raise AssertionError(f"credencial sintética em {sink}")
+        raise AssertionError(f"credencial sintetica em {sink}")
 
 
 def check_environment(env, sink):
@@ -876,8 +876,11 @@ def check_text(case, folder, *, window=desktop, launcher=run):
 
 
 def check_receipt(case, folder, writer=assets):
-    (folder / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
-    with fresh_process(synthetic_parent(folder, folder)), capture_logs() as logs:
+    # LOCALAPPDATA fica em folder. A varredura final cobre a referência e os projetos.
+    root = folder / "projects"
+    root.mkdir()
+    (root / local_server.OWNER_VERIFIER).write_bytes(VERIFIER)
+    with fresh_process(synthetic_parent(folder, root)), capture_logs() as logs:
         store = Storage(storage.resolve_root())
         pid = store.create_project("fixture")["id"]
         record = stage_receipt(store, pid, folder, f"fixture-{TOKEN}", writer)
@@ -929,6 +932,13 @@ class Unit(Fixture):
     def test_no_owner_in_output_receipt_logs_or_artifacts(self):
         check_text(self, self.folder)
         check_receipt(self, self.folder)
+
+    def test_first_write_rejects_lifecycle_reference_inside_projects(self):
+        before = snapshot(self.root)
+        with (patch.dict(os.environ, LOCALAPPDATA=str(self.root)),
+              self.assertRaisesRegex(StorageError, "fora da raiz de projetos")):
+            Storage(self.root).create_project("fixture")
+        self.assertEqual(snapshot(self.root), before)
 
     def test_error_presentation(self):
         self.assertIn("raiz configurada", refused_entry(self, self.folder, "R1"))
@@ -1187,23 +1197,27 @@ class Unit(Fixture):
         self.assertTrue({"receipt.json", "fixture.svg", "lia_index.json", local_server.LOCK_NAME} <= files)
 
     def test_attach_reconciles_before_preparation(self):
+        from app.lia.kernel import KernelError
+
         store, pid, path = self.project()
-        registry = self.root / "lia_lifecycle.json"
-        store._write_json(registry, {"projects": {pid: {"state": "pending"}}})
-        attach = runtime_owner.Lifecycle.attach
-
-        def reconcile(kernel):
-            self.assertTrue(local_server.active(self.root)[0])
-            attach(kernel)
-            self.assertEqual(kernel.projects[pid]["state"], "pending")
+        registry = store.kernel.registry
+        hooks = fakes.Hooks()
+        hooks.actions["P1"] = Mock(side_effect=OSError("queda"))
+        with patch.object(registry, "hook", hooks), self.assertRaisesRegex(KernelError, "commit_unknown"):
             store.archive_project(pid)
-            store._write_json(registry, {"projects": {pid: {"state": "archived"}}})
-            attach(kernel)
+        self.assertFalse(store.get_entry(pid)["archived"])
+        self.assertIn("transition", json.loads(registry.path.read_bytes())["projects"][pid])
 
-        with (patch.object(runtime_owner.Lifecycle, "attach", reconcile),
+        observed = []
+        def observe(phase):
+            observed.append((phase, local_server.active(self.root)[0], store.stage_lock.held_by_me()))
+
+        with (patch.object(registry, "hook", observe),
               patch.object(windows_unattended, "preparation") as preparation):
             code, _, err = self.prepare(path)
         self.assertEqual(code, 1)
+        self.assertEqual(observed, [(point, True, True) for point in ("P2", "P3", "P4")])
+        self.assertTrue(store.get_entry(pid)["archived"])
         self.assertIn("arquivado", err)
         preparation.assert_not_called()
 
@@ -1306,7 +1320,9 @@ def detect_g8(name):
                 check_text(case, root, launcher=module)
             elif name == "S3":
                 check_receipt(case, root, module)
-        except AssertionError:
+        except AssertionError as exc:
+            if name == "S3" and str(exc) != "credencial sintetica em recibo retornado":
+                raise
             return 4
     return 0
 
