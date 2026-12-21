@@ -1335,7 +1335,9 @@ class ServerContract(unittest.TestCase):
         # Base 72cda21 mais POST /api/storage/accept-index. Preservar ordem e aninhamento.
         expected = {
             "api_projects": (143, "70bfd538a077dc248b8d690675c377b5300012a80d810f60a50103975a1e9c4f"),
-            "_dispatch_api": (59, "abcfaef7802af356d78606ead57768e3808dca3e2fed647c5e52eb952f933ad0"),
+            # E4/E5: + GET/PUT /api/preferences/roles (condicao de rota GET/PUT e guarda interna de PUT),
+            # cobertas por tests/test_coord_roles.py. As 59 condicoes anteriores seguem identicas.
+            "_dispatch_api": (61, "c0724eadd3c0f8ee9cc9495a4bdf94806392a361a3ae40a5946ddc304970283b"),
             "_route_admitted": (7, "853994eeac5c3d3b38a4a614d1ef398f8993dd1aa97b086eaf7d31e3931762f6"),
         }
         tree = ast.parse(Path(server.__file__).read_bytes())
