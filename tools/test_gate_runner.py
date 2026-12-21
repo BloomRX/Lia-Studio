@@ -1,0 +1,456 @@
+"""python -B -m unittest tools.test_gate_runner. Sem gates nem arquivos de evidência."""
+from contextlib import nullcontext, redirect_stdout
+import inspect
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, mock_open, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import gate_runner as gate
+
+
+BASE = Path(gate.ROOT.anchor) / "qa"
+TOOLS = (BASE / "env/Scripts/python.exe", BASE / "bin/node.exe", BASE / "git/git.exe")
+HEAD = "a" * 40
+CLEAN = {"head": HEAD, "clean": True}
+HOST = dict(ram_mib=16384, commit_mib=16384, disk_mib=4096, cores=4, cpu_percent=32)
+IDLE = dict(verify_alpha=0, kernel=0, engine=0, ambiguous=0)
+JOB = {"args": ["verify_alpha.py", "--part", "1"], "keys": ["locks"]}
+OK = "Ran 21 tests in 5s\nOK (skipped=1)\nCHECK_RESULT locks PASS\nOK: parte 1/10 concluída.\n"
+B20 = """== C2 ==
+ERROR: test_b20_policy_and_accounts (__main__.BarrierTests)
+subprocess.TimeoutExpired: Command 'test_locks.py --worker' timed out after 180 seconds
+FAILED (errors=1)
+CHECK_RESULT locks FAIL
+"""
+
+
+def result(rc=0, cpu=97):
+    return {"rc": rc, "job": {"job_active_processes": 0}, "duration_s": 190, "locks_end_s": 190,
+            "samples": [{"s": t, "locks": True, "cpu_percent": cpu} for t in (184, 186, 188)]}
+
+
+class Rules(unittest.TestCase):
+    def test_inventory(self):
+        plan = gate.inventory()
+        self.assertIn("locks", plan["part1"]["keys"])
+        self.assertNotIn("part11", plan)
+        self.assertEqual(plan["part8"]["args"], ["verify_alpha.py", "--part", "8"])
+        self.assertEqual(plan["kernel"]["args"], ["tests/p05/test_kernel.py", "-v"])
+        self.assertNotIn("recovery.py", str(plan))
+        self.assertIn("80e9b54 B1", plan["history"]["red"])
+        with patch.object(Path, "read_text", return_value="PARTS = ()"):
+            with self.assertRaises(gate.Blocked):
+                gate.literal("verify_alpha.py", "PARTS")
+
+    def test_external(self):
+        for value in ("", "local", gate.ROOT, gate.ROOT / "studio-runner-gates"):
+            with self.subTest(value=value), self.assertRaises(gate.Blocked):
+                gate.external(value)
+        with patch.object(Path, "exists", return_value=True), self.assertRaises(gate.Blocked):
+            gate.external(BASE)
+
+    def test_temp_length_and_write(self):
+        with patch.object(Path, "mkdir") as mkdir:
+            with self.assertRaisesRegex(gate.EnvironmentFault, "limite 40"):
+                with gate.scratch(BASE / ("a" * 41)):
+                    pass
+            mkdir.assert_not_called()
+        with (patch.object(Path, "mkdir"), patch.object(Path, "stat", return_value=SimpleNamespace(st_ino=2, st_dev=1)),
+              patch.object(Path, "resolve", lambda p, **kw: p),
+              patch.object(Path, "write_bytes", side_effect=PermissionError) as write,
+              patch.object(gate.shutil, "rmtree") as cleanup):
+            with self.assertRaises(PermissionError):
+                with gate.scratch(BASE):
+                    self.fail("TEMP sem permissão foi admitido")
+            write.assert_called_once()
+            cleanup.assert_called_once()
+
+    def test_exclusive(self):
+        from app.lia import windows_process_launch
+        create, close = Mock(return_value=456), Mock()
+        with (patch.object(gate.ctypes, "WinDLL", create=True),
+              patch.object(gate.ctypes, "set_last_error", create=True),
+              patch.object(gate.ctypes, "get_last_error", return_value=183, create=True),
+              patch.object(windows_process_launch, "bind", side_effect=[create, close])):
+            with self.assertRaisesRegex(gate.Blocked, "outro gate"):
+                with gate.exclusive():
+                    pass
+        close.assert_called_once_with(456)
+
+    def test_environment(self):
+        parent = {"SYSTEMROOT": str(BASE), "TEMP": "", "TMP": "x" * 180, "PATH": "errado",
+                  "GEMINI_API_KEY": "fake", "GOOGLE_API_KEY": "fake", "NODE_COMPILE_CACHE": "fake"}
+        with patch.object(gate.os, "environ", parent):
+            env = gate.environment(BASE, *TOOLS)
+        self.assertEqual(env["TEMP"], str(BASE))
+        self.assertEqual(env["TMP"], str(BASE))
+        self.assertEqual(env["PATH"].split(os.pathsep)[:3], [str(p.parent) for p in TOOLS])
+        self.assertFalse({"GEMINI_API_KEY", "GOOGLE_API_KEY", "NODE_COMPILE_CACHE"} & env.keys())
+        with (patch.object(os, "environ", env), patch.object(sys, "argv", ["-c", "verify_alpha.py"]),
+              patch("runpy.run_path") as launch):
+            exec(gate.BOOT, {})
+            launch.assert_called_once_with("verify_alpha.py", run_name="__main__")
+            self.assertEqual(os.environ["NODE_DISABLE_COMPILE_CACHE"], "1")
+
+    def test_tools(self):
+        probe = ["3.11.8", str(BASE / "env"), str(BASE / "base"), *map(str, TOOLS)]
+        with patch.object(Path, "is_file", return_value=False), self.assertRaises(gate.EnvironmentFault):
+            gate.check_tools({}, *TOOLS)
+        with patch.object(Path, "is_file", return_value=True), patch.object(gate, "query") as query:
+            query.side_effect = [json.dumps(probe), "v24.0.0", "git version 2"]
+            self.assertEqual(gate.check_tools({}, *TOOLS)["node"], "v24.0.0")
+            for pos, wrong in [(0, "3.14.3"), (2, probe[1]), (3, None), (4, str(TOOLS[0]))]:
+                changed = probe.copy()
+                changed[pos] = wrong
+                query.side_effect = [json.dumps(changed), "v24.0.0", "git version 2"]
+                with self.subTest(pos=pos), self.assertRaises(gate.Blocked):
+                    gate.check_tools({}, *TOOLS)
+
+    def test_git_and_processes(self):
+        with (patch.object(gate, "env_for"), patch.object(gate.engine_process, "run_command") as run):
+            run.side_effect = [subprocess.CompletedProcess([], 0, data.encode()) for data in
+                               (HEAD, "?? file", json.dumps(IDLE), "{}")]
+            self.assertEqual(gate.revision(TOOLS[-1], {}), dict(CLEAN, clean=False))
+            self.assertIn("--untracked-files=all", run.call_args.args[0])
+            self.assertEqual(gate.processes({"SYSTEMROOT": str(BASE)}), IDLE)
+            self.assertIn("SELECT ProcessId FROM", run.call_args.args[0][-1])
+            with self.assertRaises(gate.Blocked):
+                gate.processes({"SYSTEMROOT": str(BASE)})
+            run.side_effect = None
+            run.return_value = subprocess.CompletedProcess([], 9, b"")
+            with self.assertRaises(gate.Blocked):
+                gate.query(["git"], {})
+
+    def test_capacity(self):
+        limits = gate.resources.Limits()
+        self.assertEqual(gate.capacity(HOST, limits, 3), 3)
+        self.assertEqual(gate.capacity(dict(HOST, ram_mib=4700), limits, 4), 1)
+        for key in ("ram_mib", "commit_mib", "disk_mib"):
+            for value in (None, 3071):
+                with self.subTest(key=key, value=value), self.assertRaises(gate.Blocked):
+                    gate.capacity(dict(HOST, **{key: value}), limits, 2)
+
+    def test_supervisor(self):
+        process = Mock()
+        process.resource_usage.return_value = {"job_active_processes": 0}
+
+        def wait(timeout, on_tick, on_stdout, on_stderr, require_eof):
+            self.assertEqual(timeout, 6)
+            self.assertTrue(require_eof)
+            on_stdout(b"== C2 ==\n")
+            on_tick()
+            on_tick()
+            on_stdout(b"CHECK_RESULT locks FAIL\n")
+            on_stderr(b"error")
+            raise TimeoutError
+
+        process.wait.side_effect = wait
+        record = {"rc": None}
+        with (patch.object(gate.engine_process, "start", return_value=process),
+              patch.object(gate, "env_for"), patch.object(gate.resources, "sample", return_value=HOST),
+              patch.object(gate.time, "monotonic", side_effect=[0, 1, 2, 4, 6])):
+            self.assertIn("error", gate.supervise(["fake"], {}, 6, record))
+        self.assertEqual(record["timeout"], "externo")
+        self.assertEqual(record["duration_s"], 6)
+        self.assertEqual(record["locks_end_s"], 4)
+        self.assertEqual([s["s"] for s in record["samples"] if s["locks"]], [2])
+        process.close.assert_called_once()
+
+    def test_evidence(self):
+        for cpu, expected in ((98, gate.ENV), (94, gate.UNKNOWN), (None, gate.UNKNOWN)):
+            record = result(1, cpu)
+            self.assertEqual(gate.classify(JOB, B20, record, 95), expected)
+            self.assertEqual(record["timeout"], "B20")
+            self.assertEqual("proof" in record, expected == gate.ENV)
+        for change in ({"samples": []}, {"locks_end_s": 290}, {"job": None}):
+            self.assertEqual(gate.classify(JOB, B20, dict(result(1), **change), 95), gate.UNKNOWN)
+        self.assertEqual(gate.classify(JOB, B20 + "CHECK_RESULT core-1 FAIL\n", result(1), 95), gate.PRODUCT)
+        self.assertEqual(gate.classify(JOB, "timeout 180", result(1), 95), gate.UNKNOWN)
+        self.assertEqual(gate.classify(JOB, "", dict(result(None), timeout="externo"), 95), gate.ENV)
+        self.assertEqual(gate.classify(JOB, "CHECK_RESULT locks FAIL\n", result(), 95), gate.PRODUCT)
+
+    def test_no_false_green(self):
+        record = result()
+        self.assertIsNone(gate.classify(JOB, OK + "# skipped 3\n", record, 95))
+        self.assertEqual((record["ran"], record["skipped"], record["checks"], record["FAIL"]), (21, 4, 1, 0))
+        for log in ("", OK.replace("locks", "x"), OK.split("OK: parte")[0], OK + "NÃO EXECUTADO (Node.js"):
+            self.assertEqual(gate.classify(JOB, log, result(), 95), gate.UNKNOWN)
+        self.assertEqual(gate.classify({}, "OK", result(), 95), gate.UNKNOWN)
+        red = {"red": ["a B1", "b B1"]}
+        first = "a B1 RED (recorte histórico)\n"
+        self.assertEqual(gate.classify(red, first, result(), 95), gate.UNKNOWN)
+        self.assertIsNone(gate.classify(red, first + first.replace("a B1", "b B1"), result(), 95))
+
+    def test_direct_failure_and_skips(self):
+        record = result(1)
+        log = "Ran 8 tests in 1s\nFAILED (failures=2, errors=1, skipped=2)\n"
+        self.assertEqual(gate.classify({}, log, record, 95), gate.PRODUCT)
+        self.assertEqual((record["FAIL"], record["skipped"]), (3, 2))
+
+    def test_cli_error(self):
+        output = io.StringIO()
+        with redirect_stdout(output), patch.object(sys, "stderr", io.StringIO()):
+            self.assertEqual(gate.main(["--json", "--jobs", "0"]), 2)
+        self.assertEqual(json.loads(output.getvalue())["status"], "BLOCKED")
+
+
+class Workflow(unittest.TestCase):
+    """Exercita a CLI e os recibos em memória. Nenhum acesso a gates reais."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.official = gate.inventory()
+
+    def setUp(self):
+        self.files = {}
+        self.started = []
+        self.plan = {"part1": JOB}
+        self.replies = [(OK, result())]
+        self.hash_file = mock_open()
+        self.enterContext(patch.object(gate, "os", SimpleNamespace(
+            name="nt", environ={"SYSTEMROOT": str(BASE)}, pathsep=os.pathsep)))
+        self.enterContext(patch.object(gate, "inventory", return_value=self.plan))
+        self.enterContext(patch.object(gate, "owner_guard"))
+        self.enterContext(patch.object(gate, "exclusive", return_value=nullcontext()))
+        self.enterContext(patch.object(Path, "exists", return_value=False))
+        self.enterContext(patch.object(Path, "mkdir"))
+        self.enterContext(patch.object(Path, "open", self.hash_file))
+        self.enterContext(patch.object(Path, "write_text", autospec=True,
+                                       side_effect=lambda p, data, **kw: self.files.update({p.name: data})))
+        self.enterContext(patch.object(gate.shutil, "which", return_value=str(TOOLS[-1])))
+        self.enterContext(patch.object(gate.shutil, "disk_usage", return_value=SimpleNamespace(free=2**34)))
+        self.enterContext(patch.object(gate.resources, "sample", side_effect=lambda _: HOST.copy()))
+        self.enterContext(patch.object(gate, "check_tools", return_value={"python": "3.11.8"}))
+        self.active = self.enterContext(patch.object(gate, "processes", return_value=IDLE))
+        self.git = self.enterContext(patch.object(gate, "revision", return_value=CLEAN))
+        folders = iter(range(99))
+        self.enterContext(patch.object(gate, "scratch", side_effect=lambda p: nullcontext(p / str(next(folders)))))
+        self.enterContext(patch.object(gate, "supervise", side_effect=self.child))
+
+    def child(self, argv, env, timeout, record):
+        self.started.append((argv, env, timeout))
+        log, values = self.replies.pop(0)
+        record.update(values)
+        return log
+
+    def cli(self, *args, temp=str(BASE)):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            rc = gate.main(["--evidence", str(BASE / "report"), "--temp-root", temp, "--json",
+                            "--venv", str(BASE / "env"), "--node", str(TOOLS[1]), *args])
+        report = json.loads(output.getvalue())
+        self.assertEqual(rc, {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[report["status"]])
+        self.assertIn("resumo.txt", self.files)
+        self.assertIn("preflight.json", self.files)
+        self.assertIn("resumo.json", self.files)
+        self.assertEqual(report, json.loads(self.files["resumo.json"]))
+        return report
+
+    def test_receipt(self):
+        report = self.cli()
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(report["before"], report["after"])
+        writes = self.hash_file().write.call_args_list
+        self.assertEqual([c.args[0] for c in writes], [f"{s} HEAD={HEAD} clean=True\n" for s in ("before", "after")])
+        self.assertIn("part1.txt", self.files)
+        self.assertEqual(self.files["part1.txt"], OK)
+        self.assertIn("ran=21", self.files["resumo.txt"])
+        record, = report["parts"]["part1"]["attempts"]
+        argv, env, timeout = self.started[0]
+        self.assertEqual(record["argv"], argv)
+        self.assertEqual(record["environment"]["TEMP"], env["TMP"])
+        self.assertEqual(argv[-3:], JOB["args"])
+        self.assertEqual(timeout, 1500)
+        self.assertEqual(record["head"], HEAD)
+
+    def test_complete_inventory(self):
+        self.plan.update(self.official)
+        self.replies.clear()
+        total = sum("keys" in job for job in self.plan.values())
+        for job in self.plan.values():
+            if "keys" in job:
+                log = "".join(f"CHECK_RESULT {key} PASS\n" for key in job["keys"])
+                log += f"OK: parte {job['args'][-1]}/{total} concluída.\n"
+            elif "red" in job:
+                log = "".join(f"{pair} RED (recorte histórico)\n" for pair in job["red"])
+            else:
+                log = "Ran 1 test in 1s\nOK\n"
+            self.replies.append((log, result()))
+        report = self.cli()
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual(list(report["parts"]), list(self.official))
+        self.assertEqual(len(self.started), len(self.official))
+        for (argv, env, _), job in zip(self.started, self.official.values()):
+            self.assertEqual(argv[argv.index(gate.BOOT) + 1:], job["args"])
+            self.assertEqual(env["TEMP"], env["TMP"])
+
+    def test_invalid_and_partial(self):
+        report = self.cli("--part", "11")
+        self.assertFalse(self.started)
+        self.assertEqual(report["parts"]["part11"]["status"], gate.NOT_RUN)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.plan["kernel"] = {"args": ["tests/p05/test_kernel.py", "-v"]}
+        report = self.cli("--part", "1")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(report["parts"]["kernel"]["status"], gate.NOT_RUN)
+        self.assertEqual(len(self.started), 1)
+
+    def test_empty_temp(self):
+        report = self.cli(temp="")
+        self.assertEqual(report["classification"], gate.ENV)
+        self.assertIn("TEMP", report["reason"])
+        self.assertFalse(self.started)
+
+    def test_dirty(self):
+        self.git.return_value = dict(CLEAN, clean=False)
+        report = self.cli()
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertFalse(report["before"]["clean"])
+        self.assertFalse(self.started)
+
+    def test_changed(self):
+        for final in (dict(CLEAN, head="b" * 40), dict(CLEAN, clean=False)):
+            self.replies = [(OK, result())]
+            self.git.side_effect = [CLEAN, CLEAN, final]
+            report = self.cli()
+            self.assertEqual(report["after"], final)
+            self.assertEqual(report["status"], "BLOCKED")
+
+    def test_active(self):
+        for key in IDLE:
+            self.active.return_value = {**IDLE, key: 1}
+            report = self.cli()
+            self.assertEqual(report["preflight"][0]["active"][key], 1)
+            self.assertEqual(report["status"], "BLOCKED")
+            self.assertFalse(self.started)
+
+    def test_retry(self):
+        self.replies.insert(0, (B20, result(1)))
+        report = self.cli("--retry", "--jobs", "4")
+        self.assertEqual(report["status"], "PASS")
+        row = report["parts"]["part1"]
+        self.assertEqual(row["classification"], gate.ENV)
+        self.assertEqual([r["rc"] for r in row["attempts"]], [1, 0])
+        self.assertEqual(self.files["part1.txt"], B20)
+        self.assertEqual(self.files["part1.retry.txt"], OK)
+        self.assertEqual(self.started[0][0], self.started[1][0])
+        self.assertNotEqual(self.started[0][1]["TEMP"], self.started[1][1]["TEMP"])
+        self.assertEqual([(p["slots"], p["retry"]) for p in report["preflight"]], [(1, False), (1, True)])
+
+    def test_no_retry_or_no_proof(self):
+        self.replies = [(B20, result(1))]
+        self.assertEqual(self.cli()["status"], "FAIL")
+        self.assertEqual(len(self.started), 1)
+        for log, expected in (("erro", gate.UNKNOWN), ("CHECK_RESULT locks FAIL", gate.PRODUCT)):
+            self.replies = [(log, result(1)), (OK, result())]
+            report = self.cli("--retry")
+            self.assertEqual(report["parts"]["part1"]["classification"], expected)
+            self.assertEqual(report["status"], "FAIL")
+
+    def test_repeat_is_product(self):
+        self.replies = [(B20, result(1)), (B20, result(1))]
+        report = self.cli("--retry")
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["parts"]["part1"]["classification"], gate.PRODUCT)
+        self.assertEqual(len(self.started), 2)
+
+    def test_retry_needs_same_clean_head(self):
+        self.replies.insert(0, (B20, result(1)))
+        self.git.side_effect = [CLEAN, CLEAN, dict(CLEAN, head="f" * 40), CLEAN]
+        report = self.cli("--retry")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(len(self.started), 1)
+
+    def test_batches(self):
+        self.plan.update({k: {"args": [v]} for k, v in list(gate.DIRECT.items())[:3]})
+        self.replies.extend([("Ran 1 test in 1s\nOK\n", result()) for _ in range(3)])
+        report = self.cli("--jobs", "2")
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual([s["slots"] for s in report["preflight"]], [1, 2, 2])
+        self.assertEqual([t for _, _, t in self.started], [1500, 900, 900, 900])
+        self.assertEqual(len({env["TEMP"] for _, env, _ in self.started}), 4)
+
+    def test_reduced_parallelism_and_isolated_retry(self):
+        self.plan.clear()
+        self.plan.update({k: {"args": [v]} for k, v in list(gate.DIRECT.items())[:3]})
+        success = "Ran 1 test in 1s\nOK\n"
+        self.replies = [("", dict(result(None), timeout="externo"))] + [(success, result()) for _ in range(3)]
+        with patch.object(gate.resources, "sample", side_effect=lambda _: dict(HOST, ram_mib=6400)):
+            report = self.cli("--jobs", "5", "--retry")
+        self.assertEqual(report["status"], "PASS")
+        self.assertEqual([(p["slots"], p["retry"]) for p in report["preflight"]],
+                         [(2, False), (1, True), (2, False)])
+        self.assertEqual(self.started[0][0], self.started[2][0])
+
+    def test_failed_supervision_blocks_without_retry(self):
+        self.replies = [(OK, dict(result(), job={"job_active_processes": 1}))]
+        report = self.cli("--retry")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(report["parts"]["part1"]["classification"], gate.UNKNOWN)
+
+    def test_busy_on_retry(self):
+        self.replies = [(B20, result(1))]
+        self.active.side_effect = [IDLE, dict(IDLE, engine=1)]
+        report = self.cli("--retry")
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(len(self.started), 1)
+
+
+class Mutants(unittest.TestCase):
+    def test_each_function(self):
+        # A mudança precisa produzir falha de asserção. Um erro da fixture não conta.
+        cases = [
+            ("literal", "or not values[0]", "", Rules.test_inventory),
+            ("inventory", '"tests/p05/" + file', '"tests/p05/recovery.py"', Rules.test_inventory),
+            ("external", "or any(", "or False and any(", Rules.test_external),
+            ("scratch", "probe.write_bytes(b\"ok\")", "raise PermissionError", Rules.test_temp_length_and_write),
+            ("exclusive", "== 183", "== 0", Rules.test_exclusive),
+            ("environment", '"TEMP", "TMP"', '"TEMP", "TMP", "GEMINI_API_KEY"', Rules.test_environment),
+            ("query", "if result.returncode:", "if False:", Rules.test_git_and_processes),
+            ("revision", "--untracked-files=all", "--untracked-files=no", Rules.test_git_and_processes),
+            ("processes", "SELECT ProcessId FROM", "SELECT * FROM", Rules.test_git_and_processes),
+            ("check_tools", 'not version.startswith("3.11.")', "False", Rules.test_tools),
+            ("capacity", "// limits.ram_mib", "// 100", Rules.test_capacity),
+            ("supervise", "require_eof=True", "require_eof=False", Rules.test_supervisor),
+            ("supervise", "+ 2:", "+ 4:", Rules.test_supervisor),  # tick
+            ("supervise", 'record["locks_end_s"] = round', 'record["locks_end_s"] = 1 + round',
+             Rules.test_supervisor),  # stdout
+            ("classify", ">= cpu_limit", ">= 90", Rules.test_evidence),
+            ("classify", '== job["keys"]', '!= []', Rules.test_no_false_green),
+            ("decide", "in (None, ENV)", "in (None, ENV, UNKNOWN)", Workflow.test_no_retry_or_no_proof),
+            ("decide", 'classification=PRODUCT', 'classification=ENV', Workflow.test_repeat_is_product),
+            ("attempt", "options.part_timeout", "options.direct_timeout", Workflow.test_receipt),
+            ("checkpoint", 'state["head"] != report["before"]["head"]', 'False', Workflow.test_changed),
+            ("preflight", 'info["git"] != report["before"]', 'False', Workflow.test_retry_needs_same_clean_head),
+            ("preflight", 'any(info["active"].values())', 'False', Workflow.test_active),
+            ("save", '"resumo.txt"', '"incompleto.txt"', Workflow.test_receipt),
+            ("schedule", "if options.retry and not retry:", "if False:", Workflow.test_retry),
+            ("run", 'elif NOT_RUN in states:', 'elif False:', Workflow.test_invalid_and_partial),
+            ("main", '"PASS": 0', '"PASS": 1', Workflow.test_receipt),
+        ]
+        actual = {name for name, fn in inspect.getmembers(gate, inspect.isfunction)
+                  if fn.__module__ == gate.__name__}
+        self.assertEqual({name for name, *_ in cases}, actual)
+        for name, old, new, method in cases:
+            with self.subTest(function=name, original=old):
+                source = inspect.getsource(getattr(gate, name))
+                self.assertEqual(source.count(old), 1)
+                scope = {}
+                exec(compile(source.replace(old, new), "<mutante>", "exec"), vars(gate), scope)
+                suite = Workflow if method.__qualname__.startswith("Workflow.") else Rules
+                with patch.object(gate, name, scope[name]):
+                    outcome = suite(method.__name__).run()
+                self.assertFalse(outcome.errors, outcome.errors)
+                self.assertTrue(outcome.failures, "mutante sobreviveu")
+
+
+if __name__ == "__main__":
+    unittest.main()
