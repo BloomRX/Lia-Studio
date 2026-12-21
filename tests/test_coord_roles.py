@@ -445,3 +445,7 @@ class Projection(Fixture):
         self.tasks["bad"]["history"] = [{"event": "dispatch", "profile": key, "at": (self.now + dt.timedelta(seconds=1)).isoformat()}]
         self.source.write_text(json.dumps({"version": 1, "tasks": self.tasks}), encoding="utf-8")
         self.assertFalse(self.run_pass()["proposals"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -58,3 +58,7 @@ class Mutants(unittest.TestCase):
             with self.subTest(function=mutation[1]):
                 self.check(cases.Projection, *mutation)
         self.check(cases.Roles, accounts, "homes", 'studio.digest(payload) != contract.get("sha256")', "False", "contract")
+
+
+if __name__ == "__main__":
+    unittest.main()

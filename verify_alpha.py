@@ -62,6 +62,9 @@ CHECKS = {
     "coord_copy": ("Coordenação, histórico e cópias", [sys.executable, "tests/test_coord_copy.py"]),
     "coord_mutants": ("Mutantes da coordenação", [sys.executable, "tests/test_coord_mutants.py"]),
     "coord_review": ("Revisao independente da coordenacao", [sys.executable, "tests/test_coord_review.py"]),
+    "coord_roles": ("Contas como fonte unica e papeis independentes (E4/E5)", [sys.executable, "tests/test_coord_roles.py"]),
+    "coord_roles_mutants": ("Mutantes das contas e dos papeis (E4/E5)", [sys.executable, "tests/test_coord_roles_mutants.py"]),
+    "coord_roles_ui": ("Papeis nas configuracoes (E4/E5)", ["node", "tests/test_coord_roles.cjs"]),
     "sandbox": ("Bancada isolada e controles negativos", [sys.executable, "tests/p05/test_sandbox.py"]),
     "locks": ("C2", [sys.executable, "tests/p05/test_locks.py", "-v"]),
     "runtime_owner": ("Dono exclusivo do armazenamento do Studio", [sys.executable, "tests/p05/test_runtime_owner.py"]),
@@ -160,7 +163,7 @@ PARTS = (
     ("Políticas, Tool Registry e diagnóstico de engine", ("permissions", "registry", "runtime_policy", "engine_probe", "app_discovery", "engine_inspection", "unity_inspection", "external_inspection", "unreal_plugins", "godot", "engine_process", "process_cleanup", "windows_appcontainer", "windows_msvc_containment")),
 ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_toolchain_containment", "unreal_build_containment", "unreal_build_execution", "unreal_worker_inputs", "headless", "headless_recovery", "development_policy_cli", "headless_request_cli", "worker_engine", "resource_admission", "admission_queue", "windows_graphics_pressure", "resource_archives", "studio_knowledge", "knowledge_regression", "unreal_development_resources", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "codex_transport", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "drafts", "draft_jobs")),
-    ("Integração, desktop falso, compilação e UI", ("coord", "coord_alethe", "coord_b", "coord_copy", "coord_mutants", "coord_review",
+    ("Integração, desktop falso, compilação e UI", ("coord", "coord_alethe", "coord_b", "coord_copy", "coord_mutants", "coord_review", "coord_roles", "coord_roles_mutants", "coord_roles_ui",
         "integration", "assets", "asset_requests", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "hygiene_report", "desktop", "dependency_layers", "parts", "compile", "ui", "preferences", "v2_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "unreal_ui", "js")),
 )
 
@@ -244,7 +247,7 @@ def run_check(key: str) -> bool:
         index = int(key.split("-")[1]) - 1
         return check(PARTS[index][0], [sys.executable, "tests/test_core.py", "-q", *CORE_PARTS[index]])
     label, command = CHECKS[key]
-    if key in ("ui", "v2_ui", "js", "start_routes_ui", "animation_ui", "unreal_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui"):
+    if key in ("ui", "v2_ui", "js", "start_routes_ui", "animation_ui", "unreal_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "coord_roles_ui"):
         node = shutil.which("node")
         if not node:
             print(f"\n== {label}: NÃO EXECUTADO (Node.js indisponível) ==", flush=True)
