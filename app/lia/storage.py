@@ -37,17 +37,19 @@ RECOVERY_ACTION = ("Gravações bloqueadas. Verifique o espaço e as permissões
                    "e confira a Integridade em Dados locais antes de repetir a ação.")
 SCHEMA_VERSION = 2
 PREFERENCES_FILE = "preferences.json"
+ROLES_FILE = "coordination_profiles.json"
+CAPABILITIES_FILE = "agent_capabilities.json"
 PROJECT_TYPES = ("game", "app", "sdk", "research", "art", "other")
 _ROOT_STATES = weakref.WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
-_EXACT_JSON_FILES = {name + suffix for name in (PREFERENCES_FILE, INDEX_FILE, "decisions.json")
+_EXACT_JSON_FILES = {name + suffix for name in (PREFERENCES_FILE, ROLES_FILE, CAPABILITIES_FILE, INDEX_FILE, "decisions.json")
                      for suffix in ("", ".bak")}
 _EXACT_FILES = _EXACT_JSON_FILES | {
     "PROJECT_BRIEF.md", "EXECUTION_BRIEF.md", "GDD.md", "SCOPE.md", "DECISIONS.md",
     "REFERENCIAS.md", "JOURNAL.md",
 }
 GLOBAL_FILES = {"lia_settings.json", "runtime_policy.json", "combo_declarations.json", "gateway_connection.json",
-                "agent_accounts.json", PREFERENCES_FILE}
+                "agent_accounts.json", PREFERENCES_FILE, ROLES_FILE, CAPABILITIES_FILE}
 
 # Documentos em Markdown (editáveis pelo Dev) e dados estruturados (JSON).
 MARKDOWN_DOCS = [
@@ -203,7 +205,11 @@ def _validate_description(value: str) -> None:
 def _decode_json(text: str, name: str) -> Any:
     """Lê v1 sem envelope e v2 com envelope, sem regravar ao ler."""
     try:
-        raw = json.loads(text)
+        if name in (ROLES_FILE, CAPABILITIES_FILE):
+            from .coord.policy import _unique
+            raw = json.loads(text, object_pairs_hook=_unique)
+        else:
+            raw = json.loads(text)
     except (ValueError, RecursionError) as exc:
         raise StorageError(f"JSON inválido em {name}; restaure o backup após revisão") from exc
     if name == INDEX_FILE:
@@ -218,6 +224,9 @@ def _decode_json(text: str, name: str) -> Any:
             validate_project_type(entry.get("project_type", "game"))
             _validate_description(entry.get("description", ""))
         return _Index(raw, text)
+    if name in (ROLES_FILE, CAPABILITIES_FILE) and (
+            type(raw) is not dict or set(raw) != {"schema_version", "data"}):
+        raise StorageError("estrutura inválida nas preferências de agentes")
     if isinstance(raw, dict) and "schema_version" in raw:
         if name == PREFERENCES_FILE and raw["schema_version"] == SCHEMA_VERSION and set(raw) != {"schema_version", "data"}:
             raise StorageError("estrutura inválida nas preferências gerais")
@@ -230,6 +239,9 @@ def _decode_json(text: str, name: str) -> Any:
     if name == PREFERENCES_FILE:
         from . import preferences
         preferences.validate(raw)
+    if name in (ROLES_FILE, CAPABILITIES_FILE):
+        from . import coordination_profiles
+        coordination_profiles.validate(raw, name)
     return raw
 
 
@@ -673,9 +685,12 @@ def _under_stage_lock(operation):
 
 
 class Storage:
-    def __init__(self, projects_dir: Optional[Path] = None):
+    def __init__(self, projects_dir: Optional[Path] = None, *, create=True):
         self._projects_dir = (projects_dir or default_projects_dir()).resolve()
-        self._projects_dir.mkdir(parents=True, exist_ok=True)
+        if create:
+            self._projects_dir.mkdir(parents=True, exist_ok=True)
+        elif not self._projects_dir.is_dir():
+            raise StorageError("armazenamento do Studio indisponível")
         # A identidade física distingue uma pasta recriada no mesmo caminho.
         key = self._root_key = _root_key(self._projects_dir)
         with _LOCK_GUARD:

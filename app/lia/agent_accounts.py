@@ -987,6 +987,13 @@ def _remember_identity(storage, account_id, status, *, enroll=True):
         }
         _save(storage, data)
         _AUTH[_key(storage, account_id)] = status
+        # O schema do cadastro continua legível pelo Studio anterior. A prova
+        # derivada é dispensável para a autenticação e nunca contém a franquia.
+        from . import coordination_profiles
+        try:
+            coordination_profiles.remember_catalog(storage, account_id, data["accounts"], status)
+        except (OSError, StorageError):
+            pass  # A verificação agora difere da prova antiga. A seleção fica bloqueada.
 
 
 def confirm_identity(storage, account_id, row, exe):

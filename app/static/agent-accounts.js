@@ -363,6 +363,124 @@ function bindHygieneSection(current) {
   };
 }
 
+function bindRolePreferences(current, accounts) {
+  const form = document.getElementById("role-form");
+  const fields = document.getElementById("role-fields");
+  const owner = document.getElementById("role-owner");
+  const local = document.getElementById("role-local");
+  const notice = document.getElementById("role-status");
+  const titles = {chat: "Principal / chat", coordinator: "Coordenador", executors: "Executores e subagentes"};
+  const levels = {low: "Baixo", medium: "Médio", high: "Alto", xhigh: "Muito alto", max: "Máximo", minimal: "Mínimo"};
+  let revision, busy = false;
+  const editors = new Map();
+  const changed = new Set();
+  function element(tag, props, ...children) {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children);
+    return node;
+  }
+  function render(data) {
+    revision = data.revision;
+    editors.clear();
+    changed.clear();
+    fields.replaceChildren();
+    for (const [role, title] of Object.entries(titles)) {
+      const group = element("fieldset", {}, element("legend", {}, title));
+      const multiple = role === "executors";
+      const options = data.options.filter(o => (!o.pending || multiple) && (role === "chat" || o.agent !== "ollama"));
+      const entries = new Set();
+      editors.set(role, () => {
+        const selected = [...entries].map(read => read()).filter(Boolean);
+        return multiple ? selected : selected[0] || null;
+      });
+      const rows = element("div", {});
+      group.append(rows);
+      function add(item) {
+        const saved = item?.selection;
+        const choices = [...options];
+        if (saved && !choices.some(o => o.account_id === saved.account_id)) {
+          choices.push({...saved, models: {}, reason: item.reason});
+        }
+        const account = element("select", {}, new Option("Sem seleção", ""));
+        for (const option of choices) {
+          const name = accounts().find(a => a.id === option.account_id)?.name;
+          const label = option.agent === "ollama" ? "Ollama local" : option.pending ? option.agent :
+            option.agent + " · " + (name || option.account_id.slice(0, 8));
+          account.append(new Option(label + (option.reason ? " · indisponível" : ""), option.account_id));
+        }
+        account.value = saved?.account_id || "";
+        const model = element("select", {});
+        const effort = element("select", {});
+        const status = element("p", {role: "status"});
+        const selected = () => choices.find(o => o.account_id === account.value);
+        const read = () => selected() && ({agent: selected().agent, account_id: account.value,
+          model: model.value, effort: effort.value});
+        entries.add(read);
+        function fillEffort(value = "") {
+          const supported = selected()?.models[model.value] || [];
+          const available = Array.isArray(supported) ? supported : [];
+          effort.replaceChildren(new Option("Padrão", ""),
+            ...available.map(id => new Option(levels[id] || id, id)));
+          if (value && !available.includes(value)) effort.append(new Option(value + " · indisponível", value));
+          effort.value = value;
+          effort.disabled = !available.length && !value;
+        }
+        function fillModel(value = "") {
+          const names = Object.keys(selected()?.models || {});
+          model.replaceChildren(new Option("Padrão", ""), ...names.map(id => new Option(id, id)));
+          if (value && !names.includes(value)) model.append(new Option(value + " · indisponível", value));
+          model.value = value;
+          model.disabled = !names.length && !value;
+        }
+        function edit() {
+          changed.add(role);
+          status.textContent = selected()?.reason ? "Indisponível · " + selected().reason : "Alteração sem salvar.";
+        }
+        account.onchange = () => { fillModel(); fillEffort(); edit(); };
+        model.onchange = () => { fillEffort(); edit(); };
+        effort.onchange = edit;
+        fillModel(saved?.model);
+        fillEffort(saved?.effort);
+        status.textContent = item?.available ? "Disponível para seleção." : "Indisponível · " + (item?.reason || "Escolha uma conta.");
+        const row = element("div", {className: "row"}, element("label", {}, "Conta ", account),
+          element("label", {}, "Modelo ", model), element("label", {}, "Esforço de raciocínio ", effort), status);
+        if (multiple) row.append(element("button", {type: "button", className: "ghost", onclick() {
+          entries.delete(read);
+          changed.add(role);
+          row.remove();
+        }}, "Retirar da seleção"));
+        rows.append(row);
+      }
+      if (multiple) {
+        data.roles[role].forEach(add);
+        group.append(element("button", {type: "button", className: "ghost", onclick: () => add()}, "Adicionar executor"));
+      } else add(data.roles[role]);
+      fields.append(group);
+    }
+    fields.append(element("button", {type: "button", onclick: () => transfer(true)}, "Salvar papéis"));
+  }
+  async function transfer(save) {
+    if (!current() || busy) return;
+    if (save && !changed.size) { notice.textContent = "Nenhuma alteração."; return; }
+    if (!owner.value) { notice.textContent = "Informe a credencial do proprietário para esta operação."; owner.focus(); return; }
+    const headers = {Authorization: "Bearer " + owner.value};
+    owner.value = "";
+    if (local.checked) headers["X-Lia-Probe-Local"] = "1";
+    const body = save ? {version: 1, revision, roles: Object.fromEntries([...changed].map(k => [k, editors.get(k)()]))} : undefined;
+    busy = fields.disabled = true;
+    notice.textContent = "Consultando o Studio…";
+    try {
+      const result = await api(save ? "PUT" : "GET", "/api/preferences/roles", body, headers);
+      if (!current()) return;
+      render(result);
+      notice.textContent = save ? "Papéis salvos." : "Papéis carregados.";
+    } catch (error) {
+      if (current()) notice.textContent = "Indisponível · " + error.message;
+    } finally { busy = fields.disabled = false; }
+  }
+  form.onsubmit = event => { event.preventDefault(); return transfer(false); };
+}
+
 let accountDraft;
 async function renderAgentAccounts(container = view) {
   const current = beginRender();
@@ -395,6 +513,18 @@ async function renderAgentAccounts(container = view) {
       <div id="executor-list"></div>
     </section>
     </div>
+    <details class="card">
+      <summary>Contas e modelos por papel</summary>
+      <p>Escolha cada papel separadamente. Salvar não inicia agentes nem concede permissões.</p>
+      <form id="role-form" autocomplete="off">
+        <label>Credencial do proprietário para esta operação
+          <input id="role-owner" type="password" autocomplete="new-password" required /></label>
+        <label><input type="checkbox" id="role-local" /> Consultar modelos do Ollama local</label>
+        <button type="submit" class="ghost">Carregar papéis</button>
+      </form>
+      <p id="role-status" role="status"></p>
+      <fieldset id="role-fields"></fieldset>
+    </details>
     <section class="card" aria-labelledby="hygiene-heading">
       <h2 id="hygiene-heading">Supervisão — Higiene operacional</h2>
       <button id="hygiene-refresh" class="ghost" type="button">Consultar relatório</button>
@@ -406,6 +536,7 @@ async function renderAgentAccounts(container = view) {
   const verify = document.getElementById("executor-verify");
   const versionStatus = document.getElementById("executor-status");
   let data = { accounts: [], agents: [] };
+  bindRolePreferences(current, () => data.accounts);
   let checkingVersions = false;
   verify.onclick = async () => {
     if (!current() || verify.disabled) return;

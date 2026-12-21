@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlparse
 
 from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
-from .lia import hygiene_report, preferences
+from .lia import coordination_profiles, hygiene_report, preferences
 from .lia.env_contract import owner_guard, redact
 from .lia.kernel import KernelError
 from .lia.storage import (FieldError, PREFERENCES_FILE, ProjectTransitionError, RECOVERY_ACTION, Storage, StorageError,
@@ -96,8 +96,12 @@ def _read_body(handler) -> Dict[str, Any]:
         return {}
     raw = handler.rfile.read(length)
     try:
-        value = json.loads(raw.decode("utf-8"))
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        if urlparse(getattr(handler, "path", "")).path.rstrip("/") == "/api/preferences/roles":
+            from .lia.coord.policy import _unique
+            value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+        else:
+            value = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError) as exc:
         raise StorageError("corpo JSON inválido") from exc
     if not isinstance(value, dict):
         raise StorageError("corpo JSON deve ser um objeto")
@@ -108,6 +112,8 @@ def _send_json(handler, payload: Any, status: int = 200) -> None:
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
+    if urlparse(getattr(handler, "path", "")).path.rstrip("/") == "/api/preferences/roles":
+        handler.send_header("Cache-Control", "no-store")
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
@@ -992,6 +998,13 @@ class Handler(BaseHTTPRequestHandler):
                 return {"catalog": providers.provider_catalog()}, 200
             if parts == ["api", "preferences"] and method == "GET":
                 return preferences.read(storage), 200
+            if parts == ["api", "preferences", "roles"] and method in ("GET", "PUT"):
+                _require_local_owner(self)
+                if method == "PUT" and type(body) is not dict:
+                    raise StorageError("informe as preferências de papéis")
+                return coordination_profiles.preferences(
+                    storage, body if method == "PUT" else None,
+                    probe_local=self.headers.get("X-Lia-Probe-Local") == "1"), 200
             if ((parts == ["api", "preferences"] and method == "PUT") or
                     (parts == ["api", "preferences", "recover"] and method == "POST")):
                 if not _local_engine_access(self):

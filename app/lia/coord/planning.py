@@ -6,6 +6,7 @@ import hashlib
 from pathlib import Path
 import sys
 
+from .. import agent_budget
 from . import policy, resources
 
 PENDING = {"queued", "blocked", "interrupted"}
@@ -134,6 +135,48 @@ def account_map(api, queue, config):
         return {}
 
 
+def budget_reason(task, rule):
+    """Apenas recibos estruturados. Não abrir o plano, prompts ou sessões."""
+    budget = {"maxCalls": 1, **rule.get("budget", {})}
+    if ("maxEstimatedPromptTokens" in budget or "maxReportedTokens" in budget) and "estimated_prompt_tokens" not in rule:
+        return "agent_budget_unknown"
+    records = []
+    for event in task["history"]:
+        for receipt in event.get("worker_receipts") or ():
+            tokens = receipt.get("tokens")
+            known = type(tokens) is int and tokens >= 0
+            records.append({"result": {"observation": {"counted_tokens": tokens if known else None,
+                                                       "tokens_complete": known}}})
+    if task["attempts"] > len(records):
+        if task["attempts"] >= budget["maxCalls"]:
+            return "agent_budget_calls"
+        records.append({})  # Falta cobertura. Não inferir tokens de tentativas antigas.
+    try:
+        agent_budget.check(agent_budget.validate(budget), records, rule.get("estimated_prompt_tokens", 0))
+    except agent_budget.Blocked as exc:
+        return exc.code
+    return None
+
+
+def role_status(api, queue, config, now, busy, decision):
+    """Aplica as restrições adicionais da fila aos papéis que usam perfis mapeados."""
+    result = {}
+    labels = {aid: label for label, aid in config["studio_bindings"].items()}
+    for role, value in config["studio_roles"].items():
+        entries = []
+        for status in value if role == "executors" else [value]:
+            reason = status["reason"]
+            label = labels.get((status["selection"] or {}).get("account_id"))
+            if not reason and label:
+                _, reason = policy.select(api, queue, config, config["studio_labels"], now,
+                                          busy, [label], api.COSTS["small"])
+            if not reason and decision == "segurar":
+                reason = "Recursos insuficientes ou sem medição."
+            entries.append({**status, "available": reason is None, "reason": reason})
+        result[role] = entries if role == "executors" else entries[0]
+    return result
+
+
 def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
     tasks = queue.tasks
     rules = config.get("tasks", {})
@@ -155,6 +198,7 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
             if event.get("coord_account") in policy.LABELS:
                 busy.add(event["coord_account"])
 
+    active_accounts = busy.copy()
     dispatch, proposals = {}, {}
     reserved = 0
     # Propostas com runtime desligado não podem ocupar o lugar de um gate local.
@@ -177,9 +221,15 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
                 waiting[name] = "slot_pesado" if Path(gate["heavy_lock"]).exists() else "recursos"
                 continue
         else:
-            homes = task.get("codex_homes", [task["env"].get("CODEX_HOME")])
+            homes = task.get("codex_homes", [task.get("env", {}).get("CODEX_HOME")])
             candidates = [labels[Path(p)] for p in homes if p and Path(p) in labels
                           and labels[Path(p)] in rule.get("profiles", policy.LABELS)]
+            if "studio_executors" in config:
+                reason = budget_reason(task, rule)
+                candidates = [label for label in candidates if label in config["studio_executors"]]
+                if reason or not candidates:
+                    waiting[name] = reason or "executor_indisponivel"
+                    continue
             memory = cost.memory_mib
         account = None
         if candidates is not None:
@@ -211,6 +261,11 @@ def plan(api, queue, config, allowlist, snapshot, now, *, labels=None):
     decision = resources.decision(snapshot, limits)
     if not dispatch and not proposals and "recursos" in waiting.values():
         decision = "segurar"
-    return {"available": available, "waiting": waiting, "conflicts": conflicts,
+    profiles = {}
+    if "studio_roles" in config:
+        profiles = {"accounts_sha256": config["accounts_sha256"], "contract_sha256": config["contract_sha256"],
+                    "roles": role_status(api, queue, config, now, active_accounts, decision),
+                    "executors": {name: config["studio_executors"][label] for name, label in proposals.items()}}
+    return {**profiles, "available": available, "waiting": waiting, "conflicts": conflicts,
             "dispatch": dispatch, "proposals": proposals, "resources": snapshot,
             "decision": decision}

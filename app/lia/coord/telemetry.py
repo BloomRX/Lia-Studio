@@ -5,7 +5,7 @@ import datetime as dt
 import json
 
 from .. import agent_accounts
-from . import policy, resources
+from . import accounts, policy, resources
 
 FILE = "coord-quota.json"
 
@@ -27,6 +27,8 @@ def official(api, result):
 
 
 def generate(api, queue, config, now, source=None):
+    if accounts.adopted(queue.directory):
+        raise ValueError("franquia fornecida diretamente pelo Studio")
     labels = policy.accounts(api, queue.directory, config)
     ttl = resources.Limits(**config.get("limits", {})).quota_ttl_seconds
     profiles = {"codex-" + api.profile_key(p)[:16]: label for p, label in labels.items()}
@@ -86,6 +88,9 @@ def generate(api, queue, config, now, source=None):
 
 
 def attach(api, queue, config, now):
+    if accounts.adopted(queue.directory):
+        current = accounts.attach(api, queue, config, now)
+        return _after_usage(queue, current, current["observations"])
     cache = api.read_record(queue.directory / FILE)
     if cache is None:
         return config
@@ -96,6 +101,10 @@ def attach(api, queue, config, now):
         expiry = policy._timestamp(row.get("expires_at"))
         if expiry and now < expiry and row.get("source") in ("rateLimits", "alethe"):
             observed[key] = row
+    return _after_usage(queue, config, observed)
+
+
+def _after_usage(queue, config, observed):
     # O mapa de permissões não pode ressuscitar um saldo anterior ao uso
     # mais recente do perfil, mesmo dentro do TTL.
     stamps = {key: policy._timestamp(row.get("collected_at")) for key, row in observed.items()}
