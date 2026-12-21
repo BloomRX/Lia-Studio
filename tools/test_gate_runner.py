@@ -130,6 +130,19 @@ class Rules(unittest.TestCase):
             launch.assert_called_once_with("verify_alpha.py", run_name="__main__")
             self.assertEqual(os.environ["NODE_DISABLE_COMPILE_CACHE"], "1")
 
+    def test_environment_forwards_only_alethe_queue(self):
+        queue = str(BASE / "alethe/queue.py")
+        parent = {"SYSTEMROOT": str(BASE), "ALETHE_QUEUE_PY": queue, "ALETHE_QUEUE_DIR": "x", "HOME": "h"}
+        with patch.object(gate.os, "environ", parent), patch.object(Path, "is_file", return_value=True):
+            env = gate.environment(BASE, *TOOLS)
+        self.assertEqual(env.get("ALETHE_QUEUE_PY"), queue)
+        self.assertFalse({"ALETHE_QUEUE_DIR", "HOME"} & env.keys())
+        with patch.object(gate.os, "environ", parent), patch.object(Path, "is_file", return_value=False):
+            self.assertNotIn("ALETHE_QUEUE_PY", gate.environment(BASE, *TOOLS))
+        parent["ALETHE_QUEUE_PY"] = "queue.py"
+        with patch.object(gate.os, "environ", parent), patch.object(Path, "is_file", return_value=True):
+            self.assertNotIn("ALETHE_QUEUE_PY", gate.environment(BASE, *TOOLS))
+
     def test_tools(self):
         probe = ["3.11.8", str(BASE / "env"), str(BASE / "base"), *map(str, TOOLS)]
         with patch.object(Path, "is_file", return_value=False), self.assertRaises(gate.EnvironmentFault):
@@ -218,6 +231,30 @@ class Rules(unittest.TestCase):
         first = "a B1 RED (recorte histórico)\n"
         self.assertEqual(gate.classify(red, first, result(), 95), gate.UNKNOWN)
         self.assertIsNone(gate.classify(red, first + first.replace("a B1", "b B1"), result(), 95))
+
+    def test_missing_systemroot(self):
+        with patch.object(gate.os, "environ", {}):
+            try:
+                gate.environment(BASE, *TOOLS)
+            except gate.EnvironmentFault as exc:
+                self.assertIn("SYSTEMROOT", str(exc))
+            except KeyError:
+                self.fail("KeyError solto")
+            else:
+                self.fail("deveria falhar")
+
+    def test_alethe_skip_is_omitted_coverage(self):
+        job = {"args": ["verify_alpha.py", "--part", "10"], "keys": ["coord_b", "coord_roles", "coord_roles_mutants"]}
+        def log(b, r, m):
+            return (f"Ran 3 tests in 1s\nOK{b}\nCHECK_RESULT coord_b PASS\nRan 3 tests in 1s\nOK{r}\n"
+                    f"CHECK_RESULT coord_roles PASS\nRan 2 tests in 1s\nOK{m}\nCHECK_RESULT coord_roles_mutants PASS\n"
+                    "OK: parte 10/10 concluída.\n")
+        skip = " (skipped=1)"
+        self.assertIsNone(gate.classify(job, log(skip, "", ""), result(), 95))  # outro teste pode pular
+        for args in (("", skip, ""), ("", "", skip)):
+            record = result()
+            self.assertEqual(gate.classify(job, log(*args), record, 95), gate.PRODUCT)
+            self.assertTrue(record["coverage_omitted"] and record["FAIL"])
 
     def test_direct_failure_and_skips(self):
         record = result(1)
@@ -447,6 +484,11 @@ class Mutants(unittest.TestCase):
             ("grant_user", "(OI)(CI)F", "(OI)(CI)M", Rules.test_grant_user),
             ("exclusive", "== 183", "== 0", Rules.test_exclusive),
             ("environment", '"TEMP", "TMP"', '"TEMP", "TMP", "GEMINI_API_KEY"', Rules.test_environment),
+            ("environment", 'env["ALETHE_QUEUE_PY"] = queue', 'pass', Rules.test_environment_forwards_only_alethe_queue),
+            ("environment", "Path(queue).is_absolute() and ", "", Rules.test_environment_forwards_only_alethe_queue),
+            ("environment", 'if not env.get("SYSTEMROOT"):', 'if False:', Rules.test_missing_systemroot),
+            ("classify", "if omitted:", "if False:", Rules.test_alethe_skip_is_omitted_coverage),
+            ("classify", 'found.group(1) in ALETHE_REQUIRED and ', '', Rules.test_alethe_skip_is_omitted_coverage),
             ("query", "if result.returncode:", "if False:", Rules.test_git_and_processes),
             ("revision", "--untracked-files=all", "--untracked-files=no", Rules.test_git_and_processes),
             ("processes", "SELECT ProcessId FROM", "SELECT * FROM", Rules.test_git_and_processes),

@@ -46,6 +46,10 @@ class EnvironmentFault(Blocked):
     """Falha de pré-requisito observada antes de lançar um teste."""
 
 
+# Checagens cujo código novo depende do Alethe: skip aqui é cobertura omitida, nunca PASS.
+ALETHE_REQUIRED = ("coord_alethe", "coord_roles", "coord_roles_mutants")
+
+
 def literal(file, name):
     tree = ast.parse((ROOT / file).read_text(encoding="utf-8"))
     values = [ast.literal_eval(stmt.value) for stmt in tree.body if isinstance(stmt, ast.Assign)
@@ -145,11 +149,17 @@ def environment(folder, python, node, git):
     env = {k: os.environ[k] for k in (
         "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "OS",
         "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE") if k in os.environ}
+    if not env.get("SYSTEMROOT"):
+        raise EnvironmentFault("SYSTEMROOT ausente no ambiente do coordenador")
     system = Path(env["SYSTEMROOT"]) / "System32"
     env["PATH"] = os.pathsep.join(map(str, (python.parent, node.parent, git.parent, system,
                                          system.parent, system / "WindowsPowerShell/v1.0")))
     for key in ("TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
         env[key] = str(folder)
+    # Única variável externa repassada: o script da fila Alethe (caminho absoluto de arquivo existente).
+    queue = os.environ.get("ALETHE_QUEUE_PY", "")
+    if queue and Path(queue).is_absolute() and Path(queue).is_file():
+        env["ALETHE_QUEUE_PY"] = queue
     return env
 
 
@@ -290,8 +300,13 @@ def classify(job, log, record, cpu_limit):
     skipped = re.findall(r"\bskipped=(\d+)", log) + re.findall(r"^(?:ℹ|#) skipped (\d+)$", log, re.M)
     failures = sum(int(n) for line in re.findall(r"^FAILED \(.*\)$", log, re.M)
                    for n in re.findall(r"\b(?:failures|errors)=(\d+)", line)) if "keys" not in job else 0
-    record.update(ran=sum(map(int, tests)), checks=len(checks), FAIL=len(failed) + failures,
-                  skipped=sum(map(int, skipped)), failed=failed)
+    omitted, start = [], 0
+    for found in re.finditer(r"^CHECK_RESULT (\S+) (?:PASS|FAIL)$", log, re.M):
+        if found.group(1) in ALETHE_REQUIRED and re.search(r"\bskipped=\d+", log[start:found.start()]):
+            omitted.append(found.group(1))
+        start = found.end()
+    record.update(ran=sum(map(int, tests)), checks=len(checks), FAIL=len(failed) + failures + len(omitted),
+                  skipped=sum(map(int, skipped)), failed=failed, coverage_omitted=omitted)
     if "keys" in job:
         complete = ([k for k, _ in checks] == job["keys"]
                     and re.search(rf"^OK: parte {job['args'][-1]}/\d+ concluída\.", log, re.M)
@@ -303,6 +318,8 @@ def classify(job, log, record, cpu_limit):
     bad = re.findall(r"^(?:FAIL|ERROR|FAILED|AssertionError)\b.*", log, re.M)
     if record.get("error") or (record.get("job") or {}).get("job_active_processes") != 0:
         return UNKNOWN
+    if omitted:
+        return PRODUCT  # cobertura omitida: nunca PASS silencioso
     if record["rc"] == 0 and complete and not record["FAIL"] and not bad and not record.get("timeout"):
         return None
     # O erro precisa identificar o worker, a duração e a única checagem afetada.
