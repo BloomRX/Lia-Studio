@@ -202,6 +202,15 @@ def fresh():
         config = root / "gitconfig"
         # O índice das fixtures guarda LF independentemente do Git do host.
         config.write_text("[core]\n\tlongpaths = true\n\tautocrlf = input\n", encoding="ascii")
+        queue = os.environ.get("ALETHE_QUEUE_PY", "")
+        if queue and Path(queue).is_absolute() and Path(queue).is_file():
+            # Cópia byte a byte dentro da raiz descartável: o filho nunca lê fora dela.
+            # A carga confere também o runner a dois níveis acima: preservar o layout da distribuição.
+            source, target = Path(queue).resolve(), root / "alethe"
+            runner = Path(".agents/skills/alethe/scripts/orchestrate.py")
+            for relative in (Path("tools/alethe-queue/queue.py"), runner):
+                (target / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source.parents[2] / relative, target / relative)
         paths = [str(tools)]
         for tool in ("git", "node"):
             if executable := shutil.which(tool):

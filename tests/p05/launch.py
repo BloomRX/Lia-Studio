@@ -182,6 +182,9 @@ class LaunchPolicy:
             command = self._python(args, cwd, env)
         elif Path(exe) in {self.root / "bin" / (n + SUFFIX) for n in FAKES}:
             command = [*BOOT, "--fake", Path(exe).stem, *args]
+        elif (os.name == "nt" and self.suite == "test_coord" and len(args) == 4 and args[:3] == ["-I", "-B", "-c"]
+              and Path(exe) == Path(sys.base_prefix) / "python.exe"):
+            return argv, cwd, env  # processos sentinela da prova de propriedade Windows
         elif os.name == "nt" and self._system_fixture(Path(exe), args, cwd, env, contained):
             return argv, cwd, env
         elif (self.suite == "test_hygiene_report" and Path(exe).name == "hub-ausente" + SUFFIX

@@ -197,7 +197,8 @@ def check(label: str, command: list[str]) -> bool:
                                         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                                         errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
                 print(status.stdout, end="", flush=True)
-                print(status.stderr, end="", flush=True, file=sys.stderr)
+                # Na mesma ordem do stdout: o runner atribui skips a cada checagem.
+                print(status.stderr, end="", flush=True)
                 passed = status.returncode == 0
             else:
                 passed = _supervise(command, env)
