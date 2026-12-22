@@ -59,6 +59,7 @@ $info.FileName = $Exe
 $info.WorkingDirectory = $root
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $true
+$info.EnvironmentVariables['LIA_CONSENT_TRACE'] = '1'
 $info.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = Join-Path $root 'webview'
 $info.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = '--force-renderer-accessibility --disable-background-networking --disable-component-update'
 $studio = [Diagnostics.Process]::Start($info)
@@ -90,12 +91,20 @@ try {
     # WM_CLOSE apenas ao HWND original do Studio, mesmo se estiver desabilitado
     # pela modal. O produto cancela o pedido antes de sair. Nunca operar o broker.
     [uint32]$owner = 0
+    $sent = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     if (-not [Photo]::GetWindowThreadProcessId($handle, [ref]$owner) -or
         $owner -ne $studio.Id -or $studio.HasExited -or
         -not [Photo]::PostMessageW($handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'janela do Studio indisponivel'
     }
-    if (-not $studio.WaitForExit(20000) -or $studio.ExitCode -ne 0) {
+    $exited = $studio.WaitForExit(20000)
+    $end = if ($exited) { ([DateTimeOffset]$studio.ExitTime).ToUnixTimeMilliseconds() } else { 0 }
+    $file = [IO.File]::Open((Join-Path $root 'tempos-studio'), [IO.FileMode]::CreateNew)
+    try {
+        $bytes = [Text.Encoding]::ASCII.GetBytes("$sent $end")
+        $file.Write($bytes, 0, $bytes.Length)
+    } finally { $file.Dispose() }
+    if (-not $exited -or $studio.ExitCode -ne 0) {
         throw 'encerramento do Studio nao confirmado'
     }
 }

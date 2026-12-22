@@ -506,26 +506,37 @@ def source(root, env, report):
 
 
 def consent_windows(*, include_hidden=False):
-    """Somente metadados. Não leia títulos nem envie mensagens ao broker."""
-    from ctypes import wintypes
-    from app.lia import engine_process
-    from app.lia.coord.windows_processes import Windows
+    from app.lia import consent_monitor
 
-    brokers = {pid: row["birth"] for pid, row in Windows().snapshot().items()
-               if not row["foreign"] and row["image"] == "credentialuibroker.exe"}
-    callback, enumerate_windows, visible, _, _, _, owner = engine_process._dialog_api()
-    found = set()
+    return consent_monitor.consent_windows(include_hidden=include_hidden)
 
-    @callback
-    def inspect(hwnd, _):
-        pid = wintypes.DWORD()
-        if owner(hwnd, ctypes.byref(pid)) and pid.value in brokers and (include_hidden or visible(hwnd)):
-            found.add((pid.value, brokers[pid.value], hwnd))
-        return True
 
-    if not enumerate_windows(inspect, 0):
-        raise OSError("inventário de janelas indisponível")
-    return found
+def diagnostic_bytes(path, limit):
+    try:
+        if path.resolve(strict=True) != path or path.stat().st_nlink != 1:
+            return b""
+        with path.open("rb") as stream:
+            return stream.read(limit)
+    except (OSError, RuntimeError):
+        return b""
+
+
+def consent_trace(root):
+    """Recupere também o prefixo válido se o Job terminou durante uma escrita."""
+    from app.lia.consent_monitor import TRACE_FILE, valid_record
+
+    events = []
+    try:
+        for line in diagnostic_bytes(root / TRACE_FILE, 65536).splitlines():
+            row = json.loads(line)
+            if not valid_record(row):
+                break
+            events.append(row)
+    except (ValueError, RecursionError):
+        pass
+    times = re.fullmatch(rb"([0-9]{13}) ([0-9]{13}|0)", diagnostic_bytes(root / "tempos-studio", 32))
+    return dict(eventos=events or None, wm_close_utc_ms=int(times[1]) if times else None,
+                saida_utc_ms=(int(times[2]) or None) if times else None)
 
 
 def remaining_consent(before, started):
@@ -534,7 +545,7 @@ def remaining_consent(before, started):
     until = time.monotonic() + 2
     while True:
         added = consent_windows() - before
-        if not added or time.monotonic() >= until:
+        if time.monotonic() >= until:
             break
         time.sleep(.1)
     recent = sum(birth >= started for _, birth, _ in added)
@@ -554,7 +565,9 @@ def package(root, env, report, exe):
         process = engine_process.start(args, root, env, unattended=False)
         finish(process, "pacote", report, 145, GATE_HUMANO)
     finally:
-        report["consentimento"] = remaining_consent(before, started)
+        report["consentimento"].update(consent_trace(root))
+        report["consentimento"].update(remaining_consent(before, started))
+    require(report["consentimento"]["restou"] is False)
     require((root.parent / "pacote-abrir.png").is_file() and (root.parent / "pacote-gate.png").is_file())
 
 

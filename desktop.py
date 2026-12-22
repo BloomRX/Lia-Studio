@@ -10,7 +10,9 @@ import os
 import re
 import sys
 from http.server import ThreadingHTTPServer
+from threading import Event, Lock, Thread
 
+from app.lia.consent_monitor import Trace
 from app.lia.env_contract import ContractError, emit_error
 from app.lia.storage import resolve_root
 
@@ -70,6 +72,64 @@ def _bind_window(window, session, url):
     window.events.loaded += loaded
 
 
+def _warn_consent():
+    import ctypes
+    # Aviso do Studio, sem usar o HWND do broker ou a janela desabilitada.
+    return ctypes.windll.user32.MessageBoxW(
+        None, "Conclua ou cancele o pedido do Windows", "Lia Studio", 0x40030) == 1
+
+
+def _guard_close(window, session):
+    """Vete o primeiro fechamento enquanto a thread da janela ainda pode despachar eventos."""
+    waiting = Lock()
+    allowed = Event()
+    warned = Event()
+
+    def warn():
+        if warned.is_set() and not session.still_pending():
+            return True
+        session.trace.log("aviso")
+        if _warn_consent():
+            session.trace.log("aviso_confirmado")
+            warned.set()
+            return True
+        return False
+
+    def finish():
+        try:
+            if not session.close() and (not warn() or session.still_pending()):
+                # O pedido continua negado. Outra tentativa de fechar consulta
+                # a janela novamente, sem repetir a espera automática.
+                session.trace.log("fechamento_adiado")
+                return
+            allowed.set()
+            window.destroy()
+        finally:
+            waiting.release()
+
+    def defer():
+        if allowed.is_set():
+            return True
+        if waiting.acquire(blocking=False):
+            try:
+                Thread(target=finish, name="LiaClose", daemon=True).start()
+            except RuntimeError:
+                waiting.release()
+                warn()
+        return False  # pywebview conserva o formulário e seu HWND.
+
+    def after_loop():
+        # Há saídas do loop nativo sem closing ou closed. Faça a mesma
+        # drenagem antes de iniciar o prazo de desligamento do servidor.
+        if not allowed.is_set() and not session.close() and not warned.is_set():
+            warn()
+
+    session.defer_close = defer
+    window.events.closing += session.begin_close
+    window.events.closed += session.close
+    return after_loop
+
+
 def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     """Abre a janela em loopback e fecha o servidor mesmo se a GUI falhar."""
     # Só inicializar Storage depois de validar a plataforma e a dependência GUI.
@@ -81,7 +141,9 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     projects_dir = server.storage.projects_dir
     httpd = server_factory(("127.0.0.1", 0), server.Handler)
     httpd.daemon_threads = True
-    httpd.desktop_session = DesktopSession(projects_dir)
+    trace = Trace.package()
+    trace.log("inicio")
+    httpd.desktop_session = DesktopSession(projects_dir, trace=trace)
     try:
         with runtime_owner.owned_runtime(projects_dir, httpd, "desktop") as owner:
             httpd.running_revision = server.local_server.source_revision(server.ROOT_DIR)
@@ -95,12 +157,16 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
             url = f"http://127.0.0.1:{port}/"
             window = webview.create_window("Lia Studio", url, width=1280, height=850,
                                            min_size=(760, 560), zoomable=True)
+            after_loop = None
             if window is not None:
                 _bind_window(window, httpd.desktop_session, url)
-                window.events.closing += httpd.desktop_session.begin_close
-                window.events.closed += httpd.desktop_session.close
+                after_loop = _guard_close(window, httpd.desktop_session)
             # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
-            webview.start(gui="edgechromium")
+            try:
+                webview.start(gui="edgechromium")
+            finally:
+                if after_loop:
+                    after_loop()
     except StorageError as exc:
         if str(exc) != "já existe um Studio ativo para este armazenamento":
             raise
@@ -112,6 +178,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     finally:
         httpd.desktop_session.close()
         httpd.server_close()
+        trace.finish()
 
 
 def _show_error(message: str) -> None:

@@ -1,6 +1,7 @@
 """Bancada da janela. Não abre o desktop nem consulta um provedor."""
 import json
 import inspect
+import io
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +16,7 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools import homologa_janela as h
+from app.lia import consent_monitor
 
 
 def prompts():
@@ -171,15 +173,19 @@ class Supervisor(WindowFixture):
         touch.assert_called_once_with(exist_ok=False)
 
     def test_package_requires_human_and_never_injects_source(self):
-        for code in [0, h.GATE_HUMANO]:
+        for code, left in [(0, False), (h.GATE_HUMANO, False), (h.GATE_HUMANO, True)]:
             job = Mock()
             job.wait.return_value = {"exit_code": code}
             job.resource_usage.return_value = {"job_active_processes": 0}
+            old = {(1, 10, 3)}
+            events = [dict(evento="saida", ms=1000, utc_ms=1234)]
             with patch("app.lia.engine_process.start", return_value=job) as start, \
-                    patch.object(h, "consent_windows", side_effect=[{(1, 10, 3)}, {(1, 10, 3)}]), \
+                    patch.object(h.time, "monotonic", side_effect=[0, 3]), \
+                    patch.object(h, "consent_trace", return_value=dict(eventos=events)), \
+                    patch.object(h, "consent_windows", side_effect=[old, {(1, 10, 4)} if left else old]), \
                     patch.object(Path, "is_file", return_value=True):
                 args = h.REPO, {"SYSTEMROOT": "system"}, {"processos": {}}, Path("LiaStudio.exe")
-                if code:
+                if code and not left:
                     h.package(*args)
                 else:
                     with self.assertRaises(RuntimeError):
@@ -188,8 +194,10 @@ class Supervisor(WindowFixture):
                 self.assertEqual(command[-1], "LiaStudio.exe")
                 self.assertTrue(command[-2].endswith("homologa_pacote.ps1"))
                 self.assertNotIn("--filho", command)
-                self.assertIs(args[2]["consentimento"]["restou"], False)
+                self.assertIs(args[2]["consentimento"]["restou"], left)
+                self.assertEqual(args[2]["consentimento"]["eventos"], events)
         script = h.TOOL.with_name("homologa_pacote.ps1").read_text(encoding="utf-8")
+        self.assertIn("['LIA_CONSENT_TRACE'] = '1'", script)
         self.assertNotIn("confirm_in_window", script)
         self.assertNotIn("Invoke()", script.split("$card.GetCurrentPattern")[1].split(".Invoke()", 1)[1])
         self.assertIn("exit 3", script)
@@ -197,6 +205,35 @@ class Supervisor(WindowFixture):
         self.assertIn("$owner -ne $studio.Id", gate)
         self.assertLess(gate.index("PostMessageW($handle, 0x0010"), gate.index("$studio.WaitForExit("))
         self.assertLess(gate.index("$studio.WaitForExit("), gate.index("exit 3"))
+
+    def test_consent_trace(self):
+        stream = io.StringIO()
+        root = h.REPO / "perfil"
+        with (patch.object(Path, "cwd", return_value=root),
+              patch.object(Path, "is_file", return_value=True),
+              patch.object(Path, "open", return_value=stream) as opened,
+              patch.object(os, "environ", dict(LIA_CONSENT_TRACE="0", LIA_PROJECTS_DIR=str(root / "store")))):
+            consent_monitor.Trace.package().finish()
+            opened.assert_not_called()
+            os.environ["LIA_CONSENT_TRACE"] = "1"
+            trace = consent_monitor.Trace.package()
+            trace.log("cancel_retorno", hr=-1)
+            trace.log("texto privado")
+            trace.log("status", status="texto privado")
+            data = stream.getvalue()
+            trace.finish()
+        self.assertNotIn("privado", data)
+        self.assertEqual(json.loads(data)["hr"], 0xffffffff)
+        for extra in (dict(texto="privado"), dict(evento="privado"), dict(ms="privado"), dict(hr=True)):
+            raw = (data + json.dumps({**json.loads(data), **extra})).encode()
+            with (patch.object(Path, "resolve", return_value=root / consent_monitor.TRACE_FILE),
+                  patch.object(Path, "stat", return_value=SimpleNamespace(st_nlink=1)),
+                  patch.object(Path, "open", return_value=io.BytesIO(raw))):
+                self.assertEqual(h.consent_trace(root)["eventos"], [json.loads(data)])
+        for end, expected in [(b"1700000000123", 1700000000123), (b"0", None)]:
+            with patch.object(h, "diagnostic_bytes", side_effect=[b"", b"1700000000000 " + end]):
+                self.assertEqual(h.consent_trace(root), dict(eventos=None, wm_close_utc_ms=1700000000000,
+                                                            saida_utc_ms=expected))
 
     def test_consent_windows(self):
         processes = {
@@ -230,8 +267,10 @@ class Supervisor(WindowFixture):
                 patch.object(h.time, "monotonic", side_effect=[0, 3]):
             self.assertEqual(h.remaining_consent(before, 100),
                              dict(restou=True, processo_novo=1, processo_anterior=1))
-        with patch.object(h, "consent_windows", side_effect=[after, before]), patch.object(h.time, "sleep"):
-            self.assertIs(h.remaining_consent(before, 100)["restou"], False)
+        for snapshots, left in [([after, before], False), ([before, after], True)]:
+            with patch.object(h, "consent_windows", side_effect=snapshots), patch.object(h.time, "sleep"), \
+                    patch.object(h.time, "monotonic", side_effect=[0, .5, 2]):
+                self.assertIs(h.remaining_consent(before, 100)["restou"], left)
 
     def test_ui_actions_are_scoped_to_dom_and_persistence_is_read_only(self):
         window = Mock()
@@ -410,20 +449,32 @@ class NativeCLI(WindowFixture):
 
 class Mutants(unittest.TestCase):
     def test_mutations(self):
-        for name, old, new, case in [
+        self.check_cases([
             ("external", "and ordinary(path)", "", "paths_without_is_junction"),
             ("cleanup", "and ordinary(root)", "", "paths_without_is_junction"),
             ("failure", "causa=causes[kind]", "causa=str(error)", "safe_failure"),
+        ])
+
+    def test_consent_mutations(self):
+        self.check_cases([
             ("remaining_consent", "consent_windows() - before", "consent_windows()", "remaining_consent"),
             ("remaining_consent", "birth >= started", "True", "remaining_consent"),
+            ("remaining_consent", "if time.monotonic() >= until", "if not added or time.monotonic() >= until", "remaining_consent"),
+            ("consent_trace", "if not valid_record(row):", "if False:", "consent_trace"),
+            ("package", 'require(report["consentimento"]["restou"] is False)', 'pass',
+             "package_requires_human_and_never_injects_source"),
             ("consent_windows", 'row["image"] == "credentialuibroker.exe"', "True", "consent_windows"),
-        ]:
+        ])
+
+    def check_cases(self, cases):
+        for name, old, new, case in cases:
             with self.subTest(name=name):
-                source = inspect.getsource(getattr(h, name))
+                module = consent_monitor if name == "consent_windows" else h
+                source = inspect.getsource(getattr(module, name))
                 self.assertEqual(source.count(old), 1)
                 namespace = {}
-                exec(compile(source.replace(old, new), "<mutante>", "exec"), vars(h), namespace)
-                with patch.object(h, name, namespace[name]):
+                exec(compile(source.replace(old, new), "<mutante>", "exec"), vars(module), namespace)
+                with patch.object(module, name, namespace[name]):
                     result = Supervisor("test_" + case).run()
                 self.assertFalse(result.errors, result.errors)
                 self.assertTrue(result.failures, "sobreviveu " + old)

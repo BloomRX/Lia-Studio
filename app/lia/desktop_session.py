@@ -6,11 +6,12 @@ import hmac
 import json
 import re
 import secrets
-from threading import Event, Lock, Thread, current_thread
-from time import monotonic
+from threading import Lock, Thread, current_thread
+from time import monotonic, sleep
 import unicodedata
 
 from . import local_server, windows_consent
+from .consent_monitor import ConsentRequest, Trace
 from .storage import FieldError, StorageError
 
 
@@ -26,7 +27,7 @@ def _digest(value):
 class DesktopSession:
     TTL = 90
 
-    def __init__(self, root):
+    def __init__(self, root, *, trace=None):
         self.root = root
         self.credential = None
         self.hwnd = None
@@ -37,33 +38,69 @@ class DesktopSession:
         self._lock = Lock()
         self._tickets = {}
         self._prompt = None
+        self._consent = None
+        self._closing_at = None
+        self._timed_out = False
+        self._wait_for = None
+        self.defer_close = None
+        self.trace = trace or Trace()
 
     def issue(self, hwnd):
         """Called only from the native WebView controller, on its UI thread."""
         with self._lock:
-            if not hwnd or self.hwnd or not self.credential:
+            if not hwnd or self.hwnd or not self.credential or self._closing_at is not None:
                 raise _denied()
             token = secrets.token_urlsafe(32)
             self.hwnd = hwnd
             self._cookie_hash = local_server._digest_owner_token(token)
             return token
 
-    def begin_close(self):
+    def _revoke_session(self):
         with self._lock:
-            for ticket in self._tickets.values():
-                self._revoke(ticket)
-            self.hwnd = self._cookie_hash = None
-            self.credential = None
-            self._tickets.clear()
+            if self._closing_at is None:
+                self._closing_at = monotonic()
+                self.trace.log("fechamento")
+                if self._prompt or (self._consent and self._consent.is_set()):
+                    self._wait_for = self._prompt, self._consent
+                for ticket in self._tickets.values():
+                    self._revoke(ticket)
+                self.hwnd = self._cookie_hash = None
+                self.credential = None
+                self._tickets.clear()
+
+    def begin_close(self):
+        self._revoke_session()
+        if self._wait_for and self.defer_close:
+            return self.defer_close()
 
     def close(self):
-        self.begin_close()
-        with self._lock:
-            worker = self._prompt
-        # A thread que criou a operação WinRT deve cancelar e liberar as interfaces.
-        # Nunca espere por ela sob a trava que protege a publicação do resultado.
-        if worker and worker is not current_thread():
-            worker.join(timeout=2)
+        self._revoke_session()
+        if not self._wait_for:
+            return True
+        # Mesmo prazo para closing, closed e a drenagem do servidor. O HWND
+        # continua vivo durante o fechamento normal, sem bloquear sua thread.
+        worker, consent = self._wait_for
+        until = self._closing_at + 6
+        while True:
+            consent.observe()
+            running = worker and worker.is_alive()
+            if not running and consent.settled(self._closing_at):
+                return True
+            remaining = until - monotonic()
+            if remaining <= 0 or worker is current_thread():
+                if not self._timed_out:
+                    self._timed_out = True
+                    self.trace.log("prazo")
+                return False
+            if running:
+                worker.join(timeout=min(.1, remaining))
+            else:
+                sleep(min(.1, remaining))
+
+    def still_pending(self):
+        worker, consent = self._wait_for
+        consent.observe()
+        return bool(worker and worker.is_alive() or consent.visible)
 
     @staticmethod
     def _revoke(ticket, expired=None):
@@ -174,7 +211,8 @@ class DesktopSession:
             if self._prompt:
                 raise FieldError("consent_id", "há uma confirmação aberta no Windows",
                                  "uma confirmação por vez", "conclua a confirmação aberta e tente novamente", status=409)
-            ticket.update(id=secrets.token_hex(16), state="pending", cancel=Event())
+            self._consent = ConsentRequest(self.trace)
+            ticket.update(id=secrets.token_hex(16), state="pending", cancel=self._consent)
             try:
                 self._prompt = Thread(target=self._confirm, args=(ticket, self.hwnd), daemon=True, name="LiaConsent")
                 self._prompt.start()
@@ -185,6 +223,7 @@ class DesktopSession:
             return {"id": ticket["id"], "state": "pending"}
 
     def _confirm(self, ticket, hwnd):
+        self.trace.log("thread_inicio")
         approved = False
         reason = "O Windows não confirmou a operação."
         try:
@@ -196,7 +235,6 @@ class DesktopSession:
             pass  # Do not expose native errors or treat a failed verification as consent.
         finally:
             with self._lock:
-                self._prompt = None
                 if ticket["state"] == "pending" and self.hwnd == hwnd:
                     if monotonic() >= ticket["until"]:
                         ticket.update(state="expired", reason="A confirmação expirou.")
@@ -204,6 +242,8 @@ class DesktopSession:
                         ticket.update(state="approved")
                     else:
                         ticket.update(state="denied", reason=reason)
+                self.trace.log("thread_fim")
+                self._prompt = None
 
     def status(self, consent_id):
         with self._lock:
