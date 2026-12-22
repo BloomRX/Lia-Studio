@@ -1893,8 +1893,10 @@ def _check_technical_checkout(run, cwd, digest):
 
 def _check_worktree_clean_against_index(cwd, manifest=None, *, guarded=False):
     git = snapshot_git.command if guarded else _git
+    if guarded:
+        snapshot_git.checked_index(cwd)
     dirty = git(cwd, "-c", "core.fsmonitor=false", "status", "--porcelain", "-z", "--no-renames",
-                 "--untracked-files=all", "--ignore-submodules=none")
+                 "--untracked-files=all", "--ignore-submodules=dirty" if guarded else "--ignore-submodules=none")
     if dirty.returncode or any(entry[1:2] != b" " for entry in dirty.stdout.split(b"\0") if entry and entry != manifest):
         raise StorageError("o worktree contém alterações fora do diff preparado")
 

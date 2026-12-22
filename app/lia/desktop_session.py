@@ -123,8 +123,11 @@ class DesktopSession:
                     raise StorageError("aguarde as confirmações em andamento")
             digest = _digest([fingerprint, secrets.token_hex(16)])
             message = f"{description}\n\nPrévia SHA-256 {digest}"
-            if (any(c != "\n" and unicodedata.category(c) in ("Cf", "Cc", "Cs", "Zl", "Zp") for c in message)
-                    or len(message.encode("utf-16-le")) > 3200 or message.count("\n") >= 32):
+            if any(c != "\n" and unicodedata.category(c) in ("Cf", "Cc", "Cs", "Zl", "Zp") for c in message):
+                raise StorageError("a confirmação contém caracteres inválidos")
+            if action in ("development_policy", "development_scope", "owner_review", "apply_delivery"):
+                message = windows_consent.ScrollableMessage(message)
+            elif len(message.encode("utf-16-le")) > 3200 or message.count("\n") >= 32:
                 raise StorageError("simplifique os nomes ou o escopo para conferir a operação no Windows")
             self._tickets[digest] = dict(action=action, fingerprint=fingerprint, state="preview", reason="", probe=probe,
                                          message=message, until=monotonic() + self.TTL)

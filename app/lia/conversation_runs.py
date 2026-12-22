@@ -10,6 +10,7 @@ from .storage import StorageError
 
 NAME = "conversation.json"
 ACTIVE = ("starting", "queued", "working", "verifying", "cancelling")
+RETRYABLE = ("blocked", "cancelled")
 STATES = (*ACTIVE, "requested", "proposed", "blocked", "review", "completed", "discarded", "cancelled")
 
 
@@ -37,7 +38,7 @@ def validate(history):
                 if (set(item) != {"action", "subject_digest"} or item["action"] != expected[turn["state"]]
                         or not re.fullmatch("[a-f0-9]{64}", item["subject_digest"])):
                     raise ValueError
-            if "retry_id" in turn and (turn["state"] != "blocked" or turn["retry_id"] == key
+            if "retry_id" in turn and (turn["state"] not in RETRYABLE or turn["retry_id"] == key
                     or not re.fullmatch("[a-f0-9]{32}", turn["retry_id"]) or turn["retry_id"] not in history):
                 raise ValueError
             if "target_branch" in turn and type(turn["target_branch"]) is not str:

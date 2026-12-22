@@ -446,12 +446,13 @@ window.LiaConversation = (() => {
       if (turn.run_id && ["queued", "working"].includes(turn.state)) {
         heading.append(row(action("Cancelar tarefa", "cancel")));
       }
-      if (turn.state === "blocked") {
+      if (["blocked", "cancelled"].includes(turn.state)) {
         const actions = row();
         if (!turn.retry_id && turn.kind !== "local") actions.append(action("Tentar de novo", "retry", true));
         actions.append(button("Rever pedido", () => { input.value = state.draft = turn.message; input.focus(); }));
         heading.append(actions);
-        card.append(el("p", turn.reason), row(link("Ver histórico", "#/project/" + pid + "/runs"), accountLink()));
+        if (turn.reason) card.append(el("p", turn.reason));
+        card.append(row(link("Ver histórico", "#/project/" + pid + "/runs"), accountLink()));
       }
       if (turn.state === "completed" && turn.files) {
         const target = turn.application?.branch || turn.target_branch;
@@ -509,7 +510,7 @@ window.LiaConversation = (() => {
       article.replaceChildren(el("p", turn.message, "chat-question"), card);
       if (restore) title.focus({preventScroll: true});
       if (!history && following && changed) {
-        const decision = ["proposed", "review", "blocked"].includes(turn.state) || turn.files;
+        const decision = ["proposed", "review", "blocked", "cancelled"].includes(turn.state) || turn.files;
         (decision ? heading : card).scrollIntoView({block: decision ? "start" : "nearest", behavior: "instant"});
         lastTop = scroll?.scrollTop;
       }

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import subprocess
 
 from .env_contract import Profile, env_for
-from . import engine_process
+from . import engine_process, project_folders
 from .storage import StorageError
 
 
@@ -44,3 +45,24 @@ def output(cwd, *args):
     if result.returncode:
         raise StorageError("o Git recusou a operação de snapshot")
     return result.stdout.decode("utf-8", errors="replace").strip()
+
+
+def checked_index(cwd):
+    """O status de um gitlink populado usaria a configuração do repositório filho."""
+    result = command(cwd, "--no-optional-locks", "ls-files", "-v", "--stage", "-z")
+    if result.returncode:
+        raise StorageError("Não foi possível conferir o índice Git.")
+    entries = result.stdout.split(b"\0")
+    for entry in entries:
+        if entry[2:9] != b"160000 ":
+            continue
+        try:
+            path = Path(cwd) / entry.split(b"\t", 1)[1].decode("utf-8")
+            if project_folders.directory(path) is None or not any(path.iterdir()):
+                continue
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            pass
+        raise StorageError("Não é possível conferir a entrega com um submódulo preenchido ou inacessível.")
+    return entries
