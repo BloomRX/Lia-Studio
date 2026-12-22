@@ -87,6 +87,73 @@ class Roles(Fixture):
     def test_defaults(self):
         self.assertIsNone(profiles.defaults({self.first: {"agent": "codex", "enabled": True}})["coordinator"])
 
+    def test_claude_catalog(self):
+        aliases = ["haiku", "opus", "sonnet"]
+        fixed = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5",
+                 "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]
+        levels = ["low", "medium", "high", "xhigh", "max", "ultracode"]
+        self.assertEqual(profiles.agent_brief.TIER_MODEL, {"T0": "haiku", "T1": "haiku", "T2": "sonnet",
+                                                          "T3": "sonnet", "T4": "opus", "T5": "opus"})
+        contract = self.command("accounts-export")
+        row = contract["accounts"][self.external]
+        self.assertEqual(set(row), {"agent", "profile", "enabled", "default", "subscription_only",
+                                    "models", "observation", "reason"})
+        self.assertEqual(row["models"], {m: levels for m in aliases + fixed})
+        self.assertEqual(row["observation"], {})
+        view = profiles.preferences(self.store)
+        option = next(o for o in view["options"] if o["account_id"] == self.external)
+        self.assertEqual(option["models"], row["models"])
+        self.assertEqual(option["aliases"], aliases)
+        self.assertEqual(option["observed_models"], {})
+        self.assertEqual(view["roles"]["coordinator"]["selection"], dict(self.lead, model="", effort=""))
+        for model in [""] + aliases + fixed:
+            with self.subTest(model=model):
+                choice = dict(self.lead, model=model, effort="medium" if model else "")
+                roles = dict(chat=choice, coordinator=choice, executors=[choice])
+                self.put(**roles)
+                path = self.root / ROLES_FILE
+                before = path.read_bytes()
+                restored = profiles.export(Storage(self.root), dt.datetime.now(dt.UTC))
+                self.assertEqual(restored["preferences"], {"version": 1, "roles": roles})
+                resolved = profiles.roles(restored)
+                for item in (resolved["chat"], resolved["coordinator"], *resolved["executors"]):
+                    self.assertEqual(item, {"selection": choice, "available": True, "reason": None})
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_claude_unknown(self):
+        for change in ({"model": "claude-opus-5-7", "effort": ""}, {"model": "fable", "effort": ""},
+                       {"model": "claude-haiku-5-5", "effort": "minimal"}, {"model": ""}):
+            with self.subTest(change=change), self.assertRaises(StorageError):
+                self.put(coordinator=dict(self.lead, **change))
+        self.assertFalse((self.root / ROLES_FILE).exists())
+
+    def test_claude_receipts(self):
+        other = self.add("claude")
+        row = registry._load(self.store)["accounts"][self.external]
+        owner = dict(id=self.external, profile=row["profile"], identity=row["identity"], name="NOME_PRIVADO")
+        model = "claude-sonnet-5-6"
+        usage = {model: {"outputTokens": 4}, "PRIVADO": {"inputTokens": 1}, "claude-opus-5-5": None,
+                 "claude-opus-5-6": {"outputTokens": 0}, "claude-fable-5-2": {"inputTokens": True}}
+        run = dict(id="1" * 12, agent="claude", mode="read_only", module_id=None, task_id=None,
+                   workspace="", cwd="", branch=None, resume_of=None, prompt_sha256="b" * 64, state="completed",
+                   review=None, started_at=self.now.isoformat(), finished_at=self.now.isoformat(), account=owner,
+                   model="sonnet", effort="", transport="native", result={"modelUsage": usage})
+        runs = [
+            run, dict(run, id="2" * 12, model="opus", result={}),
+            dict(run, id="3" * 12, model="haiku", account=dict(owner, identity="b" * 64)),
+            dict(run, id="4" * 12, model="opus", account=dict(owner, profile="c" * 32)),
+            dict(run, id="5" * 12, model="opus", state="failed"),
+            dict(run, id="6" * 12, model="opus", result={"modelUsage": usage, "identity_confirmed": False})]
+        self.enterContext(patch.object(self.store, "list_projects", return_value=[{"id": "fixture"}]))
+        with patch.object(self.store, "read_structured", return_value=runs) as read:
+            view = profiles.preferences(self.store)
+            read.assert_called_once_with("fixture", agent_runtime.NAME)
+        observed = {o["account_id"]: o["observed_models"] for o in view["options"] if o["agent"] == "claude"}
+        self.assertEqual(observed, {self.external: {"sonnet": [model], model: [model]}, other: {}})
+        self.assertNotIn("PRIVADO", json.dumps(view))
+        with patch.object(agent_runtime, "_load", side_effect=StorageError("histórico indisponível")):
+            self.assertFalse(any(o.get("observed_models") for o in profiles.preferences(self.store)["options"]))
+
     def test_observation(self):
         saved = registry._load(self.store)["accounts"][self.first]["last_verification"]
         sample = profiles.observation(saved)
@@ -378,6 +445,9 @@ class Projection(Fixture):
         self.assertEqual(preview["executors"], {"plan": self.chat})
         self.assertEqual(preview["waiting"]["plan"], "runtime_desligado")
         self.assertEqual(self.run_pass("digest")["coordinator"]["selection"], self.lead)
+        fixed = dict(self.lead, model="claude-opus-5-6")
+        self.put(coordinator=fixed)
+        self.assertEqual(self.run_pass("digest")["coordinator"]["selection"], fixed)
         self.config["deny"] = ["P4"]
         self.assertFalse(self.run_pass()["proposals"])
         self.put(coordinator=self.chat)

@@ -426,22 +426,36 @@ function bindRolePreferences(current, accounts) {
           effort.disabled = !available.length && !value;
         }
         function fillModel(value = "") {
-          const names = Object.keys(selected()?.models || {});
-          model.replaceChildren(new Option("Padrão", ""), ...names.map(id => new Option(id, id)));
+          const option = selected();
+          const names = Object.keys(option?.models || {});
+          model.replaceChildren(new Option("Padrão", ""), ...names.map(id => {
+            if (option.agent !== "claude" || !option.aliases) return new Option(id, id);
+            const kind = option.aliases.includes(id) ? "apelido (acompanha a versão atual)" : "versão fixa";
+            return new Option(id + " · " + kind, id);
+          }));
           if (value && !names.includes(value)) model.append(new Option(value + " · indisponível", value));
           model.value = value;
           model.disabled = !names.length && !value;
         }
+        function showStatus(message) {
+          const option = selected();
+          status.textContent = message;
+          if (option?.agent !== "claude" || (model.value && !Object.hasOwn(option.models, model.value))) return;
+          const observed = option.observed_models?.[model.value];
+          status.textContent += model.value ? " Modelo conhecido." : " Padrão do cliente.";
+          status.textContent += observed?.length ? " Uso observado nesta conta · " + observed.join(", ") + "." :
+            " Não verificado nesta conta.";
+        }
         function edit() {
           changed.add(role);
-          status.textContent = selected()?.reason ? "Indisponível · " + selected().reason : "Alteração sem salvar.";
+          showStatus(selected()?.reason ? "Indisponível · " + selected().reason : "Alteração sem salvar.");
         }
         account.onchange = () => { fillModel(); fillEffort(); edit(); };
         model.onchange = () => { fillEffort(); edit(); };
         effort.onchange = edit;
         fillModel(saved?.model);
         fillEffort(saved?.effort);
-        status.textContent = item?.available ? "Disponível para seleção." : "Indisponível · " + (item?.reason || "Escolha uma conta.");
+        showStatus(item?.available ? "Disponível para seleção." : "Indisponível · " + (item?.reason || "Escolha uma conta."));
         const row = element("div", {className: "row"}, element("label", {}, "Conta ", account),
           element("label", {}, "Modelo ", model), element("label", {}, "Esforço de raciocínio ", effort), status);
         if (multiple) row.append(element("button", {type: "button", className: "ghost", onclick() {

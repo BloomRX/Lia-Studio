@@ -20,10 +20,14 @@ const document = {createElement: tag => new Element(tag), getElementById: id => 
 const choice = {agent: "codex", account_id: "one", model: "fixture", effort: "high"};
 const ready = {available: true, selection: choice};
 const blocked = {available: false, reason: "Cliente ausente.", selection: {...choice, agent: "claude", account_id: "two"}};
+const fixed = "claude-sonnet-5-6";
+const claude = {agent: "claude", account_id: "three", models: {sonnet: ["high"], [fixed]: ["high"]},
+  aliases: ["sonnet"], observed_models: {sonnet: [fixed], [fixed]: [fixed]}};
 const data = {revision: "current", roles: {chat: ready, coordinator: blocked, executors: [ready]},
   options: [{agent: "codex", account_id: "one", models: {fixture: ["low", "high"]}},
     {agent: "ollama", account_id: "local", models: {"tiny:1": []}},
-    {agent: "claude", account_id: "two", models: {}, reason: blocked.reason}]};
+    {agent: "claude", account_id: "two", models: {}, reason: blocked.reason},
+    claude, {...claude, account_id: "four", observed_models: {}}]};
 const calls = [];
 let active = true;
 const context = {document, Option, api: async (method, url, body, headers) => {
@@ -73,5 +77,33 @@ const save = () => controls.fields.children[3].onclick();
   active = false;
   await submit();
   assert.equal(calls.length, 3);
+  active = true;
+  function change(control, value) {
+    control.value = value;
+    control.onchange();
+  }
+  for (const i of [0, 1, 2]) {
+    change(select(i, 0), "three");
+    const options = select(i, 1).children;
+    assert.deepEqual(options.map(o => o.value), ["", "sonnet", fixed]);
+    assert.match(options[1].textContent, /sonnet.*apelido.*acompanha a versão atual/);
+    assert.match(options[2].textContent, /claude-sonnet-5-6.*versão fixa/);
+    change(select(i, 1), "sonnet");
+    assert.match(row(i).children[3].textContent, /observado nesta conta.*claude-sonnet-5-6/);
+    change(select(i, 0), "four");
+    assert.equal(select(i, 1).value, "");
+    assert.ok(select(i, 2).disabled);
+    change(select(i, 1), i === 1 ? "sonnet" : fixed);
+    assert.match(row(i).children[3].textContent, /Modelo conhecido.*não verificado nesta conta/i);
+    assert.doesNotMatch(row(i).children[3].textContent, /claude-sonnet-5-6/);
+    assert.equal(select(i, 2).children[1].value, "high");
+    change(select(i, 2), "high");
+  }
+  const version = {agent: "claude", account_id: "four", model: fixed, effort: "high"};
+  controls.owner.value = "fixture";
+  await save();
+  assert.deepEqual(calls[3], ["PUT", {version: 1, revision: "current", roles: {
+    chat: version, coordinator: {...version, model: "sonnet"}, executors: [version]}}]);
+  assert.equal(calls.length, 4);
   console.log("Papéis nas configurações · OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });
