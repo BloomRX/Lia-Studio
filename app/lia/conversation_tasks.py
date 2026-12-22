@@ -1,0 +1,214 @@
+"""Transições da conversa. O navegador só devolve o ID e a revisão do cartão."""
+import re
+
+from . import agent_runtime as runtime, conversation_plan as plans, conversation_runs as runs
+from . import headless, local_model_chat, project_source, resource_admission
+from .coordination_profiles import digest
+from .env_contract import redact
+from .storage import StorageError
+
+_FIELDS = {
+    "message": {"kind", "message", "selection", "confirm"}, "refresh": set(), "adjust": {"card"},
+    "authorize": {"card"}, "accept": {"card"}, "confirm": {"subject_digest", "consent_id"},
+    "retry": {"card"},
+}
+
+
+def _card(pid, turn):
+    return digest([pid, {k: v for k, v in turn.items() if k != "pending"}])
+
+
+def public(pid, turn):
+    item = {**turn, "card": _card(pid, turn)}
+    for key in ("principal", "executor"):
+        if key in item:
+            item[key] = {k: v for k, v in item[key].items() if k != "binding"}
+    return item
+
+
+def history(store, pid):
+    return {"turns": [public(pid, row) for row in store.read_structured(pid, runs.NAME).values()]}
+
+
+def _new(store, body):
+    text, kind = body["message"], body["kind"]
+    if body["confirm"] is not True:
+        raise StorageError("Confirme o envio da mensagem.")
+    if (type(text) is not str or not text.strip() or len(text) > 2000
+            or not text.replace("\n", "").isprintable() or kind not in ("chat", "task", "local")):
+        raise StorageError("Escreva uma mensagem de até 2.000 caracteres.")
+    if redact(text) != text:
+        raise StorageError("Retire os dados privados da mensagem.")
+    turn = dict(id=body["id"], message=text, kind=kind, state="requested")
+    if kind == "local":
+        model = body["selection"]
+        if type(model) is not str or not model or len(model) > 200:
+            raise StorageError("Escolha o modelo local.")
+        return dict(turn, model=model)
+    turn.update(plans.roles(store, kind))
+    if body["selection"] != {k: turn["principal"][k] for k in ("agent", "account_id", "model", "effort")}:
+        raise StorageError("A conta mudou. Reabra o Chat e confira a seleção.")
+    return turn
+
+
+def _consent(window, pid, turn, body, action, subject, text):
+    fingerprint = digest([action, _card(pid, turn), subject, text])
+    pending = {"action": action, "subject_digest": fingerprint}
+    if body["action"] == "confirm":
+        if turn.get("pending") != pending or body["subject_digest"] != fingerprint:
+            raise StorageError("A prévia mudou. Confira o cartão novamente.")
+        window.consume(action, fingerprint, body["consent_id"])
+        turn.pop("pending")
+        return True
+    window.register(action, fingerprint, text)
+    turn["pending"] = pending
+    return False
+
+
+def _policy(store, pid, turn, body, window):
+    entry, descriptor, _, root = project_source.source_of(store, pid)
+    workspace = project_source.repository(root)
+    if not workspace or entry.get("archived"):
+        raise StorageError("Abra um projeto Git ativo antes de conversar.")
+    roles = plans.roles(store, turn["kind"])
+    if any(turn[key] != value for key, value in roles.items()):
+        raise StorageError("As contas ou preferências mudaram. Peça outro plano.")
+    req = runs.request(turn)
+    choice = turn["executor" if turn.get("plan") else "principal"]
+    paths = req.get("write_paths", [])
+    plans.check_files(workspace, paths)
+    for grant in headless.approval_status(store, pid)["requests"]:
+        if (grant["action"] == headless.DEVELOPMENT and grant["state"] == "approved"
+                and grant["contract_matches"] and grant["workspace"] == workspace
+                and "policy_configured_at" in grant and not grant["scope"]["engine_actions"]
+                and grant["scope"].get("conversation_binding", choice["binding"]) == choice["binding"]
+                and headless._development_scope_covers(grant["scope"], req["agent"], req["account_id"],
+                                                       paths, req["request_id"], req["mode"])):
+            if body["action"] == "confirm":
+                raise StorageError("A permissão mudou. Confira o cartão novamente.")
+            turn.pop("pending", None)
+            return workspace, grant["id"]
+    policy = dict(path=str(descriptor), accounts=[choice["name"]], write_roots=paths, engine_actions=[])
+    conversation = dict(pid=pid, mode=req["mode"], account_id=req["account_id"])
+    preview = headless.development_policy(store, policy, conversation=conversation)
+    if (preview["workspace"] != workspace or preview["write_roots"] != paths or preview["engine_actions"]
+            or preview["accounts"] != [{"name": choice["name"], "agent": choice["agent"]}]):
+        raise StorageError("A prévia não corresponde ao cartão. Peça outro plano.")
+    scope = "Somente leitura do projeto" if not paths else "Leitura do projeto e edição apenas de\n" + "\n".join(paths)
+    text = (f"{entry['name']}\n{workspace}\n{choice['agent']} · {choice['name']}\n{scope}\n"
+            "O conteúdo pode ser enviado ao provedor. Apenas franquia da assinatura. "
+            "Válido para próximos pedidos no mesmo escopo.")
+    if not _consent(window, pid, turn, body, "development_scope", preview, text):
+        return None
+    applied = headless.development_policy(store, dict(policy, revision=preview["revision"], confirm=True),
+                                          conversation=conversation)
+    if applied["project_id"] != pid:
+        raise StorageError("O vínculo do projeto mudou.")
+    return workspace, applied["authority_id"]
+
+
+def _accept(store, pid, turn, body, window):
+    rid = turn["run_id"]
+    if runtime.get_run(store, pid, rid).get("review") == "accepted":
+        turn.pop("pending", None)
+        turn["state"] = "completed"
+        return
+    run, sha = headless._technical_scope(store, pid, rid)
+    if sha != turn["diff_sha256"] or run["branch"] != turn["branch"]:
+        raise StorageError("A entrega mudou desde a revisão. Confira o histórico.")
+    text = (f"Aceitar a entrega de {store.get_entry(pid)['name']} na branch {turn['branch']}?\n"
+            + "\n".join(turn["files"]) + "\nA branch do projeto ficará intacta.")
+    if not _consent(window, pid, turn, body, "owner_review", [rid, sha, turn["branch"]], text):
+        return
+    decision = {"decision": "accept", "confirm": True}
+    if (run.get("technical_review") or {}).get("state") != "accepted":
+        headless.review_edit(store, pid, rid, decision)
+    headless.accept_as_owner(store, pid, rid, decision)
+    turn["state"] = "completed"
+
+
+def _launch(store, pid, turn, target):
+    turn["state"] = "starting"
+    runs.save(store, pid, turn)
+    try:
+        if turn["kind"] == "local":
+            result = local_model_chat.chat(turn["message"], turn["model"], True)
+            turn.update(state="completed", answer=redact(result["answer"]))
+        else:
+            rid = runs.start(store, pid, turn, *target)
+            with store.stage_lock:
+                latest = store.read_structured(pid, runs.NAME)[turn["id"]]
+                if latest["state"] != "starting":  # O supervisor já publicou a resposta.
+                    return latest
+                turn.update(state="working", run_id=rid)
+                runs.refresh(store, pid, turn)
+                runs.save(store, pid, turn)
+                return turn
+    except (StorageError, OSError, resource_admission.Busy) as exc:
+        reason = "Não foi possível iniciar. Confira os recursos e o histórico."
+        if isinstance(exc, headless.Blocked):
+            reason = str(exc) + ". " + exc.action
+        elif isinstance(exc, StorageError):
+            reason = str(exc)
+        runs.block(turn, redact(reason))
+    runs.save(store, pid, turn)
+    return turn
+
+
+def transition(store, pid, body, window):
+    action, key = body.get("action"), body.get("id")
+    if (type(key) is not str or not re.fullmatch("[a-f0-9]{32}", key) or type(action) is not str
+            or action not in _FIELDS or set(body) != {"id", "action"} | _FIELDS[action]):
+        raise StorageError("Pedido de conversa inválido.")
+    with headless._submission((store.projects_dir, pid, "turn", key)):
+        with store.stage_lock:
+            if (store.get_entry(pid) or {}).get("archived", True):
+                raise StorageError("Reabra o projeto antes de conversar.")
+            turn = store.read_structured(pid, runs.NAME).get(key)
+            if action == "message":
+                if turn:
+                    if (turn["message"], turn["kind"]) != (body["message"], body["kind"]):
+                        raise StorageError("Esse envio já foi registrado com outra mensagem.")
+                    return public(pid, turn)
+                turn = _new(store, body)
+            elif not turn:
+                raise StorageError("Mensagem não encontrada neste projeto.")
+            elif action == "refresh":
+                if turn["state"] in (*runs.ACTIVE, "review"):
+                    if turn["kind"] == "local":
+                        runs.block(turn, "A resposta local foi interrompida. Envie novamente se quiser.")
+                    else:
+                        before = digest(turn)
+                        runs.refresh(store, pid, turn)
+                        if before == digest(turn):
+                            return public(pid, turn)
+                    runs.save(store, pid, turn)
+                return public(pid, turn)
+            elif action == "confirm":
+                if not turn.get("pending"):
+                    return public(pid, turn)
+                if turn["pending"]["subject_digest"] != body["subject_digest"]:
+                    raise StorageError("Confira a prévia atual.")
+            elif body["card"] != _card(pid, turn):
+                return public(pid, turn)
+            if action == "adjust" and turn["state"] in ("proposed", "requested"):
+                turn.pop("pending", None)
+                turn["state"] = "discarded"
+            elif turn["state"] == "review" and action in ("accept", "confirm"):
+                _accept(store, pid, turn, body, window)
+            elif ((turn["state"] == "requested" and action in ("message", "retry", "confirm"))
+                  or (turn["state"] == "proposed" and action in ("authorize", "confirm"))):
+                try:
+                    target = () if turn["kind"] == "local" else _policy(store, pid, turn, body, window)
+                except headless.Blocked as exc:
+                    runs.block(turn, str(exc) + ". " + exc.action)
+                    target = None
+                if target is None:
+                    runs.save(store, pid, turn)
+                    return public(pid, turn)
+            else:
+                return public(pid, turn)
+            if turn["state"] in ("discarded", "review", "completed"):
+                runs.save(store, pid, turn)
+                return public(pid, turn)
+        return public(pid, _launch(store, pid, turn, target))

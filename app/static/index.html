@@ -59,6 +59,7 @@
         <label><input type="radio" name="np-route" value="brief" required><span><b>Preparar um brief para executor</b><small>Crie um texto revisável para outra IA e os mesmos documentos da Etapa 0.</small></span></label>
       </fieldset>
       <p id="route-help">As duas rotas exigem sua aprovação. Nenhum agente é acionado aqui.</p>
+      <p id="np-folder" hidden>Ao criar, escolha onde guardar a nova pasta. O Studio inicia o histórico Git para você.</p>
       <label class="v2 v2-field" for="np-loc">Pasta local (opcional)
         <input id="np-loc" class="v2 v2-control" type="text" placeholder="Em branco, usar a pasta padrão do Studio">
       </label>
@@ -76,6 +77,7 @@
   <script src="/static/agent-accounts.js"></script>
   <script src="/static/unreal.js"></script>
   <script src="/static/conversation.js"></script>
+  <script src="/static/project-chat.js"></script>
   <script src="/static/v2-components.js"></script>
   <script src="/static/v2-composer.js"></script>
   <script src="/static/v2-project-dialog.js"></script>

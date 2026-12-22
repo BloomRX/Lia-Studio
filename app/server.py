@@ -22,6 +22,7 @@ from urllib.parse import parse_qs, urlparse
 from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary, combo_policy, code_drafts, conflicts, decisions as decisions_service, draft_jobs, agent_runtime, editor_runs, unreal_adapter, unreal_mcp, engine_inspection, engine_probe, engines, evidence, execution, forge_brief, gameplay_loop, godot_runs, handoff, gateway_models, legacy_ids, local_model_chat, local_model_discovery, planning, providers, qa, release, run_history, runtime_policy, sessions, skills, stages, start_routes, templates_loader, validation_sessions, vertical_slice
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
 from .lia import coordination_profiles, hygiene_report, preferences
+from .lia import conversation_adapter, conversation_projects, conversation_tasks
 from .lia.env_contract import owner_guard, redact
 from .lia.kernel import KernelError
 from .lia.storage import (FieldError, PREFERENCES_FILE, ProjectTransitionError, RECOVERY_ACTION, Storage, StorageError,
@@ -96,13 +97,17 @@ def _is_roles_route(handler) -> bool:
     return parts == ["api", "preferences", "roles"]
 
 
+def _private_json(handler):
+    return _is_roles_route(handler) or "conversation" in urlparse(getattr(handler, "path", "")).path.split("/")
+
+
 def _read_body(handler) -> Dict[str, Any]:
     length = _body_length(handler)
     if length == 0:
         return {}
     raw = handler.rfile.read(length)
     try:
-        if _is_roles_route(handler):
+        if _private_json(handler):
             from .lia.coord.policy import _unique
             value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
         else:
@@ -118,7 +123,7 @@ def _send_json(handler, payload: Any, status: int = 200) -> None:
     body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
-    if _is_roles_route(handler):
+    if _private_json(handler):
         handler.send_header("Cache-Control", "no-store")
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
@@ -238,6 +243,14 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
 
     if pid is None:
         raise StorageError("requisição inválida")
+
+    if sub == ["conversation"]:
+        window = conversation_adapter.Window(handler)
+        if method == "GET":
+            return conversation_tasks.history(storage, pid)
+        if method == "POST":
+            return conversation_tasks.transition(storage, pid, body, window)
+        raise StorageError("operação de conversa inválida")
 
     if method == "GET" and not sub:
         entry = storage.get_entry(pid)
@@ -909,6 +922,9 @@ class Handler(BaseHTTPRequestHandler):
                 pid = body.get("project_id")
                 with storage.kernel.admit(pid, "recover") if isinstance(pid, str) else nullcontext():
                     return storage.recover_json(body.get("name"), pid, confirm=body.get("confirm")), 200
+            if parts == ["api", "conversation", "projects"] and method == "POST":
+                conversation_adapter.Window(self)
+                return conversation_projects.project(storage, body), 200
             if parts == ["api", "projects"]:
                 return api_projects(self, None, [], method, self._body, query)
             if parts == ["api", "engines", "unreal", "installs"] and method == "GET":

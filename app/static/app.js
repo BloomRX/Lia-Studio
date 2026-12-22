@@ -191,6 +191,7 @@ async function renderHome({projectsOnly = false} = {}) {
   let projects = [];
   try {
     projects = (await api("GET", "/api/projects"))?.projects;
+    if (window.LiaConversation) await window.LiaConversation.available();
     if (!Array.isArray(projects) || projects.some(p => typeof p?.id !== "string" || !p.id ||
         typeof p.name !== "string" || !projectType(p))) {
       throw new Error("Índice de projetos inválido");
@@ -308,6 +309,11 @@ if (creationDialog) {
 
 function showNewProject(type, opener = document.activeElement) {
   if (creationDialog.open) return;
+  if (window.LiaConversation) {
+    const native = window.LiaConversation.desktop;
+    document.getElementById("np-folder").hidden = !native;
+    document.getElementById("np-loc").closest("label").hidden = native;
+  }
   const input = document.getElementById("np-intent");
   if (input) rememberHomeIdea(input.value);
   if (type) document.getElementById("np-type").value = type;
@@ -380,9 +386,12 @@ async function createProject() {
   const submit = document.getElementById("np-submit");
   submit.setAttribute("aria-disabled", "true");
   try {
-    const p = await api("POST", "/api/projects", {
+    const p = window.LiaConversation?.desktop
+      ? await window.LiaConversation.create(name, submitted.type, submitted.route)
+      : await api("POST", "/api/projects", {
       name, location: loc || undefined, start_route: submitted.route, project_type: submitted.type,
     });
+    if (p?.cancelled) return submit.focus();
     if (creationSession !== session || location.hash !== hash) return;
     if (!p?.id || typeof p.id !== "string") throw new Error("O Studio não confirmou a criação.");
     if (!current()) {
@@ -741,7 +750,11 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
   const gate = data.stage_gate;
   const game = isGame(entry);
   const labels = stageLabels(entry);
-  const sections = game ? SECTIONS : SECTIONS
+  const unified = window.LiaConversation && await window.LiaConversation.available();
+  if (!current()) return;
+  if (unified && section === "conversa") section = "chat";
+  const areas = unified ? SECTIONS.filter(([name]) => name !== "conversa") : SECTIONS;
+  const sections = game ? areas : areas
     .filter(([name]) => !["gameplay-loop", "godot"].includes(name))
     .map(([name, label]) => [name, name === "qa" ? "QA" : label]);
   const project = {...entry, id: pid, stage: gate.stage};
@@ -770,7 +783,8 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
       ${tools}
       <section class="workspace-canvas" aria-label="Chat do projeto">
         ${entry.archived ? `<p role="status">Projeto arquivado. Reabra o projeto para conversar.</p>
-          <button type="button" id="reopen-project">Reabrir projeto</button>` : chatMarkup()}
+          <button type="button" id="reopen-project">Reabrir projeto</button>` : unified
+            ? '<div id="project-conversation" class="v2"></div>' : chatMarkup()}
       </section>
     </div>
     ${entry.archived ? "" : `<section class="v2-composer" aria-label="Mensagem do projeto">${chatInput()}</section>`}`;
@@ -781,6 +795,10 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
     if (entry.archived) {
       const reopen = document.getElementById("reopen-project");
       reopen.addEventListener("click", () => archiveProject(pid, true, reopen, true));
+    } else if (unified) {
+      const state = projectChat(pid);
+      mountedChat = {state};
+      window.LiaConversation.mount(pid, state);
     } else wireChat(pid);
     return;
   }

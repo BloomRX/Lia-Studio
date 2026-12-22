@@ -509,6 +509,8 @@ def validate_approvals(records):
 
 def _development_scope(scope):
     required = {"agents", "account_ids", "write_roots", "engine_actions"}
+    if type(scope) is dict and "conversation_mode" in scope:
+        required |= {"conversation_mode", "conversation_binding"}
     if type(scope) is not dict or not required <= scope.keys() or scope.keys() - (required | {"request_id"}):
         raise StorageError("informe agents, account_ids, write_roots e engine_actions no escopo de desenvolvimento")
     for field, allowed, minimum, maximum in (("agents", tuple(runtime.AGENTS), 1, len(runtime.AGENTS)),
@@ -521,7 +523,16 @@ def _development_scope(scope):
     if (type(accounts) is not list or any(not agent_accounts.valid_id(item) for item in accounts)
             or len(accounts) != len(set(accounts))):
         raise StorageError("account_ids deve listar IDs distintos de contas já cadastradas")
-    runtime.write_paths(scope["write_roots"])
+    if "conversation_mode" in scope and (scope["conversation_mode"] not in runtime.MODES
+                                         or type(scope["conversation_binding"]) is not str
+                                         or not agent_accounts.FINGERPRINT.fullmatch(scope["conversation_binding"])
+                                         or scope["engine_actions"] or len(accounts) != 1 or len(scope["agents"]) != 1):
+        raise StorageError("escopo da conversa inválido")
+    if scope.get("conversation_mode") == "read_only":
+        if scope["write_roots"] != []:
+            raise StorageError("a leitura não permite escrita")
+    else:
+        runtime.write_paths(scope["write_roots"])
     if "request_id" in scope and (type(scope["request_id"]) is not str or not REQUEST_ID.fullmatch(scope["request_id"])):
         raise StorageError("request_id inválido no escopo de desenvolvimento")
     return scope
@@ -535,6 +546,8 @@ def grant_development(storage, pid, body):
     if body.keys() != {"action", "scope", "revision"} or body["action"] != DEVELOPMENT:
         raise StorageError("informe action=development_scope, scope e revision")
     scope = _development_scope(body["scope"])
+    if "conversation_mode" in scope:
+        raise StorageError("o escopo da conversa requer a prévia da janela")
     with storage.stage_lock:
         generation = _owner_generation(storage)
         if generation is _NO_OWNER:
@@ -590,7 +603,7 @@ def _initial_contract(workspace, agents, current):
                                    "confirm": True, **parallel})
 
 
-def development_policy(storage, body):
+def development_policy(storage, body, *, conversation=None):
     """Preview or apply a workspace policy using the existing runtime and grant records."""
     required = {"path", "accounts", "write_roots", "engine_actions"}
     if type(body) is not dict:
@@ -616,11 +629,21 @@ def development_policy(storage, body):
         if generation is _NO_OWNER:
             raise StorageError("configure a credencial do proprietário antes de definir a política")
         accounts = agent_accounts.policy_accounts(storage, [name.strip() for name in names])
+        chat_scope = {}
+        if conversation is not None:
+            from .coordination_profiles import digest
+            aid, account = accounts[0]
+            if len(accounts) != 1 or aid != conversation["account_id"]:
+                raise StorageError("a conta da prévia mudou")
+            chat_scope = {"conversation_mode": conversation["mode"],
+                          "conversation_binding": digest([account["profile"], account["identity"]])}
         scope = _development_scope({"agents": sorted({row["agent"] for _, row in accounts}),
                                     "account_ids": sorted(aid for aid, _ in accounts),
-                                    "write_roots": runtime.write_paths(body["write_roots"]), "engine_actions": body["engine_actions"]})
+                                    "write_roots": body["write_roots"], "engine_actions": body["engine_actions"], **chat_scope})
         existing = project_source.find_link(storage, descriptor, kind)
         pid = existing["id"] if existing else None
+        if conversation is not None and pid != conversation["pid"]:
+            raise StorageError("o vínculo do projeto mudou")
         # Mesmo com a origem já vinculada, a confirmação grava a concessão e o contrato.
         if apply and existing:
             admission.enter_context(storage.kernel.admit(pid, "mutation"))
@@ -628,11 +651,23 @@ def development_policy(storage, body):
             raise StorageError("reabra o projeto antes de definir a política")
         current = runtime._load_config(storage, pid) if pid else runtime._default_config()
         initial = _development_revision(current) == _development_revision(runtime._default_config())
+        reading = chat_scope.get("conversation_mode") == "read_only"
+        history = [item for item in _approvals(storage, pid).values() if item["action"] == DEVELOPMENT] if pid else []
         if initial:
             config = _initial_contract(workspace, scope["agents"], current)
+            if reading:
+                config.update(read_roots=[workspace], edit_roots=[])
         else:
-            config = current
-            if (not config["enabled"] or Path(workspace) not in map(Path, config["edit_roots"])
+            config = dict(current)
+            # Só ampliar um contrato criado pela conversa, com nova prévia nativa.
+            managed = chat_scope and any(
+                "conversation_mode" in item["scope"] and "policy_configured_at" in item
+                and item["contract_revision"] == _development_revision(current)
+                and item["workspace"] == workspace for item in history)
+            if managed and not reading and not config["edit_roots"] and config["read_roots"] == [workspace]:
+                config.update(read_roots=[], edit_roots=[workspace])
+            roots = config["edit_roots"] + (config["read_roots"] if reading else [])
+            if (not config["enabled"] or Path(workspace) not in map(Path, roots)
                     or any(config["agents"].get(agent, {}).get("billing") != "subscription" for agent in scope["agents"])):
                 raise Blocked("development_contract_conflict", "authorization", "o projeto já tem um contrato diferente desta política",
                               "confira as contas, a raiz Git e o modo do contrato existente")
@@ -640,7 +675,6 @@ def development_policy(storage, body):
         if not all(stamps):
             raise FieldError("accounts", "um executável autorizado está indisponível", "CLI presente no caminho autorizado",
                              "confira a instalação nas configurações do Agent Runtime")
-        history = [item for item in _approvals(storage, pid).values() if item["action"] == DEVELOPMENT] if pid else []
         identity = [pid, str(descriptor), descriptor_hash, scope, accounts, current, config, generation, stamps, history]
         revision = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
         preview = {"state": "preview", "revision": revision, "workspace": workspace,
@@ -657,12 +691,16 @@ def development_policy(storage, body):
             admission.enter_context(storage.kernel.admit(pid, "mutation"))
         # The grant is written before the initial contract. Until the matching contract exists it cannot authorize a run.
         grant, _ = _write_development_grant(storage, pid, scope, git_root, config, generation, from_policy=True)
-        if initial:
+        if config != current:
             storage.write_history(pid, runtime.CONFIG, config)
         return {**preview, "state": "configured", "project_id": pid, "authority_id": grant["id"]}
 
 
 def _development_scope_covers(scope, agent, account_id, paths, request_id, mode):
+    if "conversation_mode" in scope:
+        if account_id is None or mode == "edit" and (
+                scope["conversation_mode"] != "edit" or any(path not in scope["write_roots"] for path in paths)):
+            return False
     roots = [runtime._path_key(path) for path in scope["write_roots"]]
     return (agent in scope["agents"] and (account_id is None or account_id in scope["account_ids"])
             and ("request_id" not in scope or scope["request_id"] == request_id)
@@ -715,6 +753,11 @@ def _check_development(storage, pid, authority_id, config, workspace, agent, acc
         raise Blocked("development_authority_stale", "authorization", "o contrato ou a raiz autorizada mudou", denial)
     if not _development_scope_covers(grant["scope"], agent, account_id, paths, request_id, mode):
         raise Blocked("development_scope_denied", "authorization", "agente, conta, solicitação ou arquivos fora do escopo", denial)
+    if "conversation_binding" in grant["scope"]:
+        from .coordination_profiles import digest
+        row = agent_accounts.get_selection(storage, account_id, agent)
+        if not row["subscription_only"] or digest([row["profile"], row["identity"]]) != grant["scope"]["conversation_binding"]:
+            raise Blocked("development_authority_stale", "authorization", "o perfil da conta mudou", denial)
     return grant
 
 

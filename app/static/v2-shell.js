@@ -181,6 +181,11 @@ window.LiaV2Shell = (() => {
     const composer = homeComposer();
     home.recent = homeNode("section", "v2-recent");
     recentProjects(entries, home.recent);
+    if (window.LiaConversation?.desktop) {
+      const open = LiaV2.button("Abrir pasta existente", {symbol: "project"});
+      open.addEventListener("click", () => window.LiaConversation.open(open));
+      hero.append(open);
+    }
     root.append(hero, categories(), home.recent, shortcuts);
     document.getElementById("view").append(composer.box);
     return enabled => {

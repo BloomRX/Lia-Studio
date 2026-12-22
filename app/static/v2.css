@@ -258,6 +258,47 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   margin: .375rem 0;
 }
 .v2-welcome p { margin: 0; color: var(--v2-muted); }
+.v2-welcome > button { margin-top: .75rem; }
+.chat-actions, .chat-options {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem .875rem;
+  min-width: 0;
+}
+.chat-actions > * { min-width: 0; max-width: 100%; }
+.chat-actions a { color: var(--v2-focus); }
+.chat-options { margin-top: .875rem; }
+.chat-options .chat-actions { width: 100%; }
+#project-conversation { max-width: 54rem; margin: auto; }
+#project-conversation summary { padding: .5rem 0; color: var(--v2-focus); cursor: pointer; }
+.chat-turn { margin-block: 1rem; }
+.chat-turn .chat-question {
+  background: var(--v2-field);
+  color: var(--v2-ink);
+  padding: .625rem 1rem;
+  border-radius: var(--v2-radius) var(--v2-radius) 0 var(--v2-radius);
+  white-space: pre-wrap;
+  max-width: 90%;
+  width: fit-content;
+  margin: .75rem 0 .75rem auto;
+}
+.chat-result .v2-title, .chat-account .v2-title { margin: 0; color: var(--v2-focus); }
+.chat-result dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem 1.25rem; }
+.chat-result dt { color: var(--v2-muted); font-weight: 600; }
+.chat-result dd, .chat-copy { white-space: pre-wrap; margin: 0; }
+.chat-result pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20rem; overflow: auto; }
+.chat-result .chat-actions { margin-top: .875rem; }
+.chat-status { grid-column: 1 / -1; color: var(--v2-muted); font-size: .875rem; margin: 0; }
+.chat-status:empty { display: none; }
+.v2-composer .chat-actions { max-width: 22rem; }
+.v2-composer .chat-actions select { max-width: 13rem; }
+@container (max-width: 42rem) {
+  .chat-result dl { grid-template-columns: minmax(0, 1fr); gap: .125rem; }
+  .chat-result dd { margin-bottom: .375rem; }
+  .v2-composer:has(.chat-actions) { grid-template-columns: minmax(0, 1fr); }
+  .v2-composer .chat-actions, .v2-composer .chat-actions select { max-width: 100%; }
+}
 .v2-categories, .v2-recent-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
