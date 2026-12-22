@@ -10,6 +10,20 @@ window.LiaConversation = (() => {
     cancelling: "Cancelando", cancelled: "Cancelada"
   };
   const active = new Set(["starting", "queued", "working", "verifying", "cancelling"]);
+  function outcome(turn) {
+    if (turn.application?.state === "applied") return "Alterações aplicadas. Confira os arquivos na pasta do projeto.";
+    if (turn.state === "completed" && turn.files) return "Entrega aceita. Aplique as mudanças para atualizar o projeto.";
+    return ({
+      proposed: "Plano pronto. Confira os arquivos e autorize ou ajuste o pedido.",
+      review: "Entrega pronta. Confira as alterações antes de aceitar.",
+      completed: "Resposta pronta. Você pode continuar a conversa.",
+      blocked: "Tarefa interrompida. Confira o motivo e reveja o pedido.",
+      discarded: "Pedido devolvido ao editor. Ajuste e envie novamente.",
+      cancelled: "Tarefa cancelada. Você pode rever ou repetir o pedido.",
+      working: "Pedido em andamento. Acompanhe a resposta ou cancele a tarefa.",
+      queued: "Pedido na fila. Aguarde ou cancele a tarefa."
+    })[turn.state] || states[turn.state];
+  }
   const el = (tag, text, className = "") => Object.assign(document.createElement(tag),
     {className, textContent: text || ""});
   const note = text => el("p", text, "v2-description");
@@ -19,6 +33,130 @@ window.LiaConversation = (() => {
     return box;
   };
   const link = (text, href) => Object.assign(el("a", text), {href});
+
+  function copyButton(text, label) {
+    const button = LiaV2.button("Copiar");
+    button.title = label;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-live", "polite");
+    let version = 0;
+    button.onclick = async () => {
+      const current = ++version;
+      try {
+        await navigator.clipboard.writeText(text);
+        button.textContent = "Copiado";
+      } catch (_) {
+        button.textContent = "Selecione o texto e use Ctrl+C";
+      }
+      setTimeout(() => { if (current === version) button.textContent = "Copiar"; }, 2200);
+    };
+    return button;
+  }
+
+  // Subconjunto sem HTML, imagens, atributos livres ou análise recursiva.
+  function inline(parent, text) {
+    const tokens = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]\[]{1,300})\]\((https?:\/\/[^\s()<>\\"]{1,2048})\)/gi;
+    let start = 0;
+    for (const match of text.matchAll(tokens)) {
+      const [raw, code, bold, italic, label, href] = match;
+      if (match.index > start) parent.append(el("span", text.slice(start, match.index)));
+      if (href) {
+        try {
+          const url = new URL(href);
+          if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw Error();
+          parent.append(Object.assign(link(label, url.href), {title: url.href, target: "_blank", rel: "noopener noreferrer"}));
+        } catch (_) { parent.append(el("span", raw)); }
+      } else {
+        parent.append(el(code ? "code" : bold ? "strong" : "em", code || bold || italic));
+      }
+      start = match.index + raw.length;
+    }
+    if (start < text.length) parent.append(el("span", text.slice(start)));
+  }
+
+  function message(text, question = false) {
+    const box = el("div", "", "chat-markdown" + (question ? " chat-question" : ""));
+    const copy = copyButton(text, question ? "Copiar pedido" : "Copiar resposta");
+    if (question) {
+      box.append(el("p", text), copy);
+      return box;
+    }
+    if (text.length > 16000 || text.split("\n", 501).length > 500) {
+      box.append(el("pre", text.slice(0, 8000)), note("Prévia limitada. Copiar inclui a mensagem inteira."), copy);
+      return box;
+    }
+    const lines = text.split("\n");
+    const cells = line => line.trim().replace(/^\||\|$/g, "").split("|").map(s => s.trim());
+    const lists = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].replace(/\r$/, "");
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const item = /^([ \t]*)([-+*]|\d+\.)[ \t]+(\S.*)/.exec(line);
+      const number = item?.[2].endsWith(".") ? parseInt(item[2], 10) : null;
+      // Acima do limite de ol.start e li.value, preserve o marcador como texto.
+      if (item && (number === null || number <= 2147483647)) {
+        const indent = item[1].replace(/\t/g, "    ").length;
+        const tag = number === null ? "ul" : "ol";
+        while (lists.length && lists.at(-1).indent > indent) lists.pop();
+        if (lists.at(-1)?.indent === indent && lists.at(-1).tag !== tag) lists.pop();
+        let list = lists.at(-1);
+        if (list?.indent !== indent) {
+          const node = el(tag);
+          if (tag === "ol") node.start = number;
+          (list?.last || box).append(node);
+          list = {indent, tag, node};
+          lists.push(list);
+        }
+        const li = el("li");
+        if (tag === "ol") li.value = number;
+        inline(li, item[3]);
+        list.node.append(li);
+        list.last = li;
+        continue;
+      }
+      lists.length = 0;
+      const fence = /^```\s*([\w.+#-]*)$/.exec(trimmed);
+      if (fence) {
+        const start = ++i;
+        while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) i++;
+        const code = lines.slice(start, i).join("\n").replace(/\r$/, "");
+        const pre = el("pre");
+        pre.tabIndex = 0;
+        pre.setAttribute("aria-label", fence[1] || "Código");
+        pre.append(el("code", code));
+        box.append(row(el("strong", fence[1] || "Código"), copyButton(code, "Copiar código")), pre);
+        continue;
+      }
+      if (line.includes("|") && lines[i+1]?.includes("|")) {
+        const header = cells(line), divider = cells(lines[i+1]);
+        if (header.length <= 32 && header.length === divider.length && divider.every(s => /^:?-{3,}:?$/.test(s))) {
+          const table = el("table");
+          function addRow(tag, values) {
+            const tr = el("tr");
+            for (const value of values) {
+              const cell = el(tag);
+              inline(cell, value);
+              tr.append(cell);
+            }
+            table.append(tr);
+          }
+          addRow("th", header);
+          i++;
+          while (lines[i+1]?.includes("|") && cells(lines[i+1]).length === header.length)
+            addRow("td", cells(lines[++i]));
+          box.append(table);
+          continue;
+        }
+      }
+      const heading = /^(#{1,6})\s+/.exec(line);
+      const block = el(heading ? "h" + heading[1].length : line.startsWith(">") ? "blockquote" : "p");
+      inline(block, heading ? line.slice(heading[0].length) : line.replace(/^> ?/, ""));
+      box.append(block);
+    }
+    box.append(copy);
+    return box;
+  }
 
   // Único cliente do setup e das confirmações. Só a janela nativa decide.
   let desktop = false;
@@ -37,7 +175,7 @@ window.LiaConversation = (() => {
     let result = await api("POST", "/api/consents", pending);
     const id = result.id;
     try {
-      if (current() && result.state === "pending") onPending?.();
+      if (current() && result.state === "pending") onPending?.(pending.action);
       while (current() && result.state === "pending") {
         await wait();
         if (!current()) return;
@@ -51,11 +189,16 @@ window.LiaConversation = (() => {
     }
     if (result.notice) onNotice?.(result.notice);
     if (result.state !== "approved" || !id) throw new Error(result.state === "denied"
-      ? result.reason || "Permissão recusada. Nada foi iniciado." : "Confirmação vencida. Confira o cartão e tente novamente.");
+      ? (result.reason || "Permissão recusada.") + " Confira os dados e tente novamente se quiser."
+      : "Confirmação vencida. Confira o cartão e tente novamente.");
     return id;
   }
 
-  async function adopt(ref, name, current, onPending) {
+  async function adopt(ref, name, current, status) {
+    const onPending = step => {
+      status.textContent = step === "inspect_account" ? "Confirme a consulta da conta no Windows." :
+        "Conta verificada. Confirme o vínculo com o Studio.";
+    };
     const path = "/api/setup/accounts/adopt";
     const check = await api("POST", path, {ref, name});
     if (!current()) return;
@@ -158,7 +301,7 @@ window.LiaConversation = (() => {
           card.disabled = true;
           status.textContent = found.agent === "claude" ? claudeWarning : "Confira a conta na janela do Studio.";
           try {
-            await adopt(found.ref, name, current, () => { status.textContent = "Aguardando confirmação do Windows."; });
+            await adopt(found.ref, name, current, status);
             if (current()) {
               options.replaceChildren();
               status.textContent = "Conta vinculada. Escolha ou crie um projeto.";
@@ -188,6 +331,11 @@ window.LiaConversation = (() => {
     const path = base + "/conversation";
     const send = document.getElementById("lia-chat-send");
     const input = document.getElementById("lia-chat-prompt");
+    const scroll = document.getElementById("lia-chat-scroll");
+    const jump = LiaV2.button("Ir para o fim");
+    jump.className += " chat-jump";
+    jump.hidden = true;
+    input.parentElement.prepend(jump);
     const accounts = el("section");
     const status = el("p", "Abrindo conversa…", "chat-status");
     status.id = "lia-chat-status";
@@ -205,20 +353,44 @@ window.LiaConversation = (() => {
     if (input.value && document.activeElement === document.getElementById("view")) input.focus();
     const privacy = el("details");
     privacy.append(el("summary", "Sobre a conversa"),
-      note("O Studio salva a conversa no projeto. O agente pode ler o projeto e recebe até duas trocas anteriores desta conta. Evite incluir segredos."));
-    root.append(accounts, log, privacy);
+      note("O Studio guarda o histórico no projeto. O agente pode ler o projeto e recebe o objetivo, resultados e trocas recentes, inclusive de outras contas do mesmo provedor. Evite incluir segredos."));
+    const folders = el("details");
+    folders.append(el("summary", "Pastas do projeto"),
+      note("A pasta do projeto contém seus arquivos. Os dados internos guardam a conversa e as tarefas do Studio."),
+      row(...[["Abrir pasta do projeto", "source"], ["Abrir dados internos do Studio", "data"]].map(([label, folder]) =>
+        button(label, async () => {
+          await api("POST", "/api/conversation/projects", {action: "reveal", project_id: pid, folder});
+          status.textContent = "Pasta aberta no Explorador de Arquivos.";
+        }))));
+    root.append(accounts, folders, log, privacy);
     controls.parentElement.append(status);
-    let busy = false, prefs, setup;
+    let busy = false, prefs, setup, share;
     const cards = new Map();
-    const scroll = document.getElementById("lia-chat-scroll");
-    let following = true, lastTop = scroll?.scrollTop;
-    scroll?.addEventListener("scroll", () => {
-      if (Math.abs(scroll.scrollTop - lastTop) > 1) {
-        following = scroll.scrollHeight - scroll.clientHeight - scroll.scrollTop <= 4;
-      }
-      lastTop = scroll.scrollTop;
-    });
     const accountLink = () => link("Contas e agentes", window.LiaV2Shell.accountsHref);
+
+    // Compare com o fim anterior à atualização, mesmo antes de chegar o evento scroll.
+    const end = () => Math.max(0, scroll.scrollHeight - scroll.clientHeight);
+    let lastEnd = 0;
+    const atEnd = () => scroll.scrollTop >= lastEnd - 1;
+    function syncJump() {
+      lastEnd = end();
+      jump.hidden = !cards.size || atEnd();
+    }
+    function followReply(reply) {
+      let target = end();
+      if (reply) {
+        // Uma resposta maior que a área visível deve parar na primeira linha.
+        const offset = reply.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        target = Math.min(target, scroll.scrollTop + Math.max(0, offset));
+      }
+      scroll.scrollTop = target;
+      syncJump();
+    }
+    scroll.addEventListener("scroll", syncJump);
+    jump.onclick = () => {
+      followReply();
+      input.focus({preventScroll: true});
+    };
 
     function sync() {
       send.textContent = modes.value === "task" ? "Pedir plano" : "Enviar";
@@ -313,8 +485,10 @@ window.LiaConversation = (() => {
             roles.coordinator ? "Conversar e planejar tarefas" : roles.executors ?
               "Conversar e executar tarefas" : "Usar na conversa";
           choice(action, async () => {
+            status.textContent = "Selecionando " + account.name + "…";
             await api("PUT", "/api/preferences/roles", {version: 1, revision: prefs.revision, roles});
             await loadAccounts();
+            status.textContent = "Conta selecionada para conversar · " + account.name + ". Escreva sua mensagem.";
             input.focus();
           });
         } else if (option?.reason) {
@@ -333,10 +507,10 @@ window.LiaConversation = (() => {
       choices.append(...discovered(setup, (found, name, card) => perform(async () => {
         if (found.agent === "claude") explainClaude();
         status.textContent = "Confira a conta na janela do Studio.";
-        await adopt(found.ref, name, current);
+        await adopt(found.ref, name, current, status);
         if (!current()) return;
         await loadAccounts();
-        status.textContent = found.agent === "claude" ? claudeWarning : "Conta vinculada. Escolha como usá-la.";
+        status.textContent = "Conta vinculada. " + (found.agent === "claude" ? claudeWarning : "Escolha como usá-la.");
         accounts.querySelector?.(".chat-account-choice:not(:disabled)")?.focus();
       }, card)));
       options.append(warn);
@@ -388,7 +562,7 @@ window.LiaConversation = (() => {
           const updated = await api("POST", path, {id: turn.id, action: "refresh"});
           if (!latest()) return;
           if (updated.card !== turn.card) {
-            if (!busy) status.textContent = states[updated.state];
+            if (!busy) status.textContent = outcome(updated);
             render(updated);
           }
           turn = updated;
@@ -400,8 +574,9 @@ window.LiaConversation = (() => {
     }
 
     async function submit(body) {
-      following = true;
-      lastTop = scroll?.scrollTop;
+      status.textContent = ({message: "Enviando pedido…", authorize: "Conferindo a autorização…",
+        cancel: "Cancelando tarefa…", accept: "Conferindo a entrega…", apply: "Conferindo a pasta do projeto…",
+        retry: "Retomando o pedido…", adjust: "Recuperando o pedido…"})[body.action];
       let turn = await api("POST", path, body);
       if (!current()) return;
       if (body.action === "message" && input.value === body.message) input.value = state.draft = "";
@@ -411,11 +586,11 @@ window.LiaConversation = (() => {
       }
       render(turn, body.action !== "message");
       if (turn.pending && body.action !== "adjust") {
-        status.textContent = "Confirme na janela do Studio.";
+        status.textContent = "Confira a operação na janela do Studio. Você pode confirmar ou recusar.";
         const article = cards.get(turn.id);
         let cancelling, notice, cancel, id;
         function offerCancel() {
-          cancel = LiaV2.button("Cancelar tarefa");
+          cancel = LiaV2.button(["review", "completed"].includes(turn.state) ? "Cancelar confirmação" : "Cancelar tarefa");
           cancel.onclick = () => {
             if (!current() || cancelling) return;
             cancel.disabled = true;
@@ -423,7 +598,8 @@ window.LiaConversation = (() => {
               .then(updated => {
                 if (current()) {
                   render(updated, true);
-                  status.textContent = states[updated.state];
+                  status.textContent = updated.state === "cancelled" ? outcome(updated) :
+                    "Confirmação cancelada. " + outcome(updated);
                 }
               })
               .catch(error => { if (current()) status.textContent = error.message; });
@@ -432,6 +608,8 @@ window.LiaConversation = (() => {
         }
         try {
           id = await consent(turn.pending, current, offerCancel, text => { notice = text; });
+        } catch (error) {
+          if (!cancelling) throw error;
         } finally {
           if (cancel) cancel.hidden = true;
           if (cancelling) await cancelling;
@@ -439,12 +617,13 @@ window.LiaConversation = (() => {
         }
         if (cancelling) return;
         if (!current() || !id) return;
+        status.textContent = "Autorização recebida. Concluindo a operação…";
         turn = await api("POST", path, {action: "confirm", id: turn.id,
           subject_digest: turn.pending.subject_digest, consent_id: id});
         if (!current()) return;
         render(turn, true);
       }
-      status.textContent = states[turn.state];
+      status.textContent = outcome(turn);
       if (turn.state === "discarded") {
         state.draft = input.value = turn.message;
         modes.value = turn.kind;
@@ -454,53 +633,74 @@ window.LiaConversation = (() => {
     }
 
     function render(turn, focus = false, history = false) {
-      let article = cards.get(turn.id);
+      const {id, plan, executor, principal} = turn;
+      const follow = !history && (!cards.size || atEnd());
+      let article = cards.get(id);
+      const before = article?.turn || {};
       if (!article) {
         article = el("article", "", "chat-turn");
+        article.card = el("div", "", "v2 v2-card chat-result");
+        article.heading = el("div", "", "chat-heading");
+        article.label = el("h3", "", "v2-title");
+        article.label.tabIndex = -1;
+        article.buttons = el("div");
+        article.info = el("div");
+        article.heading.append(article.label, article.buttons);
+        article.card.append(article.heading, article.info);
+        article.append(message(turn.message, true), article.card);
         log.append(article);
-        cards.set(turn.id, article);
+        cards.set(id, article);
       }
-      const title = el("h3", states[turn.state], "v2-title");
-      const changed = article.turn?.state !== turn.state;
+      const {card, label, buttons, info} = article;
       article.revision = turn.card;
       article.turn = turn;
-      title.tabIndex = -1;
-      const card = el("div", "", "v2 v2-card chat-result");
-      const {id, plan, executor, principal, card: revision} = turn;
-      const action = (label, key, primary) => button(label, () => submit({action: key, id, card: revision}), primary);
-      const heading = article.heading = el("div", "", "chat-heading");
-      heading.append(title);
-      card.append(heading);
-      if (turn.state === "proposed" || turn.state === "requested") {
-        heading.append(row(action(plan ? "Autorizar e iniciar" : "Confirmar leitura", plan ? "authorize" : "retry", true),
-          action("Ajustar", "adjust")));
-      }
-      if (turn.state === "review") heading.append(row(action("Aceitar entrega", "accept", true)));
-      if (turn.run_id && ["queued", "working"].includes(turn.state)) {
-        heading.append(row(action("Cancelar tarefa", "cancel")));
-      }
-      if (["blocked", "cancelled"].includes(turn.state)) {
-        const actions = row();
-        if (!turn.retry_id && turn.kind !== "local") actions.append(action("Tentar de novo", "retry", true));
-        actions.append(button("Rever pedido", () => { input.value = state.draft = turn.message; input.focus(); }));
-        heading.append(actions);
-        if (turn.reason) card.append(el("p", turn.reason));
-        card.append(row(link("Ver histórico", "#/project/" + pid + "/runs"), accountLink()));
-      }
-      if (turn.state === "completed" && turn.files) {
-        const target = turn.application?.branch || turn.target_branch;
-        if (turn.application?.state === "applied") {
-          heading.append(note("Aplicada ao projeto · " + target));
-          card.append(note("Commit " + turn.application.commit));
-        } else {
-          heading.append(row(action(turn.application ? "Retomar aplicação" : "Aplicar ao projeto", "apply", true)));
-          card.append(note(target ? "Branch de destino · " + target : "Confira a branch de destino na confirmação."),
-            note("Avanço local, sem publicação. Salve os arquivos no editor antes de continuar."));
+      if (before.state !== turn.state) label.textContent = states[turn.state];
+      const action = (text, key, primary) => button(text, () =>
+        submit({action: key, id, card: article.revision}), primary);
+      // A fila e a execução têm os mesmos controles. Preserve inclusive o foco em Cancelar.
+      const controls = item => [item.run_id && ["working", "queued"].includes(item.state) ? "running" : item.state,
+        item.retry_id, item.application?.state, item.reason].join("/");
+      if (controls(turn) !== controls(before)) {
+        const restore = buttons.contains(document.activeElement);
+        buttons.replaceChildren();
+        info.replaceChildren();
+        if (turn.state === "proposed" || turn.state === "requested") {
+          buttons.append(row(action(plan ? "Autorizar e iniciar" : "Confirmar leitura", plan ? "authorize" : "retry", true),
+            action("Ajustar", "adjust")));
         }
+        if (turn.state === "review") buttons.append(row(action("Aceitar entrega", "accept", true)));
+        if (turn.run_id && ["queued", "working"].includes(turn.state)) {
+          buttons.append(row(action("Cancelar tarefa", "cancel")));
+        }
+        if (["blocked", "cancelled"].includes(turn.state)) {
+          const actions = row();
+          if (!turn.retry_id && turn.kind !== "local") actions.append(action("Tentar de novo", "retry", true));
+          actions.append(button("Rever pedido", () => { input.value = state.draft = turn.message; input.focus(); }));
+          buttons.append(actions);
+          if (turn.reason) info.append(el("p", turn.reason));
+          info.append(row(link("Ver histórico", "#/project/" + pid + "/runs"), accountLink()));
+        }
+        if (turn.state === "completed" && turn.files) {
+          const target = turn.application?.branch || turn.target_branch;
+          if (turn.application?.state === "applied") {
+            buttons.append(note("Aplicada ao projeto · " + target));
+            info.append(note("Commit " + turn.application.commit));
+          } else {
+            buttons.append(row(action(turn.application ? "Retomar aplicação" : "Aplicar ao projeto", "apply", true)));
+            info.append(note(target ? "Branch de destino · " + target : "Confira a branch de destino na confirmação."),
+              note("Avanço local, sem publicação. Salve os arquivos no editor antes de continuar."));
+          }
+        }
+        if (turn.state === "review") info.append(note("Aceitar guarda a entrega da tarefa. Depois você decide se quer aplicá-la ao projeto."));
+        if (turn.state === "proposed") info.append(note("O Studio reutiliza a permissão enquanto ela for válida e cobrir o pedido."));
+        if (restore || (focus && (!document.activeElement || document.activeElement === document.body)))
+          label.focus({preventScroll: true});
       }
-      if (principal) card.append(note([executor ? "Principal" : "Conversa", names[principal.agent],
+      if (turn.context && !before.context)
+        card.append(note("Contexto: " + turn.context.used + " de " + turn.context.total + " trocas"));
+      if (principal && !before.principal) card.append(note([executor ? "Principal" : "Conversa", names[principal.agent],
         principal.name, principal.model].filter(Boolean).join(" · ")));
-      if (plan) {
+      if (plan && !before.plan) {
         const fields = el("dl");
         for (const [label, text] of [
           ["Objetivo", plan.objective], ["Acesso", plan.mode === "edit" ? "Editar somente os arquivos abaixo" : "Somente leitura do projeto"],
@@ -508,13 +708,18 @@ window.LiaConversation = (() => {
           ["Execução", [names[executor.agent], executor.name, executor.model, executor.effort].filter(Boolean).join(" · ")],
           ["Como verificar", plan.verify]
         ]) fields.append(el("dt", label), el("dd", text));
-        card.append(fields);
+        card.append(fields, copyButton(JSON.stringify(plan, null, 2), "Copiar plano"));
       }
-      if (turn.answer) {
-        if (plan) card.append(el("strong", "Relato do agente"));
-        card.append(el("p", turn.answer, "chat-copy"));
+      if (turn.answer && turn.answer !== before.answer) {
+        const reply = message(turn.answer);
+        if (article.reply) article.reply.replaceWith(reply);
+        else {
+          if (plan) card.append(el("strong", "Relato do agente"));
+          card.append(reply);
+        }
+        article.reply = reply;
       }
-      if (turn.files) {
+      if (turn.files && !before.files) {
         card.append(el("strong", "Arquivos alterados"), el("p", turn.files.join("\n"), "chat-copy"),
           el("strong", "Evidências do Git"), el("pre", turn.stat));
         const changes = el("details");
@@ -530,26 +735,24 @@ window.LiaConversation = (() => {
           } catch (_) { diff.textContent = "Alterações indisponíveis. Confira o histórico."; }
         };
         card.append(changes);
-        if (turn.state === "review") card.append(note("O aceite vale só para a branch da tarefa. A integração ao projeto é uma ação separada."));
       }
-      if (turn.state === "proposed") card.append(note("A permissão vale para os próximos pedidos no mesmo escopo, sem créditos extras."));
-      if (turn.run_id) {
+      if (turn.run_id && turn.run_id !== before.run_id) {
         const details = el("details");
         details.append(el("summary", "Detalhes técnicos"), note("Execução " + turn.run_id));
-        if (turn.branch) details.append(note("Branch " + turn.branch), note("SHA-256 do diff " + turn.diff_sha256));
-        card.append(details);
+        if (article.details) article.details.replaceWith(details);
+        else card.append(details);
+        article.details = details;
       }
-      const restore = document.activeElement !== input && (focus || article.contains(document.activeElement));
-      article.replaceChildren(el("p", turn.message, "chat-question"), card);
-      if (restore) title.focus({preventScroll: true});
-      if (!history && following && changed) {
-        const decision = ["proposed", "review", "blocked", "cancelled"].includes(turn.state) || turn.files;
-        (decision ? heading : card).scrollIntoView({block: decision ? "start" : "nearest", behavior: "instant"});
-        lastTop = scroll?.scrollTop;
-      }
+      if (turn.branch && !before.branch)
+        article.details.append(note("Branch " + turn.branch), note("SHA-256 do diff " + turn.diff_sha256));
+      if (follow) followReply(turn.answer !== before.answer ? article.reply : null);
+      else if (!history) syncJump();
     }
 
-    modes.onchange = sync;
+    modes.onchange = () => {
+      sync();
+      status.textContent = "Seleção atual · " + modes.options[modes.selectedIndex].textContent + ". Escreva seu pedido.";
+    };
     input.oninput = () => { state.draft = input.value; sync(); };
     input.onkeydown = event => {
       if (event.key === "Enter" && !event.isComposing && (event.ctrlKey || event.metaKey)) {
@@ -561,8 +764,20 @@ window.LiaConversation = (() => {
       const local = modes.value.startsWith("local:");
       const kind = local ? "local" : modes.value;
       const selection = local ? modes.value.slice(6) : prefs.roles[kind === "task" ? "coordinator" : "chat"].selection;
-      if (local && !confirm("Enviar esta mensagem ao modelo " + selection + "? Pode usar nuvem e gerar custos.")) return;
       const body = {kind, selection, action: "message", message: input.value, confirm: true};
+      const provider = local ? "ollama" : selection.agent;
+      const other = [...cards.values()].some(({turn}) => turn.state === "completed" &&
+        (turn.kind === "local" ? "ollama" : (turn.executor || turn.principal)?.agent) !== provider);
+      if (share == null && other) {
+        const allow = confirm("Permitir que os provedores compartilhem conversas e resultados neste projeto? " +
+          "A escolha vale para os próximos pedidos. Cancelar mantém os históricos separados.");
+        ({share} = await api("POST", path, {action: "context", share: allow}));
+        if (!current()) return;
+      }
+      if (local && !confirm("Enviar esta mensagem e o contexto do projeto ao modelo " + selection + "? Pode usar nuvem e gerar custos.")) {
+        status.textContent = "Envio cancelado. Você pode editar a mensagem.";
+        return;
+      }
       const signature = JSON.stringify(body);
       if (state.pending?.signature !== signature) state.pending = {signature, id: crypto.randomUUID().replaceAll("-", "")};
       await submit({...body, id: state.pending.id});
@@ -572,17 +787,29 @@ window.LiaConversation = (() => {
     try {
       const data = await api("GET", path);
       if (!current()) return;
+      share = data.share;
       for (const turn of data.turns) {
         render(turn, false, true);
         progress(turn);
       }
       status.textContent = "";
+      if (cards.size) followReply();
       await loadAccounts();
+      if (current() && cards.size && atEnd()) followReply();
+      if (current() && window.ResizeObserver) {
+        const observer = new window.ResizeObserver(entries => {
+          if (!current()) return observer.disconnect();
+          if (cards.size && atEnd() && entries.some(entry => entry.target === scroll)) followReply();
+          else syncJump();
+        });
+        observer.observe(scroll);
+        observer.observe(root);
+      }
     } catch (error) {
       if (!current()) return;
       status.textContent = error.message;
       accounts.append(row(button("Tentar novamente", () => renderProject(pid)), accountLink()));
     }
   }
-  return {mount, open, create, homeAccounts, available, consent, get desktop() { return desktop; }};
+  return {mount, open, create, homeAccounts, available, consent, message, get desktop() { return desktop; }};
 })();

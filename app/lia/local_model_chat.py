@@ -21,6 +21,7 @@ MAX_RESPONSE = 96 * 1024
 TIMEOUT_SECONDS = 45
 _CANCEL_CHECK_SECONDS = 0.1
 MAX_PROMPT = 2000
+MAX_EXTENDED_PROMPT = 6000
 MAX_ANSWER = 8000
 
 
@@ -131,10 +132,10 @@ def _bounded_chat_request(request: Request, cancel: CancelHandle) -> bytes:
 
 def chat(prompt: str, model: str, confirm: bool, *, max_prompt: int = MAX_PROMPT,
          cancel: Optional[CancelHandle] = None) -> dict:
-    """Envia somente mensagem digitada, após escolha explícita do modelo."""
+    """Envia somente o texto confirmado pelo chamador ao modelo escolhido."""
     if confirm is not True:
         raise StorageError("confirme o envio da mensagem ao modelo escolhido")
-    if (type(max_prompt) is not int or max_prompt not in (MAX_PROMPT, 6000)
+    if (type(max_prompt) is not int or max_prompt not in (MAX_PROMPT, MAX_EXTENDED_PROMPT)
         or type(prompt) is not str
         or not prompt.strip() or len(prompt) > max_prompt
         or "\x00" in prompt or type(model) is not str or not model or len(model) > 200):
@@ -146,7 +147,7 @@ def chat(prompt: str, model: str, confirm: bool, *, max_prompt: int = MAX_PROMPT
         cancel.check()
     if available["status"] != "detected" or model not in available["models"]:
         raise StorageError("modelo indisponível no serviço local deste computador; consulte a lista novamente")
-    # Não anexar docs, Skills, logs ou histórico anterior. serviço local pode estar
+    # Não anexar outros dados aqui. O serviço local pode estar
     # configurado para modelo remoto; o Dev consente por mensagem na interface.
     payload = json.dumps({"model": model, "stream": False,
                           "options": {"num_predict": 384},

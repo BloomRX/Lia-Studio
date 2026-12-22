@@ -19,6 +19,11 @@ class Node {
   get options() { return this.children; }
   get all() { return [this, ...this.children.flatMap(n => n.all)]; }
   replaceChildren(...nodes) { this.children = nodes; this.value = ""; }
+  replaceWith(node) {
+    const parent = this.parentElement;
+    parent.children[parent.children.indexOf(this)] = node;
+    node.parentElement = parent;
+  }
   setAttribute(k, v) { this[k] = v; }
   focus() { this.focused = true; }
   scrollIntoView(options) { this.scrolled = options; }
@@ -31,14 +36,21 @@ const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
 async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
-  respond, code = source} = {}) {
+  respond, code = source, share, confirm = () => true, replyHeight = 0, initialTop = 250} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
   const composer = input.parentElement = new Node("section");
-  const scroll = Object.assign(new Node("div"), {scrollTop: 250, scrollHeight: 500, clientHeight: 250});
+  const scroll = Object.assign(new Node("div"), {scrollTop: initialTop, clientHeight: 250,
+    getBoundingClientRect: () => ({top: 40})});
+  Object.defineProperty(scroll, "scrollHeight", {get: () =>
+    500 + (root.all.some(n => n.className === "chat-markdown") ? replyHeight : 0)});
   const item = {id: "id", message: "Organize", principal: {...principal, name: "Oficina"}, executor, plan,
     state: "proposed", card: "c"};
   const window = {LiaV2Shell: {accountsHref: "#/config/v2/accounts"}};
+  window.ResizeObserver = class {
+    constructor(callback) { this.callback = callback; }
+    observe(target) { target.resize = () => this.callback([{target}]); }
+  };
   const prefs = {roles: empty ? {chat: {}, coordinator: {}, executors: []} :
     {chat: chosen, coordinator: chosen, executors: [{selection: executor, available: true}]},
     revision: "rev", configured: ["chat"], options: [{account_id: "a", reason: null}]};
@@ -80,7 +92,8 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
         subject_digest: data.consent_id ? "d" : "consulta"};
     if (url.endsWith("/diff")) return {diff: "+<script>"};
     if (url !== "/api/projects/p/conversation") throw Error(url);
-    if (method === "GET") return {turns};
+    if (method === "GET") return {turns, share};
+    if (data.action === "context") return {share: data.share};
     if (respond) return respond(data, item);
     if (data.action === "message") return item;
     if (data.action === "authorize") return {...item, pending: {action: "development_scope", subject_digest: "d"}};
@@ -88,14 +101,18 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     if (data.action === "adjust") return {...item, state: "discarded"};
     throw Error("ação inesperada");
   };
-  const document = {createElement: tag => new Node(tag), getElementById: id => ({
+  const document = {createElement: tag => Object.assign(new Node(tag), {
+    getBoundingClientRect: () => ({top: 40 + 450 - scroll.scrollTop})
+  }), getElementById: id => ({
     "project-conversation": root, "lia-chat-scroll": scroll, "lia-chat-send": send, "lia-chat-prompt": input})[id]};
-  vm.runInNewContext(code, {window, api, confirm: () => true, crypto: {randomUUID: () => "abc"}, document,
+  const copies = [];
+  vm.runInNewContext(code, {window, api, URL, navigator: {clipboard: {writeText: text => copies.push(text)}},
+    confirm, crypto: {randomUUID: () => "abc"}, document,
     setTimeout: fn => setImmediate(fn), Option: class extends Node {
       constructor(label, value) { super("option"); this.value = value; this.textContent = label; }
     }, LiaV2: {button: text => Object.assign(new Node("button"), {textContent: text})}});
   await window.LiaConversation.mount("p", {draft: "Organize"});
-  return {root, calls, input, send, mode: composer.all.find(n => n.tag === "select"), composer, window, document, scroll,
+  return {root, calls, copies, input, send, mode: composer.all.find(n => n.tag === "select"), composer, window, document, scroll,
     find: label => root.all.find(n => n.tag === "button" && n.children.some(c => c.textContent === label)) ||
       root.all.find(n => n.textContent === label)};
 }
@@ -185,7 +202,7 @@ test("No Início a adoção vem antes do projeto, com as duas confirmações da 
   await Promise.resolve();
   assert.ok(choice.disabled);
   await new Promise(setImmediate);
-  assert.ok(panel.all.some(n => n.textContent === "Aguardando confirmação do Windows."));
+  assert.ok(panel.all.some(n => n.textContent === "Confirme a consulta da conta no Windows."));
   assert.equal(calls.at(-1)[2].action, "inspect_account");
   await pending;
   assert.deepEqual(calls.filter(c => c[0] === "POST").map(c => c[2]), [
@@ -212,9 +229,10 @@ test("Claude exige terminal antes do envio e Codex continua elegível mesmo em s
 });
 
 test("A conta selecionada configura os papéis pela janela, sem trocar o provedor em silêncio", async () => {
-  const {find, calls} = await fixture({claude: "both"});
+  const {find, calls, composer} = await fixture({claude: "both"});
   assert.ok(!calls.some(c => c[0] === "PUT"));
   await find("Conversar, planejar e executar tarefas").click();
+  assert.ok(composer.all.some(n => n.textContent.includes("Conta selecionada para conversar · Oficina")));
   const updates = calls.filter(c => c[0] === "PUT");
   assert.equal(updates.length, 1);
   assert.deepEqual(updates[0], ["PUT", "/api/preferences/roles", {
@@ -323,28 +341,209 @@ async function checkTransition(code, state, manual) {
   view.input.value = "continuo digitando";
   if (manual) {
     view.scroll.scrollTop = 10;
-    view.scroll.onscroll();
+    view.scroll.onscroll?.();
   }
   await new Promise(setImmediate);
   const heading = view.root.all.find(n => n.className === "chat-heading");
   const [title, action] = {proposed: ["Plano do Principal", "Autorizar e iniciar"],
     review: ["Aguardando aceite", "Aceitar entrega"], blocked: ["Bloqueada", "Tentar de novo"]}[state];
   assert.ok(heading.contains(view.find(title)) && heading.contains(view.find(action)));
-  assert.equal(heading.scrolled?.block, manual ? undefined : "start");
+  assert.equal(heading.scrolled, undefined);
   assert.ok(!view.find(title).focused);
   assert.equal(view.input.value, "continuo digitando");
   assert.equal(view.calls.filter(c => c[2]?.action === "refresh").length, 1);
 }
 
-test("Decisões assíncronas mostram título e botões uma vez e respeitam a rolagem manual", async () => {
+test("Atualizar preserva o pedido, o foco e a rolagem, inclusive no fim da conversa", async () => {
   for (const state of ["proposed", "review", "blocked"]) {
     for (const manual of [true, false]) await checkTransition(source, state, manual);
   }
-  for (const [from, to, manual] of [["&& following &&", "&& true &&", true],
-    ["decision ? heading : card", "card", false]]) {
-    assert.equal(source.split(from).length, 2);
-    await assert.rejects(checkTransition(source.replace(from, to), "review", manual), {code: "ERR_ASSERTION"});
+  const turn = {id: "a", state: "working", card: "1", message: "Seleção", answer: "Resposta"};
+  const v = await fixture({turns: [turn], respond: () => ({...turn, card: "2", state: "completed"})});
+  const selected = v.find("Seleção"), answer = v.find("Resposta");
+  v.document.activeElement = selected;
+  await new Promise(setImmediate);
+  assert.equal(v.find("Seleção"), selected);
+  assert.equal(v.find("Resposta"), answer);
+  assert.equal(v.scroll.scrollTop, 250);
+  assert.ok(!v.find("Concluída").focused);
+});
+
+test("Markdown inerte e cópia fiel do pedido, código e resposta", async () => {
+  const message = "Meu **pedido**";
+  const answer = ["# Título", "- *item*", "1. **forte**", "> Citação com `valor`",
+    "| A | B |", "| --- | --- |", "| um | dois |", "```js", "  a < b", "```",
+    "<img src=x onerror=alert(1)>", "[a](javascript:alert(1)) [b](data:text/html,x)",
+    "[ruim](//host) [ok](https://example.org/)"].join("\n");
+  const v = await fixture({turns: [{id:"a", state:"completed", message, answer}]});
+  const nodes = v.root.all;
+  for (const tag of ["h1","ul","ol","em","strong","blockquote","code","table","pre"]) {
+    assert.ok(nodes.some(n => n.tag === tag), tag);
   }
+  assert.ok(!nodes.some(n => ["img","script","iframe"].includes(n.tag)));
+  assert.ok(v.find("<img src=x onerror=alert(1)>"));
+  assert.ok(v.find("js"));
+  const links = nodes.filter(n => n.tag === "a" && n.href !== "#/config/v2/accounts");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].href, "https://example.org/");
+  assert.equal(links[0].target, "_blank");
+  assert.match(links[0].rel, /noopener/);
+  for (const b of nodes.filter(n => n.tag === "button" && n.textContent === "Copiar")) await b.click();
+  assert.deepEqual(v.copies.sort(), [message, "  a < b", answer].sort());
+  assert.ok(v.find("Copiado"));
+});
+
+test("Texto hostil grande tem prévia limitada e cópia integral", async () => {
+  const answer = "[".repeat(500000);
+  const v = await fixture({turns: [{id:"a", state:"completed", message:"Oi", answer}]});
+  assert.ok(!v.find(answer));
+  for (const b of v.root.all.filter(n => n.tag === "button" && n.textContent === "Copiar")) await b.click();
+  assert.ok(v.copies.includes(answer));
+});
+
+async function markdown(answer) {
+  const view = await fixture({turns: [{id: "a", state: "completed", message: "Oi", answer}]});
+  return view.root.all.find(n => n.className === "chat-markdown");
+}
+
+test("Sublinhados são literais na seleção, inclusive ao lado de ênfase e código", async () => {
+  const names = "MAX_RUN_INSTRUCTION conversation_plan_v2.py _a_ __b__";
+  const box = await markdown(names + " **forte** *leve* `x_y_z`");
+  const nodes = box.children[0].all;
+  assert.equal(nodes.map(n => n.textContent).join(""), names + " forte leve x_y_z");
+  assert.deepEqual(nodes.filter(n => ["strong", "em", "code"].includes(n.tag)).map(n => n.textContent),
+    ["forte", "leve", "x_y_z"]);
+});
+
+test("Numeração mantém lacunas, linhas em branco e reinício explícito depois de blocos", async () => {
+  const box = await markdown("3. um\n\n  \n4. dois\n8. três\n```\nx\n```\n9. quatro\ntexto\n10. cinco");
+  const lists = box.children.filter(n => n.tag === "ol");
+  assert.deepEqual(lists.map(n => n.start), [3, 9, 10]);
+  assert.equal(lists[0].children.length, 3);
+  assert.equal(lists[0].children[2].value, 8);
+  const large = await markdown("1000000000. cabe\n9999999999. literal");
+  assert.equal(large.children[0].start, 1000000000);
+  assert.ok(large.all.some(n => n.textContent === "9999999999. literal"));
+});
+
+test("Recuos mistos criam listas dentro de li e voltam ao pai", async () => {
+  const box = await markdown("1. pai\n  - filho\n\n    5. neto\n  - irmão\n2. tio");
+  const [list] = box.children;
+  assert.equal(list.children.length, 2);
+  const children = list.children[0].children.at(-1);
+  assert.equal(children.tag, "ul");
+  assert.equal(children.children.length, 2);
+  const nested = children.children[0].children.at(-1);
+  assert.equal(nested.tag, "ol");
+  assert.equal(nested.start, 5);
+  assert.equal(nested.children[0].tag, "li");
+});
+
+test("Código longo fica em bloco focável com rolagem horizontal local", async () => {
+  const line = "MAX_RUN_INSTRUCTION ".repeat(600);
+  const box = await markdown("```python\n" + line + "\n```");
+  const pre = box.children.find(n => n.tag === "pre");
+  assert.equal(pre.tabIndex, 0);
+  assert.equal(pre.children[0].textContent, line);
+  const rule = read("v2.css").match(/\.chat-markdown pre:has\(code\)\s*\{([^}]+)\}/)?.[1] || "";
+  assert.match(rule, /white-space:\s*pre;/);
+  assert.match(rule, /overflow-x:\s*auto/);
+  assert.match(rule, /max-width:\s*100%/);
+});
+
+test("Título do link revela o endereço normalizado mesmo com rótulo enganoso", async () => {
+  const box = await markdown("[https://exemplo.org](https://OUTRO.example/a/../b_c) [x](javascript:alert)");
+  const links = box.all.filter(n => n.tag === "a");
+  assert.equal(links.length, 1);
+  assert.equal(links[0].title, "https://outro.example/b_c");
+  assert.equal(links[0].title, links[0].href);
+});
+
+test("Histórico abre no fim e a chegada de resposta longa preserva o começo", async () => {
+  const turn = {id: "b", state: "working", message: "Agora", card: "1"};
+  for (const height of [80, 1200]) {
+    const view = await fixture({turns: [{id: "a", state: "completed", message: "Antes"}, turn],
+      initialTop: 0, replyHeight: height, respond: () => ({...turn, state: "completed", card: "2", answer: "Resposta"})});
+    assert.equal(view.scroll.scrollTop, 250);
+    await new Promise(setImmediate);
+    view.scroll.resize();
+    assert.equal(view.scroll.scrollTop, Math.min(250 + height, 450));
+    assert.equal(view.composer.all.find(n => n.textContent === "Ir para o fim").hidden, height === 80);
+  }
+});
+
+test("A resposta respeita a rolagem mesmo antes do evento e após redimensionar", async () => {
+  const turn = {id: "a", state: "working", message: "Pedido", card: "1", answer: "Parcial"};
+  const v = await fixture({turns: [turn], respond: () =>
+    ({...turn, state: "completed", card: "2", answer: "Fim"})});
+  v.scroll.scrollTop = 50;
+  await new Promise(setImmediate);
+  assert.ok(v.find("Fim"));
+  assert.equal(v.scroll.scrollTop, 50);
+  const jump = v.composer.all.find(n => n.textContent === "Ir para o fim");
+  assert.equal(jump.hidden, false);
+  v.scroll.clientHeight = 200;
+  v.scroll.resize();
+  assert.equal(v.scroll.scrollTop, 50);
+  jump.click();
+  assert.equal(v.scroll.scrollTop, 300);
+  assert.ok(v.input.focused);
+});
+
+test("Leitura acima do fim resiste a atualização e a novo envio até usar o botão", async () => {
+  const turn = {id: "a", state: "working", message: "Antes", card: "1"};
+  const v = await fixture({turns: [turn], replyHeight: 900, respond: body =>
+    ({...turn, id: body.action === "refresh" ? "a" : "b", state: "completed", card: "2", answer: "Texto"})});
+  v.scroll.scrollTop = 23;
+  v.scroll.onscroll?.();
+  await new Promise(setImmediate);
+  await v.send.click();
+  assert.equal(v.scroll.scrollTop, 23);
+  assert.ok(v.root.all.filter(n => n.tag === "article").every(n => !n.scrolled));
+  const jump = v.composer.all.find(n => n.textContent === "Ir para o fim");
+  assert.equal(jump.tag, "button");
+  assert.equal(jump.hidden, false);
+  jump.click();
+  assert.equal(v.scroll.scrollTop, 1150);
+  assert.equal(jump.hidden, true);
+  v.scroll.scrollTop -= 50;
+  v.scroll.onscroll();
+  assert.equal(jump.hidden, false);
+  v.scroll.scrollTop += 50;
+  v.scroll.onscroll();
+  assert.equal(jump.hidden, true);
+});
+
+test("Pedido literal conserva espaços, linhas vazias, marcadores e texto hostil", async () => {
+  const {window} = await fixture();
+  for (const text of ["  **A** _b_\n\n- `c`\n[site](https://example.org) <img>  \n", "\n".repeat(800) + "**fim**"]) {
+    const box = window.LiaConversation.message(text, true);
+    assert.equal(box.children[0].textContent, text);
+    assert.deepEqual(box.children.map(n => n.tag), ["p", "button"]);
+  }
+});
+
+test("Entrada hostil perto do limite preserva delimitadores incompletos", async () => {
+  const line = "```" + " ".repeat(13000) + "!" + "[".repeat(2000) + " _a_ ";
+  const box = await markdown(line);
+  assert.ok(box.children[0].all.map(n => n.textContent).join("") === line);
+});
+
+test("A escolha de compartilhar vale só para o projeto e não se repete após recusa", async () => {
+  const turns = [{id:"a", state:"completed", kind:"local", message:"Oi", answer:"Olá"}];
+  let questions = 0;
+  const confirm = () => { questions++; return false; };
+  const respond = body => ({...body, state:"completed", principal, context:{used:0,total:1}});
+  const v = await fixture({turns, confirm, respond});
+  await v.send.click();
+  assert.ok(v.find("Contexto: 0 de 1 trocas"));
+  v.input.value = "Outra mensagem";
+  v.input.oninput();
+  await v.send.click();
+  const reopened = await fixture({turns, confirm, respond, share:false});
+  await reopened.send.click();
+  assert.equal(questions, 1);
+  assert.deepEqual(v.calls.filter(c => c[2]?.action === "context").map(c => c[2]), [{action:"context", share:false}]);
 });
 
 test("Cancelar, repetir e aplicar usam a revisão do cartão, preservam o editor e exigem a janela", async () => {
@@ -371,6 +570,7 @@ test("Cancelar, repetir e aplicar usam a revisão do cartão, preservam o editor
   apply.document.activeElement = apply.input;
   assert.ok(apply.find("Branch de destino · main"));
   await apply.find("Aplicar ao projeto").click();
+  assert.ok(apply.composer.all.some(n => n.textContent.includes("Alterações aplicadas.")));
   assert.deepEqual(apply.calls.filter(c => c[0] === "POST").map(c => c[2]), [
     {action: "apply", id: "id", card: "a"}, {action: "apply_delivery", subject_digest: "sha"},
     {action: "confirm", id: "id", consent_id: "native", subject_digest: "sha"}]);

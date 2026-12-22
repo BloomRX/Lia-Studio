@@ -26,6 +26,42 @@ from app.lia import desktop_session, local_server, windows_consent
 from app.lia.storage import Storage, StorageError
 
 
+class Context(unittest.TestCase):
+    def test_budget_and_provider(self):
+        turn = dict(kind="chat", principal={"agent": "codex", "account_id": "a"}, message="Agora")
+        rows = [dict(turn, state="completed", message=f"Pedido {i}", answer=str(i) * 1150,
+                     principal={"agent": "codex", "account_id": "b"}) for i in range(7)]
+        rows += [dict(rows[0], kind="local", answer="Resposta de outro provedor"),
+                 dict(rows[0], state="blocked", answer="Incompleta")]
+        text = plans.prompt(turn, rows)
+        self.assertNotIn("Resposta de outro provedor", text)
+        self.assertNotIn("Incompleta", text)
+        self.assertNotIn("Pedido 0", text)
+        for i in range(4, 7):
+            self.assertIn(f"Pedido {i}", text)
+            self.assertIn(str(i) * 1150, text)
+        self.assertLessEqual(len(text), runtime.MAX_RUN_INSTRUCTION)
+        self.assertIn("dados", text)
+        self.assertIn("Resposta de outro provedor", plans.prompt(turn, rows, share=True))
+
+    def test_other_provider_denied_even_if_same_account(self):
+        turn = dict(kind="chat", principal={"agent": "codex"}, message="Agora")
+        foreign = dict(turn, state="completed", principal={"agent": "claude"}, answer="Privado")
+        self.assertNotIn("Privado", plans.prompt(turn, [foreign]))
+        self.assertIn("Privado", plans.prompt(turn, [foreign], share=True))
+
+    def test_accepted_delivery_and_objective_are_data(self):
+        turn = dict(kind="task", principal={"agent": "codex"}, executor={"agent": "codex", "account_id": "a"},
+                    message="Agora")
+        done = dict(turn, state="completed", plan={"objective": "Criar guia"}, answer="Guia escrito")
+        rows = [done, dict(done, state="review", answer="Ainda em revisão")]
+        text = plans.prompt(turn, rows, objective="Organizar notas")
+        self.assertIn("Organizar notas", text)
+        self.assertIn("Guia escrito", text)
+        self.assertNotIn("Ainda em revisão", text)
+        self.assertTrue(text.endswith("Agora"))
+
+
 class Flow(unittest.TestCase):
     def setUp(self):
         self.temp = Path(tempfile.gettempdir()).resolve() / ("lia-chat-" + uuid.uuid4().hex)
@@ -583,8 +619,36 @@ class Flow(unittest.TestCase):
         self.assertNotIn("plan", first)
         self.key = "2"*32
         self.assertEqual(self.message("chat")["state"], "completed")
-        self.assertIn(first["answer"], self.calls.call_args.args[2]["prompt"])
+        prompt = self.calls.call_args.args[2]["prompt"]
+        exchange = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"Pessoa"'))
+        self.assertEqual(exchange["Resposta"], first["answer"])
         self.assertEqual(self.native.call_count, 1)
+
+    def test_project_sharing(self):
+        with patch.object(tasks.local_model_chat, "chat", return_value={"answer": "Texto local"}):
+            self.send("message", message="Mensagem local", selection="local", kind="local", confirm=True)
+        self.key = "2"*32
+        first = self.confirm(self.message("chat"))
+        self.assertNotIn("Texto local", self.calls.call_args.args[2]["prompt"])
+        self.assertEqual(first["context"], {"used": 0, "total": 1})
+        self.call(self.path, {"action": "context", "share": 1}, 400, True)
+        self.call(self.path, {"action": "context", "share": True}, 200, True)
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            self.assertIs(self.send()["share"], True)
+        self.key = "3"*32
+        self.assertEqual(self.message("chat")["context"], {"used": 2, "total": 2})
+        self.assertIn("Texto local", self.calls.call_args.args[2]["prompt"])
+        self.assertEqual(self.native.call_count, 1)
+
+    def test_context_refusal(self):
+        choice = {"action": "context", "share": False}
+        self.call(self.path, choice, 403, False)
+        self.assertIsNone(self.send()["share"])
+        self.call(self.path, choice, 200, True)
+        self.call(self.path, dict(choice, share=True), 400, True)
+        self.assertIs(self.send()["share"], False)
+        other = self.store.create_project("Outro", project_type="app")["id"]
+        self.assertIsNone(tasks.history(self.store, other)["share"])
 
     def test_real_folder_not_a_file(self):
         (self.root / "docs").mkdir()
@@ -662,6 +726,18 @@ class Flow(unittest.TestCase):
                 projects.create(self.store, "Interno", "other", parent=self.store.projects_dir)
             self.assertFalse((self.store.projects_dir / "Interno").exists())
             self.assertEqual(init.call_count, 2)
+
+    def test_reveal_only_project_directories(self):
+        with patch.object(projects, "reveal_folder") as reveal:
+            body = dict(action="reveal", project_id=self.pid, folder="source")
+            projects.project(self.store, body)
+            reveal.assert_called_once_with(self.root)
+            projects.project(self.store, dict(body, folder="data"))
+            reveal.assert_called_with(self.store.project_path(self.pid))
+            for bad in (dict(body, path=str(self.temp)), dict(body, folder="..")):
+                with self.assertRaises(StorageError):
+                    projects.project(self.store, bad)
+            self.assertEqual(reveal.call_count, 2)
 
     def test_native_open_or_cancel(self):
         with patch.object(projects, "choose_folder", side_effect=[None, self.root]), \

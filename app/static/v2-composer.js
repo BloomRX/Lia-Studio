@@ -11,7 +11,7 @@ function homeComposer() {
   const desktop = window.LiaConversation?.desktop;
   const title = desktop ? "Criar e conversar" : "Sugerir rota";
   const action = LiaV2.button(title, {primary: true, symbol: "next"});
-  if (!desktop) action.setAttribute("aria-haspopup", "dialog");
+  action.setAttribute("aria-haspopup", "dialog");
   action.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
   action.title = title + " (Ctrl+Enter)";
   box.append(label, input, action);
@@ -29,37 +29,11 @@ function homeComposer() {
     heading.className = "chat-actions idea-heading";
     heading.append(label, options);
     box.prepend(heading);
-    input.placeholder = "Vamos criar “Meu projeto” e abrir sua ideia no Chat, sem enviar.";
+    input.placeholder = "Descreva sua ideia. Confira o nome e a pasta antes de criar.";
   }
-  async function start(opener) {
+  function start(opener) {
     if (!desktop) return suggest(opener);
-    if (creating || creationDialog.open) return;
-    const idea = input.value;
-    if (!idea.trim()) return showNewProject("other", opener);
-    const hash = location.hash;
-    creating = true;
-    action.setAttribute("aria-disabled", "true");
-    try {
-      const project = await window.LiaConversation.create("Meu projeto", "other", "chat");
-      if (!project.id) throw new Error("O Studio não confirmou a criação.");
-      projectChat(project.id).draft = idea;
-      if (!input.isConnected || location.hash !== hash || creationDialog.open || input.value !== idea) {
-        toast("Projeto criado. A ideia original ficou no Chat e o texto atual foi mantido.");
-        return;
-      }
-      input.value = "";
-      rememberHomeIdea("");
-      location.hash = projectChatLink(project.id);
-    } catch (error) {
-      if (input.isConnected && location.hash === hash) {
-        creating = false;
-        showNewProject("other", opener);
-        creationError(error.message);
-      }
-    } finally {
-      creating = false;
-      action.setAttribute("aria-disabled", "false");
-    }
+    showNewProject("other", opener);
   }
   action.addEventListener("click", () => start(action));
   input.addEventListener("input", () => rememberHomeIdea(input.value));

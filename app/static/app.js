@@ -253,6 +253,23 @@ function projectCard(p) {
       <button class="danger small" onclick="deleteProject('${esc(p.id)}')">Excluir</button></div>
   </article>`;
 }
+let suggestedName = "";
+function suggestProjectName() {
+  if (!window.LiaConversation?.desktop) return;
+  const field = document.getElementById("np-name");
+  if (field.value && field.value !== suggestedName) return;
+  const idea = document.getElementById("np-idea").value.trim().split(/[\r\n.!?]/, 1)[0]
+    .replace(/^(?:(?:quero|gostaria de|preciso de)\s+)?(?:criar|fazer|montar|desenvolver|crie|faça)\s+(?:um(?:a)?\s+)?/i, "")
+    .replace(/[^\p{L}\p{N} _-]+/gu, " ").trim().split(/\s+/).slice(0, 8).join(" ").slice(0, 70).trim();
+  suggestedName = /^(con|aux|prn|nul|com\d|lpt\d)$/i.test(idea) ? "" : idea.charAt(0).toUpperCase() + idea.slice(1);
+  field.value = suggestedName;
+}
+function showDestination() {
+  const folder = creationSession?.folder;
+  if (!folder) return;
+  const name = document.getElementById("np-name").value.trim();
+  document.getElementById("np-parent").textContent = folder + (name ? (folder.includes("\\") ? "\\" : "/") + name : "");
+}
 function resetSuggestion() {
   suggestionVersion++;
   document.getElementById("np-suggestion").textContent = START_ROUTE_HELP;
@@ -316,6 +333,8 @@ if (creationDialog) {
     });
   }
   document.getElementById("np-idea").addEventListener("input", resetSuggestion);
+  document.getElementById("np-idea").addEventListener("input", () => { suggestProjectName(); showDestination(); });
+  document.getElementById("np-name").addEventListener("input", showDestination);
 }
 
 async function updateFolder(choose) {
@@ -335,7 +354,7 @@ async function updateFolder(choose) {
     if (!result.folder || (choose && !result.folder_ref)) throw new Error("Confira a pasta escolhida.");
     session.folder = result.folder;
     session.ref = result.folder_ref;
-    label.textContent = result.folder;
+    showDestination();
     const wasReset = document.activeElement === reset;
     reset.hidden = !session.ref;
     if (wasReset) change.focus();
@@ -371,6 +390,7 @@ function showNewProject(type, opener = document.activeElement, options = false) 
   }
   const input = document.getElementById("np-intent");
   if (input) rememberHomeIdea(input.value);
+  suggestProjectName();
   if (type) document.getElementById("np-type").value = type;
   creationVersion++;
   resetSuggestion();
@@ -1001,7 +1021,7 @@ function chatInput() {
 }
 
 function chatMarkup({inlineInput = false} = {}) {
-  const history = `<pre id="lia-chat-log" class="chat-answer" role="log" aria-label="Mensagens do projeto"></pre>`;
+  const history = `<div id="lia-chat-log" class="chat-answer" role="log" aria-label="Mensagens do projeto"></div>`;
   return `<div class="lia-chat">
     <p class="muted">A conversa e os rascunhos ficam nesta aba até fechar ou recarregar.</p>
     ${inlineInput ? history : ""}
@@ -1027,7 +1047,7 @@ function wireChat(pid) {
   const send = document.getElementById("lia-chat-send");
   const status = document.getElementById("lia-chat-status");
   const log = document.getElementById("lia-chat-log");
-  let probing = false;
+  let probing = false, shown = 0;
   const offline = "Envio indisponível sem modelo selecionado. Você pode escrever um rascunho.";
   function controls() {
     send.disabled = state.busy || !select.value || !state.draft.trim();
@@ -1036,11 +1056,19 @@ function wireChat(pid) {
   }
   function refresh() {
     if (prompt.value !== state.draft) prompt.value = state.draft;
-    log.textContent = state.turns.join("\n\n");
+    if (window.LiaConversation?.message) {
+      while (shown < state.turns.length) {
+        const turn = state.turns[shown++];
+        const split = turn.indexOf("\n");
+        const author = turn.slice(0, split);
+        log.append(Object.assign(document.createElement("strong"), {textContent: author}),
+          window.LiaConversation.message(turn.slice(split + 1), author === "Você"));
+      }
+    } else log.textContent = state.turns.join("\n\n");
     status.textContent = state.busy ? "Aguardando resposta…" :
       [state.notice, !select.value && offline].filter(Boolean).join(" ");
     const scroll = document.getElementById("lia-chat-scroll") || log;
-    if (state.turns.length) scroll.scrollTop = scroll.scrollHeight;
+    if (state.busy && state.turns.length) scroll.scrollTop = scroll.scrollHeight;
     controls();
   }
   mountedChat = {state, refresh};

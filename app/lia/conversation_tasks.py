@@ -30,7 +30,8 @@ def public(pid, turn):
 
 
 def history(store, pid):
-    return {"turns": [public(pid, row) for row in store.read_structured(pid, runs.NAME).values()]}
+    return {"turns": [public(pid, row) for row in store.read_structured(pid, runs.NAME).values()],
+            "share": store.read_structured(pid, runs.CONTEXT).get("share")}
 
 
 def _new(store, body):
@@ -165,14 +166,23 @@ def _retry(store, pid, previous):
 
 
 def _launch(store, pid, turn, target):
+    prompt = None
+    if not turn.get("plan"):
+        with store.stage_lock:
+            entry = store.get_entry(pid)
+            turn["context"] = {}
+            prompt = plans.prompt(turn, store.read_structured(pid, runs.NAME).values(),
+                                  objective=entry.get("description") or entry["name"],
+                                  share=store.read_structured(pid, runs.CONTEXT).get("share"),
+                                  counts=turn["context"])
     turn["state"] = "starting"
     runs.save(store, pid, turn)
     try:
         if turn["kind"] == "local":
-            result = local_model_chat.chat(turn["message"], turn["model"], True)
+            result = local_model_chat.chat(prompt, turn["model"], True, max_prompt=local_model_chat.MAX_EXTENDED_PROMPT)
             turn.update(state="completed", answer=redact(result["answer"]))
         else:
-            rid = runs.start(store, pid, turn, *target)
+            rid = runs.start(store, pid, turn, *target, prompt=prompt)
             with store.stage_lock:
                 latest = store.read_structured(pid, runs.NAME)[turn["id"]]
                 if latest["state"] != "starting":  # O supervisor já publicou a resposta.
@@ -194,6 +204,17 @@ def _launch(store, pid, turn, target):
 
 def transition(store, pid, body, window):
     action, key = body.get("action"), body.get("id")
+    if action == "context" and set(body) == {"action", "share"} and type(body["share"]) is bool:
+        with store.stage_lock:
+            if not window or (store.get_entry(pid) or {}).get("archived", True):
+                raise StorageError("Reabra a conversa na janela do Studio.")
+            choice = store.read_structured(pid, runs.CONTEXT)
+            if not choice:
+                choice = {"share": body["share"]}
+                store.write_history(pid, runs.CONTEXT, choice)
+            if choice["share"] != body["share"]:
+                raise StorageError("A escolha de contexto mudou. Reabra a conversa.")
+            return choice
     if (type(key) is not str or not re.fullmatch("[a-f0-9]{32}", key) or type(action) is not str
             or action not in _FIELDS or set(body) != {"id", "action"} | _FIELDS[action]):
         raise StorageError("Pedido de conversa inválido.")

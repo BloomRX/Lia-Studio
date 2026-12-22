@@ -60,6 +60,7 @@ def _bind_window(window, session, url):
                         event.Cancel = True
 
                 core.NavigationStarting += restrict_navigation
+                core.Settings.AreDefaultContextMenusEnabled = True
                 session.bootstrapping = False
                 core.Reload()
 
@@ -164,7 +165,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
             webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
             url = f"http://127.0.0.1:{port}/"
             window = webview.create_window("Lia Studio", url, width=1280, height=850,
-                                           min_size=(760, 560), zoomable=True)
+                                           min_size=(760, 560), zoomable=True, text_select=True)
             if window is not None:
                 _bind_window(window, httpd.desktop_session, url)
                 _guard_close(window, httpd.desktop_session)

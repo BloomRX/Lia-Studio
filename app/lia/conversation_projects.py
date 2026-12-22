@@ -59,7 +59,41 @@ def default_parent(storage):
     raise StorageError("Escolha uma pasta separada dos dados do Studio.")
 
 
+def reveal_folder(folder):
+    """Abre um diretório pelo identificador do Explorer, sem executar uma linha de comando."""
+    if os.name != "nt":
+        raise StorageError("Abra a pasta pelo Studio no Windows.")
+    shell, ole = ctypes.WinDLL("shell32"), ctypes.WinDLL("ole32")
+    shell.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
+    shell.ILCreateFromPathW.restype = ctypes.c_void_p
+    shell.ILFree.argtypes = [ctypes.c_void_p]
+    shell.SHOpenFolderAndSelectItems.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+    if ole.CoInitializeEx(None, 2) < 0:
+        raise StorageError("Não foi possível iniciar o Explorador de Arquivos.")
+    try:
+        item = shell.ILCreateFromPathW(str(folder))
+        try:
+            if not item or shell.SHOpenFolderAndSelectItems(item, 0, None, 0) < 0:
+                raise StorageError("Não foi possível abrir a pasta. Confira se ela ainda existe.")
+        finally:
+            if item:
+                shell.ILFree(item)
+    finally:
+        ole.CoUninitialize()
+
+
 def project(storage, body):
+    if body.get("action") == "reveal":
+        if (set(body) != {"action", "project_id", "folder"} or type(body["project_id"]) is not str
+                or body["folder"] not in ("source", "data")):
+            raise StorageError("Escolha uma das pastas do projeto.")
+        pid = body["project_id"]
+        folder = project_source.source_of(storage, pid)[3] if body["folder"] == "source" else storage.project_path(pid)
+        folder = godot._local_path(folder)
+        if not folder.is_dir():
+            raise StorageError("A pasta não está disponível.")
+        reveal_folder(folder)
+        return {"opened": True}
     if body == {"action": "default_folder"}:
         return {"folder": str(default_parent(storage))}
     if body == {"action": "choose_folder"}:

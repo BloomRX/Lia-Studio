@@ -2933,7 +2933,7 @@ test('Janela cria só com nome, mostra pasta e mantém as rotas em Opções', as
       click(nodes['np-choose']);
       await settle();
       assert.deepEqual(payloads.at(-1), {action:'choose_folder'});
-      assert.equal(nodes['np-parent'].textContent, 'Outra pasta');
+      assert.equal(nodes['np-parent'].textContent, 'Outra pasta/Notas');
     }
     fixtures[url] = {project_id:'novo'};
     nodes['np-name'].dispatchEvent(Object.assign(new Event('keydown'), {key:'Enter'}));
@@ -2953,15 +2953,40 @@ test('Ideia no Início cria uma vez e vira rascunho sem enviar nem sugerir rota'
   input.isConnected = true;
   input.value = 'Uma ideia\ncom / e ?';
   input.dispatchEvent(new Event('input'));
-  fixtures['/api/conversation/projects'] = {project_id: 'ideia'};
+  fixtures['/api/conversation/projects'] = {folder: 'Destino'};
   input.dispatchEvent(Object.assign(new Event('keydown'), {key:'Enter', ctrlKey:true}));
   click(input.parent.children.at(-1));
+  await settle();
+  assert.ok(nodes.newproj.open);
+  assert.deepEqual(payloads.at(-1), {action: 'default_folder'});
+  assert.equal(nodes['np-name'].value, 'Uma ideia');
+  assert.equal(nodes['np-parent'].textContent, 'Destino/Uma ideia');
+  nodes['np-name'].value = 'Atlas';
+  nodes['np-name'].dispatchEvent(new Event('input'));
+  assert.equal(nodes['np-parent'].textContent, 'Destino/Atlas');
+  fixtures['/api/conversation/projects'] = {project_id: 'ideia'};
+  click(nodes['np-submit']);
   await settle();
   assert.equal(location.hash, '#/project/ideia');
   assert.equal(context.projectChat('ideia').draft, 'Uma ideia\ncom / e ?');
   assert.equal(input.value, '');
-  assert.deepEqual(calls.filter(([m]) => m === 'POST'), [['POST', '/api/conversation/projects']]);
-  assert.deepEqual(payloads.at(-1), {action:'create', name:'Meu projeto', project_type:'other', start_route:'chat'});
+  assert.equal(calls.filter(([m]) => m === 'POST').length, 2);
+  assert.deepEqual(payloads.at(-1), {action:'create', name:'Atlas', project_type:'other', start_route:'chat'});
+});
+
+test('A sugestão remove caracteres inválidos e respeita o nome editado', async () => {
+  const {nodes, fixtures, context} = await desktopHome();
+  fixtures['/api/conversation/projects'] = {folder:'Destino'};
+  click(context.document.getElementById('v2-app'));
+  await settle();
+  const idea = nodes['np-idea'];
+  idea.value = 'Quero criar um calendário: aulas / provas?';
+  idea.dispatchEvent(new Event('input'));
+  assert.equal(nodes['np-parent'].textContent, 'Destino/Calendário aulas provas');
+  nodes['np-name'].value = 'Agenda';
+  idea.value += ' Mais detalhes';
+  idea.dispatchEvent(new Event('input'));
+  assert.equal(nodes['np-name'].value, 'Agenda');
 });
 
 test('O seletor cancelado não troca a pasta e o erro de criação preserva nome e ideia', async () => {

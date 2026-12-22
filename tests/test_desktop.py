@@ -71,6 +71,8 @@ class TestDesktopShell(unittest.TestCase):
         self.assertEqual(view.gui, "edgechromium")
         title, url = view.window[0]
         self.assertEqual(title, "Lia Studio")
+        self.assertTrue(view.window[1]["text_select"])
+        self.assertTrue(view.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"])
         self.assertTrue(view.window[1]["zoomable"])  # pywebview desabilita por padrão
         parts = urlsplit(url)
         self.assertEqual(parts.hostname, "127.0.0.1")

@@ -9,6 +9,7 @@ from .env_contract import redact
 from .storage import StorageError
 
 NAME = "conversation.json"
+CONTEXT = "conversation_context.json"
 ACTIVE = ("starting", "queued", "working", "verifying", "cancelling")
 RETRYABLE = ("blocked", "cancelled")
 STATES = (*ACTIVE, "requested", "proposed", "blocked", "review", "completed", "discarded", "cancelled")
@@ -18,13 +19,26 @@ def validate(history):
     """Uma recuperação de backup não pode transformar um registro parcial em tarefa."""
     fields = {"id", "message", "kind", "state", "principal", "executor", "plan", "pending",
               "run_id", "principal_run", "model", "answer", "reason", "files", "stat", "branch", "diff_sha256",
-              "target_branch", "application", "retry_id"}
+              "target_branch", "application", "retry_id", "context"}
     try:
         for key, turn in history.items():
             if (not re.fullmatch("[a-f0-9]{32}", key) or turn["id"] != key or turn.keys() - fields
                     or turn["kind"] not in ("chat", "task", "local") or turn["state"] not in STATES
                     or type(turn["message"]) is not str or not 1 <= len(turn["message"]) <= 2000):
                 raise ValueError
+            if "context" in turn:
+                counts = turn["context"]
+                if (set(counts) != {"used", "total"} or any(type(n) is not int for n in counts.values())
+                        or not 0 <= counts["used"] <= counts["total"]):
+                    raise ValueError
+            if turn["state"] == "completed":
+                if turn["kind"] != "local" and type(turn["principal"]["agent"]) is not str:
+                    raise ValueError
+                if turn["kind"] == "task":
+                    if "plan" not in turn or type(turn["executor"]["agent"]) is not str:
+                        raise ValueError
+                elif type(turn["answer"]) is not str:
+                    raise ValueError
             if "plan" in turn:
                 if turn["kind"] != "task":
                     raise ValueError
@@ -81,7 +95,7 @@ def request(turn):
                 **{key: choice[key] for key in ("agent", "account_id", "model", "effort")})
 
 
-def start(store, pid, turn, workspace, authority_id):
+def start(store, pid, turn, workspace, authority_id, *, prompt):
     body = request(turn)
     if turn.get("plan"):
         result = headless.delegate(store, pid, {**body, "authority_id": authority_id})
@@ -94,7 +108,6 @@ def start(store, pid, turn, workspace, authority_id):
     with store.stage_lock:
         config = runtime._load_config(store, pid)
         grant = authorize(config)
-        prompt = plans.prompt(turn, store.read_structured(pid, NAME).values())
         mid, tid = headless._task(store, pid, body, digest([body, turn["message"]]), set())
         previous = runtime.initial_task_run(store, pid, mid, tid)
         if previous:
