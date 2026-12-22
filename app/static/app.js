@@ -133,7 +133,7 @@ function navigate(event) {
 window.addEventListener("hashchange", navigate);
 
 /* ----------------------- HOME ----------------------- */
-const START_ROUTE_HELP = "A sugestão usa regras locais. Você escolhe a rota antes de criar o projeto.";
+const START_ROUTE_HELP = "A sugestão usa regras locais e não muda sua escolha.";
 const PROJECT_TYPES = new Map([
   ["game", {name: "Projeto de jogo", symbol: "game"}],
   ["app", {name: "Aplicativo", symbol: "app"}],
@@ -231,7 +231,7 @@ async function renderHome({projectsOnly = false} = {}) {
         <a class="launch-tile" href="/static/animation.html"><span class="tile-icon">◷</span><span class="tile-kicker">MOVIMENTO</span><strong>Animações</strong><small>Edite trilhas, poses e expressões</small><span class="tile-arrow">↗</span></a>
       </div>
       </div>
-      <textarea id="np-intent" hidden rows="3" maxlength="1000" placeholder="Ex.: quero um brief para passar a um agente"></textarea>
+      <textarea id="np-intent" hidden rows="3" maxlength="1000" placeholder="Ex.: quero organizar minhas notas por assunto"></textarea>
       <div id="classic-end">
       <section id="recent" class="home-recent"><div class="section-heading"><div><span class="eyebrow">SEUS MUNDOS</span><h2>Projetos recentes</h2></div><button class="ghost small" onclick="loadExample()">Carregar exemplo local</button></div>
         <div id="classic-projects">${cards}</div></section>
@@ -278,6 +278,13 @@ if (creationDialog) {
   close.addEventListener("click", cancelCreation);
   document.getElementById("np-cancel").addEventListener("click", cancelCreation);
   document.getElementById("np-link").addEventListener("click", linkLocalProject);
+  document.getElementById("np-choose")?.addEventListener("click", () => updateFolder(true));
+  document.getElementById("np-default")?.addEventListener("click", () => updateFolder(false));
+  document.getElementById("np-name").addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.isComposing || event.repeat) return;
+    event.preventDefault();
+    createProject();
+  });
   document.getElementById("np-suggest").addEventListener("click", () => {
     suggestStartRoute();
     document.getElementById("np-suggestion").scrollIntoView({block: "nearest"});
@@ -303,22 +310,68 @@ if (creationDialog) {
     creationError("");
   });
   for (const radio of document.querySelectorAll('input[name="np-route"]')) {
-    radio.addEventListener("change", () => document.getElementById("np-route-error").hidden = true);
+    radio.addEventListener("change", () => {
+      document.getElementById("np-route-error").hidden = true;
+      submit.textContent = radio.value === "chat" ? "Criar e conversar" : "Criar e abrir";
+    });
   }
   document.getElementById("np-idea").addEventListener("input", resetSuggestion);
 }
 
-function showNewProject(type, opener = document.activeElement) {
-  if (creationDialog.open) return;
+async function updateFolder(choose) {
+  const session = creationSession;
+  if (!session || session.loading || creating) return;
+  const label = document.getElementById("np-parent");
+  const change = document.getElementById("np-choose");
+  const reset = document.getElementById("np-default");
+  const submit = document.getElementById("np-submit");
+  session.loading = true;
+  submit.setAttribute("aria-disabled", "true");
+  creationError("");
+  try {
+    const result = await api("POST", "/api/conversation/projects",
+      {action: choose ? "choose_folder" : "default_folder"});
+    if (session !== creationSession || result.cancelled) return;
+    if (!result.folder || (choose && !result.folder_ref)) throw new Error("Confira a pasta escolhida.");
+    session.folder = result.folder;
+    session.ref = result.folder_ref;
+    label.textContent = result.folder;
+    const wasReset = document.activeElement === reset;
+    reset.hidden = !session.ref;
+    if (wasReset) change.focus();
+  } catch (error) {
+    if (session === creationSession) {
+      if (!session.folder) label.textContent = "Escolha uma pasta.";
+      creationError(error.message);
+    }
+  } finally {
+    session.loading = false;
+    if (session === creationSession) submit.setAttribute("aria-disabled", String(!session.folder));
+  }
+}
+
+function showNewProject(type, opener = document.activeElement, options = false) {
+  if (creationDialog.open || (creating && window.LiaConversation?.desktop)) return;
+  creationSession = {opener};
   if (window.LiaConversation) {
     const native = window.LiaConversation.desktop;
     document.getElementById("np-folder").hidden = !native;
-    document.getElementById("np-loc").closest("label").hidden = native;
+    document.getElementById("np-storage").hidden = native;
+    document.getElementById("np-chat").hidden = !native;
+    const routes = Array.from(document.querySelectorAll('input[name="np-route"]'));
+    const chat = native && !routes.some(r => r.checked && r.value !== "chat");
+    routes.find(r => r.value === "chat").checked = chat;
+    document.getElementById("np-options").open = options || !chat;
+    document.getElementById("np-submit").textContent = chat ? "Criar e conversar" : "Criar e abrir";
+    if (native) {
+      document.getElementById("np-parent").textContent = "Consultando a pasta…";
+      document.getElementById("np-default").hidden = true;
+      updateFolder(false);
+    }
   }
   const input = document.getElementById("np-intent");
   if (input) rememberHomeIdea(input.value);
   if (type) document.getElementById("np-type").value = type;
-  creationSession = {opener};
   creationVersion++;
   resetSuggestion();
   creationError("");
@@ -395,6 +448,7 @@ async function linkLocalProject() {
 async function createProject() {
   if (creating || !creationDialog.open) return;
   const session = creationSession;
+  if (session.loading || (window.LiaConversation?.desktop && !session.folder)) return;
   const hash = location.hash;
   const version = creationVersion;
   const submitted = creationFields();
@@ -408,7 +462,7 @@ async function createProject() {
   if (!PROJECT_TYPES.has(submitted.type)) {
     return creationError("Escolha o tipo de projeto.", document.getElementById("np-type"));
   }
-  if (!["guided", "brief"].includes(submitted.route)) {
+  if (!["guided", "brief", "chat"].includes(submitted.route)) {
     document.getElementById("np-route-error").hidden = false;
     document.querySelector('input[name="np-route"]').focus();
     document.getElementById("np-route-error").scrollIntoView({block: "nearest"});
@@ -420,7 +474,7 @@ async function createProject() {
   submit.setAttribute("aria-disabled", "true");
   try {
     const p = window.LiaConversation?.desktop
-      ? await window.LiaConversation.create(name, submitted.type, submitted.route)
+      ? await window.LiaConversation.create(name, submitted.type, submitted.route, session.ref)
       : await api("POST", "/api/projects", {
       name, location: loc || undefined, start_route: submitted.route, project_type: submitted.type,
     });
@@ -3619,7 +3673,7 @@ function hasUnsavedChanges() {
 
   if (document.getElementById("np-intent")?.value ?? homeIdea) return true;
   const draft = creationDialog && creationFields();
-  if (draft && (draft.name || draft.location || draft.intent || draft.route ||
+  if (draft && (draft.name || draft.location || draft.intent || (draft.route && draft.route !== "chat") ||
       draft.type !== PROJECT_TYPES.keys().next().value)) return true;
   const filled = fields => fields.some(([, value]) => value !== "");
   if (bootstrapProject && filled(bootstrapFields())) return true;

@@ -1,7 +1,8 @@
-"""Só o seletor local escolhe a origem. O índice do Studio guarda os metadados à parte."""
+"""O servidor define a pasta padrão. Só o seletor local pode escolher outra."""
 import ctypes
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from . import agent_runtime, godot, project_folders, project_source, snapshot_git, start_routes
 from .storage import StorageError, validate_project_type
@@ -49,11 +50,38 @@ def initialize(folder):
     git(folder, "update-ref", "refs/heads/main", base, "0" * len(base))
 
 
+def default_parent(storage):
+    home = Path.home()
+    for base in (home / "Documents", home):
+        parent = base / "Projetos Lia"
+        if not project_folders.overlaps(parent, [storage.projects_dir]):
+            return parent
+    raise StorageError("Escolha uma pasta separada dos dados do Studio.")
+
+
 def project(storage, body):
+    if body == {"action": "default_folder"}:
+        return {"folder": str(default_parent(storage))}
+    if body == {"action": "choose_folder"}:
+        parent = choose_folder("Onde criar a nova pasta?")
+        if not parent:
+            return {"cancelled": True}
+        # A última escolha expira ao trocar de pasta ou encerrar a janela.
+        ref = uuid4().hex
+        with storage.stage_lock:
+            storage.conversation_folder = (ref, parent)
+        return {"folder": str(parent), "folder_ref": ref}
     if body.get("action") == "create":
-        if set(body) != {"action", "name", "project_type", "start_route"}:
+        if "name" not in body or set(body) - {"action", "name", "project_type", "start_route", "folder_ref"}:
             raise StorageError("Informe os dados do projeto.")
-        return create(storage, body["name"], body["project_type"], body["start_route"])
+        parent = None
+        if "folder_ref" in body:
+            with storage.stage_lock:
+                ref, parent = getattr(storage, "conversation_folder", (None, None))
+                if not ref or ref != body["folder_ref"]:
+                    raise StorageError("Escolha a pasta novamente.")
+        return create(storage, body["name"], body.get("project_type", "other"),
+                      body.get("start_route", "chat"), parent=parent)
     if body != {"action": "open"}:
         raise StorageError("Escolha criar ou abrir um projeto.")
     folder = choose_folder("Escolha a pasta do projeto")
@@ -72,24 +100,45 @@ def _check_folder(storage, folder):
         raise StorageError("Escolha uma pasta de trabalho separada dos dados do Studio e de outros repositórios.")
 
 
-def create(storage, name, project_type, start_route, *, parent=None):
-    """Cria na pasta escolhida localmente. A API não recebe o caminho do navegador."""
+def _prepare_default(storage):
+    parent = default_parent(storage)
+    _check_folder(storage, parent)
+    home = godot._local_path(Path.home())
+    for part in parent.relative_to(home).parts:
+        child = home / part
+        child.mkdir(exist_ok=True)
+        home = godot._local_path(child)
+    return home
+
+
+def create(storage, name, project_type, start_route="chat", *, parent=None):
+    """Reserva cada pasta com mkdir exclusivo, mesmo em criações simultâneas."""
     validate_project_type(project_type)
     start_routes.validate_route(start_route)
     if (type(name) is not str or not 1 <= len(name) <= 120 or name != name.strip()
             or "/" in name or name.startswith(".") or not name.isprintable()):
         raise StorageError("Escolha um nome válido para a nova pasta.")
     agent_runtime.write_paths([name])
-    if parent is None:
-        parent = choose_folder("Onde criar a nova pasta?")
-    if not parent:
-        return {"cancelled": True}
-    folder = parent / name
-    _check_folder(storage, folder)
     try:
-        folder.mkdir()
-    except FileExistsError:
-        raise StorageError("A pasta já existe. Escolha outro nome ou abra o projeto existente.") from None
+        parent = _prepare_default(storage) if parent is None else godot._local_path(parent)
+        for number in range(1, 1001):
+            suffix = "" if number == 1 else f" ({number})"
+            candidate = name[:120 - len(suffix)].rstrip(" .") + suffix
+            agent_runtime.write_paths([candidate])
+            folder = parent / candidate
+            if os.path.lexists(folder):
+                continue
+            _check_folder(storage, folder)
+            try:
+                folder.mkdir()
+            except FileExistsError:
+                continue
+            folder = godot._local_path(folder)
+            break
+        else:
+            raise StorageError("Escolha outro nome para o projeto.")
+    except OSError:
+        raise StorageError("Não foi possível criar a pasta. Escolha outro local.") from None
     initialize(folder)
     return project_source.link(storage, {"path": str(folder)},
                                new_project={"project_type": project_type, "start_route": start_route})

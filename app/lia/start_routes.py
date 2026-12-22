@@ -1,4 +1,4 @@
-"""Duas entradas para a mesma Etapa 0; sugestão local, sem Agent Runtime.
+"""Conversa ou preparação da Etapa 0. Sugestão local, sem Agent Runtime.
 
 A rota 'brief' produz uma instrução revisável, não inicia executor, custo ou
 pesquisa externa. Nenhum conteúdo da Skill externa foi incorporado aqui.
@@ -11,13 +11,13 @@ from typing import Any, Dict, List
 
 from .storage import StorageError
 
-ROUTES = ("guided", "brief")
+ROUTES = ("chat", "guided", "brief")
 BRIEF_FIELDS = ("delivery", "requirements", "examples", "delegated")
 
 
 def validate_route(route: Any) -> str:
     if type(route) is not str or route not in ROUTES:
-        raise StorageError("escolha a rota de início: guiada ou brief")
+        raise StorageError("escolha conversa, preparação guiada ou brief")
     return route
 
 

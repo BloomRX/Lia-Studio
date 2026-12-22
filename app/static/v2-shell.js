@@ -172,7 +172,7 @@ window.LiaV2Shell = (() => {
     const root = document.getElementById("v2-home");
     const hero = homeNode("header", "v2-welcome");
     hero.append(LiaV2.icon("sakura"), homeNode("h1", "", "O que vamos criar hoje?"),
-      homeNode("p", "", "Escolha uma categoria, retome um projeto ou descreva uma ideia para escolher uma rota."));
+      homeNode("p", "", "Escolha uma categoria, retome um projeto ou descreva sua ideia."));
     const shortcuts = homeNode("nav", "v2-home-links");
     shortcuts.setAttribute("aria-label", "Ferramentas");
     const example = LiaV2.button("Carregar exemplo local", {symbol: "project"});
@@ -184,7 +184,7 @@ window.LiaV2Shell = (() => {
     if (window.LiaConversation?.desktop) {
       const open = LiaV2.button("Abrir pasta existente", {symbol: "project"});
       open.addEventListener("click", () => window.LiaConversation.open(open));
-      hero.append(open);
+      hero.append(open, window.LiaConversation.homeAccounts());
     }
     root.append(hero, categories(), home.recent, shortcuts);
     document.getElementById("view").append(composer.box);

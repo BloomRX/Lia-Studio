@@ -32,9 +32,10 @@ window.LiaConversation = (() => {
     return desktop;
   }
 
-  async function consent(pending, current) {
+  async function consent(pending, current, onPending) {
     let result = await api("POST", "/api/consents", pending);
     const id = result.id;
+    if (current() && result.state === "pending") onPending?.();
     while (current() && result.state === "pending") {
       await wait();
       if (!current()) return;
@@ -45,19 +46,19 @@ window.LiaConversation = (() => {
     return id;
   }
 
-  async function adopt(ref, name, current) {
+  async function adopt(ref, name, current, onPending) {
     const path = "/api/setup/accounts/adopt";
     const check = await api("POST", path, {ref, name});
     if (!current()) return;
     if (check.state !== "preview" || check.action !== "inspect_account" || !check.subject_digest)
       throw new Error("Não foi possível preparar a consulta da conta.");
-    const permission = await consent({action: check.action, subject_digest: check.subject_digest}, current);
+    const permission = await consent({action: check.action, subject_digest: check.subject_digest}, current, onPending);
     if (!current() || !permission) return;
     const preview = await api("POST", path, {ref, name, consent_id: permission});
     if (!current()) return;
     if (preview.state !== "preview" || preview.action !== "adopt_account" || !preview.subject_digest)
       throw new Error("Não foi possível conferir a conta. Atualize a lista e tente novamente.");
-    const id = await consent({action: preview.action, subject_digest: preview.subject_digest}, current);
+    const id = await consent({action: preview.action, subject_digest: preview.subject_digest}, current, onPending);
     if (!current() || !id) return;
     const account = await api("POST", path, {ref, name, consent_id: id});
     if (!account.id) throw new Error("A conta mudou. Confira a lista e tente novamente.");
@@ -73,9 +74,102 @@ window.LiaConversation = (() => {
     finally { button.disabled = false; if (button.isConnected) button.focus(); }
   }
 
-  async function create(name, project_type, start_route) {
-    const result = await api("POST", "/api/conversation/projects", {action: "create", name, project_type, start_route});
+  async function create(name, project_type, start_route, folder_ref) {
+    const result = await api("POST", "/api/conversation/projects", {action: "create", name, project_type, start_route,
+      ...(folder_ref ? {folder_ref} : {})});
     return {...result, id: result.project_id};
+  }
+
+  const codexFirst = (a, b) => Number(b.agent === "codex") - Number(a.agent === "codex");
+  const claudeWarning = "Claude por assinatura exige o terminal interativo oficial. Para pedir tarefas no Chat, use Codex.";
+  function profileName(label) {
+    if (/^Perfil do Studio [a-f0-9]{6}$/i.test(label)) return "Conta do Studio";
+    return label === "Perfil padrão" ? "Conta deste computador" : label;
+  }
+
+  function accountCard(agent, name, action, work, busy = false) {
+    const card = LiaV2.button("");
+    card.className += " chat-account-choice";
+    card.append(el("strong", names[agent] + " · " + profileName(name)), el("span", busy ? "Conta ocupada" : action));
+    card.disabled = busy;
+    card.onclick = () => work(card);
+    return card;
+  }
+
+  function unavailableProfile(agent, name, reason) {
+    const line = row(el("strong", profileName(name)));
+    if (names[agent]) line.append(el("span", names[agent]));
+    line.append(note(reason || "Conta indisponível."));
+    return line;
+  }
+
+  function unavailableReason(setup, account) {
+    if (account.profile_issue) return account.profile_issue;
+    if (account.state === "unavailable") return account.reason || "Conta indisponível.";
+    if (account.enabled === false) return "Conta desabilitada.";
+    const cli = setup.clis.find(item => item.agent === account.agent);
+    if (cli?.available === false) return cli.reason || "Aplicativo indisponível.";
+  }
+
+  function discovered(setup, select) {
+    const taken = new Set(setup.accounts.map(a => a.name.toLowerCase()));
+    return [...setup.discoverable_accounts].sort(codexFirst).map(found => {
+      const reason = unavailableReason(setup, found);
+      if (reason || !found.ref) return unavailableProfile(found.agent, found.label, reason || found.reason);
+      const base = profileName(found.label);
+      let name = base;
+      for (let n = 2; taken.has(name.toLowerCase()); n++) name = base + " (" + n + ")";
+      taken.add(name.toLowerCase());
+      return accountCard(found.agent, name, "Usar conta existente",
+        card => select(found, name, card), found.busy);
+    });
+  }
+
+  // A mesma adoção por referência também está disponível antes do primeiro projeto.
+  function homeAccounts() {
+    const panel = el("details", "", "home-accounts");
+    const summary = el("summary", "Usar conta existente");
+    const status = el("p");
+    status.setAttribute("role", "status");
+    const options = row();
+    const current = () => panel.isConnected && panel.open;
+    let busy = false;
+    panel.append(summary, status, options);
+    panel.ontoggle = async () => {
+      if (!current() || busy) return;
+      busy = true;
+      status.textContent = "Consultando contas…";
+      options.replaceChildren();
+      try {
+        const setup = await api("GET", "/api/setup");
+        if (!current()) return;
+        const cards = discovered(setup, async (found, name, card) => {
+          if (busy || !current()) return;
+          busy = true;
+          card.disabled = true;
+          status.textContent = found.agent === "claude" ? claudeWarning : "Confira a conta na janela do Studio.";
+          try {
+            await adopt(found.ref, name, current, () => { status.textContent = "Aguardando confirmação do Windows."; });
+            if (current()) {
+              options.replaceChildren();
+              status.textContent = "Conta vinculada. Escolha ou crie um projeto.";
+              summary.focus();
+            }
+          } catch (error) { status.textContent = error.message; }
+          finally {
+            busy = false;
+            card.disabled = false;
+            if (current() && card.isConnected && document.activeElement === document.body) card.focus();
+          }
+        });
+        status.textContent = cards.some(card => card.onclick && !card.disabled)
+          ? "Escolha uma conta para vincular ao Studio."
+          : cards.length ? "Nenhuma conta disponível para vincular." : "Nenhuma outra conta encontrada.";
+        options.append(...cards, link("Contas e agentes", window.LiaV2Shell.accountsHref));
+      } catch (error) { status.textContent = error.message; }
+      finally { busy = false; }
+    };
+    return panel;
   }
 
   async function mount(pid, state) {
@@ -99,7 +193,11 @@ window.LiaConversation = (() => {
     send.className = "v2 v2-button v2-primary";
     send.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
     input.value = state.draft;
-    root.append(accounts, note("O Studio salva a conversa no projeto. O agente pode ler o projeto e recebe até duas trocas anteriores desta conta. Evite incluir segredos."), log);
+    if (input.value && document.activeElement === document.getElementById("view")) input.focus();
+    const privacy = el("details");
+    privacy.append(el("summary", "Sobre a conversa"),
+      note("O Studio salva a conversa no projeto. O agente pode ler o projeto e recebe até duas trocas anteriores desta conta. Evite incluir segredos."));
+    root.append(accounts, log, privacy);
     controls.parentElement.append(status);
     let busy = false, prefs, setup;
     const cards = new Map();
@@ -109,6 +207,7 @@ window.LiaConversation = (() => {
       send.textContent = modes.value === "task" ? "Pedir plano" : "Enviar";
       send.disabled = busy || !modes.value || !input.value.trim();
       modes.disabled = busy || !modes.options.length;
+      modes.hidden = !modes.options.length;
     }
 
     async function perform(work, trigger) {
@@ -126,6 +225,7 @@ window.LiaConversation = (() => {
         busy = false;
         if (trigger) trigger.disabled = false;
         sync();
+        if (trigger?.isConnected && current() && document.activeElement === document.body) trigger.focus();
       }
     }
     function button(text, work, primary = false) {
@@ -138,11 +238,11 @@ window.LiaConversation = (() => {
       [setup, prefs] = await Promise.all([api("GET", "/api/setup"), api("GET", "/api/preferences/roles")]);
       if (!current()) return;
       const {chat, coordinator, executors} = prefs.roles;
-      const label = item => setup.accounts.find(a => a.id === item.selection?.account_id)?.name;
+      const label = item => setup.accounts.find(a => a.id === item.selection?.account_id && !unavailableReason(setup, a))?.name;
       const usable = item => item.available && item.selection?.agent === "codex" && label(item);
       modes.replaceChildren();
       if (usable(chat)) modes.add(new Option("Conversar · " + label(chat), "chat"));
-      const executor = executors.find(item => item.available && item.selection?.agent === "codex");
+      const executor = executors.find(usable);
       if (usable(coordinator) && executor) {
         modes.add(new Option("Pedir tarefa · " + label(coordinator), "task"));
       }
@@ -156,77 +256,94 @@ window.LiaConversation = (() => {
       const ready = modes.options.length > 0;
       accounts.replaceChildren();
       if (!ready) {
-        const card = el("div", "", "v2 v2-card chat-account");
-        card.append(el("h2", "Escolha uma conta para conversar", "v2-title"),
-          note("Use uma conta já conectada ou entre pelo aplicativo oficial. O Studio usa apenas sua assinatura."), options);
+        const card = el("div", "", "chat-account");
+        card.append(el("h2", "Escolha uma conta para enviar sua mensagem.", "v2-title"), options);
         accounts.append(card);
       } else {
         more.append(options);
         accounts.append(row(el("strong", "Conversa do projeto"), accountLink()), more);
       }
-      const codexFirst = (a, b) => Number(b.agent === "codex") - Number(a.agent === "codex");
-      const hasClaude = [...setup.accounts, ...setup.discoverable_accounts, ...setup.clis.filter(c => c.available)]
-        .some(item => item.agent === "claude");
-      if (hasClaude) {
-        accounts.prepend(note("Claude por assinatura exige o terminal interativo oficial. Para executar tarefas automaticamente no Chat, escolha Codex para Principal e executor. O Studio usa apenas a franquia da assinatura."));
+      const choices = el("div", "", "chat-choices");
+      options.append(choices);
+      const warn = el("p", "", "chat-status");
+      warn.setAttribute("role", "status");
+      if (chat.selection?.agent === "claude") warn.textContent = claudeWarning;
+      function explainClaude() {
+        warn.textContent = claudeWarning;
+        warn.scrollIntoView({block: "nearest"});
       }
       for (const account of [...setup.accounts].sort(codexFirst)) {
         const option = prefs.options.find(item => item.account_id === account.id);
-        const line = row(el("strong", account.name), el("span", names[account.agent]));
-        if (account.profile_issue) {
-          line.append(note(account.profile_issue), button("Remover vínculo e localizar novamente", async () => {
+        const reason = unavailableReason(setup, account);
+        if (reason) {
+          const line = unavailableProfile(account.agent, account.name, reason);
+          if (account.profile_issue) line.append(button("Remover vínculo e localizar novamente", async () => {
             if (!confirm("Remover apenas o vínculo do Studio e procurar os perfis disponíveis?")) return;
             await api("POST", "/api/agent-accounts/" + encodeURIComponent(account.id) + "/remove", {confirm: true});
             await loadAccounts();
           }));
-        } else if (option && !option.reason && account.agent === "codex") {
+          choices.append(line);
+          continue;
+        }
+        const choice = (label, work) => choices.append(accountCard(account.agent, account.name, label,
+          card => perform(work, card), account.busy || account.activity === "session_in_use"));
+        if (option && !option.reason && account.agent === "codex") {
           const pick = {agent: account.agent, account_id: account.id, model: "", effort: ""};
           const roles = {chat: pick};
           if (!prefs.configured.includes("coordinator")) roles.coordinator = pick;
           if (!prefs.configured.includes("executors")) roles.executors = [pick];
-          const titles = {chat: "conversa", coordinator: "Principal", executors: "tarefas"};
-          line.append(button("Usar para " + Object.keys(roles).map(k => titles[k]).join(", "), async () => {
+          const action = roles.coordinator && roles.executors ? "Conversar, planejar e executar tarefas" :
+            roles.coordinator ? "Conversar e planejar tarefas" : roles.executors ?
+              "Conversar e executar tarefas" : "Usar na conversa";
+          choice(action, async () => {
             await api("PUT", "/api/preferences/roles", {version: 1, revision: prefs.revision, roles});
             await loadAccounts();
             input.focus();
-          }));
+          });
         } else if (option?.reason) {
-          line.append(note(option.reason), button("Verificar conta", async () => {
+          choice("Verificar conta · " + option.reason, async () => {
+            if (account.agent === "claude") explainClaude();
             await api("POST", "/api/agent-accounts/" + encodeURIComponent(account.id) + "/status", {confirm: true});
             await loadAccounts();
-          }));
+            input.focus();
+          });
+        } else if (account.agent === "claude") {
+          choice("Como usar Claude", explainClaude);
+        } else {
+          choice("Ver conta", () => { location.hash = window.LiaV2Shell.accountsHref; });
         }
-        options.append(line);
       }
-      for (const found of [...setup.discoverable_accounts].sort(codexFirst)) {
-        if (found.state === "unavailable") {
-          options.append(row(el("strong", found.label), el("span", names[found.agent]), note(found.reason)));
-          continue;
-        }
-        const use = button(found.busy ? "Conta ocupada" : "Usar conta existente", async () => {
-          status.textContent = "Confira a conta na janela do Studio.";
-          const name = setup.accounts.some(a => a.name.toLowerCase() === found.label.toLowerCase())
-            ? names[found.agent] + " · " + found.label : found.label;
-          await adopt(found.ref, name, current);
-          if (current()) await loadAccounts();
-          status.textContent = "Confira a conta e escolha como usá-la.";
-        }, true);
-        use.disabled = found.busy;
-        options.append(row(el("strong", found.label), el("span", names[found.agent]), use));
-      }
+      choices.append(...discovered(setup, (found, name, card) => perform(async () => {
+        if (found.agent === "claude") explainClaude();
+        status.textContent = "Confira a conta na janela do Studio.";
+        await adopt(found.ref, name, current);
+        if (!current()) return;
+        await loadAccounts();
+        status.textContent = found.agent === "claude" ? claudeWarning : "Conta vinculada. Escolha como usá-la.";
+        accounts.querySelector?.(".chat-account-choice:not(:disabled)")?.focus();
+      }, card)));
+      options.append(warn);
+      const logins = row();
+      const unavailable = [];
       for (const cli of [...setup.clis].sort(codexFirst)) {
         if (!cli.available) {
-          options.append(note(names[cli.agent] + " · " + (cli.reason || "Aplicativo indisponível.")));
+          unavailable.push(note(names[cli.agent] + " · " + (cli.reason || "Aplicativo indisponível.")));
           continue;
         }
-        options.append(button("Entrar com " + names[cli.agent], async () => {
+        logins.append(button("Entrar com " + names[cli.agent], async () => {
+          if (cli.agent === "claude") explainClaude();
           const account = await api("POST", "/api/agent-accounts", {agent: cli.agent, name: names[cli.agent]});
           await api("POST", "/api/agent-accounts/" + encodeURIComponent(account.id) + "/login", {confirm: true});
           status.textContent = "Conclua o login oficial e verifique a conta em Contas e agentes.";
           await loadAccounts();
+          input.focus();
         }));
       }
-      options.append(row(button("Buscar modelos locais", async () => {
+      options.append(logins);
+      const manage = el("details");
+      manage.append(el("summary", "Mais opções"), ...unavailable,
+        row(button("Atualizar contas", loadAccounts), accountLink()));
+      options.append(manage, button("Buscar modelos locais", async () => {
         const result = await api("POST", "/api/providers/local-model/probe", {confirm: true});
         for (const model of result.models || []) {
           if (![...modes.options].some(o => o.value === "local:" + model)) {
@@ -235,13 +352,12 @@ window.LiaConversation = (() => {
         }
         if (result.models?.length) {
           modes.value = "local:" + result.models[0];
-          modes.disabled = false;
+          modes.hidden = modes.disabled = false;
           modes.focus();
         } else status.textContent = "Nenhum modelo local encontrado.";
-      }), button("Atualizar contas", loadAccounts), accountLink()));
-      if (!ready && setup.accounts.length) options.prepend(note(chat.reason || "Confira os papéis em Contas e agentes."));
-      if (setup.accounts.length && (!usable(coordinator) || !executor)) {
-        accounts.append(note("Confira a seleção do Principal e de um executor Codex em Contas e agentes."));
+      }));
+      if (ready && setup.accounts.length && (!usable(coordinator) || !executor)) {
+        more.append(note("Confira a seleção do Principal e de um executor Codex em Contas e agentes."));
       }
       sync();
     }
@@ -393,5 +509,5 @@ window.LiaConversation = (() => {
       accounts.append(row(button("Tentar novamente", () => renderProject(pid)), accountLink()));
     }
   }
-  return {mount, open, create, available, consent, get desktop() { return desktop; }};
+  return {mount, open, create, homeAccounts, available, consent, get desktop() { return desktop; }};
 })();

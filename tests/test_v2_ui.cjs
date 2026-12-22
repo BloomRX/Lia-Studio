@@ -2580,7 +2580,7 @@ test('Cada categoria escolhe um tipo sem escrever nem alterar a rota, inclusive 
     click(context.document.getElementById('v2-' + kind));
     assert.equal(nodes.newproj.open, true);
     assert.equal(nodes['np-type'].value, kind);
-    assert.deepEqual(radios().map(r => r.checked), [false, true]);
+    assert.deepEqual(radios().map(r => r.checked), [false, true, false]);
     for (const [id, value] of Object.entries(fields)) assert.equal(nodes[id].value, value);
     context.hideNewProject();
     click(button);
@@ -2904,7 +2904,88 @@ test('Projeto genérico mantém Etapa 0 por projeto e não consulta engine, loop
   assert.ok(!Object.hasOwn(payloads.at(-1).answers, 'engine'));
 });
 
-test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async () => {
+async function desktopHome() {
+  const app = studio('#/home');
+  app.fixtures['/api/setup'] = {owner: 'ready'};
+  vm.runInContext(read('project-chat.js'), app.context);
+  await settle();
+  return app;
+}
+
+test('Janela cria só com nome, mostra pasta e mantém as rotas em Opções', async () => {
+  const url = '/api/conversation/projects';
+  for (const route of ['chat', 'guided', 'brief']) {
+    const {nodes, fixtures, context, calls, location, payloads} = await desktopHome();
+    fixtures[url] = {folder: 'Documentos/Projetos Lia'};
+    click(context.document.getElementById('v2-app'));
+    await settle();
+    assert.deepEqual(payloads.at(-1), {action:'default_folder'});
+    assert.equal(nodes['np-parent'].textContent, 'Documentos/Projetos Lia');
+    assert.equal(nodes['np-options'].open, false);
+    assert.equal(nodes['np-submit'].textContent, 'Criar e conversar');
+    assert.equal(context.creationFields().route, 'chat');
+    assert.equal(focused, nodes['np-name']);
+    nodes['np-name'].value = 'Notas';
+    if (route !== 'chat') {
+      nodes['np-options'].open = true;
+      click(context.document.querySelectorAll('input[name="np-route"]').find(r => r.value === route));
+      fixtures[url] = {folder: 'Outra pasta', folder_ref: 'opaca'};
+      click(nodes['np-choose']);
+      await settle();
+      assert.deepEqual(payloads.at(-1), {action:'choose_folder'});
+      assert.equal(nodes['np-parent'].textContent, 'Outra pasta');
+    }
+    fixtures[url] = {project_id:'novo'};
+    nodes['np-name'].dispatchEvent(Object.assign(new Event('keydown'), {key:'Enter'}));
+    click(nodes['np-submit']);
+    await settle();
+    assert.equal(location.hash, '#/project/novo');
+    assert.deepEqual(payloads.at(-1), {action:'create', name:'Notas', project_type:'app', start_route:route,
+      ...(route === 'chat' ? {} : {folder_ref:'opaca'})});
+    assert.equal(calls.filter(([m]) => m === 'POST').length, route === 'chat' ? 2 : 3);
+    assert.ok(!nodes.newproj.open);
+  }
+});
+
+test('Ideia no Início cria uma vez e vira rascunho sem enviar nem sugerir rota', async () => {
+  const {nodes, fixtures, context, calls, location, payloads} = await desktopHome();
+  const input = nodes['np-intent'];
+  input.isConnected = true;
+  input.value = 'Uma ideia\ncom / e ?';
+  input.dispatchEvent(new Event('input'));
+  fixtures['/api/conversation/projects'] = {project_id: 'ideia'};
+  input.dispatchEvent(Object.assign(new Event('keydown'), {key:'Enter', ctrlKey:true}));
+  click(input.parent.children.at(-1));
+  await settle();
+  assert.equal(location.hash, '#/project/ideia');
+  assert.equal(context.projectChat('ideia').draft, 'Uma ideia\ncom / e ?');
+  assert.equal(input.value, '');
+  assert.deepEqual(calls.filter(([m]) => m === 'POST'), [['POST', '/api/conversation/projects']]);
+  assert.deepEqual(payloads.at(-1), {action:'create', name:'Meu projeto', project_type:'other', start_route:'chat'});
+});
+
+test('O seletor cancelado não troca a pasta e o erro de criação preserva nome e ideia', async () => {
+  const {nodes, fixtures, context, calls} = await desktopHome();
+  const url = '/api/conversation/projects';
+  fixtures[url] = {folder:'Documentos/Projetos Lia'};
+  click(context.document.getElementById('v2-app'));
+  await settle();
+  nodes['np-name'].value = 'Notas';
+  nodes['np-idea'].value = 'Ideia temporária';
+  fixtures[url] = {cancelled:true};
+  click(nodes['np-choose']);
+  await settle();
+  assert.equal(nodes['np-parent'].textContent, 'Documentos/Projetos Lia');
+  delete fixtures[url];
+  click(nodes['np-submit']);
+  await settle();
+  assert.ok(nodes.newproj.open && !nodes['np-error'].hidden);
+  assert.equal(nodes['np-name'].value, 'Notas');
+  assert.equal(nodes['np-idea'].value, 'Ideia temporária');
+  assert.equal(calls.filter(([m]) => m === 'POST').length, 3);
+});
+
+test('Criar e abrir sem a sessão desktop exige uma rota e mantém o contrato de jogo', async () => {
   for (const route of ['brief', 'guided']) {
     const {nodes, button, fixtures, calls, payloads, location, context} = studio('#/home');
     await settle();
@@ -2912,7 +2993,8 @@ test('Criar e abrir na V2 exige uma rota e mantém o contrato de jogo', async ()
     click(game);
     assert.ok(nodes.newproj.open && focused === nodes['np-name']);
     const radios = context.document.querySelectorAll('input[name="np-route"]');
-    assert.deepEqual(radios.map(r => r.value), ['guided', 'brief']);
+    assert.deepEqual(radios.map(r => r.value), ['guided', 'brief', 'chat']);
+    assert.ok(nodes['np-chat'].hidden);
     nodes['np-name'].value = 'Ilhas';
     nodes['np-idea'].value = 'Ideia ainda em revisão';
     click(nodes['np-submit']);

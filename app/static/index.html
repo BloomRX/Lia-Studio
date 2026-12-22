@@ -43,14 +43,6 @@
     </header>
     <div id="np-body" class="v2-general">
       <p id="np-error" role="alert" hidden></p>
-      <details>
-        <summary>Vincular projeto local existente</summary>
-        <label class="v2 v2-field" for="np-source">Caminho absoluto da raiz Git ou do descritor de engine
-          <input id="np-source" class="v2 v2-control" type="text" maxlength="4096" spellcheck="false" autocomplete="off">
-        </label>
-        <p>O Studio identifica o projeto pela origem e guarda seus dados em separado. Para vincular, basta informar o caminho.</p>
-        <button id="np-link" class="v2 v2-button" type="button">Vincular e abrir</button>
-      </details>
       <div class="np-fields">
         <label class="v2 v2-field" for="np-name">Nome do projeto
           <input id="np-name" class="v2 v2-control" type="text" maxlength="120" placeholder="Ex.: Atlas" autofocus required>
@@ -59,22 +51,42 @@
           <select id="np-type" class="v2 v2-control"></select>
         </label>
       </div>
-      <p id="np-suggestion" role="status" aria-live="polite"></p>
-      <fieldset class="start-route" aria-describedby="route-help">
-        <legend>Como você quer começar?</legend>
-        <p id="np-route-error" role="alert" hidden>Escolha como você quer começar.</p>
-        <label><input type="radio" name="np-route" value="guided" required><span><b>Preparar o projeto comigo</b><small>Organize a ideia, o escopo e as decisões na Etapa 0.</small></span></label>
-        <label><input type="radio" name="np-route" value="brief" required><span><b>Preparar um brief para executor</b><small>Crie um texto revisável para outra IA e os mesmos documentos da Etapa 0.</small></span></label>
-      </fieldset>
-      <p id="route-help">As duas rotas exigem sua aprovação. Nenhum agente é acionado aqui.</p>
-      <p id="np-folder" hidden>Ao criar, escolha onde guardar a nova pasta. O Studio inicia o histórico Git para você.</p>
-      <label class="v2 v2-field" for="np-loc">Pasta de armazenamento do novo projeto (opcional)
+      <div id="np-folder" hidden>
+        <div class="chat-actions">
+          <strong>Salvar em</strong>
+          <span id="np-parent" role="status"></span>
+          <button type="button" class="v2 v2-button" id="np-choose">Alterar pasta</button>
+          <button type="button" class="v2 v2-button" id="np-default" hidden>Usar padrão</button>
+        </div>
+        <p>Se o nome já existir, o Studio cria uma nova pasta numerada.</p>
+      </div>
+      <label id="np-storage" class="v2 v2-field" for="np-loc">Pasta de armazenamento do novo projeto (opcional)
         <input id="np-loc" class="v2 v2-control" type="text" placeholder="Em branco, usar a pasta padrão do Studio">
       </label>
       <label class="v2 v2-field" for="np-idea">Ideia para o Chat (opcional, sem enviar)
         <textarea id="np-idea" class="v2 v2-control" rows="2" maxlength="1000"></textarea>
       </label>
-      <button id="np-suggest" class="v2 v2-button" type="button">Sugerir rota</button>
+      <details id="np-options" open>
+        <summary>Opções</summary>
+        <fieldset class="start-route" aria-describedby="route-help">
+          <legend>Como você quer começar?</legend>
+          <p id="np-route-error" role="alert" hidden>Escolha como você quer começar.</p>
+          <label><input type="radio" name="np-route" value="guided" required><span><b>Preparar o projeto comigo</b><small>Organize a ideia, o escopo e as decisões na Etapa 0.</small></span></label>
+          <label><input type="radio" name="np-route" value="brief" required><span><b>Preparar um brief para executor</b><small>Crie um texto revisável para outra IA e os mesmos documentos da Etapa 0.</small></span></label>
+          <label id="np-chat" hidden><input type="radio" name="np-route" value="chat"><span><b>Conversar</b><small>Abra o Chat e decida os próximos passos depois.</small></span></label>
+        </fieldset>
+        <p id="route-help">A preparação e o brief exigem sua aprovação. Nenhum agente é acionado aqui.</p>
+        <p id="np-suggestion" role="status" aria-live="polite"></p>
+        <button id="np-suggest" class="v2 v2-button" type="button">Sugerir rota</button>
+        <details>
+          <summary>Vincular projeto local existente</summary>
+          <label class="v2 v2-field" for="np-source">Caminho absoluto da raiz Git ou do descritor de engine
+            <input id="np-source" class="v2 v2-control" type="text" maxlength="4096" spellcheck="false" autocomplete="off">
+          </label>
+          <p>O Studio identifica o projeto pela origem e guarda seus dados em separado. Para vincular, basta informar o caminho.</p>
+          <button id="np-link" class="v2 v2-button" type="button">Vincular e abrir</button>
+        </details>
+      </details>
     </div>
     <div class="v2-general-actions">
       <button id="np-cancel" type="button" class="v2 v2-button">Cancelar</button>

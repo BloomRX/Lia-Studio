@@ -335,18 +335,50 @@ class Flow(unittest.TestCase):
     def test_create(self):
         body = dict(action="create", name="Exemplo", project_type="app", start_route="guided")
         new = self.temp / "Exemplo"
-        with patch.object(projects, "choose_folder", return_value=self.temp), \
+        with patch.object(projects, "choose_folder", return_value=self.temp) as choose, \
                 patch.object(projects.snapshot_git, "output", return_value="a"*40) as git, \
                 patch.object(project_source, "inspect_link", return_value=(new, "generic", new, "b"*64)):
+            choice = projects.project(self.store, {"action": "choose_folder"})
+            body["folder_ref"] = choice["folder_ref"]
             result = projects.project(self.store, body)
             self.assertEqual(self.store.get_entry(result["project_id"])["source"]["descriptor"], str(new))
             self.assertEqual(git.call_args_list[0].args[1], "init")
             self.assertEqual(git.call_args_list[-1].args[1], "update-ref")
             with self.assertRaises(StorageError):
-                projects.project(self.store, body)
+                projects.project(self.store, dict(body, folder_ref="inválida"))
             with self.assertRaises(StorageError):
                 projects.project(self.store, dict(body, name="../fora"))
             self.assertEqual(git.call_count, 4)
+            choose.assert_called_once()
+
+    def test_create_default_no_picker_no_reuse(self):
+        parent = self.temp / "Documents" / "Projetos Lia"
+        body = {"action": "create", "name": "Atlas"}
+        with patch.object(projects, "choose_folder", side_effect=AssertionError("seletor")), \
+                patch.object(projects, "initialize") as init, \
+                patch.object(project_source, "inspect_link", side_effect=lambda _, p: (Path(p), "generic", Path(p), "b"*64)):
+            self.assertEqual(projects.project(self.store, {"action": "default_folder"}), {"folder": str(parent)})
+            self.assertFalse(parent.exists())
+            for extra in ({"path": str(self.root)}, {"folder_ref": str(self.temp)}, {"name": "../fora"},
+                          {"name": "NUL"}, {"name": "a\\b"}, {"start_route": "desconhecida"}):
+                with self.assertRaises(StorageError):
+                    projects.project(self.store, {**body, **extra})
+            init.assert_not_called()
+            first = projects.project(self.store, body)
+            original = parent / "Atlas"
+            (original / "preservar").touch()
+            (parent / "Atlas (2)").touch()
+            second = projects.project(self.store, body)
+            self.assertNotEqual(first["project_id"], second["project_id"])
+            self.assertEqual(self.store.get_entry(first["project_id"])["start_route"], "chat")
+            self.assertEqual(self.store.get_entry(second["project_id"])["source"]["descriptor"],
+                             str(parent / "Atlas (3)"))
+            self.assertTrue((original / "preservar").exists())
+            self.assertEqual([c.args[0] for c in init.call_args_list], [original, parent / "Atlas (3)"])
+            with self.assertRaises(StorageError):
+                projects.create(self.store, "Interno", "other", parent=self.store.projects_dir)
+            self.assertFalse((self.store.projects_dir / "Interno").exists())
+            self.assertEqual(init.call_count, 2)
 
     def test_native_open_or_cancel(self):
         with patch.object(projects, "choose_folder", side_effect=[None, self.root]), \
