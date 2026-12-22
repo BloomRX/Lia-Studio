@@ -1,0 +1,96 @@
+:root {
+  /* ==========================================================================
+     LIA DESIGN FOUNDATION V1.2 — CANONICAL CSS DESIGN TOKENS (FROZEN RELEASE)
+     Universal tokens shared across Lia Desktop, Forge, Studio, and Agent Hub.
+     Audited & WCAG 2.1 AAA/AA Validated.
+     ========================================================================== */
+
+  /* Surface & Canvas Hierarchies (Dark Emissive Theme) */
+  --lia-color-canvas: #141122;
+  --lia-color-surface-dim: #141122;
+  --lia-color-surface-lowest: #0f0c1d;
+  --lia-color-surface-low: #1c192b;
+  --lia-color-surface-container: #201d2f;
+  --lia-color-surface-container-high: #2b283a;
+  --lia-color-surface-container-highest: #363245;
+  --lia-color-surface-bright: #3a374a;
+
+  /* Typography Colors & Contrasts */
+  --lia-color-text-primary: #e6dff8;       /* 14.36:1 on #141122 (Pass AAA) */
+  --lia-color-text-variant: #e3bdc5;       /* 8.90:1 on #141122 (Pass AAA) */
+  --lia-color-text-muted: #aa888f;         /* 4.80:1 on #141122 (Pass AA) */
+  --lia-color-outline: #5b3f46;
+  --lia-color-outline-subtle: rgba(255, 255, 255, 0.08);
+
+  /* Independent Action & Focus Concepts */
+  --lia-color-primary: #ff4a8e;            /* Action Fill / Brand Primary Accent */
+  --lia-color-primary-text: #590028;       /* 4.55:1 on #FF4A8E (Pass AA Bold/Button) */
+  --lia-color-focus-ring: #ffb1c5;         /* Independent Focus Ring (8.9:1 on #201D2F) */
+  --lia-color-focus-offset: 2px;
+  --lia-color-primary-glow: rgba(255, 74, 142, 0.35);
+
+  /* Secondary & Tertiary Functional Accents */
+  --lia-color-secondary-lavender: #ddb8ff; /* 10.92:1 on #141122 (Pass AAA) */
+  --lia-color-secondary-container: #62259b;
+  --lia-color-tertiary-mint: #4edea3;      /* 10.86:1 on #141122 (Pass AAA - Ready/Online) */
+  --lia-color-tertiary-container: #00a572;
+  --lia-color-error: #ffb4ab;              /* Warning/Fault State */
+  --lia-color-error-container: #93000a;
+
+  /* Disabled States (Evaluated with 40% Opacity + Semantic Indicators) */
+  --lia-disabled-opacity: 0.40;
+  --lia-color-disabled-border: rgba(170, 136, 143, 0.35);
+  --lia-color-disabled-text: rgba(230, 223, 248, 0.40);
+
+  /* Typography Scale (Plus Jakarta Sans with System Fallbacks) */
+  --lia-font-family-base: 'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --lia-font-family-mono: 'Geist Mono', 'Cascadia Code', 'Fira Code', monospace;
+
+  --lia-type-display-lg: 800 3.000rem/3.500rem var(--lia-font-family-base);
+  --lia-type-headline-lg: 700 1.750rem/2.250rem var(--lia-font-family-base);
+  --lia-type-headline-md: 600 1.375rem/1.750rem var(--lia-font-family-base);
+  --lia-type-headline-sm: 600 1.125rem/1.500rem var(--lia-font-family-base);
+  --lia-type-body-lg: 400 1.000rem/1.500rem var(--lia-font-family-base);
+  --lia-type-body-md: 400 0.875rem/1.375rem var(--lia-font-family-base);
+  --lia-type-body-sm: 400 0.750rem/1.125rem var(--lia-font-family-base);
+  --lia-type-label-lg: 600 0.875rem/1.250rem var(--lia-font-family-base);
+  --lia-type-label-md: 600 0.750rem/1.000rem var(--lia-font-family-base);
+  --lia-type-label-sm: 500 0.6875rem/0.875rem var(--lia-font-family-base);
+
+  /* Spacing Scale (4px Metric Base) */
+  --lia-space-xxs: 0.25rem;  /* 4px */
+  --lia-space-xs: 0.50rem;   /* 8px */
+  --lia-space-sm: 0.75rem;   /* 12px */
+  --lia-space-md: 1.00rem;   /* 16px */
+  --lia-space-lg: 1.25rem;   /* 20px */
+  --lia-space-xl: 1.50rem;   /* 24px */
+  --lia-space-xxl: 2.00rem;  /* 32px */
+  --lia-space-gutter: 1.00rem;
+
+  /* Corner Radii */
+  --lia-radius-xs: 4px;
+  --lia-radius-sm: 8px;     /* Standard component radius */
+  --lia-radius-md: 12px;    /* Cards and modal containers */
+  --lia-radius-lg: 16px;
+  --lia-radius-xl: 24px;
+  --lia-radius-pill: 9999px;
+
+  /* Elevation & Borders */
+  --lia-elevation-low: 0 2px 8px rgba(0, 0, 0, 0.35);
+  --lia-elevation-panel: 0 4px 20px rgba(10, 8, 20, 0.45);
+  --lia-border-glow: 1px solid rgba(255, 74, 142, 0.22);
+  --lia-border-subtle: 1px solid rgba(255, 255, 255, 0.08);
+
+  /* Motion Timings */
+  --lia-motion-press: 100ms cubic-bezier(0.4, 0, 0.2, 1);
+  --lia-motion-hover: 150ms cubic-bezier(0.2, 0, 0, 1);
+  --lia-motion-disclosure: 220ms cubic-bezier(0, 0, 0.2, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --lia-motion-press: 0ms !important;
+    --lia-motion-hover: 0ms !important;
+    --lia-motion-disclosure: 0ms !important;
+  }
+}

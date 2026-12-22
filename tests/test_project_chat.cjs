@@ -18,7 +18,9 @@ class Node {
   add(option) { this.append(option); this.value ||= option.value; }
   get options() { return this.children; }
   get all() { return [this, ...this.children.flatMap(n => n.all)]; }
-  replaceChildren(...nodes) { this.children = nodes; this.value = ""; }
+  replaceChildren(...nodes) { this.children = []; this.value = ""; this.append(...nodes); }
+  get lastElementChild() { return this.children.at(-1); }
+  hidePopover() { this.closed = true; }
   replaceWith(node) {
     const parent = this.parentElement;
     parent.children[parent.children.indexOf(this)] = node;
@@ -36,10 +38,12 @@ const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
 async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
-  respond, code = source, share, confirm = () => true, replyHeight = 0, initialTop = 250,
+  respond, code = source, share, selection, confirm = () => true, replyHeight = 0, initialTop = 250,
   state = {draft: "Organize"}} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
+  const options = new Node("div"), more = new Node("aside");
+  more.append(options);
   const composer = input.parentElement = new Node("section");
   const scroll = Object.assign(new Node("div"), {scrollTop: initialTop, clientHeight: 250,
     getBoundingClientRect: () => ({top: 40})});
@@ -54,7 +58,10 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
   };
   const prefs = {roles: empty ? {chat: {}, coordinator: {}, executors: []} :
     {chat: chosen, coordinator: chosen, executors: [{selection: executor, available: true}]},
-    revision: "rev", configured: ["chat"], options: [{account_id: "a", reason: null}]};
+    revision: "rev", configured: ["chat"], options: [
+      {agent: "codex", account_id: "a", models: {alpha: ["low", "medium"]}, reason: null},
+      {agent: "codex", account_id: "b", models: {beta: ["high", "xhigh"]}, reason: null},
+      {agent: "codex", account_id: "unlinked", models: {}, reason: null}]};
   const setup = {owner: "ready", next: empty ? "account" : "ready", clis: [{agent: "codex", available: true}],
     accounts: empty ? [] : [{agent: "codex", id: "a", name: "Oficina"},
       {agent: "codex", id: executor.account_id, name: executor.name}],
@@ -91,9 +98,11 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     if (url === "/api/setup/accounts/adopt") return data.consent_id === "native" ? {id: "a"} :
       {state: "preview", action: data.consent_id ? "adopt_account" : "inspect_account",
         subject_digest: data.consent_id ? "d" : "consulta"};
+    if (url.endsWith("/probe")) return {models: ["Exemplo"]};
     if (url.endsWith("/diff")) return {diff: "+<script>"};
     if (url !== "/api/projects/p/conversation") throw Error(url);
-    if (method === "GET") return {turns, share};
+    if (method === "GET") return {turns, share, selection};
+    if (data.action === "selection") return {selection: data.selection};
     if (data.action === "context") return {share: data.share};
     if (respond) return respond(data, item);
     if (data.action === "message") return item;
@@ -105,21 +114,26 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
   const document = {createElement: tag => Object.assign(new Node(tag), {
     getBoundingClientRect: () => ({top: 40 + 450 - scroll.scrollTop})
   }), getElementById: id => ({
-    "project-conversation": root, "lia-chat-scroll": scroll, "lia-chat-send": send, "lia-chat-prompt": input})[id]};
+    "lia-chat-options": options, "lia-chat-more": more, "project-conversation": root, "lia-chat-scroll": scroll, "lia-chat-send": send, "lia-chat-prompt": input})[id]};
   const copies = [];
   vm.runInNewContext(code, {window, api, URL, navigator: {clipboard: {writeText: text => copies.push(text)}},
-    confirm, crypto: {randomUUID: () => "abc"}, document,
+    crypto: {randomUUID: () => "abc"}, document,
     setTimeout: fn => setImmediate(fn), Option: class extends Node {
       constructor(label, value) { super("option"); this.value = value; this.textContent = label; }
-    }, LiaV2: {button: text => Object.assign(new Node("button"), {textContent: text})}});
+    }, LiaV2: {
+      confirm: (title, action, message) => confirm(message),
+      iconButton: (symbol, label) => Object.assign(new Node("button"), {title: label, "aria-label": label}),
+      button: text => Object.assign(new Node("button"), {textContent: text})}});
   await window.LiaConversation.mount("p", state);
-  return {root, calls, copies, input, send, mode: composer.all.find(n => n.tag === "select"), composer, window, document, scroll,
-    find: label => root.all.find(n => n.tag === "button" && n.children.some(c => c.textContent === label)) ||
-      root.all.find(n => n.textContent === label)};
+  const find = label => [...root.all, ...options.all, ...composer.all].find(n =>
+    n.tag === "button" && n.children.some(c => c.textContent === label)) ||
+    [...root.all, ...options.all, ...composer.all].find(n => n.textContent === label);
+  return {root, options, calls, copies, input, send, mode: composer.all.find(n => n.className === "chat-modes"),
+    composer, window, document, scroll, find};
 }
 
 test("Vínculo indisponível permite remover e repetir a descoberta sem consultar o CLI", async () => {
-  const {find, calls, root} = await fixture({empty: true, moved: true});
+  const {find, calls, options: root} = await fixture({empty: true, moved: true});
   assert.ok(find("Pasta alterada."));
   assert.ok(find("Redirecionamento."));
   assert.ok(!root.all.some(n => n.tag === "button" && n.children.some(c => /Anterior|Perfil/.test(c.textContent))));
@@ -130,7 +144,7 @@ test("Vínculo indisponível permite remover e repetir a descoberta sem consulta
 });
 
 test("Perfis indisponíveis ficam sem cartão de uso no Chat e no Início", async () => {
-  const {root, mode, window, calls} = await fixture({unavailable: true});
+  const {options: root, mode, window, calls} = await fixture({unavailable: true});
   assert.equal(typeof window.LiaConversation.consent, "function");
   const panel = window.LiaConversation.homeAccounts();
   panel.open = true;
@@ -145,12 +159,14 @@ test("Perfis indisponíveis ficam sem cartão de uso no Chat e no Início", asyn
 });
 
 test("Sem conta, só rascunho, cartões com nome legível antes do login e modelos locais", async () => {
-  const {input, send, mode, root, calls, find} = await fixture({empty: true, profile: "Perfil do Studio abc123"});
+  const {input, send, mode, options: root, calls, find} = await fixture({empty: true, profile: "Perfil do Studio abc123"});
   assert.equal(input.value, "Organize");
   input.value = "Texto ainda não enviado";
   input.oninput();
   input.onkeydown({key: "Enter", ctrlKey: true, preventDefault() {}});
   assert.ok(!input.disabled && send.disabled && mode.hidden);
+  assert.ok(!find("Vincular conta").hidden && send.hidden);
+  assert.equal(find("Vincular conta").popoverTargetElement, root.parentElement);
   assert.equal(input.value, "Texto ainda não enviado");
   assert.ok(calls.every(c => c[0] === "GET"));
   const card = find("Usar conta existente");
@@ -219,12 +235,12 @@ test("No Início a adoção vem antes do projeto, com as duas confirmações da 
 
 test("Claude exige terminal antes do envio e Codex continua elegível mesmo em segundo lugar", async () => {
   for (const claude of ["only", "both"]) {
-    const {root, mode, calls} = await fixture({claude});
+    const {options: root, mode, calls} = await fixture({claude});
     const warning = () => root.all.some(node => node.textContent.includes("Claude por assinatura exige o terminal interativo"));
     assert.equal(warning(), false);
     await root.all.find(n => n.textContent === "Como usar Claude").parentElement.click();
     assert.ok(warning());
-    assert.equal(mode.options.some(o => o.value === "task"), claude === "both");
+    assert.equal(!mode.children.find(o => o.textContent === "Pedir tarefa").disabled, claude === "both");
     assert.ok(calls.every(c => c[0] === "GET"));
   }
 });
@@ -232,6 +248,8 @@ test("Claude exige terminal antes do envio e Codex continua elegível mesmo em s
 test("A conta selecionada configura os papéis pela janela, sem trocar o provedor em silêncio", async () => {
   const {find, calls, composer} = await fixture({claude: "both"});
   assert.ok(!calls.some(c => c[0] === "PUT"));
+  const roles = find("Configurar papéis em todos os projetos").parentElement;
+  assert.ok(!roles.open && roles.contains(find("Conversar, planejar e executar tarefas")));
   await find("Conversar, planejar e executar tarefas").click();
   assert.ok(composer.all.some(n => n.textContent.includes("Conta selecionada para conversar · Oficina")));
   const updates = calls.filter(c => c[0] === "PUT");
@@ -263,7 +281,7 @@ test("Recusar o vínculo depois da consulta não adota nem seleciona a conta", a
 
 test("Plano em texto, clique duplo, diff e foco", async () => {
   const {find, send, calls, mode, root} = await fixture();
-  mode.value = "task";
+  mode.children[1].click();
   await Promise.all([send.click(), send.click()]);
   assert.ok(find(plan.objective));
   assert.equal(calls.at(-1)[2].kind, "task");
@@ -282,7 +300,7 @@ test("Plano em texto, clique duplo, diff e foco", async () => {
 
 test("Negação não inicia a tarefa e Ajustar devolve o rascunho", async () => {
   const {find, send, calls, input, composer, mode} = await fixture({denied: true});
-  mode.value = "task";
+  mode.children[1].click();
   await send.click();
   await find("Autorizar e iniciar").click();
   assert.ok(composer.all.some(node => node.textContent.includes("recusada")));
@@ -301,7 +319,7 @@ async function checkConsentNotice(code, state) {
       if (body.action === "cancel") return {...item, state: "cancelled", card: "next"};
       throw Error("ação inesperada");
     }});
-  view.mode.value = "task";
+  view.mode.children[1].click();
   await view.send.click();
   const pending = view.find("Autorizar e iniciar").click();
   if (state !== "expired") {
@@ -367,7 +385,7 @@ test("Atualizar preserva o pedido, o foco e a rolagem, inclusive no fim da conve
   assert.equal(v.find("Seleção"), selected);
   assert.equal(v.find("Resposta"), answer);
   assert.equal(v.scroll.scrollTop, 250);
-  assert.ok(!v.find("Concluída").focused);
+  assert.ok(!v.find("Concluída"));
 });
 
 test("Markdown inerte e cópia fiel do pedido, código e resposta", async () => {
@@ -389,7 +407,7 @@ test("Markdown inerte e cópia fiel do pedido, código e resposta", async () => 
   assert.equal(links[0].href, "https://example.org/");
   assert.equal(links[0].target, "_blank");
   assert.match(links[0].rel, /noopener/);
-  for (const b of nodes.filter(n => n.tag === "button" && n.textContent === "Copiar")) await b.click();
+  for (const b of nodes.filter(n => n.tag === "button" && n.title?.startsWith("Copiar"))) await b.click();
   assert.deepEqual(v.copies.sort(), [message, "  a < b", answer].sort());
   assert.ok(v.find("Copiado"));
 });
@@ -398,7 +416,7 @@ test("Texto hostil grande tem prévia limitada e cópia integral", async () => {
   const answer = "[".repeat(500000);
   const v = await fixture({turns: [{id:"a", state:"completed", message:"Oi", answer}]});
   assert.ok(!v.find(answer));
-  for (const b of v.root.all.filter(n => n.tag === "button" && n.textContent === "Copiar")) await b.click();
+  for (const b of v.root.all.filter(n => n.tag === "button" && n.title?.startsWith("Copiar"))) await b.click();
   assert.ok(v.copies.includes(answer));
 });
 
@@ -614,7 +632,9 @@ test("Consulta local repete apenas conflitos temporários, com limite e aviso", 
 test("Histórico compartilhado pode ser separado após cancelar o envio local", async () => {
   const turns = [{id:"a", state:"completed", kind:"chat", principal, message:"Oi", answer:"Olá"}];
   const v = await fixture({turns, confirm: text => text.startsWith("Permitir")});
-  v.mode.value = "local:Exemplo";
+  await v.find("Buscar modelos locais").click();
+  await v.find("Usar modelo local").click();
+  assert.deepEqual(v.calls.pop().slice(0,3), ["POST", "/api/providers/local-model/probe", {confirm:true}]);
   await v.send.click();
   assert.ok(v.find("Sobre a conversa · Histórico compartilhado"));
   await v.find("Separar históricos").click();
@@ -683,5 +703,63 @@ test("Cancelar, repetir e aplicar usam a revisão do cartão, preservam o editor
   assert.deepEqual(apply.calls.filter(c => c[0] === "POST").map(c => c[2]), [
     {action: "apply", id: "id", card: "a"}, {action: "apply_delivery", subject_digest: "sha"},
     {action: "confirm", id: "id", consent_id: "native", subject_digest: "sha"}]);
-  assert.ok(!apply.find("Concluída").focused && !apply.find("Aplicar ao projeto") && apply.find("Commit abcd"));
+  assert.ok(!apply.find("Concluída") && !apply.find("Aplicar ao projeto") && apply.find("Commit abcd"));
+});
+
+test("Enter e Ctrl+Enter enviam uma vez, Shift+Enter e composição preservam a entrada", async () => {
+  for (const modifiers of [{}, {ctrlKey:true}, {shiftKey:true}, {shiftKey:true,ctrlKey:true},
+    {isComposing:true}, {isComposing:true,ctrlKey:true}, {keyCode:229}, {repeat:true}]) {
+    const v = await fixture();
+    let prevented = false;
+    v.input.onkeydown({key:"Enter", ...modifiers, preventDefault() { prevented = true; }});
+    const skip = !!(modifiers.shiftKey || modifiers.isComposing || modifiers.keyCode);
+    assert.equal(prevented, !skip);
+    assert.equal(v.calls.filter(c => c[2]?.action === "message").length, skip || modifiers.repeat ? 0 : 1);
+  }
+});
+
+test("Escolha do projeto usa só o catálogo da conta, persiste e não altera a tarefa", async () => {
+  const v = await fixture();
+  const [account, model, effort] = v.composer.all.filter(n => n.tag === "select");
+  assert.deepEqual(account.options.map(o => o.value), ["", "a", "b"]);
+  account.value = "b";
+  account.onchange();
+  assert.deepEqual(model.options.map(o => o.value), ["", "beta"]);
+  model.value = "beta";
+  model.onchange();
+  assert.deepEqual(effort.options.map(o => o.textContent), ["Padrão", "Alto", "Muito alto"]);
+  effort.value = "xhigh";
+  await v.find("Usar nesta conversa").click();
+  const selection = {...principal, account_id:"b", model:"beta", effort:"xhigh"};
+  assert.deepEqual(v.calls.at(-1).slice(0,3), ["POST", "/api/projects/p/conversation", {action:"selection", selection}]);
+  await v.send.click();
+  assert.deepEqual(v.calls.at(-1)[2].selection, selection);
+  assert.ok(!v.calls.some(c => c[0] === "PUT" || c[1].includes("/consents")));
+  const next = await fixture({selection});
+  assert.ok(next.find("Revisão · beta · Muito alto"));
+  await next.send.click();
+  assert.deepEqual(next.calls.at(-1)[2].selection, selection);
+  const task = await fixture({selection});
+  task.find("Pedir tarefa").click();
+  await task.send.click();
+  assert.deepEqual(task.calls.at(-1)[2].selection, principal);
+  const stale = await fixture({selection: {...selection, model:"alpha"}});
+  assert.ok(stale.send.disabled);
+});
+
+test("Parar usa a revisão atual, Enter nunca cancela, detalhes ocultam o contexto", async () => {
+  const turn = {kind:"chat", message:"Pedido", run_id:"r", card:"1", id:"t", state:"working", principal};
+  const v = await fixture({turns:[turn], respond: () => ({...turn, state:"cancelled", card:"2"})});
+  assert.equal(v.send.textContent, "Parar");
+  v.input.onkeydown({key:"Enter", preventDefault() {}});
+  assert.ok(v.calls.every(c => c[0] === "GET"));
+  await v.send.click();
+  assert.deepEqual(v.calls.at(-1)[2], {action:"cancel", id:"t", card:"1"});
+  assert.equal(v.send.textContent, "Enviar");
+  const done = await fixture({turns:[{...turn, state:"completed", answer:"OK", context:{used:1,total:2},
+    created_at:"2026-12-22T14:20:00+00:00"}]});
+  assert.ok(!done.find("Concluída"));
+  const details = done.find("Detalhes").parentElement;
+  assert.ok(!details.open && details.contains(done.find("Contexto: 1 de 2 trocas")));
+  assert.ok(done.root.all.some(n => /Codex · Modelo padrão · \d\d:20/.test(n.textContent)));
 });

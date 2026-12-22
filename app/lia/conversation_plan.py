@@ -70,11 +70,22 @@ def selection(storage, item):
     return {**choice, "name": row["name"], "binding": binding}
 
 
-def roles(storage, kind):
+def validate_chat_choice(choice):
+    profiles.validate({"version": 1, "roles": {"chat": choice}})
+    if not choice or choice["agent"] != "codex":
+        raise StorageError("Escolha uma conta Codex disponível para conversar.")
+
+
+def roles(storage, kind, choice=None):
     data = profiles.preferences(storage)
     items = data["roles"]
     if kind == "chat":
-        return {"principal": selection(storage, items["chat"])}
+        item = items["chat"]
+        if choice is not None and choice != item["selection"]:
+            validate_chat_choice(choice)
+            accounts = {a["account_id"]: a for a in data["options"] if a["agent"] == "codex"}
+            item = profiles.resolve(choice, accounts, pressure=data["pressure"])
+        return {"principal": selection(storage, item)}
     principal = selection(storage, items["coordinator"])
     executor = next((item for item in items["executors"]
                      if item["available"] and item["selection"]["agent"] == "codex"), None)

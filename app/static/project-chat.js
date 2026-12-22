@@ -6,7 +6,7 @@ window.LiaConversation = (() => {
   const states = {
     requested: "Aguardando permissão de leitura", starting: "Preparando", queued: "Na fila",
     working: "Trabalhando", verifying: "Verificando alterações", proposed: "Plano do Principal",
-    review: "Aguardando aceite", completed: "Concluída", blocked: "Bloqueada", discarded: "Plano descartado",
+    review: "Aguardando aceite", completed: "", blocked: "Bloqueada", discarded: "Plano descartado",
     cancelling: "Cancelando", cancelled: "Cancelada"
   };
   const active = new Set(["starting", "queued", "working", "verifying", "cancelling"]);
@@ -16,7 +16,7 @@ window.LiaConversation = (() => {
     return ({
       proposed: "Plano pronto. Confira os arquivos e autorize ou ajuste o pedido.",
       review: "Entrega pronta. Confira as alterações antes de aceitar.",
-      completed: "Resposta pronta. Você pode continuar a conversa.",
+      completed: "",
       blocked: "Tarefa interrompida. Confira o motivo e reveja o pedido.",
       discarded: "Pedido devolvido ao editor. Ajuste e envie novamente.",
       cancelled: "Tarefa cancelada. Você pode rever ou repetir o pedido.",
@@ -35,20 +35,21 @@ window.LiaConversation = (() => {
   const link = (text, href) => Object.assign(el("a", text), {href});
 
   function copyButton(text, label) {
-    const button = LiaV2.button("Copiar");
-    button.title = label;
-    button.setAttribute("aria-label", label);
-    button.setAttribute("aria-live", "polite");
+    const button = LiaV2.iconButton("copy", label);
+    button.className += " chat-copy-button";
+    const feedback = el("span", "", "chat-feedback");
+    feedback.setAttribute("role", "status");
+    button.append(feedback);
     let version = 0;
     button.onclick = async () => {
       const current = ++version;
       try {
         await navigator.clipboard.writeText(text);
-        button.textContent = "Copiado";
+        feedback.textContent = "Copiado";
       } catch (_) {
-        button.textContent = "Selecione o texto e use Ctrl+C";
+        feedback.textContent = "Selecione o texto e use Ctrl+C";
       }
-      setTimeout(() => { if (current === version) button.textContent = "Copiar"; }, 2200);
+      setTimeout(() => { if (current === version) feedback.textContent = ""; }, 2200);
     };
     return button;
   }
@@ -126,7 +127,9 @@ window.LiaConversation = (() => {
         pre.tabIndex = 0;
         pre.setAttribute("aria-label", fence[1] || "Código");
         pre.append(el("code", code));
-        box.append(row(el("strong", fence[1] || "Código"), copyButton(code, "Copiar código")), pre);
+        const header = row(el("strong", fence[1] || "Código"), copyButton(code, "Copiar código"));
+        header.className += " chat-code-header";
+        box.append(header, pre);
         continue;
       }
       if (line.includes("|") && lines[i+1]?.includes("|")) {
@@ -342,20 +345,49 @@ window.LiaConversation = (() => {
     status.id = "lia-chat-status";
     status.setAttribute("role", "status");
     const log = el("div", "", "chat-turns");
+    const clock = new Intl.DateTimeFormat("pt-BR", {hour: "2-digit", minute: "2-digit"});
     log.setAttribute("role", "log");
     log.setAttribute("aria-label", "Mensagens e tarefas do projeto");
-    const modes = el("select", "", "v2 v2-control");
+    const more = document.getElementById("lia-chat-more");
+    const choose = LiaV2.button("Conta · Modelo · Esforço");
+    choose.className += " chat-choice";
+    const picker = el("div", "", "v2 chat-popover chat-picker");
+    picker.popover = "auto";
+    picker.setAttribute("role", "group");
+    picker.setAttribute("aria-label", "Conta, modelo e esforço desta conversa");
+    choose.popoverTargetElement = picker;
+    const chat = LiaV2.button("Conversar");
+    const task = LiaV2.button("Pedir tarefa");
+    const modes = row(chat, task);
+    modes.className = "chat-modes";
+    modes.setAttribute("role", "group");
     modes.setAttribute("aria-label", "O que fazer com a mensagem");
-    const controls = row(modes, send);
-    input.parentElement.append(controls);
+    const connect = LiaV2.button("Vincular conta", {primary: true});
+    connect.popoverTargetElement = more;
+    const empty = note("Vincule uma conta para conversar.");
+    const controls = row(modes, choose, empty, connect, send);
+    controls.className = "chat-controls";
+    input.parentElement.append(controls, picker);
     send.className = "v2 v2-button v2-primary";
-    send.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
+    let mode = "chat", choice, principal, coordinator, localModel, canTask = false, catalog = [];
+    let pendingCancel;
+    const efforts = {low: "Baixo", medium: "Médio", high: "Alto", xhigh: "Muito alto"};
+    const effortName = value => Object.hasOwn(efforts, value) ? efforts[value] : value || "Padrão";
+    function summaryFor(selection) {
+      if (!selection) return "Conta · Modelo · Esforço";
+      const account = setup.accounts.find(a => a.id === selection.account_id);
+      return [account?.name, selection.model || "Modelo padrão",
+        selection.effort ? effortName(selection.effort) : "Esforço padrão"].join(" · ");
+    }
+    chat.onclick = () => { mode = "chat"; sync(); };
+    task.onclick = () => { mode = "task"; sync(); };
     input.value = state.draft;
     if (input.value && document.activeElement === document.getElementById("view")) input.focus();
     const privacy = el("details");
     const summary = el("summary", "Sobre a conversa");
     const sharing = button("", async () => {
-      if (!share && !confirm("Permitir que os provedores compartilhem conversas e resultados neste projeto?")) return;
+      if (!share && !await confirmSharing()) return;
+      if (!current()) return;
       await setSharing(!share);
     });
     sharing.hidden = true;
@@ -370,10 +402,14 @@ window.LiaConversation = (() => {
           await api("POST", "/api/conversation/projects", {action: "reveal", project_id: pid, folder});
           status.textContent = "Pasta aberta no Explorador de Arquivos.";
         }))));
-    root.append(accounts, folders, log, privacy);
+    document.getElementById("lia-chat-options").append(accounts, folders, privacy);
+    root.append(log);
     controls.parentElement.append(status);
     let busy = false, prefs, setup, share;
     const limit = "Escreva uma mensagem de até 2.000 caracteres.";
+    const confirmSharing = () => LiaV2.confirm("Compartilhar histórico?", "Compartilhar",
+      "Permitir que os provedores compartilhem conversas e resultados neste projeto? " +
+      "A escolha vale para os próximos pedidos. Cancelar mantém os históricos separados.");
     function showSharing(value) {
       share = value;
       summary.textContent = "Sobre a conversa · " + (share ? "Histórico compartilhado" : "Históricos separados");
@@ -413,18 +449,107 @@ window.LiaConversation = (() => {
       input.focus({preventScroll: true});
     };
 
+    const cancellable = new Map();
+    const running = () => Array.from(cancellable.values()).at(-1);
+
     function sync() {
-      send.textContent = modes.value === "task" ? "Pedir plano" : "Enviar";
+      const stop = pendingCancel || running();
+      const isTask = mode === "task";
+      const ready = !!(principal || localModel || canTask || catalog.length || stop);
       const tooLong = [...input.value].length > 2000;
-      send.disabled = busy || !modes.value || !input.value.trim() || tooLong;
+      send.textContent = stop ? "Parar" : "Enviar";
+      send.setAttribute("aria-keyshortcuts", stop ? "" : "Enter Control+Enter Meta+Enter");
+      send.disabled = stop ? !pendingCancel && busy : busy || !input.value.trim() || tooLong ||
+        (isTask ? !canTask : !principal && !localModel);
       if (tooLong) status.textContent = limit;
       else if (status.textContent === limit) status.textContent = "";
-      modes.disabled = busy || !modes.options.length;
-      modes.hidden = !modes.options.length;
+      modes.hidden = choose.hidden = send.hidden = !ready;
+      empty.hidden = connect.hidden = ready || !prefs;
+      chat.disabled = busy;
+      task.disabled = busy || !canTask;
+      task.title = canTask ? "Pedir um plano antes de autorizar a tarefa" : "Configure o coordenador e um executor em Contas e agentes";
+      chat.setAttribute("aria-pressed", String(!isTask));
+      task.setAttribute("aria-pressed", String(isTask));
+      choose.disabled = busy || isTask;
+      choose.textContent = !isTask && localModel ? "Local · " + localModel : summaryFor(isTask ? coordinator : principal);
+      choose.title = isTask ? "Coordenador definido em Contas e agentes" : "Conta · Modelo · Esforço desta conversa";
+      choose.setAttribute("aria-label", choose.title + ": " + choose.textContent);
+    }
+
+    function buildPicker() {
+      const account = el("select", "", "v2 v2-control");
+      const model = el("select", "", "v2 v2-control");
+      const effort = el("select", "", "v2 v2-control");
+      const error = el("p", "", "chat-status");
+      error.setAttribute("role", "alert");
+      const field = (label, select) => {
+        const box = el("label", label, "v2 v2-field");
+        box.append(select);
+        return box;
+      };
+      const apply = button("Usar nesta conversa", async () => {
+        const selection = account.value ? {agent: "codex", account_id: account.value,
+          model: model.value, effort: effort.value} : null;
+        let saved;
+        try {
+          saved = await api("POST", path, {action: "selection", selection});
+        } catch (failure) {
+          error.textContent = failure.message;
+          return;
+        }
+        if (!current()) return;
+        choice = saved.selection;
+        principal = choice || defaultPrincipal();
+        localModel = null;
+        picker.hidePopover();
+        input.focus();
+      }, true);
+      account.add(new Option(defaultPrincipal() ? "Principal" : "Escolha uma conta", ""));
+      for (const item of catalog) account.add(new Option(item.name, item.account_id));
+      const selected = () => catalog.find(item => item.account_id === account.value);
+      function listEfforts(value) {
+        effort.replaceChildren();
+        effort.add(new Option("Padrão", ""));
+        const levels = selected()?.models[model.value] || [];
+        error.textContent = "";
+        for (const level of levels) effort.add(new Option(effortName(level), level));
+        effort.disabled = !levels.length;
+        if (levels.includes(value)) effort.value = value;
+      }
+      function listModels(selection) {
+        const item = selected();
+        model.replaceChildren();
+        model.add(new Option("Modelo padrão", ""));
+        for (const key of Object.keys(item?.models || {})) model.add(new Option(key, key));
+        if (item && selection?.model && Object.hasOwn(item.models, selection.model)) model.value = selection.model;
+        model.disabled = !item;
+        listEfforts(selection?.effort);
+        apply.disabled = !item && !defaultPrincipal();
+      }
+      account.onchange = () => listModels();
+      model.onchange = () => listEfforts();
+      function reset() {
+        account.value = principal?.account_id || "";
+        listModels(principal);
+      }
+      picker.onbeforetoggle = event => { if (event.newState === "open") reset(); };
+      reset();
+      picker.replaceChildren(field("Conta", account), field("Modelo", model), field("Esforço", effort),
+        note("Somente leitura neste projeto. As tarefas usam os papéis configurados."), error, apply);
+    }
+
+    function defaultPrincipal() {
+      const item = prefs.roles.chat;
+      return usable(item) ? item.selection : null;
+    }
+    function usable(item) {
+      return item.available && item.selection?.agent === "codex" && setup.accounts.some(a =>
+        a.id === item.selection.account_id && !unavailableReason(setup, a) && !a.busy && a.activity !== "session_in_use");
     }
 
     async function perform(work, trigger) {
       if (busy || !current()) return;
+      const origin = trigger || document.activeElement;
       busy = true;
       if (trigger) trigger.disabled = true;
       sync();
@@ -438,7 +563,7 @@ window.LiaConversation = (() => {
         busy = false;
         if (trigger) trigger.disabled = false;
         sync();
-        if (trigger?.isConnected && current() && document.activeElement === document.body) trigger.focus();
+        if (origin?.isConnected && current() && document.activeElement === document.body) origin.focus({preventScroll: true});
       }
     }
     function button(text, work, primary = false) {
@@ -450,37 +575,31 @@ window.LiaConversation = (() => {
     async function loadAccounts() {
       [setup, prefs] = await Promise.all([api("GET", "/api/setup"), api("GET", "/api/preferences/roles")]);
       if (!current()) return;
-      const {chat, coordinator, executors} = prefs.roles;
-      const label = item => setup.accounts.find(a => a.id === item.selection?.account_id && !unavailableReason(setup, a))?.name;
-      const usable = item => item.available && item.selection?.agent === "codex" && label(item);
-      modes.replaceChildren();
-      if (usable(chat)) modes.add(new Option("Conversar · " + label(chat), "chat"));
-      const executor = executors.find(usable);
-      if (usable(coordinator) && executor) {
-        modes.add(new Option("Pedir tarefa · " + label(coordinator), "task"));
-      }
-      if (chat.selection?.agent === "ollama" && chat.selection.model) {
-        modes.add(new Option("Local · " + chat.selection.model, "local:" + chat.selection.model));
-        modes.value = "local:" + chat.selection.model;
-      }
-      const more = el("details");
-      more.append(el("summary", "Outras contas e modelo local"));
+      coordinator = prefs.roles.coordinator.selection;
+      canTask = usable(prefs.roles.coordinator) && prefs.roles.executors.some(usable);
+      catalog = prefs.pressure ? [] : prefs.options.flatMap(item => {
+        const account = setup.accounts.find(a => a.id === item.account_id && a.agent === "codex");
+        if (!account || item.agent !== "codex" || item.reason || account.busy ||
+            account.activity === "session_in_use" || unavailableReason(setup, account)) return [];
+        return [{...item, name: account.name}];
+      });
+      const saved = catalog.find(item => item.account_id === choice?.account_id);
+      const valid = saved && (!choice.model || Object.hasOwn(saved.models, choice.model) &&
+        (!choice.effort || saved.models[choice.model].includes(choice.effort)));
+      principal = defaultPrincipal();
+      if (choice) principal = valid ? choice : null;
+      const chatRole = prefs.roles.chat.selection;
+      if (!choice && chatRole?.agent === "ollama" && chatRole.model) localModel = chatRole.model;
+      if (choice && !principal) status.textContent = "Escolha outra conta ou modelo para conversar.";
+      buildPicker();
       const options = el("div", "", "chat-options");
-      const ready = modes.options.length > 0;
-      accounts.replaceChildren();
-      if (!ready) {
-        const card = el("div", "", "chat-account");
-        card.append(el("h2", "Escolha uma conta para enviar sua mensagem.", "v2-title"), options);
-        accounts.append(card);
-      } else {
-        more.append(options);
-        accounts.append(row(el("strong", "Conversa do projeto"), accountLink()), more);
-      }
+      accounts.replaceChildren(options);
       const choices = el("div", "", "chat-choices");
+      const globalChoices = el("div", "", "chat-choices");
       options.append(choices);
       const warn = el("p", "", "chat-status");
       warn.setAttribute("role", "status");
-      if (chat.selection?.agent === "claude") warn.textContent = claudeWarning;
+      if (chatRole?.agent === "claude") warn.textContent = claudeWarning;
       function explainClaude() {
         warn.textContent = claudeWarning;
         warn.scrollIntoView({block: "nearest"});
@@ -491,14 +610,15 @@ window.LiaConversation = (() => {
         if (reason) {
           const line = unavailableProfile(account.agent, account.name, reason);
           if (account.profile_issue) line.append(button("Remover vínculo e localizar novamente", async () => {
-            if (!confirm("Remover apenas o vínculo do Studio e procurar os perfis disponíveis?")) return;
+            if (!await LiaV2.confirm("Remover vínculo?", "Remover e procurar",
+              "Remover apenas o vínculo do Studio e procurar os perfis disponíveis?") || !current()) return;
             await api("POST", "/api/agent-accounts/" + encodeURIComponent(account.id) + "/remove", {confirm: true});
             await loadAccounts();
           }));
           choices.append(line);
           continue;
         }
-        const choice = (label, work) => choices.append(accountCard(account.agent, account.name, label,
+        const cardFor = (label, work, target = choices) => target.append(accountCard(account.agent, account.name, label,
           card => perform(work, card), account.busy || account.activity === "session_in_use"));
         if (option && !option.reason && account.agent === "codex") {
           const pick = {agent: account.agent, account_id: account.id, model: "", effort: ""};
@@ -507,25 +627,26 @@ window.LiaConversation = (() => {
           if (!prefs.configured.includes("executors")) roles.executors = [pick];
           const action = roles.coordinator && roles.executors ? "Conversar, planejar e executar tarefas" :
             roles.coordinator ? "Conversar e planejar tarefas" : roles.executors ?
-              "Conversar e executar tarefas" : "Usar na conversa";
-          choice(action, async () => {
+              "Conversar e executar tarefas" : "Definir como Principal";
+          cardFor(action, async () => {
             status.textContent = "Selecionando " + account.name + "…";
             await api("PUT", "/api/preferences/roles", {version: 1, revision: prefs.revision, roles});
             await loadAccounts();
-            status.textContent = "Conta selecionada para conversar · " + account.name + ". Escreva sua mensagem.";
+            status.textContent = "Conta selecionada para conversar · " + account.name + ". Papéis globais atualizados.";
+            more.hidePopover();
             input.focus();
-          });
+          }, globalChoices);
         } else if (option?.reason) {
-          choice("Verificar conta · " + option.reason, async () => {
+          cardFor("Verificar conta · " + option.reason, async () => {
             if (account.agent === "claude") explainClaude();
             await api("POST", "/api/agent-accounts/" + encodeURIComponent(account.id) + "/status", {confirm: true});
             await loadAccounts();
             input.focus();
           });
         } else if (account.agent === "claude") {
-          choice("Como usar Claude", explainClaude);
+          cardFor("Como usar Claude", explainClaude);
         } else {
-          choice("Ver conta", () => { location.hash = window.LiaV2Shell.accountsHref; });
+          cardFor("Ver conta", () => { location.hash = window.LiaV2Shell.accountsHref; });
         }
       }
       choices.append(...discovered(setup, (found, name, card) => perform(async () => {
@@ -558,22 +679,34 @@ window.LiaConversation = (() => {
       const manage = el("details");
       manage.append(el("summary", "Mais opções"), ...unavailable,
         row(button("Atualizar contas", loadAccounts), accountLink()));
+      if (globalChoices.children.length) {
+        const global = el("details");
+        global.append(el("summary", "Configurar papéis em todos os projetos"),
+          note("Essas ações alteram os papéis globais. Para escolher só nesta conversa, use o seletor junto à mensagem."),
+          globalChoices);
+        manage.append(global);
+      }
       options.append(manage, button("Buscar modelos locais", async () => {
         const result = await api("POST", "/api/providers/local-model/probe", {confirm: true});
-        for (const model of result.models || []) {
-          if (![...modes.options].some(o => o.value === "local:" + model)) {
-            modes.add(new Option("Local · " + model, "local:" + model));
-          }
+        if (!result.models?.length) {
+          status.textContent = "Nenhum modelo local encontrado.";
+          return;
         }
-        if (result.models?.length) {
-          modes.value = "local:" + result.models[0];
-          modes.hidden = modes.disabled = false;
-          modes.focus();
-        } else status.textContent = "Nenhum modelo local encontrado.";
+        const models = el("select", "", "v2 v2-control");
+        models.setAttribute("aria-label", "Modelo local");
+        for (const model of result.models) models.add(new Option(model, model));
+        const use = button("Usar modelo local", () => {
+          localModel = models.value;
+          mode = "chat";
+          more.hidePopover();
+          input.focus();
+        });
+        localOptions.replaceChildren(models, use);
+        models.focus();
       }));
-      if (ready && setup.accounts.length && (!usable(coordinator) || !executor)) {
-        more.append(note("Confira a seleção do Principal e de um executor Codex em Contas e agentes."));
-      }
+      const localOptions = row();
+      options.append(localOptions);
+      if (!canTask && setup.accounts.length) options.append(note("Confira a seleção do coordenador e de um executor Codex em Contas e agentes."));
       sync();
     }
 
@@ -657,6 +790,8 @@ window.LiaConversation = (() => {
               .catch(error => { if (current()) status.textContent = error.message; });
           };
           article.heading.append(cancel);
+          pendingCancel = cancel;
+          sync();
         }
         try {
           id = await consent(turn.pending, current, offerCancel, text => { notice = text; });
@@ -664,6 +799,7 @@ window.LiaConversation = (() => {
           if (!cancelling) throw error;
         } finally {
           if (cancel) cancel.hidden = true;
+          pendingCancel = null;
           if (cancelling) await cancelling;
           if (notice && current()) article.heading.append(note(notice));
         }
@@ -678,7 +814,7 @@ window.LiaConversation = (() => {
       status.textContent = outcome(turn);
       if (turn.state === "discarded") {
         state.draft = input.value = turn.message;
-        modes.value = turn.kind;
+        mode = turn.kind;
         input.focus();
       }
       progress(turn);
@@ -691,7 +827,7 @@ window.LiaConversation = (() => {
       const before = article?.turn || {};
       if (!article) {
         article = el("article", "", "chat-turn");
-        article.card = el("div", "", "v2 v2-card chat-result");
+        article.card = el("div", "", "chat-result");
         article.heading = el("div", "", "chat-heading");
         article.label = el("h3", "", "v2-title");
         article.label.tabIndex = -1;
@@ -706,7 +842,12 @@ window.LiaConversation = (() => {
       const {card, label, buttons, info} = article;
       article.revision = turn.card;
       article.turn = turn;
-      if (before.state !== turn.state) label.textContent = states[turn.state];
+      if (turn.run_id && ["working", "queued"].includes(turn.state)) cancellable.set(id, article);
+      else cancellable.delete(id);
+      if (before.state !== turn.state) {
+        label.textContent = states[turn.state];
+        label.hidden = !label.textContent;
+      }
       const action = (text, key, primary) => button(text, () =>
         submit({action: key, id, card: article.revision}), primary);
       // A fila e a execução têm os mesmos controles. Preserve inclusive o foco em Cancelar.
@@ -736,7 +877,6 @@ window.LiaConversation = (() => {
           const target = turn.application?.branch || turn.target_branch;
           if (turn.application?.state === "applied") {
             buttons.append(note("Aplicada ao projeto · " + target));
-            info.append(note("Commit " + turn.application.commit));
           } else {
             buttons.append(row(action(turn.application ? "Retomar aplicação" : "Aplicar ao projeto", "apply", true)));
             info.append(note(target ? "Branch de destino · " + target : "Confira a branch de destino na confirmação."),
@@ -746,12 +886,8 @@ window.LiaConversation = (() => {
         if (turn.state === "review") info.append(note("Aceitar guarda a entrega da tarefa. Depois você decide se quer aplicá-la ao projeto."));
         if (turn.state === "proposed") info.append(note("O Studio reutiliza a permissão enquanto ela for válida e cobrir o pedido."));
         if (restore || (focus && (!document.activeElement || document.activeElement === document.body)))
-          label.focus({preventScroll: true});
+          (label.hidden ? input : label).focus({preventScroll: true});
       }
-      if (turn.context && !before.context)
-        card.append(note("Contexto: " + turn.context.used + " de " + turn.context.total + " trocas"));
-      if (principal && !before.principal) card.append(note([executor ? "Principal" : "Conversa", names[principal.agent],
-        principal.name, principal.model].filter(Boolean).join(" · ")));
       if (plan && !before.plan) {
         const fields = el("dl");
         for (const [label, text] of [
@@ -788,48 +924,68 @@ window.LiaConversation = (() => {
         };
         card.append(changes);
       }
-      if (turn.run_id && turn.run_id !== before.run_id) {
-        const details = el("details");
-        details.append(el("summary", "Detalhes técnicos"), note("Execução " + turn.run_id));
-        if (article.details) article.details.replaceWith(details);
-        else card.append(details);
-        article.details = details;
+      if (!article.details) {
+        article.footer = el("footer", "", "chat-meta");
+        article.byline = el("span");
+        article.details = el("details");
+        article.details.append(el("summary", "Detalhes"), note("Mensagem " + id));
+        article.footer.append(article.byline, article.details);
       }
+      const author = turn.plan && turn.answer ? executor : principal;
+      const date = new Date(turn.created_at);
+      const time = Number.isFinite(date.valueOf()) ? clock.format(date) : "";
+      article.byline.textContent = [names[author?.agent] || (turn.kind === "local" ? names.ollama : ""),
+        author?.model || turn.model || (author ? "Modelo padrão" : ""), time].filter(Boolean).join(" · ");
+      if (turn.context && !before.context)
+        article.details.append(note("Contexto: " + turn.context.used + " de " + turn.context.total + " trocas"));
+      if (principal && !before.principal) article.details.append(note([executor ? "Principal" : "Conversa",
+        names[principal.agent], principal.name, principal.model, effortName(principal.effort)].filter(Boolean).join(" · ")));
+      if (turn.run_id && turn.run_id !== before.run_id) article.details.append(note("Execução " + turn.run_id));
+      if (turn.principal_run && !before.principal_run && turn.principal_run !== before.run_id)
+        article.details.append(note("Execução do Principal " + turn.principal_run));
       if (turn.branch && !before.branch)
         article.details.append(note("Branch " + turn.branch), note("SHA-256 do diff " + turn.diff_sha256));
+      if (turn.application?.state === "applied" && before.application?.state !== "applied")
+        article.details.append(note("Commit " + turn.application.commit));
+      if (card.lastElementChild !== article.footer) card.append(article.footer);
+      if (!history) sync();
       if (follow) followReply(turn.answer !== before.answer ? article.reply : null);
       else if (!history) syncJump();
     }
 
-    modes.onchange = () => {
-      sync();
-      status.textContent = "Seleção atual · " + modes.options[modes.selectedIndex].textContent + ". Escreva seu pedido.";
-    };
     input.oninput = () => { state.pending = null; state.draft = input.value; sync(); };
     input.onkeydown = event => {
-      if (event.key === "Enter" && !event.isComposing && (event.ctrlKey || event.metaKey)) {
+      if (event.key === "Enter" && !event.isComposing && event.keyCode !== 229 && !event.shiftKey) {
         event.preventDefault();
-        if (!event.repeat && !send.disabled) send.click();
+        if (!event.repeat && !send.disabled && !pendingCancel && !running()) send.click();
       }
     };
-    send.onclick = () => perform(async () => {
-      const local = modes.value.startsWith("local:");
-      const kind = local ? "local" : modes.value;
-      const selection = local ? modes.value.slice(6) : prefs.roles[kind === "task" ? "coordinator" : "chat"].selection;
+    send.onclick = () => {
+      if (pendingCancel) return pendingCancel.click();
+      const activeTurn = running();
+      if (activeTurn) return perform(() => submit({action: "cancel", id: activeTurn.turn.id, card: activeTurn.revision}));
+      return perform(sendMessage);
+    };
+    async function sendMessage() {
+      const local = mode === "chat" && !!localModel;
+      const kind = local ? "local" : mode;
+      const selection = local ? localModel : mode === "task" ? coordinator : principal;
       const body = {kind, selection, action: "message", message: input.value, confirm: true};
       const provider = local ? "ollama" : selection.agent;
       const other = [...cards.values()].some(({turn}) => turn.state === "completed" &&
         (turn.kind === "local" ? "ollama" : (turn.executor || turn.principal)?.agent) !== provider);
       if (share == null && other) {
-        const allow = confirm("Permitir que os provedores compartilhem conversas e resultados neste projeto? " +
-          "A escolha vale para os próximos pedidos. Cancelar mantém os históricos separados.");
+        const allow = await confirmSharing();
+        if (!current()) return;
         await setSharing(allow);
         if (!current()) return;
       }
-      if (local && !confirm("Enviar esta mensagem e o contexto do projeto ao modelo " + selection + "? Pode usar nuvem e gerar custos.")) {
+      if (local && !await LiaV2.confirm("Enviar ao modelo local?", "Enviar mensagem",
+        "Enviar esta mensagem e o contexto do projeto ao modelo " + selection + "? Pode usar nuvem e gerar custos.")) {
         status.textContent = "Envio cancelado. Você pode editar a mensagem.";
         return;
       }
+      if (!current()) return;
       const signature = JSON.stringify(body);
       if (state.pending?.signature !== signature) state.pending = {signature, id: crypto.randomUUID().replaceAll("-", "")};
       const pending = state.pending;
@@ -839,11 +995,12 @@ window.LiaConversation = (() => {
       } finally {
         delete pending.receive;
       }
-    });
+    }
     sync();
     try {
       const data = await api("GET", path);
       if (!current()) return;
+      choice = data.selection;
       showSharing(data.share);
       for (const turn of data.turns) {
         confirmDraft(turn);

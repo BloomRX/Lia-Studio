@@ -275,7 +275,7 @@ window.LiaV2ProjectDialog = (() => {
 
   function trigger(entry, snapshot) {
     const label = snapshot?.chat ? "Configurar projeto" : "Detalhes do projeto";
-    const button = LiaV2.button(snapshot ? label : "", {symbol: "settings"});
+    const button = snapshot?.chat ? LiaV2.iconButton("settings", label) : LiaV2.button(snapshot ? label : "", {symbol: "settings"});
     button.title = label + " " + entry.name;
     button.setAttribute("aria-label", button.title);
     button.setAttribute("aria-haspopup", "dialog");

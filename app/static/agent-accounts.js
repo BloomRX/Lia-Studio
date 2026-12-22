@@ -724,15 +724,18 @@ async function renderAgentAccounts(container = view) {
     remove: "Perfil removido do cadastro.",
     inspect: "Terminal oficial aberto para esta conta. Digite /model ou /usage para consultar.",
   };
-  list.onclick = event => {
+  list.onclick = async event => {
     const button = event.target.closest("[data-account-action]");
     if (!button || button.disabled || busy || !current()) return;
     const action = button.dataset.accountAction;
     if (!Object.hasOwn(actions, action)) return;
     const editor = button.closest("form[data-account-id]");
     const id = editor.dataset.accountId;
-    if (action === "logout" && !confirm("Desconectar esta conta do CLI oficial?")) return;
-    if (action === "remove" && !confirm("Remover este perfil do cadastro do Studio?")) return;
+    if (action === "logout" && !await LiaV2.confirm("Desconectar esta conta do CLI oficial?", "Desconectar",
+      "Para voltar a usar a conta, será preciso entrar novamente.")) return;
+    if (action === "remove" && !await LiaV2.confirm("Remover este perfil do cadastro do Studio?", "Remover perfil",
+      "O perfil deixará de estar disponível para conversas e tarefas no Studio.")) return;
+    if (!current() || busy || editor.isConnected === false) return;
     const nextFocusId = action === "remove" ? "account-add-name" : ["login", "inspect"].includes(action) ? `account-status-${id}` : button.id;
     return change(editor, "POST", `${agentAccountsPath}/${encodeURIComponent(id)}/${action}`, {confirm: true}, actions[action],
       {focusId: button.id, nextFocusId});

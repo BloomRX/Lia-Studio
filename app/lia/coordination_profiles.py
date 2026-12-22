@@ -278,4 +278,4 @@ def preferences(store, update=None, *, probe_local=False):
         options.extend({"agent": agent, "account_id": agent, "models": {}, "pending": True,
                         "reason": "Adaptador ainda não homologado."} for agent in PENDING)
         return {"version": 1, "revision": digest(saved), "configured": sorted(saved["roles"]),
-                "roles": roles(contract, local, pressure=pressure), "options": options}
+                "roles": roles(contract, local, pressure=pressure), "options": options, "pressure": pressure}

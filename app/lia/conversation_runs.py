@@ -19,12 +19,14 @@ def validate(history):
     """Uma recuperação de backup não pode transformar um registro parcial em tarefa."""
     fields = {"id", "message", "kind", "state", "principal", "executor", "plan", "pending",
               "run_id", "principal_run", "model", "answer", "reason", "files", "stat", "branch", "diff_sha256",
-              "target_branch", "application", "retry_id", "context"}
+              "target_branch", "application", "retry_id", "context", "created_at"}
     try:
         for key, turn in history.items():
             if (not re.fullmatch("[a-f0-9]{32}", key) or turn["id"] != key or turn.keys() - fields
                     or turn["kind"] not in ("chat", "task", "local") or turn["state"] not in STATES
                     or type(turn["message"]) is not str or not 1 <= len(turn["message"]) <= 2000):
+                raise ValueError
+            if "created_at" in turn and not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", turn["created_at"]):
                 raise ValueError
             if "context" in turn:
                 counts = turn["context"]

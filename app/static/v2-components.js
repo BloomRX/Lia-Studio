@@ -15,6 +15,8 @@ const LiaV2 = (() => {
     ["add", "M5 12h14M12 5v14"],
     ["close", "M6 6l12 12M18 6L6 18"],
     ["check", "M4 12l5 5L20 6"],
+    ["more", "M5 12h.2M12 12h.2M19 12h.2"],
+    ["copy", "M8 8h12v13H8zM16 5V3H4v14h1"],
     ["search", "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0Zm-2 5 6 6"],
     ["back", "M20 12H4m7-7-7 7 7 7"],
     ["next", "M4 12h16m-7-7 7 7-7 7"],
@@ -172,7 +174,20 @@ const LiaV2 = (() => {
     return group;
   }
 
-  function confirm(message, action = "Confirmar") {
+  function iconButton(symbol, label) {
+    const control = button("", {symbol});
+    control.classList.add("v2-icon-button");
+    control.title = label;
+    control.setAttribute("aria-label", label);
+    control.addEventListener("keydown", event => {
+      if (event.key === "Escape") control.classList.add("tip-dismissed");
+    });
+    control.addEventListener("blur", () => control.classList.remove("tip-dismissed"));
+    return control;
+  }
+
+  function confirm(message, action = "Confirmar", consequence = "") {
+    const origin = document.activeElement;
     const dialog = node("dialog", "dialog");
     const title = node("strong", "title", message);
     title.id = "lia-v2-" + ++sequence;
@@ -182,17 +197,25 @@ const LiaV2 = (() => {
     const accept = button(action, {primary: true});
     cancel.addEventListener("click", () => dialog.close());
     accept.addEventListener("click", () => dialog.close("accept"));
-    dialog.append(title, cancel, accept);
+    dialog.append(title);
+    if (consequence) {
+      const description = node("p", "description", consequence);
+      description.id = title.id + "-description";
+      dialog.setAttribute("aria-describedby", description.id);
+      dialog.append(description);
+    }
+    dialog.append(cancel, accept);
     document.body.append(dialog);
     // showModal mantém o foco no diálogo, aceita Escape e devolve o foco ao fechar.
     return new Promise(resolve => {
       dialog.addEventListener("close", () => {
         dialog.remove();
+        if (origin?.isConnected && !origin.disabled) origin.focus({preventScroll: true});
         resolve(dialog.returnValue === "accept");
       }, {once: true});
       dialog.showModal();
     });
   }
 
-  return Object.freeze({icon, button, badge, card, state, filter, select, toggle, tabs, confirm});
+  return Object.freeze({icon, button, iconButton, badge, card, state, filter, select, toggle, tabs, confirm});
 })();

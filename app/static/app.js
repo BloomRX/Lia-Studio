@@ -896,10 +896,16 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
   </details>`;
   // O Chat não monta o runtime nem restaura painéis de ferramentas abertos.
   if (chat) {
-    view.innerHTML = `<div class="project-shell v2-scroll" id="lia-chat-scroll">
-      <header class="project-heading"><h1>Chat</h1><div id="v2-project-details"></div></header>
-      ${tools}
-      <section class="workspace-canvas" aria-label="Chat do projeto">
+    view.innerHTML = `<header class="chat-bar">
+      <h1 data-project-name="${esc(pid)}">${esc(entry.name)}</h1>
+      <div id="lia-chat-open"></div><div id="v2-project-details"></div><div id="lia-chat-menu"></div>
+    </header>
+    <aside id="lia-chat-more" class="v2 chat-popover" popover aria-label="Mais opções do projeto">
+      ${tools}<div id="lia-chat-options">${unified || entry.archived ? "" : localChatOptions()}</div>
+      <button class="v2 v2-button" id="lia-chat-reload" type="button">Recarregar interface</button>
+    </aside>
+    <div class="v2-scroll" id="lia-chat-scroll">
+      <section class="chat-column" aria-label="Conversa do projeto">
         ${entry.archived ? `<p role="status">Projeto arquivado. Reabra o projeto para conversar.</p>
           <button type="button" id="reopen-project">Reabrir projeto</button>` : unified
             ? '<div id="project-conversation" class="v2"></div>' : chatMarkup()}
@@ -907,6 +913,20 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
     </div>
     ${entry.archived ? "" : `<section class="v2-composer" aria-label="Mensagem do projeto">${chatInput()}</section>`}`;
     if (window.LiaV2ProjectDialog) {
+      const more = LiaV2.iconButton("more", "Mais");
+      more.popoverTargetElement = document.getElementById("lia-chat-more");
+      document.getElementById("lia-chat-menu").append(more);
+      document.getElementById("lia-chat-reload").onclick = async () => {
+        if (await LiaV2.confirm("Recarregar a interface?", "Recarregar", "Rascunhos não salvos serão perdidos.")) location.reload();
+      };
+      if (unified) {
+        const open = LiaV2.iconButton("project", "Abrir pasta");
+        open.onclick = async () => {
+          try { await api("POST", "/api/conversation/projects", {action: "reveal", project_id: pid, folder: "source"}); }
+          catch (error) { toast(error.message); }
+        };
+        document.getElementById("lia-chat-open").append(open);
+      }
       const snapshot = {engine: data.engine, policy: data.runtime_policy, chat: true};
       document.getElementById("v2-project-details").append(window.LiaV2ProjectDialog.trigger(project, snapshot));
     }
@@ -1027,23 +1047,25 @@ function projectChat(pid) {
 
 function chatInput() {
   return `<label for="lia-chat-prompt">Mensagem</label>
-    <textarea id="lia-chat-prompt" aria-describedby="lia-chat-status" autocomplete="off" placeholder="Escreva uma mensagem sem incluir segredos."></textarea>
+    <textarea id="lia-chat-prompt" rows="1" aria-describedby="lia-chat-status" autocomplete="off" placeholder="Escreva uma mensagem sem incluir segredos."></textarea>
     <button type="button" id="lia-chat-send" disabled>Enviar após confirmação</button>`;
 }
 
-function chatMarkup({inlineInput = false} = {}) {
-  const history = `<div id="lia-chat-log" class="chat-answer" role="log" aria-label="Mensagens do projeto"></div>`;
-  return `<div class="lia-chat">
-    <p class="muted">A conversa e os rascunhos ficam nesta aba até fechar ou recarregar.</p>
-    ${inlineInput ? history : ""}
+function localChatOptions() {
+  return `<p class="muted">A conversa e os rascunhos ficam nesta aba até fechar ou recarregar.</p>
     <details>
       <summary>Escolher modelo do serviço local</summary>
       <p>Apenas a mensagem atual é enviada. O modelo pode usar nuvem e gerar custos.</p>
       <button type="button" class="ghost small" id="lia-chat-probe">Buscar modelos disponíveis</button>
       <label for="lia-chat-model">Modelo</label>
       <select id="lia-chat-model"><option value="">Consulte a lista primeiro</option></select>
-    </details>
-    ${inlineInput ? "" : history}
+    </details>`;
+}
+
+function chatMarkup({inlineInput = false} = {}) {
+  return `<div class="lia-chat">
+    <div id="lia-chat-log" class="chat-answer" role="log" aria-label="Mensagens do projeto"></div>
+    ${inlineInput ? localChatOptions() : ""}
     <p id="lia-chat-status" class="muted" role="status"></p>
     ${inlineInput ? chatInput() : ""}
   </div>`;
@@ -1061,7 +1083,7 @@ function wireChat(pid) {
   const scroll = document.getElementById("lia-chat-scroll") || log;
   const limit = "Escreva uma mensagem de até 2.000 caracteres.";
   let probing = false, shown = 0;
-  const offline = "Envio indisponível sem modelo selecionado. Você pode escrever um rascunho.";
+  const offline = "Envio indisponível. Escolha um modelo local" + (document.getElementById("lia-chat-more") ? " em Mais." : ".");
   function controls() {
     const tooLong = [...state.draft].length > 2000;
     send.disabled = state.busy || !select.value || !state.draft.trim() || tooLong;
@@ -1098,6 +1120,11 @@ function wireChat(pid) {
   }
   mountedChat = {state, refresh};
   refresh();
+  prompt.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (!event.repeat && !send.disabled) send.click();
+  });
   prompt.addEventListener("input", () => {
     state.draft = prompt.value;
     controls();
@@ -1124,7 +1151,9 @@ function wireChat(pid) {
     const model = select.value;
     const message = state.draft;
     if (state.busy || !model || !message.trim() || [...message].length > 2000 || mountedChat?.refresh !== refresh) return;
-    if (!confirm(`Enviar apenas esta mensagem ao modelo “${model}”? Pode usar nuvem e gerar custos. Nenhuma tarefa será executada.`)) return;
+    if (!await LiaV2.confirm("Enviar ao modelo local?", "Enviar mensagem",
+      `Enviar apenas esta mensagem ao modelo “${model}”? Pode usar nuvem e gerar custos. Nenhuma tarefa será executada.`)) return;
+    if (state.busy || mountedChat?.refresh !== refresh || state.draft !== message || select.value !== model) return;
     state.busy = true;
     state.draft = "";
     state.turns.push("Você\n" + message);

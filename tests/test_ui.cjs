@@ -379,10 +379,10 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
   await handlers['lia-chat-probe']();
   assert.equal(chatElements['lia-chat-model'].options[1].value, 'local');
   chatElements['lia-chat-model'].value = 'local';
-  context.confirm = () => false;
+  context.LiaV2 = {confirm: () => false};
   await handlers['lia-chat-send']();
   assert.equal(chatRequests.length, 1);
-  context.confirm = () => true;
+  context.LiaV2.confirm = () => true;
   await handlers['lia-chat-send']();
   assert.deepEqual(JSON.parse(chatRequests[1].opts.body),
     {model:'local', prompt:'Uma pergunta', confirm:true});

@@ -256,8 +256,12 @@ def _decode_json(text: str, name: str) -> Any:
     if name == "conversation.json":
         from . import conversation_runs
         conversation_runs.validate(raw)
-    if name == "conversation_context.json" and (set(raw) != {"share"} or type(raw["share"]) is not bool):
-        raise StorageError("Escolha de contexto inválida. Confira os dados do projeto.")
+    if name == "conversation_context.json":
+        if (not raw or raw.keys() - {"share", "selection"} or "share" in raw and type(raw["share"]) is not bool):
+            raise StorageError("Escolha de contexto inválida. Confira os dados do projeto.")
+        if raw.get("selection") is not None:
+            from . import conversation_plan
+            conversation_plan.validate_chat_choice(raw["selection"])
     return raw
 
 

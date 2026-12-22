@@ -1,5 +1,6 @@
 """Transições da conversa. O navegador só devolve o ID e a revisão do cartão."""
 import re
+from datetime import datetime, timezone
 from uuid import uuid4
 
 from . import agent_runtime as runtime, conversation_plan as plans, conversation_runs as runs
@@ -30,8 +31,13 @@ def public(pid, turn):
 
 
 def history(store, pid):
+    context = store.read_structured(pid, runs.CONTEXT)
     return {"turns": [public(pid, row) for row in store.read_structured(pid, runs.NAME).values()],
-            "share": store.read_structured(pid, runs.CONTEXT).get("share")}
+            "share": context.get("share"), "selection": context.get("selection")}
+
+
+def _choice(principal):
+    return {k: principal[k] for k in ("agent", "account_id", "model", "effort")}
 
 
 def _new(store, body):
@@ -43,14 +49,15 @@ def _new(store, body):
         raise StorageError("Escreva uma mensagem de até 2.000 caracteres.")
     if redact(text) != text:
         raise StorageError("Retire os dados privados da mensagem.")
-    turn = dict(id=body["id"], message=text, kind=kind, state="requested")
+    turn = dict(id=body["id"], message=text, kind=kind, state="requested",
+                created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     if kind == "local":
         model = body["selection"]
         if type(model) is not str or not model or len(model) > 200:
             raise StorageError("Escolha o modelo local.")
         return dict(turn, model=model)
-    turn.update(plans.roles(store, kind))
-    if body["selection"] != {k: turn["principal"][k] for k in ("agent", "account_id", "model", "effort")}:
+    turn.update(plans.roles(store, kind, body["selection"]))
+    if body["selection"] != _choice(turn["principal"]):
         raise StorageError("A conta mudou. Reabra o Chat e confira a seleção.")
     return turn
 
@@ -71,7 +78,7 @@ def _policy(store, pid, turn, body, window):
     workspace = project_source.repository(root)
     if not workspace or entry.get("archived"):
         raise StorageError("Abra um projeto Git ativo antes de conversar.")
-    roles = plans.roles(store, turn["kind"])
+    roles = plans.roles(store, turn["kind"], _choice(turn["principal"]))
     if any(turn[key] != value for key, value in roles.items()):
         raise StorageError("As contas ou preferências mudaram. Peça outro plano.")
     req = runs.request(turn)
@@ -157,7 +164,7 @@ def _retry(store, pid, previous):
     # Outra solicitação começa pela leitura. O plano anterior nunca autoriza a nova edição.
     choice = previous["principal"]
     turn = _new(store, dict(id=uuid4().hex, kind=previous["kind"], message=previous["message"], confirm=True,
-                            selection={k: choice[k] for k in ("agent", "account_id", "model", "effort")}))
+                            selection=_choice(choice)))
     history = store.read_structured(pid, runs.NAME)
     history[previous["id"]] = dict(previous, retry_id=turn["id"])
     history[turn["id"]] = turn
@@ -204,6 +211,16 @@ def _launch(store, pid, turn, target):
 
 def transition(store, pid, body, window):
     action, key = body.get("action"), body.get("id")
+    if action == "selection" and set(body) == {"action", "selection"}:
+        with store.stage_lock:
+            if not window or (store.get_entry(pid) or {}).get("archived", True):
+                raise StorageError("Reabra a conversa na janela do Studio.")
+            choice = body["selection"]
+            if choice is not None:
+                plans.roles(store, "chat", choice)
+            context = store.read_structured(pid, runs.CONTEXT)
+            store.write_history(pid, runs.CONTEXT, dict(context, selection=choice))
+            return {"selection": choice}
     if (action == "context" and type(body.get("share")) is bool
             and not set(body) - {"action", "share", "previous"}
             and ("previous" not in body or type(body["previous"]) is bool)):
@@ -215,7 +232,7 @@ def transition(store, pid, body, window):
                 return choice
             if choice.get("share") is not body.get("previous"):
                 raise StorageError("A escolha de contexto mudou. Reabra a conversa.")
-            choice = {"share": body["share"]}
+            choice = dict(choice, share=body["share"])
             store.write_history(pid, runs.CONTEXT, choice)
             return choice
     if (type(key) is not str or not re.fullmatch("[a-f0-9]{32}", key) or type(action) is not str

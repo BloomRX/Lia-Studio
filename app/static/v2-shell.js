@@ -247,7 +247,7 @@ window.LiaV2Shell = (() => {
       setShellTitle(entry.name);
       const trigger = document.getElementById("v2-project-details")?.children[0];
       if (trigger) {
-        trigger.title = trigger.textContent + " " + entry.name;
+        trigger.title = (trigger.textContent || "Configurar projeto") + " " + entry.name;
         trigger.setAttribute("aria-label", trigger.title);
       }
     }

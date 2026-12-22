@@ -24,8 +24,10 @@ for (const percent of [90, 110, 125]) {
 
 function palette(selector) {
   const block = css.split(selector + ' {')[1].split('}')[0];
-  return Object.fromEntries([...block.matchAll(/--v2-(\w+): #([\da-f]{6});/g)]
+  const tokens = Object.fromEntries([...(read('lia-foundation-tokens.css') + css).matchAll(/(--[\w-]+): #([\da-f]{6});/g)]
     .map(([, key, hex]) => [key, hex]));
+  return Object.fromEntries([...block.matchAll(/--v2-(\w+): (?:#([\da-f]{6})|var\((--[\w-]+)\));/g)]
+    .map(([, key, hex, token]) => [key, hex || tokens[token]]));
 }
 function luminance(colors, name) {
   const [r, g, b] = colors[name].match(/../g).map(pair => {
@@ -472,6 +474,14 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const click = el => el.dispatchEvent(new Event('click'));
+async function localConfirmation(context, accept = true) {
+  const dialog = context.document.body.children.at(-1);
+  assert.equal(dialog.tag, 'dialog');
+  assert.match(dialog.children[1].textContent, /nuvem e gerar custos/);
+  if (accept) click(dialog.children.at(-1));
+  else dialog.requestClose();
+  await settle();
+}
 const readPreferences = ['GET', '/api/preferences'];
 
 function descendants(node) {
@@ -524,7 +534,7 @@ test('P0 • percurso pela raiz, criação e retomada com o roteador real', asyn
     stage_gate: {stage: 'mvp', blockers: []}};
   fixtures['/api/projects/a/agent-runtime'] = {enabled: false};
   for (const [route, id, name, marker] of [
-    [location.hash, 'novo', 'Atlas', /<h1>Chat<\/h1>/],
+    [location.hash, 'novo', 'Atlas', /<h1 data-project-name="[^"]+">/],
     ['#/project/novo/bootstrap', 'novo', 'Atlas', /bootstrap-fields/],
     [recent.href, 'a', 'Aurora', /lia-chat-prompt/],
     ['#/project/novo/stage/production', 'novo', 'Atlas', /O que falta produzir/],
@@ -820,7 +830,7 @@ test('P0.2 • Chat passivo nos seis tipos e no legado, mesmo com painéis salvo
     assert.equal(nodes['shell-context'].textContent, 'Estudo ' + id);
     assert.equal(sidebar.children[3].children.find(a => a.attrs['aria-current']).dataset.projectId, id);
     const html = nodes.view.innerHTML;
-    assert.match(html, /<h1>Chat<\/h1>/);
+    assert.match(html, /<h1 data-project-name="[^"]+">/);
     assert.match(nodes['v2-project-details'].children[0].attrs['aria-label'], /Configurar.*Estudo/);
     assert.doesNotMatch(html, /stage-landing|stage-pipeline|agent-panel|conversation-panel|project-support|exec-task/);
     assert.equal(nodes.view.querySelector('.project-tools').open, false);
@@ -869,10 +879,10 @@ test('Chat local acompanha a resposta apenas se a leitura estava no fim', async 
     nodes['lia-chat-model'].add(new context.Option('Local', 'Local'));
     nodes['lia-chat-model'].value = 'Local';
     editGeneral(nodes['lia-chat-prompt'], 'Pedido');
-    context.confirm = () => true;
     let finish;
     fixtures['/api/providers/local-model/chat'] = new Promise(done => { finish = done; });
     click(nodes['lia-chat-send']);
+    await localConfirmation(context);
     scroll.scrollTop = up ? 60 : 200;
     finish({answer:'Resposta'});
     await settle();
@@ -926,10 +936,12 @@ test('P0.2 • rascunhos, discussão e respostas tardias ficam no ID de origem, 
   let finish;
   fixtures[local + 'chat'] = new Promise(resolve => { finish = resolve; });
   assert.equal(nodes['lia-chat-send'].disabled, false);
-  click(nodes['lia-chat-send']); // confirmação recusada
-  assert.equal(calls.at(-1)[1], local + 'probe');
-  context.confirm = message => /Fictício/.test(message) && /custo/.test(message);
   click(nodes['lia-chat-send']);
+  await localConfirmation(context, false);
+  assert.equal(calls.at(-1)[1], local + 'probe');
+  click(nodes['lia-chat-send']);
+  assert.match(context.document.body.children.at(-1).children[1].textContent, /Fictício/);
+  await localConfirmation(context);
   assert.deepEqual(payloads.at(-1), {prompt:'Texto de A',model:'Fictício',confirm:true});
   write('Próximo texto de A');
   await go('#/project/b');
@@ -956,7 +968,6 @@ test('P0.2 • voltar a A antes da resposta preserva a edição e o erro fica em
   fixtures[local + 'probe'] = {models:['Fictício']};
   let finish;
   fixtures[local + 'chat'] = new Promise(resolve => { finish = resolve; });
-  context.confirm = () => true;
   await go('#/project/a');
   click(nodes['lia-chat-probe']);
   await settle();
@@ -965,6 +976,7 @@ test('P0.2 • voltar a A antes da resposta preserva a edição e o erro fica em
   nodes['lia-chat-prompt'].value = 'Primeira';
   nodes['lia-chat-prompt'].dispatchEvent(new Event('input'));
   click(nodes['lia-chat-send']);
+  await localConfirmation(context);
   await go('#/project/b');
   await go('#/project/a');
   assert.match(nodes['lia-chat-status'].textContent, /Aguardando/);
@@ -3117,5 +3129,26 @@ test('Criar e abrir sem a sessão desktop exige uma rota e mantém o contrato de
     await context.navigate();
     assert.ok(nodes['bootstrap-fields']);
     assert.equal(!!nodes['b-delivery'], route === 'brief');
+  }
+});
+
+test('P1 • Fundação, uma única rolagem vertical e faixa independente', () => {
+  assert.ok(index.indexOf('lia-foundation-tokens.css') >= 0 &&
+    index.indexOf('lia-foundation-tokens.css') < index.indexOf('v2.css'));
+  assert.doesNotMatch(css + read('styles.css'), /#(?:14010b|260b1a|351324)/i);
+  assert.equal(palette(':root').bg, '141122');
+  assert.match(css, /--v2-bg: var\(--lia-color-canvas\)/);
+  assert.match(css, /#lia-chat-scroll\s*\{[^}]*max-width: none;[^}]*overflow: hidden auto;/);
+  assert.match(css, /\.chat-column, #lia-chat-scroll \+ \.v2-composer\s*\{[^}]*min\(820px,/);
+  assert.doesNotMatch(css, /(?:\.chat-result pre|#lia-chat-scroll \+ \.v2-composer)\s*\{[^}]*overflow(?:-y)?: auto/);
+  assert.match(css, /#lia-chat-prompt\s*\{[^}]*8lh/);
+  assert.doesNotMatch(read('app.js'), /<h1>Chat<\/h1>/);
+});
+test('P1 • confirmações de conversa e contas ficam no diálogo do aplicativo', () => {
+  const app = read('app.js');
+  for (const code of [read('agent-accounts.js'), read('project-chat.js'),
+    app.slice(app.indexOf('function wireChat('), app.indexOf('function renderStagePipeline('))]) {
+    assert.doesNotMatch(code, /(?<!LiaV2\.)\b(?:confirm|alert)\s*\(/);
+    assert.match(code, /await LiaV2\.confirm\(/);
   }
 });

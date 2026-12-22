@@ -27,6 +27,46 @@ from app.lia.storage import Storage, StorageError
 
 
 class Context(unittest.TestCase):
+    def test_chat_catalog_is_scoped_to_the_linked_account(self):
+        store = MagicMock()
+        store.get_entry.return_value = {"archived": False}
+        store.read_structured.return_value = {"share": False}
+        choice = dict(agent="codex", account_id="a"*32, model="beta", effort="high")
+        principal = dict(choice, account_id="b"*32, model="alpha", effort="low")
+        default = dict(selection=principal, available=True)
+        roles = dict(chat=default, coordinator=default, executors=[default])
+        option = dict(agent="codex", account_id=choice["account_id"], reason=None, models={"beta": ["high"]})
+        data = dict(roles=roles, options=[option], pressure=False)
+        account = dict(name="Oficina", subscription_only=True, profile="perfil", identity="identidade")
+        message = dict(id="1"*32, kind="chat", message="Explique", confirm=True, selection=choice)
+        with (patch.object(plans.profiles, "preferences", return_value=data),
+              patch.object(agent_accounts, "get_selection", return_value=account)):
+            for invalid in [dict(choice, model="alpha"), dict(choice, effort="medium"),
+                            dict(choice, account_id="c"*32), dict(choice, agent="claude"),
+                            dict(choice, effort=[]), dict(choice, model=""), dict(choice, budget=5)]:
+                with self.assertRaises(StorageError):
+                    tasks._new(store, dict(message, selection=invalid))
+                with self.assertRaises(StorageError):
+                    tasks.transition(store, "p", dict(action="selection", selection=invalid), True)
+            store.write_history.assert_not_called()
+            tasks.transition(store, "p", dict(action="selection", selection=choice), True)
+            store.write_history.assert_called_once_with("p", runs.CONTEXT, dict(share=False, selection=choice))
+            turn = tasks._new(store, message)
+            request = runs.request(turn)
+            self.assertEqual(request["mode"], "read_only")
+            self.assertEqual(request["budget"], {"maxCalls": 1})
+            self.assertEqual(tasks._choice(request), choice)
+            with self.assertRaises(StorageError):
+                tasks._new(store, dict(message, kind="task"))
+            self.assertEqual(tasks._choice(plans.roles(store, "task")["executor"]), principal)
+            for problem in [{"reason": "Conta em uso."}, {"models": {"beta": ["low"]}}]:
+                with patch.dict(option, problem), self.assertRaises(StorageError):
+                    tasks._new(store, message)
+            data["pressure"] = True
+            with self.assertRaises(StorageError):
+                tasks._new(store, message)
+            store.write_structured_global.assert_not_called()
+
     def test_change_project_sharing(self):
         store = MagicMock()
         store.get_entry.return_value = {"archived": False}
@@ -647,6 +687,38 @@ class Flow(unittest.TestCase):
         exchange = next(json.loads(line) for line in prompt.splitlines() if line.startswith('{"Pessoa"'))
         self.assertEqual(exchange["Resposta"], first["answer"])
         self.assertEqual(self.native.call_count, 1)
+
+    def test_remember_chat_choice_for_this_project_only(self):
+        choice = dict(self.choice, model="outro", effort="high")
+        option = dict(agent="codex", account_id=choice["account_id"], reason=None, models={"outro": ["high"]})
+        prefs = dict(roles=self.preferences, options=[option], pressure=False)
+        with patch.object(plans.profiles, "preferences", return_value=prefs):
+            self.call(self.path, dict(action="selection", selection=choice))
+            self.call(self.path, dict(action="context", share=False))
+            reopened = tasks.history(Storage(self.store.projects_dir), self.pid)
+            self.assertEqual(reopened["selection"], choice)
+            self.assertIs(reopened["share"], False)
+            other = self.store.create_project("Segundo", project_type="app")["id"]
+            self.assertIsNone(tasks.history(self.store, other)["selection"])
+            self.assertEqual(self.native.call_count, 0)
+            self.send("message", message="Teste", selection=dict(choice, effort="low"), kind="chat",
+                      confirm=True, status=400)
+            self.assertEqual(self.calls.call_count, 0)
+            pending = self.send("message", message="Teste", selection=choice, kind="chat", confirm=True)
+            confirmation = pending["pending"]
+            cid = self.approve(confirmation)
+            with patch.dict(option, models={}):
+                self.send("confirm", consent_id=cid, subject_digest=confirmation["subject_digest"], status=400)
+            self.calls.assert_not_called()
+            done = self.send("confirm", consent_id=cid, subject_digest=confirmation["subject_digest"])
+            self.assertEqual(done["state"], "completed")
+            self.assertEqual(tasks._choice(done["principal"]), choice)
+            self.assertEqual(self.calls.call_args.args[2]["mode"], "read_only")
+            self.assertEqual(self.calls.call_args.args[2]["effort"], "high")
+            self.assertEqual(done["created_at"], self.send()["turns"][0]["created_at"])
+            self.call(self.path, dict(action="selection", selection=None))
+            self.assertIsNone(self.send()["selection"])
+            self.assertIs(self.send()["share"], False)
 
     def test_project_sharing(self):
         with patch.object(tasks.local_model_chat, "chat", return_value={"answer": "Texto local"}):

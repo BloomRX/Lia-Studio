@@ -54,7 +54,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     document: {getElementById: id => id === "view" ? view : controls[id]},
     window: {addEventListener() {}, LiaV2Settings: {render() { context.beginRender(); view.innerHTML = ""; }}},
     location: {hash: "#/config/accounts"},
-    confirm: message => { confirmations.push(message); return confirmed; },
+    LiaV2: {confirm: message => { confirmations.push(message); return confirmed; }},
   };
   vm.runInNewContext(script, context);
   vm.runInNewContext(app, context);
