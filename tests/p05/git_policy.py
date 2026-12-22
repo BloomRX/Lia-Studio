@@ -18,7 +18,7 @@ _FLAGS = {
              "-z", "--stat", "--binary", "--quiet"},
     "status": {"--porcelain", "--porcelain=v1", "--porcelain=v2", "--branch", "-z",
                "--no-renames", "--untracked-files=no", "--untracked-files=normal", "--untracked-files=all",
-               "--ignore-submodules=none", "--ignored=matching"},
+               "--ignore-submodules=none", "--ignore-submodules=dirty", "--ignored=matching"},
 }
 _FIXED = {
     ("init", "-q"), ("init", "-qb", "fixture"), ("init", "-q", "-b", "worker"),
@@ -33,7 +33,8 @@ _FIXED = {
     ("rev-parse", "--show-toplevel"), ("rev-parse", "--abbrev-ref", "HEAD"),
     ("rev-parse", "--path-format=absolute", "--git-common-dir"), ("symbolic-ref", "--short", "HEAD"),
     ("branch", "--show-current"), ("branch", "--list", "lia/agent/*"),
-    ("ls-files",), ("worktree", "list", "--porcelain"), ("add", "-A"), ("add", "--all"),
+    ("ls-files",), ("ls-files", "-v", "--stage", "-z"),
+    ("worktree", "list", "--porcelain"), ("add", "-A"), ("add", "--all"),
     ("add", "."), ("add", "a.txt"), ("add", "Asset.uasset"),
     ("add", "-A", "--", ".", ":(exclude,top,literal).lia-engine-requests.json"),
 }
@@ -142,7 +143,7 @@ def _chat_fixture(suite, target, root):
 def _delivery(args, suite):
     """Somente repositórios descartáveis do Chat. Não ampliar a gramática dos outros testes."""
     if _new_project(args) or tuple(args) in {
-            ("symbolic-ref", "HEAD"), ("rev-parse", "--absolute-git-dir"), ("ls-files", "-v", "-z")}:
+            ("symbolic-ref", "HEAD"), ("rev-parse", "--absolute-git-dir"), ("update-index", "--refresh")}:
         return True
     if suite == "test_conversation_tasks" and tuple(args) in {
             ("restore", "--staged", "rascunho"), ("branch", "outra"), ("rev-parse", "refs/heads/main"),

@@ -725,7 +725,11 @@ class Isolation(unittest.TestCase):
         repo.mkdir(exist_ok=True)
         command = ["update-ref", "--no-deref", "refs/heads/main", "a"*40, "b"*40]
         self.assertEqual(policy._git(command, repo, {})[0][1:], command)
+        refresh = ["update-index", "--refresh"]
+        self.assertEqual(policy._git(refresh, repo, {})[0][1:], refresh)
         for args, target in [(command, bench.REPO), (command, sandbox.ROOT / "tmp"),
+                             (refresh, bench.REPO), (refresh, sandbox.ROOT / "tmp"),
+                             ([*refresh, "--add", "outro"], repo),
                              (command[:-1], repo), ([*command[:2], "refs/remotes/origin/main", *command[3:]], repo),
                              (["read-tree", "--reset", "-u", *command[3:]], repo), (["push", "origin"], repo)]:
             with self.assertRaises(bench.Violation):

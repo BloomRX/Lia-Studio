@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ctypes as C
 import os
+import struct
 from ctypes import wintypes as W
 from time import monotonic, sleep
 from uuid import UUID
@@ -24,6 +25,16 @@ class HelloUnavailable(StorageError):
 
 class SummaryTooLarge(StorageError):
     """A complete summary would not fit the current monitor."""
+
+
+class ScrollableMessage(str):
+    """Selecionado pelo servidor apenas para as operações com listas de caminhos."""
+
+    def __new__(cls, message):
+        # EDIT multilinha, incluindo CRLF e até seis caracteres por aspas escapada.
+        if len(message.replace("\n", "\r\n").encode("utf-16-le")) > 60_000:
+            raise SummaryTooLarge("Divida o escopo para conferir a operação no Windows.")
+        return super().__new__(cls, message)
 
 
 def _signature(dll, name, result, *args):
@@ -142,6 +153,67 @@ def _check_space(user32, hwnd, message):
         raise SummaryTooLarge("Reduza o escopo para conferir todos os campos no Windows.")
 
 
+def _review_template():
+    """DLGTEMPLATE em unidades de diálogo, com fonte do Windows e Não por padrão."""
+    def wide(text):
+        return (text + "\0").encode("utf-16-le")
+
+    # WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_SETFONT | DS_MODALFRAME
+    data = bytearray(struct.pack("<IIHhhhhHH", 0x80C808C0, 0, 4, 0, 0, 300, 190, 0, 0))
+    data += wide("Lia Studio — confirmar operação") + struct.pack("<H", 9) + wide("Segoe UI")
+
+    def control(kind, number, style, x, y, width, height, label):
+        data.extend(bytes(-len(data) % 4))  # DLGITEMTEMPLATE em múltiplo de DWORD
+        data.extend(struct.pack("<IIhhhhHHH", 0x50000000 | style, 0, x, y, width, height,
+                                number, 0xffff, kind))
+        data.extend(wide(label) + b"\0\0")
+
+    control(0x80, 2, 0x10001, 240, 168, 52, 15, "Não")  # IDCANCEL, BS_DEFPUSHBUTTON
+    control(0x82, 101, 0, 8, 6, 284, 12, "Confira a operação e role para ler todos os dados.")
+    # WS_BORDER | WS_VSCROLL | WS_TABSTOP | ES_READONLY | ES_AUTOVSCROLL | ES_MULTILINE
+    control(0x81, 100, 0xA10844, 8, 20, 284, 142, "")
+    control(0x80, 6, 0x10000, 182, 168, 52, 15, "Sim")
+    return C.create_string_buffer(bytes(data))
+
+
+def _review_dialog(user32, hwnd, message, deadline):
+    proc = C.WINFUNCTYPE(C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+    show = _signature(user32, "DialogBoxIndirectParamW", C.c_ssize_t, W.HINSTANCE, _PTR, W.HWND, proc, W.LPARAM)
+    end = _signature(user32, "EndDialog", W.BOOL, W.HWND, C.c_ssize_t)
+    put = _signature(user32, "SetDlgItemTextW", W.BOOL, W.HWND, C.c_int, W.LPCWSTR)
+    get = _signature(user32, "GetDlgItemTextW", W.UINT, W.HWND, C.c_int, W.LPWSTR, C.c_int)
+    timer = _signature(user32, "SetTimer", C.c_size_t, W.HWND, C.c_size_t, W.UINT, _PTR)
+    text = message.replace("\n", "\r\n")
+    buffer = C.create_unicode_buffer(len(text.encode("utf-16-le")) // 2 + 2)
+    ready = False
+
+    @proc
+    def handle(dialog, event, command, param):
+        nonlocal ready
+        try:
+            if event == 0x110:  # WM_INITDIALOG
+                remaining = int((deadline - monotonic()) * 1000)
+                ready = (remaining > 0 and put(dialog, 100, text)
+                         and get(dialog, 100, buffer, len(buffer)) and buffer.value == text
+                         and timer(dialog, 1, remaining, None))
+                if not ready:
+                    end(dialog, 2)
+                return 1
+            if event == 0x111 and command == 6 and ready and monotonic() < deadline:
+                end(dialog, 6)  # WM_COMMAND, IDYES
+                return 1
+            if event in (0x10, 0x113) or event == 0x111 and command in (2, 6):  # fechar, timeout, Não
+                end(dialog, 2)
+                return 1
+            return 0
+        except Exception:
+            end(dialog, 2)
+            return 1
+
+    if show(None, _review_template(), hwnd, handle, 0) != 6 or not ready or monotonic() >= deadline:
+        raise StorageError("operação recusada na janela do Studio")
+
+
 def confirm_in_window(hwnd, message, deadline=None):
     """Only a visible, foreground window owned by this process can host a prompt."""
     user32 = C.WinDLL("user32", use_last_error=True, winmode=_SYSTEM32)
@@ -150,7 +222,9 @@ def confirm_in_window(hwnd, message, deadline=None):
         deadline = monotonic() + 90
     if deadline <= monotonic():
         raise StorageError("a confirmação expirou")
-    _check_space(user32, hwnd, message)
+    scrolling = isinstance(message, ScrollableMessage)
+    if not scrolling:
+        _check_space(user32, hwnd, message)
     # Hello may abbreviate long messages. Verify presence first, then always
     # require the complete Studio summary. A refusal never opens the modal.
     try:
@@ -159,6 +233,8 @@ def confirm_in_window(hwnd, message, deadline=None):
     except HelloUnavailable:
         pass
     _studio_window(user32, hwnd)
+    if scrolling:
+        return _review_dialog(user32, hwnd, message, deadline)
     _check_space(user32, hwnd, message)
     dialog = _signature(user32, "MessageBoxTimeoutW", C.c_int, W.HWND, W.LPCWSTR, W.LPCWSTR,
                         W.UINT, W.WORD, W.DWORD)

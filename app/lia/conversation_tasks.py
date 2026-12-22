@@ -231,7 +231,7 @@ def transition(store, pid, body, window):
             if action == "cancel" and turn["state"] in ("working", "queued") and turn.get("run_id"):
                 _cancel(store, pid, turn)
                 return public(pid, turn)
-            if action == "retry" and turn["state"] == "blocked" and turn["kind"] != "local":
+            if action == "retry" and turn["state"] in runs.RETRYABLE and turn["kind"] != "local":
                 if turn.get("retry_id"):
                     return public(pid, turn)
                 turn = _retry(store, pid, turn)

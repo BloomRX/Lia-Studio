@@ -36,11 +36,14 @@ def _position(root, target, files, prepared):
         raise StorageError("Conclua a operação Git em andamento antes de aplicar a entrega.")
     plans.check_files(root, files)
     # Recuse inclusive assume-unchanged e sparse checkout, que ocultam edições do status.
-    flags = _git(root, "ls-files", "-v", "-z")
+    flags = snapshot_git.checked_index(root)
+    if any(not entry.startswith(b"H ") for entry in flags if entry):
+        raise StorageError(DIRTY)
+    # Mesmo se um submódulo aparecer após a conferência, não peça status
+    # ao repositório filho. Mudanças do gitlink continuam visíveis.
     status = _git(root, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all",
-                  "--ignore-submodules=none")
-    if (flags.returncode or any(not entry.startswith(b"H ") for entry in flags.stdout.split(b"\0") if entry)
-            or status.returncode):
+                  "--ignore-submodules=dirty")
+    if status.returncode:
         raise StorageError(DIRTY)
     if status.stdout:
         if (prepared and head == base and
@@ -53,6 +56,10 @@ def _position(root, target, files, prepared):
     entries = runtime._git_entries(root, base, files, guarded=True)
     if any(path not in entries and os.path.lexists(root / path) for path in files):
         raise StorageError("Conflito com um arquivo local ignorado pelo Git. Preserve esse arquivo antes de aplicar.")
+    # status com --no-optional-locks não persiste o stat conferido. Atualize só
+    # os metadados, sem adicionar conteúdo e sem silenciar diferenças reais.
+    if _git(root, "update-index", "--refresh").returncode:
+        raise StorageError(DIRTY)
     if _git(root, "read-tree", "-n", "-m", "-u", base, commit).returncode:
         raise StorageError(CONFLICT)
     return "base"
@@ -99,16 +106,17 @@ def inspect_delivery(store, pid, turn):
     position = _position(root, target, files, bool(prior or run.get("integration")))
     if run.get("integration") and position != "advanced":
         raise StorageError(CONFLICT)
-    text = consent_text.delivery("Aplicar ao projeto por avanço local da branch?", store.get_entry(pid)["name"],
-                                 rid, run, digest, files=files, commit=commit)
-    text += "\n" + consent_text.field("Branch de destino", branch, exact=True, limit=240)
-    text += "\n" + consent_text.field("Base", base, exact=True)
     stats = _value(root, "diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--numstat", base, commit)
     counts = [row.split("\t", 2)[:2] for row in stats.splitlines()]
     added = sum(int(a) for a, _ in counts if a.isdecimal())
     removed = sum(int(b) for _, b in counts if b.isdecimal())
     binary = sum(a == "-" for a, _ in counts)
-    text += "\n" + consent_text.field("Resumo Git", f"Linhas +{added} / -{removed} · Binários {binary}")
+    destination = (consent_text.field("Raiz Git", root, exact=True, limit=320),
+                   consent_text.field("Branch de destino", branch, exact=True, limit=240),
+                   consent_text.field("Base", base, exact=True),
+                   consent_text.field("Resumo Git", f"Linhas +{added} / -{removed} · Binários {binary}"))
+    text = consent_text.delivery("Aplicar ao projeto por avanço local da branch?", store.get_entry(pid)["name"],
+                                 rid, run, digest, files=files, destination=destination, commit=commit)
     return root, target, position, text
 
 

@@ -299,11 +299,15 @@ test("Cancelar, repetir e aplicar usam a revisão do cartão, preservam o editor
   const turn = {kind: "task", message: "Preparar", run_id: "run", card: "a", id: "id"};
   const view = await fixture({turns: [{...turn, state: "working"}], respond(body, item) {
     if (body.action === "cancel") return {...turn, state: "cancelled", card: "b"};
+    if (body.action === "retry") return {...item, id: "new"};
     throw Error("consulta obsoleta");
   }});
   await view.find("Cancelar tarefa").click();
   assert.deepEqual(view.calls.at(-1)[2], {id: "id", action: "cancel", card: "a"});
   assert.ok(view.find("Cancelada"));
+  await view.find("Tentar de novo").click();
+  assert.deepEqual(view.calls.at(-1)[2], {id: "id", action: "retry", card: "b"});
+  assert.ok(view.find("Autorizar e iniciar") && !view.find("Tentar de novo"));
   const blocked = await fixture({turns: [{...turn, state: "blocked"}], respond: (_, item) => ({...item, id: "new"})});
   await blocked.find("Tentar de novo").click();
   assert.deepEqual(blocked.calls.at(-1)[2], {id: "id", action: "retry", card: "a"});

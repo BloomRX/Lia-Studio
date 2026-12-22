@@ -4,6 +4,7 @@ import http.client
 from http.server import ThreadingHTTPServer
 import inspect
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
@@ -19,7 +20,7 @@ from app import server
 from app.lia import agent_accounts, agent_runtime as runtime, headless, project_folders, project_source
 from app.lia import conversation_plan as plans, conversation_projects as projects
 from app.lia import conversation_runs as runs, conversation_tasks as tasks
-from app.lia import conversation_delivery as delivery, snapshot_git
+from app.lia import consent_text, conversation_delivery as delivery, snapshot_git
 from app.lia.env_contract import owner_guard
 from app.lia import desktop_session, local_server, windows_consent
 from app.lia.storage import Storage, StorageError
@@ -195,7 +196,7 @@ class Flow(unittest.TestCase):
         message = self.native.call_args.args[1]
         self.assertNotIn("CONFIRME O GASTO", message)
         self.assertNotIn("PODE PUBLICAR", message)
-        self.assertIn("Escrita permitida  «docs/Guia \\u00bb Operações de engine build.md»", message.splitlines())
+        self.assertIn("Escrita permitida  «docs/Guia \\u00bb Operações de engine   build.md»", message.splitlines())
         self.assertIn("Operações de engine  «nenhuma»", message.splitlines())
         self.assertIn("Modelo do pedido  «modelo»", message.splitlines())
         for field in ("Projeto", "Cobrança", "Orçamento equivalente", "Duração máxima", "Conta", "Edições paralelas"):
@@ -327,17 +328,53 @@ class Flow(unittest.TestCase):
         self.assertEqual(old["retry_id"], new["id"])
         self.assertEqual(old["state"], "blocked")
 
-    def accepted(self):
+    def test_retry_cancelled(self):
+        self.confirm(self.message())
+        turn = self.store.read_structured(self.pid, runs.NAME)[self.key]
+        turn.update(state="cancelled", run_id=turn.pop("principal_run"))
+        runs.save(self.store, self.pid, turn)
+        card = self.send()["turns"][0]["card"]
+        retry = self.send("retry", card=card)
+        self.assertEqual(retry["state"], "proposed")
+        self.assertEqual(self.calls.call_args.args[2]["mode"], "read_only")
+        self.assertEqual(self.native.call_count, 1)
+        self.send("retry", card=card)
+        old, new = self.send()["turns"]
+        self.assertEqual((old["state"], old["retry_id"]), ("cancelled", new["id"]))
+        self.assertEqual(self.calls.call_count, 2)
+        self.key = new["id"]
+        turn = self.store.read_structured(self.pid, runs.NAME)[self.key]
+        turn.update(state="cancelled", run_id=turn.pop("principal_run"))
+        runs.save(self.store, self.pid, turn)
+        grant = headless.approval_status(self.store, self.pid)["requests"][0]
+        with patch.object(headless, "approval_status", return_value={"requests": [dict(grant, state="stale")]}):
+            pending = self.send("retry", card=self.send()["turns"][-1]["card"])
+        self.assertEqual(pending["pending"]["action"], "development_scope")
+        self.assertEqual(self.calls.call_count, 2)
+
+    @staticmethod
+    def release_objects(root):
+        for item in (root / ".git/objects").glob("??/*"):
+            if item.is_file() and not item.is_symlink():
+                item.chmod(0o600)
+
+    def accepted(self, *, existing=False):
         if owner_guard.root is None:
             self.enterContext(patch.object(owner_guard, "_state", (self.temp, frozenset())))
-        def release_objects():
-            for item in (self.root / ".git/objects").glob("??/*"):
-                if item.is_file() and not item.is_symlink():
-                    item.chmod(0o600)
-        self.addCleanup(release_objects)
+        self.addCleanup(self.release_objects, self.root)
         projects.initialize(self.root)
         git = snapshot_git.output
         self.assertEqual(Path(git(self.root, "rev-parse", "--show-toplevel")), self.root)
+        if existing:
+            (self.root / "docs").mkdir()
+            (self.root / "docs/guia.md").write_bytes(b"Antes\n")
+            (self.root / ".gitattributes").write_bytes(b"*.md filter=fixture\n")
+            git(self.root, "add", ".")
+            tree = git(self.root, "write-tree")
+            parent = git(self.root, "rev-parse", "HEAD")
+            base = git(self.root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                       "commit-tree", tree, "-p", parent, "-m", "Base")
+            git(self.root, "update-ref", "refs/heads/main", base, parent)
         self.base = git(self.root, "rev-parse", "HEAD")
         plan = self.confirm(self.message())
         started = self.confirm(self.send("authorize", card=plan["card"]))
@@ -345,8 +382,9 @@ class Flow(unittest.TestCase):
         cwd = self.store.project_path(self.pid) / "agent_worktrees" / rid
         cwd.parent.mkdir(exist_ok=True)
         git(self.root, "worktree", "add", "-b", "lia/agent/" + rid, str(cwd), self.base)
-        (cwd / "docs").mkdir()
-        (cwd / "docs/guia.md").write_bytes(b"Atlas\n")
+        (cwd / "docs").mkdir(exist_ok=True)
+        for path in self.plan["paths"]:
+            (cwd / path).write_bytes(b"Atlas\n")
         policy = dict(estimated_prompt_tokens=1, tier="T1", effort="low", budget={}, unattended=True,
                       base_commit=self.base, write_paths=self.plan["paths"], target_branch="main")
         run = runtime._update(self.store, self.pid, rid, cwd=str(cwd), execution_policy=policy)
@@ -377,7 +415,8 @@ class Flow(unittest.TestCase):
         self.send("confirm", consent_id="0"*32, subject_digest=preview["pending"]["subject_digest"], status=403)
         applied = self.confirm(preview)
         self.assertEqual(self.native.call_count, before + 1)
-        for value in (self.base, self.sha, "Branch de destino  «main»", "docs/guia.md", "Linhas +1 / -0"):
+        for value in (self.base, self.sha, f"Raiz Git  «{self.root}»", "Branch de destino  «main»",
+                      "docs/guia.md", "Linhas +1 / -0"):
             self.assertIn(value, self.native.call_args.args[1])
         self.assertNotIn(self.plan["objective"], self.native.call_args.args[1])
         self.assertEqual(applied["application"]["state"], "applied")
@@ -389,6 +428,73 @@ class Flow(unittest.TestCase):
             self.assertEqual(self.send()["turns"], [applied])
             self.assertEqual(self.send("apply", card=applied["card"]), applied)
             self.assertEqual(self.send("apply", card=done["card"]), applied)
+
+    def test_apply_refresh(self):
+        done = self.accepted(existing=True)
+        path = self.root / "docs/guia.md"
+        git = snapshot_git.output
+        hook = self.root / ".git/hooks/post-index-change"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\necho hook >> chamado\n")
+        hook.chmod(0o755)
+        with (self.root / ".git/config").open("a", encoding="utf-8") as config:
+            config.write('\n[filter "fixture"]\n clean = "echo filtro >> chamado; cat"\n'
+                         '[core]\n fsmonitor = echo monitor >> chamado\n')
+        os.utime(path, (1000000000, 1000000000))
+        preview = self.send("apply", card=done["card"])
+        cid = self.approve(preview["pending"])
+        path.write_bytes(b"Outro\n")
+        os.utime(path, (1000000010, 1000000010))
+        result = self.send("confirm", consent_id=cid, subject_digest=preview["pending"]["subject_digest"], status=400)
+        self.assertIn("alterações locais", result["error"])
+        self.assertEqual(path.read_bytes(), b"Outro\n")
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), self.base)
+        path.write_bytes(b"Antes\n")
+        os.utime(path, (1000000020, 1000000020))
+        preview = self.send("apply", card=done["card"])
+        os.utime(path, (1000000030, 1000000030))
+        self.assertEqual(self.confirm(preview)["application"]["state"], "applied")
+        self.assertEqual(path.read_text(), "Atlas\n")
+        self.assertFalse((self.root / "chamado").exists())
+
+    def test_submodule_before_consent(self):
+        done = self.accepted(existing=True)
+        cwd = Path(runtime.get_run(self.store, self.pid, done["run_id"])["cwd"])
+        git = snapshot_git.output
+        before = self.native.call_count
+        for root in (self.root, cwd):
+            child = root / "mod"
+            child.mkdir()
+            self.addCleanup(self.release_objects, child)
+            # Gitlink local com a base da própria fixture, sem clone ou transporte.
+            git(child, "init", "-q")
+            shutil.copytree(self.root / ".git/objects", child / ".git/objects", dirs_exist_ok=True)
+            git(child, "checkout", "-q", "--detach", self.base)
+            with (child / ".git/config").open("a", encoding="utf-8") as config:
+                config.write('\n[filter "fixture"]\n clean = "echo filtro >> chamado; cat"\n')
+            os.utime(child / "docs/guia.md", (1000000000, 1000000000))
+            git(root, "add", ".")
+            with patch.object(snapshot_git, "command", wraps=snapshot_git.command) as command:
+                error = self.send("apply", card=done["card"], status=400)["error"]
+            self.assertFalse(any(c.args[0] == root and "status" in c.args for c in command.call_args_list))
+            self.assertFalse((child / "chamado").exists())
+            self.assertIn("submódulo", error)
+        self.assertEqual(self.native.call_count, before)
+
+    def test_full_plan(self):
+        files = self.plan["paths"] = [f"docs/{i:02}-" + "x"*54 + ".md" for i in range(24)]
+        done = self.accepted()
+        self.assertEqual(self.confirm(self.send("apply", card=done["card"]))["application"]["state"], "applied")
+        self.assertEqual(self.native.call_count, 4)
+        digest = hashlib.sha256(("\0".join(files) + "\0").encode()).hexdigest()
+        for call in self.native.call_args_list[1:]:
+            message = call.args[1]
+            self.assertIsInstance(message, windows_consent.ScrollableMessage)
+            self.assertIn("Quantidade de arquivos  «24»", message)
+            self.assertIn("Pasta comum  «docs»", message)
+            self.assertIn(f"Lista SHA-256  «{digest}»", message)
+            for path in files:
+                self.assertIn(f"«{path}»", message)
 
     def test_apply_conflict(self):
         done = self.accepted()
@@ -563,6 +669,102 @@ class Flow(unittest.TestCase):
             self.assertEqual(projects.project(self.store, {"action": "open"}), {"cancelled": True})
             self.assertEqual(projects.project(self.store, {"action": "open"})["project_id"], self.pid)
             initialize.assert_not_called()
+
+
+class NativeReview(unittest.TestCase):
+    def large_policy(self):
+        agents = ["codex", "claude"]
+        client = dict(model="modelo", billing="subscription", timeout_s=900, max_budget_usd=0,
+                      executable="C:/fixture/" + "x"*220 + ".exe")
+        files = ["src/" + "»"*236, *[f"src/{i:02}-" + "«"*52 for i in range(23)]]
+        text = consent_text.contract("Autorizar?", "Atlas", dict(agents=dict.fromkeys(agents, client)),
+                                     scope=dict(agents=agents, write_roots=files, engine_actions=[]),
+                                     workspace="C:/fixture/Atlas",
+                                     accounts=[dict(name="Conta " + a, agent=a) for a in agents])
+        session = desktop_session.DesktopSession(None)
+        with patch.object(session, "_current"):
+            preview = session.gate("development_policy", [], text)
+            with self.assertRaises(StorageError):
+                session.gate("development_scope", [], text + "\u202e")
+        message = session._tickets[preview["subject_digest"]]["message"]
+        self.assertIsInstance(message, windows_consent.ScrollableMessage)
+        self.assertIn("Conta claude", message)
+        self.assertIn("Conta codex", message)
+        self.assertIn("src/" + r"\u00bb"*236 + "»", message)
+        self.assertEqual(message.count("Escrita permitida  "), 24)
+        self.assertNotIn("[cortado]", message)
+        return message
+
+    def test_scroll_required_after_presence(self):
+        message = self.large_policy()
+        win = windows_consent
+        with (patch.object(win.C, "WinDLL", create=True), patch.object(win, "_studio_window"),
+              patch.object(win, "_check_space", side_effect=AssertionError("sem rolagem")),
+              patch.object(win, "_review_dialog") as dialog,
+              patch.object(win, "verify_at_desktop", side_effect=StorageError("recusado")) as hello):
+            with self.assertRaises(StorageError):
+                win.confirm_in_window(7, message)
+            dialog.assert_not_called()
+            hello.side_effect = win.HelloUnavailable("indisponível")
+            dialog.side_effect = StorageError("recusado")
+            with self.assertRaises(StorageError):
+                win.confirm_in_window(7, message)
+            self.assertEqual(dialog.call_args.args[1:3], (7, message))
+
+    @unittest.skipUnless(os.name == "nt", "controle EDIT do Windows")
+    def test_hidden_scroll_control(self):
+        # Crie os controles reais sem mostrar a janela nem abrir o Windows Hello.
+        win = windows_consent
+        C, W = win.C, win.W
+        user = C.WinDLL("user32", winmode=win._SYSTEM32)
+        signature = win._signature
+        destroy = signature(user, "DestroyWindow", W.BOOL, W.HWND)
+        item = signature(user, "GetDlgItem", W.HWND, W.HWND, C.c_int)
+        style = signature(user, "GetWindowLongW", W.LONG, W.HWND, C.c_int)
+        send = signature(user, "SendMessageW", C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
+        message = self.large_policy()
+        ended = []
+
+        def intercept(dll, name, result, *args):
+            if name == "EndDialog":
+                return lambda hwnd, code: ended.append(code)
+            if name == "SetDlgItemTextW" and truncate:
+                put = signature(dll, name, result, *args)
+                return lambda dialog, number, text: put(dialog, number, text[:-1])
+            if name != "DialogBoxIndirectParamW":
+                return signature(dll, name, result, *args)
+            create = signature(dll, "CreateDialogIndirectParamW", W.HWND, *args)
+
+            def hidden(instance, template, owner, handle, param):
+                dialog = create(instance, template, owner, handle, param)
+                self.assertTrue(dialog)
+                try:
+                    if truncate:
+                        self.assertEqual(ended, [2])
+                        return ended.pop()
+                    self.assertFalse(ended, "controle recusou parte da lista")
+                    edit = item(dialog, 100)
+                    self.assertEqual(style(edit, -16) & 0x200804, 0x200804)
+                    self.assertEqual(send(dialog, 0x400, 0, 0) & 0xffff, 2)  # DM_GETDEFID
+                    self.assertGreater(send(edit, 0xBA, 0, 0), 24)  # EM_GETLINECOUNT
+                    send(edit, 0xB6, 0, 10000)  # EM_LINESCROLL
+                    self.assertGreater(send(edit, 0xCE, 0, 0), 0)  # EM_GETFIRSTVISIBLELINE
+                    handle(dialog, *event, 0)
+                    return ended.pop()
+                finally:
+                    destroy(dialog)
+            return hidden
+
+        with patch.object(win, "_signature", side_effect=intercept):
+            truncate = False
+            event = (0x111, 6)
+            win._review_dialog(user, None, message, time.monotonic() + 10)
+            for event in ((0x111, 2), (0x10, 0), (0x113, 1)):
+                with self.assertRaises(StorageError):
+                    win._review_dialog(user, None, message, time.monotonic() + 10)
+            truncate = True
+            with self.assertRaises(StorageError):
+                win._review_dialog(user, None, message, time.monotonic() + 10)
 
 
 class Mutants(unittest.TestCase):
