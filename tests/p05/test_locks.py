@@ -187,6 +187,9 @@ class AccountUnitTests(unittest.TestCase):
     def test_login_rotation_after_logout(self):
         fixture, _ = project()
 
+        class Previous(type(Path())):
+            """Permite simular a remoção pela CLI mesmo com a pasta protegida no Windows."""
+
         for replaced in (False, True):
             with self.subTest(replaced=replaced):
                 aid, profile = "1" * 32, "2" * 32
@@ -194,12 +197,28 @@ class AccountUnitTests(unittest.TestCase):
                            enabled=True, default=False, subscription_only=True)
                 store = Mock(projects_dir=fixture.projects_dir, stage_lock=threading.RLock())
                 store.read_structured_global.side_effect = lambda _: {"accounts": {aid: row.copy()}}
-                previous = Mock()
-                previous.is_dir.return_value = True
+                previous = Previous(fixture.projects_dir / profile)
+                previous.mkdir(exist_ok=True)
+                previous.is_dir = Mock(return_value=True)
+
+                def profile_path(storage, value, *, create=False, row=None):
+                    path = previous if value == profile else storage.projects_dir / value
+                    if create:
+                        path.mkdir()
+                    return path
+
+                def login(key, agent, action, cmd, cwd, overrides):
+                    self.assertEqual(key, accounts._key(store, aid))
+                    self.assertEqual((agent, action, cmd[-1]), ("codex", "login", "login"))
+                    self.assertNotEqual(cwd, previous)
+                    self.assertEqual(overrides, {"CODEX_HOME": str(cwd)})
+                    self.assertTrue(accounts.profile_lock.busy(previous))
+                    self.assertTrue(accounts.profile_lock.busy(cwd))
 
                 def logout(cmd, cwd, overrides):
                     self.assertEqual(cmd[-1], "logout")
                     self.assertIs(cwd, previous)
+                    self.assertTrue(accounts.profile_lock.busy(previous))
                     self.assertEqual(overrides, {"CODEX_HOME": str(previous)})
                     previous.is_dir.return_value = False
                     if replaced:
@@ -207,9 +226,9 @@ class AccountUnitTests(unittest.TestCase):
                     return Mock(returncode=0)
 
                 with (patch.object(accounts, "find_executable", return_value="codex.exe"),
-                      patch.object(accounts, "profile_path", return_value=previous),
+                      patch.object(accounts, "profile_path", side_effect=profile_path),
                       patch.object(accounts, "_capture", side_effect=logout) as capture,
-                      patch.object(accounts, "_launch_console") as launch,
+                      patch.object(accounts, "_launch_console", side_effect=login) as launch,
                       patch.object(accounts, "_SIGN_INS", set())):
                     args = (store, aid, "login", {"confirm": True}, {})
                     if replaced:
@@ -223,9 +242,14 @@ class AccountUnitTests(unittest.TestCase):
                         saved = store.write_structured_global.call_args.args[1]["accounts"][aid]
                         self.assertNotEqual(saved["profile"], profile)
                         launch.assert_called_once()
+                        new_profile = fixture.projects_dir / saved["profile"]
+                        self.assertEqual(launch.call_args.args[4], new_profile)
+                        self.assertFalse(accounts.profile_lock.busy(new_profile))
                     capture.assert_called_once()
                     previous.is_dir.assert_called_once()
                     self.assertNotIn(accounts._key(store, aid), accounts._IN_USE)
+                    self.assertNotIn(accounts._key(store, aid), accounts._RESERVATIONS)
+                    self.assertFalse(accounts.profile_lock.busy(previous))
 
     def test_m12_rejects_unrelated_failures(self):
         reader = b"\nThread 0x1\n  File a in policy_accounts\n  File h in development_policy"

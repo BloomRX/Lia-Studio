@@ -141,6 +141,9 @@ CHECKS = {
     "hygiene_report": ("Leitura local do relatório de higiene operacional", [sys.executable, "tests/test_hygiene_report.py"]),
     "desktop": ("Shell desktop sem GUI (loopback e encerramento)", [sys.executable, "tests/test_desktop.py"]),
     "desktop_flow": ("Sessão desktop, consentimento, perfis físicos e mutantes", [sys.executable, "tests/p05/test_desktop_flow.py"]),
+    # A classe NativeCLI compila a fixture C# no Job direto de tools/gate_runner.py.
+    "homologa_janela": ("Supervisor da janela e mutantes sem GUI",
+                        [sys.executable, "tests/test_homologa_janela.py", "Supervisor", "Mutants"]),
     "dependency_layers": ("Dependências por camada e Skills sem cópia", [sys.executable, "tests/test_dependency_layers.py"]),
     "parts": ("Cobertura dos blocos curtos", [sys.executable, "tests/test_verify_parts.py"]),
     "compile": ("Compilação sintática", [sys.executable, "-m", "compileall", "-q", "app", "desktop.py"]),
@@ -168,7 +171,7 @@ PARTS = (
 ("Tentativas, fatia vertical e parser Python", ("attempts", "slice", "validation", "run_history", "godot_runs", "editor_runs", "unreal_adapter", "unreal_toolchain_containment", "unreal_build_containment", "unreal_build_execution", "unreal_worker_inputs", "headless", "headless_recovery", "development_policy_cli", "headless_request_cli", "worker_engine", "resource_admission", "admission_queue", "windows_graphics_pressure", "resource_archives", "studio_knowledge", "knowledge_regression", "unreal_development_resources", "unreal_preflight", "unreal_pie", "unreal_package", "unreal_mcp", "unreal_mcp_live", "agent_runtime", "agent_accounts", "codex_transport", "agent_brief")),
     ("CLI/combo declarativo, serviço local falsos, diff e Jobs", ("agent_cli", "combo_policy", "combo_canary", "gateway_models", "legacy_ids", "chat", "conversation_tasks", "conversation_flow", "project_chat", "drafts", "draft_jobs")),
     ("Integração, desktop falso, compilação e UI", ("coord", "coord_alethe", "coord_b", "coord_copy", "coord_mutants", "coord_review", "coord_roles", "coord_roles_mutants", "coord_roles_ui",
-        "integration", "assets", "asset_requests", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "hygiene_report", "desktop", "desktop_flow", "dependency_layers", "parts", "compile", "ui", "preferences", "v2_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "unreal_ui", "js")),
+        "integration", "assets", "asset_requests", "animation", "animation_ui", "forge_animation", "forge_brief", "gameplay_loop", "skills", "start_routes", "start_routes_ui", "windows_evidence", "hygiene_report", "desktop", "desktop_flow", "homologa_janela", "dependency_layers", "parts", "compile", "ui", "preferences", "v2_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "unreal_ui", "js")),
 )
 
 

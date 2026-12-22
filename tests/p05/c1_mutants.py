@@ -15,12 +15,13 @@ COORDINATOR = "env = coordinator_environment(os.environ, port)"
 
 CORPUS = {
     "M13": ("desktop.py", (
-        ('''        with runtime_owner.owned_runtime(projects_dir, httpd, "desktop") as owner:
-            owner.start_http()''',
+        ('''        with runtime_owner.owned_runtime(projects_dir, httpd, "desktop") as owner:''',
          '''        from threading import Thread
         with server.local_server.claim(projects_dir, httpd.server_address), server.storage.bind(server._ServerStorage(projects_dir)):
-            server.configure_local_runtime(httpd, httpd.server_address[0])
-            worker = Thread(target=httpd.serve_forever, daemon=True)
+            server.configure_local_runtime(httpd, httpd.server_address[0])'''),
+        # Preservar a identificação da build entre a reserva e a partida HTTP.
+        ('''            owner.start_http()''',
+         '''            worker = Thread(target=httpd.serve_forever, daemon=True)
             worker.start()'''),
         ('''            webview.start(gui="edgechromium")''',
          '''            webview.start(gui="edgechromium")

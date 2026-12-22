@@ -1147,10 +1147,10 @@ class ProjectHTTP:
     def request(self, method, suffix, body=None, *, pid=None):
         return self.api_request(method, f"/api/projects/{pid or self.pid}{suffix}", body)
 
-    def api_request(self, method, path, body):
+    def api_request(self, method, path, body, *, headers=None):
         conn = HTTPConnection(*self.http.server_address, timeout=LIMIT)
         try:
-            conn.request(method, path, json.dumps(body) if body else None)
+            conn.request(method, path, json.dumps(body) if body else None, headers or {})
             response = conn.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -1170,6 +1170,45 @@ class AdmissionMutants(c4.CorpusCases, unittest.TestCase):
 
 
 class ServerTransitions(ProjectHTTP, unittest.TestCase):
+    def test_window_routes_require_authenticated_window(self):
+        # Inventário nominal do acréscimo ao pin de rotas. O bearer válido
+        # atravessa a guarda externa, mas não substitui a sessão da janela.
+        server = self.server
+        owner = server.local_server.enroll_owner(self.store.projects_dir)
+        session = self.http.desktop_session = server.DesktopSession(self.store.projects_dir)
+        self.addCleanup(session.close)
+        with (server.local_server.claim(self.store.projects_dir, self.http.server_address),
+              patch.object(server.resource_admission, "configure")):
+            server.configure_local_runtime(self.http, "127.0.0.1")
+        window = {"Cookie": session.cookie_name + "=" + session.issue(123),
+                  "Origin": f"http://127.0.0.1:{self.http.server_port}"}
+        chat = f"/api/projects/{self.pid}/conversation"
+        routes = (
+            ("GET", "/api/setup", server.agent_accounts, "discoverable"),
+            ("POST", "/api/setup/accounts/adopt", server.agent_accounts, "adopt"),
+            ("POST", "/api/consents", session, "request"),
+            ("GET", "/api/consents/" + "a" * 32, session, "status"),
+            ("POST", "/api/conversation/projects", server.conversation_projects, "project"),
+            ("GET", chat, server.conversation_tasks, "history"),
+            ("POST", chat, server.conversation_tasks, "transition"),
+        )
+        self.enterContext(patch.object(server.agent_runtime, "discover_clis", return_value={}))
+        self.enterContext(patch.object(server.agent_accounts, "list_accounts", return_value={"accounts": []}))
+        for method, path, target, operation in routes:
+            with self.subTest(method=method, path=path), patch.object(target, operation, return_value={}) as handler:
+                self.assertFalse(server.headless.coordinator_route(method, path.strip("/").split("/")))
+                self.assertEqual(self.api_request(method, path, None)[0], 403)
+                status, denied = self.api_request(method, path, None, headers={"Authorization": "Bearer " + owner})
+                self.assertEqual(status, 403)
+                self.assertEqual(denied["validation"]["field"], "Authorization")
+                foreign = dict(window, Origin="https://fixture.invalid")
+                self.assertEqual(self.api_request(method, path, None, headers=foreign)[0], 403)
+                if method == "POST":
+                    self.assertEqual(self.api_request(method, path, None, headers={"Cookie": window["Cookie"]})[0], 403)
+                handler.assert_not_called()
+                self.assertEqual(self.api_request(method, path, None, headers=window)[0], 200)
+                handler.assert_called_once()
+
     def test_delegation(self):
         with patch.object(self.store, "transition", wraps=self.store.transition) as transition:
             for action, archived in (("archive", True), ("reopen", False)):
@@ -1334,11 +1373,13 @@ class ServerContract(unittest.TestCase):
 
         # Base 72cda21 mais POST /api/storage/accept-index. Preservar ordem e aninhamento.
         expected = {
-            "api_projects": (143, "70bfd538a077dc248b8d690675c377b5300012a80d810f60a50103975a1e9c4f"),
-            # E4/E5: + GET/PUT /api/preferences/roles (condicao de rota GET/PUT e guarda interna de PUT),
-            # cobertas por tests/test_coord_roles.py. As 59 condicoes anteriores seguem identicas.
-            "_dispatch_api": (61, "c0724eadd3c0f8ee9cc9495a4bdf94806392a361a3ae40a5946ddc304970283b"),
-            "_route_admitted": (7, "853994eeac5c3d3b38a4a614d1ef398f8993dd1aa97b086eaf7d31e3931762f6"),
+            # 143 + recusa de engine em projeto genérico + conversation (ramo, GET e POST).
+            "api_projects": (147, "efc3d12a50cc392ffec6da505e8d3da8d892bea804fc2d8683a5eb092985a6f1"),
+            # 61 (inclui GET/PUT de papéis) + 5 rotas globais. Os 7 pares método/rota
+            # exigem janela em test_window_routes_require_authenticated_window.
+            "_dispatch_api": (66, "01a7868858a781537585a0000580901223675ad631cfa43f0581cbb361147486"),
+            # Origem agora é conferida também em GET. A API desktop ganhou a guarda de sessão.
+            "_route_admitted": (7, "8b5b47221429dcccadd4ffc2d10eeac4f95b024a43faf6d34b90cb1782d7ce58"),
         }
         tree = ast.parse(Path(server.__file__).read_bytes())
         actual = {}

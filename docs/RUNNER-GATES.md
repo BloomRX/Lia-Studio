@@ -53,10 +53,15 @@ bloqueia antes de qualquer teste.
 1. O orquestrador lê a declaração literal `PARTS` por AST. Executa
    `verify_alpha.py --part N` uma vez por processo, sempre em série. Confere
    as chaves de `CHECK_RESULT` na ordem declarada e o encerramento do bloco.
-2. Roda diretamente `tests/p05/test_kernel.py`, `test_runtime_owner.py`,
+2. A parte 10 inclui `Supervisor` e `Mutants` de `tests/test_homologa_janela.py`.
+   Em seguida, `homologa_cli` roda a classe `NativeCLI` do mesmo arquivo em
+   um Job exclusivo com TEMP próprio. Ela compila e testa o cliente fictício
+   com o compilador local do .NET Framework, sem abrir a janela e sem ampliar
+   as permissões da bancada P0.5.
+3. Roda diretamente `tests/p05/test_kernel.py`, `test_runtime_owner.py`,
    `test_sandbox.py` e `compat_versions.py` com `-v`. O kernel importa
    `recovery.py`. Esse auxiliar fica fora da lista de scripts.
-3. Roda `tests/p05/history.py` sem filtro para cobrir todas as revisões de
+4. Roda `tests/p05/history.py` sem filtro para cobrir todas as revisões de
    `bench.HISTORY`, inclusive `80e9b54`. Exige o marcador histórico `RED`
    de cada par revisão/caso na ordem de `history.CASES`.
 

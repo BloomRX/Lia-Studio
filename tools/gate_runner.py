@@ -69,6 +69,9 @@ def inventory():
             for i, (_, keys) in enumerate(parts, 1)}
     if any(not job["keys"] for job in plan.values()):
         raise Blocked("parte vazia")
+    # O compilador .NET e o executável da fixture ficam fora da lista de
+    # lançamentos da P05. A classe nativa usa um Job e TEMP exclusivos.
+    plan["homologa_cli"] = {"args": ["tests/test_homologa_janela.py", "NativeCLI", "-v"]}
     for name, file in DIRECT.items():
         plan[name] = {"args": ["tests/p05/" + file, *([] if name == "history" else ["-v"])]}
     plan["history"]["red"] = [f"{ref} {case}" for ref in literal("tests/p05/bench.py", "HISTORY")
@@ -230,10 +233,10 @@ $back = $root.Replace('\','\\') + '\\'
 $slash = $root.Replace('\','/') + '/'
 $here = "(CommandLine LIKE '%$back%' OR CommandLine LIKE '%$slash%')"
 $python = "Name LIKE 'python%.exe'"
-$gate = "CommandLine LIKE '%verify[_]alpha.py%'"
+$gate = "(CommandLine LIKE '%verify[_]alpha.py%' OR CommandLine LIKE '%test[_]homologa[_]janela.py%')"
 $kernel = "(CommandLine LIKE '%p05%test[_]kernel.py%' OR CommandLine LIKE '%p05%test[_]runtime[_]owner.py%' OR CommandLine LIKE '%p05%test[_]sandbox.py%' OR CommandLine LIKE '%p05%compat[_]versions.py%' OR CommandLine LIKE '%p05%history.py%')"
 $engine = "(Name LIKE 'Godot%.exe' OR Name LIKE 'Unreal%.exe' OR Name='Unity.exe' OR (Name='dotnet.exe' AND CommandLine LIKE '%UnrealBuildTool%'))"
-$relative = "(CommandLine LIKE '%[ ""]verify[_]alpha.py%' OR CommandLine LIKE '%[ ""].[/\\]verify[_]alpha.py%' OR CommandLine LIKE '%[ ""]tests[/\\]p05%' OR CommandLine LIKE '%[ ""].[/\\]tests[/\\]p05%')"
+$relative = "(CommandLine LIKE '%[ ""]verify[_]alpha.py%' OR CommandLine LIKE '%[ ""].[/\\]verify[_]alpha.py%' OR CommandLine LIKE '%[ ""]tests[/\\]p05%' OR CommandLine LIKE '%[ ""].[/\\]tests[/\\]p05%' OR CommandLine LIKE '%[ ""]tests[/\\]test[_]homologa[_]janela.py%' OR CommandLine LIKE '%[ ""].[/\\]tests[/\\]test[_]homologa[_]janela.py%')"
 function Measure-GateProcesses([string]$filter) {
     @(Get-CimInstance -Query "SELECT ProcessId FROM Win32_Process WHERE $filter").Count
 }

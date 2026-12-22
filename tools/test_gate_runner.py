@@ -51,6 +51,25 @@ class Rules(unittest.TestCase):
             with self.assertRaises(gate.Blocked):
                 gate.literal("verify_alpha.py", "PARTS")
 
+    def test_window_suite_coverage(self):
+        import verify_alpha
+
+        plan = gate.inventory()
+        for part, key, file in (
+            ("part9", "conversation_tasks", "tests/test_conversation_tasks.py"),
+            ("part9", "conversation_flow", "tests/p05/test_conversation_flow.py"),
+            ("part9", "project_chat", "tests/test_project_chat.cjs"),
+            ("part10", "desktop_flow", "tests/p05/test_desktop_flow.py"),
+            ("part10", "homologa_janela", "tests/test_homologa_janela.py"),
+        ):
+            with self.subTest(suite=key):
+                self.assertIn(key, plan[part]["keys"])
+                self.assertEqual(verify_alpha.CHECKS[key][1][1], file)
+        script = "tests/test_homologa_janela.py"
+        self.assertEqual(verify_alpha.CHECKS["homologa_janela"][1],
+                         [sys.executable, script, "Supervisor", "Mutants"])
+        self.assertEqual(plan["homologa_cli"]["args"], [script, "NativeCLI", "-v"])
+
     def test_external(self):
         for value in ("", "local", gate.ROOT, gate.ROOT / "studio-runner-gates"):
             with self.subTest(value=value), self.assertRaises(gate.Blocked):

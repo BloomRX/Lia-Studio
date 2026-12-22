@@ -52,10 +52,10 @@ def child(case, root, *, timeout=12):
     return result.returncode, result.stdout, result.stderr
 
 
-def call(address, method="GET", path="/api/health", body=None):
+def call(address, method="GET", path="/api/health", body=None, *, headers=None):
     connection = HTTPConnection(*address, timeout=6)
     try:
-        connection.request(method, path, body)
+        connection.request(method, path, body, headers or {})
         response = connection.getresponse()
         return response.status, json.loads(response.read())
     finally:
@@ -238,9 +238,10 @@ def lia_keys(env):
 
 CONTRACT_HASH = "3b990af2492ebfebe44b2e093536b8bd49b253a435f0296b1b4098b6459948c7"
 TOKEN = "X" * 43
+WINDOW_TOKEN = "W" * 43
 VERIFIER = hashlib.sha256(TOKEN.encode("ascii")).hexdigest().encode("ascii")
 OWNER_MARKERS = tuple(value.lower().encode(encoding)
-                      for value in (TOKEN, "LIA_OWNER_TOKEN", "OWNER_CREDENTIAL")
+                      for value in (TOKEN, WINDOW_TOKEN, "LIA_OWNER_TOKEN", "OWNER_CREDENTIAL")
                       for encoding in ("utf-8", "utf-16-le", "utf-16-be"))
 
 
@@ -412,7 +413,10 @@ def desktop_startup(parent, probe=None, *, verifier=VERIFIER):
             raise AssertionError("verificador sintético inativo")
         observed.update(os.environ)
         if probe:
-            probe(httpd.server_address)
+            session = httpd.desktop_session
+            with patch("secrets.token_urlsafe", return_value=WINDOW_TOKEN):
+                cookie = session.cookie_name + "=" + session.issue(123)
+            probe(httpd.server_address, {"Cookie": cookie, "Origin": f"http://127.0.0.1:{httpd.server_port}"})
 
     httpd = None
     view = SimpleNamespace(settings={}, create_window=lambda *a, **kw: None, start=start)
@@ -1078,13 +1082,14 @@ class Unit(Fixture):
         self.assertEqual(len(inherited), 45)
         rows = []
 
-        def probe(address):
+        def probe(address, headers=None):
             self.assertEqual({k: os.environ[k] for k in inherited}, {k: parent[k] for k in inherited})
             base = f"/api/projects/{pid}"
-            status, context = call(address, path=base + "/context")
+            status, context = call(address, path=base + "/context", headers=headers)
             self.assertEqual(status, 200, context)
             self.assertEqual(context["engine"]["candidates"], [{"path": str(binary), "source": "GODOT_EXECUTABLE"}])
-            status, result = call(address, "POST", base + "/assets/resource-catalog/search", '{"text":"Paisagem"}')
+            status, result = call(address, "POST", base + "/assets/resource-catalog/search", '{"text":"Paisagem"}',
+                                  headers=headers)
             self.assertEqual(status, 200, result)
             self.assertEqual([r["resource_id"] for r in result["items"]], ["file:1"])
             rows.append(result["items"])
@@ -1129,7 +1134,7 @@ class Unit(Fixture):
         class Intercepted(OSError):
             pass
 
-        def probe(address=None):
+        def probe(address=None, headers=None):
             captured = []
 
             def intercept(argv, cwd=None, env=None, **kwargs):
@@ -1144,7 +1149,7 @@ class Unit(Fixture):
                   patch.object(hygiene_report, "_cached", None)):
                 if address:
                     for path in (f"/api/projects/{pid}/context", "/api/supervision/hygiene"):
-                        status, payload = call(address, path=path)
+                        status, payload = call(address, path=path, headers=headers)
                         self.assertEqual(status, 200)
                         assert_no_owner(json.dumps(payload), "resposta HTTP")
                 else:
@@ -1182,14 +1187,38 @@ class Unit(Fixture):
                 server.run(port=0, projects_dir=self.root)
                 check_environment(os.environ, "servidor")
 
-            def inspect_desktop(address):
-                probe(address)
+            def inspect_desktop(address, headers):
+                status, denied = call(address, path="/api/supervision/hygiene")
+                self.assertEqual(status, 403)
+                assert_no_owner(json.dumps(denied), "recusa HTTP")
+                probe(address, headers)
                 receipt = stage_receipt(store, pid, self.folder)
                 assert_no_owner(json.dumps(receipt), "recibo")
                 self.assertFalse(receipt["reused"])
                 self.assertEqual(Path(receipt["staged_path"]).read_bytes(), b"<svg/>")
 
-            observed = desktop_startup(parent, inspect_desktop)
+            # O desktop consulta o Git antes de abrir a janela. Exercitar a
+            # construção real do ambiente sem lançar Git com o pai sintético.
+            build = self.folder / "build"
+            (build / ".git").mkdir(parents=True)
+            queries = []
+            run_command = engine_process.run_command
+
+            def revision_git(argv, **kwargs):
+                if argv[:6] != ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(build)]:
+                    return run_command(argv, **kwargs)
+                env = kwargs["env"]
+                self.assertIs(env.profile, Profile.GIT)
+                check_environment(env, "Git da revisão")
+                self.assertEqual(env["PATH"], parent["PATH"])
+                assert_no_owner(json.dumps(argv), "argumentos da revisão")
+                queries.append(argv[6:])
+                return subprocess.CompletedProcess(argv, 0, stdout=b"a" * 40 if argv[6] == "rev-parse" else b"")
+
+            with (patch.object(server, "ROOT_DIR", build),
+                  patch.object(engine_process, "run_command", revision_git)):
+                observed = desktop_startup(parent, inspect_desktop)
+            self.assertEqual(queries, [["rev-parse", "HEAD"], ["status", "--porcelain", "--untracked-files=no"]])
             check_environment(observed, "desktop")
             self.assertEqual({k: observed[k] for k in direct}, direct)
         assert_no_owner(logs.getvalue(), "logs")

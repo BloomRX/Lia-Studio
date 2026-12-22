@@ -902,17 +902,22 @@ class AgentRuntimeTest(unittest.TestCase):
             return [sys.executable, "-I", "-S", "-B", "-c", child, str(ready), mode]
 
         httpd = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), server.Handler))
+        owner = server.local_server.enroll_owner(self.store.projects_dir)
+        httpd.owner_verifier = server.local_server.owner_verifier(self.store.projects_dir, terminal=True)
         worker = threading.Thread(target=httpd.serve_forever, daemon=True)
         worker.start()
         self.addCleanup(httpd.shutdown)
         endpoint = f"/api/projects/{self.pid}/agent-runs"
         status = {"state": "connected", "limits": [1], "_identity": "a" * 64}
 
-        def request(method, suffix="", body=None, *, expected=200):
+        def request(method, suffix="", body=None, *, expected=200, as_owner=False):
             connection = HTTPConnection(*httpd.server_address, timeout=8)
             try:
+                headers = {"Content-Type": "application/json"}
+                if as_owner:
+                    headers["Authorization"] = "Bearer " + owner
                 connection.request(method, endpoint + suffix, body=json.dumps(body) if body is not None else None,
-                                   headers={"Content-Type": "application/json"})
+                                   headers=headers)
                 response = connection.getresponse()
                 payload = json.loads(response.read())
                 self.assertEqual(response.status, expected, payload)
@@ -953,7 +958,11 @@ class AgentRuntimeTest(unittest.TestCase):
             self.assertEqual(request("GET", f"/{rid}/reply")["reply"], "Resposta efêmera da fixture")
             diff = request("GET", f"/{rid}/diff")
             self.assertIn("+editado pela fixture", diff["diff"])
-            verdict = request("POST", f"/{rid}/review", {"decision": "accept", "confirm": True})
+            decision = {"decision": "accept", "confirm": True}
+            denied = request("POST", f"/{rid}/review", decision, expected=403)
+            self.assertEqual(denied["validation"]["field"], "Authorization")
+            self.assertEqual(request("GET", f"/{rid}")["review"], "pending")
+            verdict = request("POST", f"/{rid}/review", decision, as_owner=True)
             self.assertEqual(verdict["commit"], ar._git_out(Path(done["cwd"]), "rev-parse", "--short", "HEAD"))
             self.assertEqual((self.ws / "a.txt").read_text(encoding="utf-8"), "um\n")
 
@@ -982,6 +991,7 @@ class AgentRuntimeTest(unittest.TestCase):
             self.assertEqual(request("GET", f"/{stopped_id}")["status"], "cancelled")
             self.assertEqual(request("GET", f"/{resumed_id}")["resume_of"], stopped_id)
         journal = json.dumps(self.store.read_structured(self.pid, ar.NAME), ensure_ascii=False)
+        self.assertFalse(owner in journal, "credencial sintética no histórico")
         self.assertNotIn("Resposta efêmera", journal)
         self.assertNotIn("Sentinela privada", journal)
 

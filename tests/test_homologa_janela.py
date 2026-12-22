@@ -43,7 +43,7 @@ def prompts():
     }
 
 
-class Supervisor(unittest.TestCase):
+class WindowFixture(unittest.TestCase):
     def folder(self):
         # O mkdir(0700) do TemporaryDirectory no Windows 3.13+ restringe o segundo SID da bancada.
         folder = Path(tempfile.gettempdir()).resolve() / ("homologa-" + uuid.uuid4().hex)
@@ -51,6 +51,8 @@ class Supervisor(unittest.TestCase):
         self.addCleanup(shutil.rmtree, folder)
         return folder
 
+
+class Supervisor(WindowFixture):
     def test_paths_without_is_junction(self):
         out = self.folder()
         with self.subTest(path="externo"):
@@ -98,8 +100,13 @@ class Supervisor(unittest.TestCase):
             self.assertNotIn(private, str(child))
 
     def test_reject_git_and_missing_profile(self):
+        repo = self.folder()
+        (repo / "tools").mkdir()
+        with patch.object(h, "REPO", repo), self.assertRaises(RuntimeError):
+            h.external(repo / "tools")
+        (repo / ".git").mkdir()
         with self.assertRaises(RuntimeError):
-            h.external(h.REPO / "tools")
+            h.external(repo / "tools")
         env = h.environment(h.REPO, Path("system"), Path("git/bin/git.exe"))
         self.assertFalse({"CODEX_HOME", "CLAUDE_CONFIG_DIR", "NVM_HOME", "PYTHONPATH",
                           "HTTP_PROXY", "HTTPS_PROXY"} & env.keys())
@@ -243,6 +250,10 @@ class Supervisor(unittest.TestCase):
                 self.assertEqual([item.args[0] for item in record.call_args_list],
                                  expected if missing == "aceite" else expected + ["conflito", "aplicar"])
                 window.resize.assert_any_call(760, 700)
+
+
+class NativeCLI(WindowFixture):
+    """O runner supervisiona o compilador da fixture em TEMP próprio, fora da P05."""
 
     if os.name == "nt":
         def check_adoption(self, root, env, exe):
