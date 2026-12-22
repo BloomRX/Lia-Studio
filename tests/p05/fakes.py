@@ -175,6 +175,11 @@ class FaultProxy:
 
 
 def cli(name, *args):
+    if sandbox.SUITE == "test_conversation_flow":
+        from p05.test_conversation_flow import codex
+        if name != "codex":
+            raise SystemExit(2)
+        return codex(args)
     if name == "lia-agenthub":
         if args != ("higiene", "--once", "--json"):
             raise SystemExit(2)

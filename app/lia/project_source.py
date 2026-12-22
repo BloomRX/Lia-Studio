@@ -121,7 +121,7 @@ def find_link(storage, descriptor, kind):
     return matches[0] if matches else None
 
 
-def link(storage, body, *, expected_digest=None):
+def link(storage, body, *, expected_digest=None, new_project=None):
     if type(body) is not dict or body.keys() != {"path"}:
         raise StorageError("informe somente o caminho da pasta ou do descritor")
     descriptor, kind, root, digest = inspect_link(storage, body["path"])
@@ -129,6 +129,11 @@ def link(storage, body, *, expected_digest=None):
         raise StorageError("o descritor mudou durante a confirmação; gere outra prévia")
     source = {"engine": kind, "descriptor": str(descriptor)}
     with storage.stage_lock:
+        if new_project is not None:
+            if kind != "generic" or find_link(storage, descriptor, kind):
+                raise StorageError("A pasta do projeto mudou ou já foi vinculada.")
+            entry = storage.create_project(root.name, source=source, **new_project)
+            return _result(entry, created=True)
         if existing := find_link(storage, descriptor, kind):
             if not existing.get("source"):
                 existing = storage.bind_project_source(existing["id"], source)

@@ -72,7 +72,8 @@ class DesktopSession:
             if ticket["until"] <= now and ticket["state"] in ("preview", "pending", "approved"):
                 ticket.update(state="expired", reason="A confirmação expirou.")
 
-    def gate(self, action, subject, description, consent_id=None, *, require=False, implicit=False):
+    def gate(self, action, subject, description, consent_id=None, *, require=False, implicit=False,
+             subject_digest=None):
         """Return a preview, or consume exactly one approval of the recomputed subject."""
         fingerprint = _digest([action, subject])
         with self._lock:
@@ -80,8 +81,9 @@ class DesktopSession:
             if consent_id is not None and (type(consent_id) is not str or not consent_id):
                 raise _denied()
             if consent_id or require or implicit:
-                for ticket in self._tickets.values():
+                for digest, ticket in self._tickets.items():
                     if (ticket["state"] == "approved" and ticket["fingerprint"] == fingerprint
+                            and (subject_digest is None or subject_digest == digest)
                             and (consent_id is None or ticket["id"] == consent_id)):
                         ticket.update(state="expired", reason="Confirmação já utilizada.")
                         return None

@@ -163,7 +163,8 @@ def prepare(policy, args, cwd, env):
         if not archive and args not in (["-C", str(REPO), "ls-files", "-z"], [*prefix, "rev-parse", "HEAD"],
                         [*prefix, "status", "--porcelain", "--untracked-files=no"]):
             policy.deny("git checkout")
-    elif (not _local(target, root) or not _allowed(rest, target, root, literal=literal)
+    elif (not _local(target, root) or not (_allowed(rest, target, root, literal=literal)
+          or policy.suite == "test_conversation_flow" and target == root / "Atlas" and _new_project(rest))
           or not _local_repository(target, root)):
         policy.deny("git argumentos")
 
@@ -179,3 +180,12 @@ def prepare(policy, args, cwd, env):
             policy.deny("git ambiente")
     env.update(safe)
     return [policy.git, *args], root if cwd == REPO else cwd, env
+
+
+def _new_project(args):
+    """Somente o histórico vazio da pasta nova usada na prova de integração."""
+    return (args == ["init", "--template=", "--initial-branch=main"]
+            or len(args) == 4 and _HASH.fullmatch(args[1]) and args[0] == "commit-tree"
+            and args[2:] == ["-m", "Projeto criado pelo Lia Studio"]
+            or len(args) == 4 and args[:2] == ["update-ref", "refs/heads/main"]
+            and _HASH.fullmatch(args[2]) and args[3] == "0" * len(args[2]))

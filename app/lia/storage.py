@@ -84,6 +84,7 @@ STRUCTURED_FILES = [
     "agent_chains.json",
     "agent_runtime_config.json",
     "coordinator_requests.json",
+    "conversation.json",
     "run_history.json",  # evidências e revisões de execuções
     "validation_sessions.json",  # processos de análise sintática, separados da simulação
     "code_changes.json",  # alterações assistidas após diff e confirmação
@@ -211,7 +212,7 @@ def _external_accounts(name, data):
 def _decode_json(text: str, name: str) -> Any:
     """Lê v1 sem envelope e v2 com envelope, sem regravar ao ler."""
     try:
-        if name in (ROLES_FILE, CAPABILITIES_FILE):
+        if name in (ROLES_FILE, CAPABILITIES_FILE, "conversation.json"):
             from .coord.policy import _unique
             raw = json.loads(text, object_pairs_hook=_unique)
         else:
@@ -251,6 +252,9 @@ def _decode_json(text: str, name: str) -> Any:
     if name in (ROLES_FILE, CAPABILITIES_FILE):
         from . import coordination_profiles
         coordination_profiles.validate(raw, name)
+    if name == "conversation.json":
+        from . import conversation_runs
+        conversation_runs.validate(raw)
     return raw
 
 

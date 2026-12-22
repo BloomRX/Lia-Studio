@@ -575,7 +575,7 @@ def summarize_stream(agent: str, head: str, tail: str) -> dict:
 
 
 def final_text(agent: str, head: str, tail: str) -> str:
-    """Última resposta do agente (só para handoff em memória; nunca persistida)."""
+    """Extrai a última resposta para handoff. O Chat trata seus turnos separadamente."""
     last = ""
     for chunk in (head, tail):
         for line in chunk.splitlines():
@@ -1193,6 +1193,13 @@ def _publish_run(storage, pid, rid, state, result, diff, violation):
             result["budget_observation"] = {**totals, "limit": limit,
                 "observed_excess": max(0, totals["reported_tokens"] - limit)}
         _update(storage, pid, rid, state=state, result=result, review=review, finished_at=godot_runs._now())
+        if state == "completed":
+            from . import conversation_runs
+            try:
+                conversation_runs.finished(storage, pid, {**current, "state": state, "result": result})
+            except (StorageError, OSError, ValueError, KeyError, TypeError):
+                # Falha de persistência da conversa não muda o recibo da execução.
+                logging.getLogger(__name__).warning("Não foi possível atualizar a conversa do projeto.")
 
 
 def _native_session_metadata(storage, agent, cfg_agent, account, session):

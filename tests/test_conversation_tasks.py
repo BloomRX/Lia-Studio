@@ -1,0 +1,375 @@
+"""Fluxo B com índice, política, tarefas e recibos reais. Sem provedor nem janela nativa."""
+import hashlib
+import http.client
+from http.server import ThreadingHTTPServer
+import inspect
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app import server
+from app.lia import agent_accounts, agent_runtime as runtime, headless, project_folders, project_source
+from app.lia import conversation_plan as plans, conversation_projects as projects
+from app.lia import conversation_runs as runs, conversation_tasks as tasks
+from app.lia import desktop_session, local_server, windows_consent
+from app.lia.storage import Storage, StorageError
+
+
+class Flow(unittest.TestCase):
+    def setUp(self):
+        self.temp = Path(tempfile.gettempdir()).resolve() / ("lia-chat-" + uuid.uuid4().hex)
+        self.temp.mkdir()
+        self.addCleanup(shutil.rmtree, self.temp)
+        self.enterContext(patch.object(Path, "home", return_value=self.temp))
+        self.enterContext(patch.object(agent_accounts, "_local_profile_base", return_value=self.temp / "profiles"))
+        self.enterContext(patch.object(agent_accounts, "_AUTH", {}))
+        self.enterContext(patch.object(agent_accounts, "probe", side_effect=AssertionError("CLI real")))
+        self.enterContext(patch.object(project_folders, "inside_worktree", return_value=False))
+        self.store = Storage(self.temp / "store")
+        self.root = self.temp / "repo"
+        self.root.mkdir()
+        self.pid = self.store.create_project("Atlas", project_type="app",
+                                             source=dict(engine="generic", descriptor=str(self.root)))["id"]
+        (self.root / ".git").mkdir()
+        self.enterContext(patch.object(project_source, "repository", return_value=str(self.root)))
+        exe = self.temp / "codex.exe"
+        exe.touch(mode=0o700)
+        self.enterContext(patch.object(runtime, "discover_clis", return_value={"codex": str(exe)}))
+        aid = agent_accounts.create(self.store, dict(agent="codex", name="Oficina"))["id"]
+        agent_accounts._remember_identity(self.store, aid, {"state": "connected", "_identity": "a"*64})
+        agent_accounts.update(self.store, aid, dict(name="Oficina", enabled=True, default=True, subscription_only=True))
+        self.choice = dict(agent="codex", account_id=aid, model="modelo", effort="low")
+        self.plan = dict(agent="codex", account_id=aid, objective="Revisar o guia", mode="edit",
+                         paths=["docs/guia.md"], verify="Conferir os links.")
+        available = dict(selection=self.choice, available=True)
+        self.preferences = dict(chat=available, coordinator=available, executors=[available])
+        self.enterContext(patch.object(plans.profiles, "preferences", return_value={"roles": self.preferences}))
+        self.enterContext(patch.object(runtime, "_task_references", return_value=([], [])))
+        self.native = self.enterContext(patch.object(windows_consent, "confirm_in_window", return_value=None))
+        self.http = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), server.Handler))
+        session = self.http.desktop_session = desktop_session.DesktopSession(self.store.projects_dir)
+        self.addCleanup(session.close)
+        with local_server.claim(self.store.projects_dir, self.http.server_address):
+            session.credential = local_server.ensure_desktop_owner(self.store.projects_dir)
+        self.headers = {"Cookie": session.cookie_name + "=" + session.issue(1),
+                        "Origin": f"http://127.0.0.1:{self.http.server_port}"}
+        thread = threading.Thread(target=lambda: self.http.serve_forever(.01), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(self.http.shutdown)
+        self.enterContext(patch.object(server, "storage", self.store))
+        self.calls = self.enterContext(patch.object(runtime, "run", side_effect=self.start))
+        self.enterContext(patch.object(runtime, "_handoff", {}))
+        self.key = "1"*32
+        self.path = "/api/projects/" + self.pid + "/conversation"
+
+    def start(self, store, pid, data, **kwargs):
+        grant = kwargs["authorize_start"](runtime._load_config(store, pid))
+        self.assertEqual(grant, kwargs["authority"])
+        records = runtime._load(store, pid)
+        rid = "%012x" % (len(records) + 1)
+        record = {k: data[k] for k in ("agent", "mode", "task_id", "module_id", "workspace")}
+        record.update(id=rid, branch="lia/agent/" + rid, cwd=str(self.root), state="running", result=None,
+                      prompt_sha256="a"*64, review=None, started_at="now", finished_at=None, resume_of="")
+        store.write_history(pid, runtime.NAME, [*records, record])
+        runtime._handoff[runtime._key(store, pid, rid)] = json.dumps(self.plan) if data["mode"] == "read_only" else "Feito."
+        diff = None
+        if data["mode"] == "edit":
+            folder = store.project_path(pid) / "agent_diffs"
+            folder.mkdir(exist_ok=True)
+            raw = b"-antes\n+depois\n"
+            (folder / (rid + ".diff")).write_bytes(raw)
+            diff = dict(files=self.plan["paths"], stat="1 arquivo", diff_sha256=hashlib.sha256(raw).hexdigest())
+        runtime._publish_run(store, pid, rid, "completed", {"code": "exit_zero"}, diff, None)
+        return {"id": rid}
+
+    def call(self, path, body=None, status=200, window=True):
+        conn = http.client.HTTPConnection(*self.http.server_address, timeout=5)
+        try:
+            conn.request("POST" if body else "GET", path, json.dumps(body) if body else None,
+                         self.headers if window else {})
+            response = conn.getresponse()
+            result = json.loads(response.read())
+            self.assertEqual(response.status, status, result)
+            return result
+        finally:
+            conn.close()
+
+    def send(self, action=None, *, status=200, window=True, **data):
+        body = dict(action=action, id=self.key, **data) if action else None
+        return self.call(self.path, body, status, window)
+
+    def message(self, kind="task"):
+        return self.send("message", message="Organize o guia", selection=self.choice, kind=kind, confirm=True)
+
+    def approve(self, pending):
+        cid = self.call("/api/consents", pending)["id"]
+        for _ in range(100):
+            state = self.call("/api/consents/" + cid)["state"]
+            if state != "pending":
+                break
+            time.sleep(.01)
+        self.assertEqual(state, "approved")
+        return cid
+
+    def confirm(self, turn):
+        pending = turn["pending"]
+        cid = self.approve(pending)
+        result = self.send("confirm", consent_id=cid, subject_digest=pending["subject_digest"])
+        self.assertEqual(self.call("/api/consents/" + cid)["state"], "expired")
+        return result
+
+    def test_window(self):
+        self.send(window=False, status=403)
+        self.http.coordinator_only = True
+        self.send(status=403)
+        self.http.coordinator_only = False
+        del self.http.desktop_session
+        self.send(status=403)
+
+    def test_policy_and_reopen(self):
+        read = self.message()
+        self.assertEqual(read["state"], "requested")
+        self.assertEqual(self.message(), read)
+        self.assertFalse(self.calls.called)
+        self.send("confirm", consent_id="http", subject_digest=read["pending"]["subject_digest"], status=403)
+        self.assertFalse(self.calls.called)
+        plan = self.confirm(read)
+        self.assertEqual(plan["state"], "proposed")
+        self.assertEqual(plan["plan"], self.plan)
+        self.assertEqual(runtime.get_contract(self.store, self.pid)["edit_roots"], [])
+        self.assertEqual(self.calls.call_args.args[2]["mode"], "read_only")
+        self.assertNotIn("profile", json.dumps(plan))
+        self.assertNotIn("binding", json.dumps(plan))
+        self.assertNotIn("Responda somente", (self.store.project_path(self.pid) / runs.NAME).read_text("utf8"))
+        runtime._handoff.clear()
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            self.assertEqual(self.send()["turns"], [plan])
+        self.send("authorize", card=plan["card"], paths=["."], status=400)
+        preview = self.send("authorize", card=plan["card"])
+        self.assertEqual(self.calls.call_count, 1)
+        self.send("confirm", consent_id="1", subject_digest=preview["pending"]["subject_digest"], status=403)
+        started = self.confirm(preview)
+        self.assertEqual(started["state"], "verifying")
+        self.assertEqual(self.calls.call_args.args[2]["write_paths"], self.plan["paths"])
+        self.assertEqual(self.calls.call_args.args[2]["account_id"], self.choice["account_id"])
+        self.assertEqual(self.calls.call_args.args[2]["model"], "modelo")
+        self.send("authorize", card=plan["card"])
+        self.send("confirm", consent_id="2", subject_digest=preview["pending"]["subject_digest"])
+        self.assertEqual(self.calls.call_count, 2)
+        review = self.send("refresh")
+        self.assertEqual(review["state"], "review")
+        self.assertEqual(review["files"], self.plan["paths"])
+        run = runtime.get_run(self.store, self.pid, review["run_id"])
+        with patch.object(headless, "_technical_scope", return_value=(run, review["diff_sha256"])), \
+                patch.object(headless, "review_edit") as technical, patch.object(headless, "accept_as_owner") as owner:
+            consent = self.send("accept", card=review["card"])
+            self.assertFalse(technical.called or owner.called)
+            done = self.confirm(consent)
+            self.assertEqual(done["state"], "completed")
+            self.send("accept", card=review["card"])
+            technical.assert_called_once()
+            owner.assert_called_once()
+        self.key = "2"*32
+        again = self.message()
+        self.assertEqual(again["state"], "proposed")
+        self.assertEqual(self.send("authorize", card=again["card"])["state"], "verifying")
+        self.assertEqual(self.native.call_count, 3)
+
+    def test_invalid_plan(self):
+        malformed = [dict(self.plan, **change) for change in (
+            dict(agent="claude"), dict(account_id="b"*32), dict(mode="read_only"), dict(mode="write"),
+            dict(authority_id="sim"), dict(verify=""), dict(objective="ok\nmais"), dict(paths=[]),
+            dict(paths=["guiа\u202e.md"]), dict(paths=["C:/dados"]), dict(paths=["a/../b"]),
+            dict(paths=[".git/config"]), dict(paths=[".env"]), dict(paths=[".codex/nota"]),
+            dict(paths=["docs", "docs/a"]), dict(paths="a"))]
+        for value in [*map(json.dumps, malformed), '{"agent":"x",' + json.dumps(self.plan)[1:], "texto"]:
+            with self.subTest(value=value), self.assertRaises(StorageError):
+                plans.parse(value, self.choice)
+        self.plan["paths"] = ["../fora"]
+        self.assertEqual(self.confirm(self.message())["state"], "blocked")
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_read_and_adjust(self):
+        self.plan.update(paths=[], mode="read_only")
+        turn = self.confirm(self.message())
+        stopped = self.send("adjust", card=turn["card"])
+        self.assertEqual(stopped["state"], "discarded")
+        self.send("authorize", card=turn["card"])
+        self.assertEqual(self.calls.call_count, 1)
+        self.key = "2"*32
+        turn = self.message()
+        self.assertEqual(self.send("authorize", card=turn["card"])["state"], "completed")
+        self.assertNotIn("write_paths", self.calls.call_args.args[2])
+        self.assertEqual(self.native.call_count, 1)
+
+    def test_changed_account(self):
+        plan = self.confirm(self.message())
+        self.preferences["executors"] = [dict(available=True, selection=dict(self.choice, effort="high"))]
+        self.send("authorize", card=plan["card"], status=400)
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_codex_before_interactive_claude(self):
+        claude = dict(available=True, selection=dict(self.choice, agent="claude"))
+        self.preferences["executors"].insert(0, claude)
+        self.assertEqual(plans.roles(self.store, "task")["executor"]["agent"], "codex")
+        self.preferences["executors"] = [claude]
+        with self.assertRaisesRegex(StorageError, "terminal interativo"):
+            plans.roles(self.store, "task")
+        self.send("message", message="Organize", selection=self.choice, kind="task", confirm=True, status=400)
+        self.native.assert_not_called()
+        self.calls.assert_not_called()
+
+    def test_profile_change_and_stale_preview(self):
+        plan = self.confirm(self.message())
+        preview = self.send("authorize", card=plan["card"])
+        pending = preview["pending"]
+        headless.decide_approval(self.store, self.pid, headless.approval_status(
+            self.store, self.pid)["requests"][0]["id"], {"decision": "revoke"})
+        cid = self.approve(pending)
+        self.send("confirm", consent_id=cid, subject_digest=pending["subject_digest"], status=403)
+        self.assertEqual(self.calls.call_count, 1)
+        self.assertEqual(self.call("/api/consents/" + cid)["state"], "approved")
+        account = agent_accounts.get_selection(self.store, self.choice["account_id"], "codex")
+        with patch.object(agent_accounts, "get_selection", return_value=dict(account, profile="f"*32)):
+            self.send("authorize", card=plan["card"], status=400)
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_restart_during_launch(self):
+        proposal = self.confirm(self.message())
+        item = self.store.read_structured(self.pid, runs.NAME)[self.key]
+        item.pop("principal_run")
+        item.pop("plan")
+        item["state"] = "starting"
+        runs.save(self.store, self.pid, item)
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            self.assertEqual(self.send("refresh"), proposal)
+        self.assertEqual(self.calls.call_count, 1)
+        item["id"] = self.key = "2"*32
+        runs.save(self.store, self.pid, item)
+        self.assertEqual(self.send("refresh")["state"], "blocked")
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_queue_and_interruption(self):
+        self.confirm(self.message())
+        item = self.store.read_structured(self.pid, runs.NAME)[self.key]
+        item.update(state="working", run_id=item.pop("principal_run"))
+        item.pop("plan")
+        runs.save(self.store, self.pid, item)
+        for status, expected in [("queued", "queued"), ("running", "working"), ("interrupted", "blocked")]:
+            with patch.object(runtime, "get_run", return_value=dict(status=status)):
+                self.assertEqual(self.send("refresh")["state"], expected)
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_corrupt_diff(self):
+        plan = self.confirm(self.message())
+        started = self.confirm(self.send("authorize", card=plan["card"]))
+        diff = self.store.project_path(self.pid) / "agent_diffs" / (started["run_id"] + ".diff")
+        diff.write_bytes(b"divergente")
+        blocked = self.send("refresh")
+        self.assertEqual(blocked["state"], "blocked")
+        self.assertNotIn("pending", self.send("accept", card=blocked["card"]))
+
+    def test_chat_context_and_no_implicit_task(self):
+        first = self.confirm(self.message("chat"))
+        self.assertEqual(first["state"], "completed")
+        self.assertNotIn("plan", first)
+        self.key = "2"*32
+        self.assertEqual(self.message("chat")["state"], "completed")
+        self.assertIn(first["answer"], self.calls.call_args.args[2]["prompt"])
+        self.assertEqual(self.native.call_count, 1)
+
+    def test_real_folder_not_a_file(self):
+        (self.root / "docs").mkdir()
+        self.plan["paths"] = ["docs"]
+        self.assertEqual(self.confirm(self.message())["state"], "blocked")
+
+    def test_exact_paths(self):
+        scope = dict(conversation_mode="edit", agents=["codex"], account_ids=["x"],
+                     engine_actions=[], write_roots=["docs"])
+        self.assertFalse(headless._development_scope_covers(scope, "codex", "x", ["docs/b"], "req", "edit"))
+        self.assertFalse(headless._development_scope_covers(scope, "codex", None, ["docs"], "req", "edit"))
+
+    def test_local(self):
+        with patch.object(tasks.local_model_chat, "chat", return_value={"answer": "Um guia"}) as chat:
+            self.send("message", message="Como começar?", selection="local", kind="local", confirm=False, status=400)
+            for _ in range(2):
+                self.assertEqual(self.send("message", message="Como começar?", selection="local",
+                                           kind="local", confirm=True)["answer"], "Um guia")
+            chat.assert_called_once()
+        self.assertFalse(self.calls.called)
+
+    def test_tampered_plan_cannot_run(self):
+        plan = self.confirm(self.message())
+        path = self.store.project_path(self.pid) / runs.NAME
+        data = json.loads(path.read_text("utf8"))
+        data["data"][self.key]["plan"]["agent"] = "claude"
+        path.write_text(json.dumps(data), encoding="utf8")
+        self.send("authorize", card=plan["card"], status=400)
+        self.assertEqual(self.calls.call_count, 1)
+
+    def test_create(self):
+        body = dict(action="create", name="Exemplo", project_type="app", start_route="guided")
+        new = self.temp / "Exemplo"
+        with patch.object(projects, "choose_folder", return_value=self.temp), \
+                patch.object(projects.snapshot_git, "output", return_value="a"*40) as git, \
+                patch.object(project_source, "inspect_link", return_value=(new, "generic", new, "b"*64)):
+            result = projects.project(self.store, body)
+            self.assertEqual(self.store.get_entry(result["project_id"])["source"]["descriptor"], str(new))
+            self.assertEqual(git.call_args_list[0].args[1], "init")
+            self.assertEqual(git.call_args_list[-1].args[1], "update-ref")
+            with self.assertRaises(StorageError):
+                projects.project(self.store, body)
+            with self.assertRaises(StorageError):
+                projects.project(self.store, dict(body, name="../fora"))
+            self.assertEqual(git.call_count, 4)
+
+    def test_native_open_or_cancel(self):
+        with patch.object(projects, "choose_folder", side_effect=[None, self.root]), \
+                patch.object(projects, "initialize") as initialize:
+            self.assertEqual(projects.project(self.store, {"action": "open"}), {"cancelled": True})
+            self.assertEqual(projects.project(self.store, {"action": "open"})["project_id"], self.pid)
+            initialize.assert_not_called()
+
+
+class Mutants(unittest.TestCase):
+    def test_mutations(self):
+        for module, name, old, new, case in [
+            (plans, "parse", 'plan["account_id"] != executor["account_id"]', "False", "invalid_plan"),
+            (plans, "parse", 'plan["agent"] != executor["agent"]', "False", "invalid_plan"),
+            (plans, "parse", "object_pairs_hook=_unique", "object_pairs_hook=dict", "invalid_plan"),
+            (plans, "parse", 'if plan["paths"] != []:', "if False:", "invalid_plan"),
+            (plans, "parse", 'runtime.SECRET_NAMES.search(part)', "False", "invalid_plan"),
+            (plans, "check_files", "stat.S_ISREG(mode)", "True", "real_folder_not_a_file"),
+            (runs, "refresh", 'runtime.read_diff(store, pid, run["id"])', "pass", "corrupt_diff"),
+            (runs, "refresh", 'run["status"] == "queued"', "False", "queue_and_interruption"),
+            (runs, "refresh", 'if not turn.get("run_id"):', 'if not turn.get("run_id") or True:', "restart_during_launch"),
+            (runs, "_finish", 'turn["kind"] == "task"', "False", "policy_and_reopen"),
+            (tasks, "_consent", "pending = window_consent(",
+             'pending = None if body["action"] == "confirm" else window_consent(', "policy_and_reopen"),
+            (tasks, "_policy", "if any(turn[key] != value for key, value in roles.items()):", "if False:", "changed_account"),
+            (headless, "_development_scope_covers", 'if "conversation_mode" in scope:', "if False:", "exact_paths"),
+            (projects, "initialize", 'git(folder, "init",', 'git(folder, "status",', "create"),
+        ]:
+            with self.subTest(name=name, old=old):
+                function = getattr(module, name)
+                source = inspect.getsource(function)
+                self.assertEqual(source.count(old), 1)
+                namespace = {}
+                exec(compile(source.replace(old, new), "<mutante>", "exec"), function.__globals__, namespace)
+                with patch.object(module, name, namespace[name]):
+                    result = Flow("test_" + case).run()
+                self.assertFalse(result.errors, result.errors)
+                self.assertTrue(result.failures, "sobreviveu " + old)
+
+
+if __name__ == "__main__":
+    unittest.main()
