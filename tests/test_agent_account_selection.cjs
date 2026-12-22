@@ -42,7 +42,7 @@ const text = root => (root.textContent || "") + root.children.map(child => child
 async function fixture(accounts = rows, runs = [prior], archived = false, startError = null, {
   preferences = new Map(), approvals = [{action: "development_scope", state: "approved"}],
   continueError = null, modules = [], pid = "project", queueDelegation = false, confirmAction = () => true,
-  tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]], game = true,
+  tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]], game = true, consent,
 } = {}) {
   const requests = [];
   let available = true;
@@ -51,7 +51,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   const confirmDialog = [];
   let refreshRuns;
   const context = {
-    window: {}, document: {getElementById: () => root, createElement: tag => new Element(tag)}, Option,
+    window: {LiaConversation: {consent}}, document: {getElementById: () => root, createElement: tag => new Element(tag)}, Option,
     localStorage: {getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value)},
     confirm: message => { confirmDialog.push(message); return confirmAction(); }, toast() {},
     setTimeout: callback => { refreshRuns = callback; return 1; }, clearTimeout() {},
@@ -63,6 +63,8 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
       if (url === "/api/agent-accounts") {
         if (!available) return {ok: false, json: async () => ({error: "Cadastro offline"})};
         data = {accounts: liveAccounts};
+      } else if (url.endsWith("/agent-runtime") && method === "PUT" && consent && !body.consent_id) {
+        data = {state: "preview", action: "runtime_config", subject_digest: "digest"};
       } else if (url.endsWith("/agent-runtime")) data = {revision: "rev", enabled: true, agents: {}};
       else if (url.endsWith("/approvals")) data = {requests: approvals};
       else if (url.endsWith("/agent-runs/prior/continue") && method === "POST") {
@@ -122,6 +124,19 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
 }
 
 (async () => {
+  for (const denied of [false, true]) {
+    const contract = await fixture(rows, [], false, null, {consent: async pending => {
+      assert.equal(pending.action, "runtime_config");
+      assert.equal(pending.subject_digest, "digest");
+      if (denied) throw Error("Recusado");
+      return "native";
+    }});
+    await contract.button("Aprovar e salvar contrato").onclick();
+    const writes = contract.requests.filter(r => r.method === "PUT");
+    assert.equal(writes.length, denied ? 1 : 2);
+    if (denied) assert.match(text(contract.root), /Recusado/);
+    else assert.deepEqual(writes[1].body, {...writes[0].body, consent_id: "native"});
+  }
   const f = await fixture();
   const agent = f.control("Agente");
   const account = f.control("Conta");

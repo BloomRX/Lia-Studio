@@ -22,6 +22,10 @@ class HelloUnavailable(StorageError):
     """Ausência do dispositivo ou da configuração. Recusa nunca faz fallback."""
 
 
+class SummaryTooLarge(StorageError):
+    """A complete summary would not fit the current monitor."""
+
+
 def _signature(dll, name, result, *args):
     function = getattr(dll, name)
     function.argtypes = args
@@ -80,12 +84,13 @@ def require_current_file_owner(path):
             free(descriptor)
 
 
-def _verification_result(operation):
+def _verification_result(operation, deadline=None):
     info = _PTR()
     query = _method(operation, 0, _HRESULT, C.c_char_p, C.POINTER(_PTR))
     _check(query(operation, _ASYNC_INFO, C.byref(info)))
     status = C.c_int()
-    deadline = monotonic() + 120
+    if deadline is None:
+        deadline = monotonic() + 120
     try:
         get_status = _method(info, 7, _HRESULT, C.POINTER(C.c_int))
         while True:
@@ -99,7 +104,7 @@ def _verification_result(operation):
             raise StorageError("o Windows Hello não confirmou a redefinição")
         result = C.c_int()
         _check(_method(operation, 8, _HRESULT, C.POINTER(C.c_int))(operation, C.byref(result)))
-        if result.value in (1, 2):  # DeviceNotPresent, NotConfiguredForUser
+        if result.value in (1, 2, 3):  # DeviceNotPresent, NotConfiguredForUser, DisabledByPolicy
             raise HelloUnavailable("Windows Hello indisponível para esta conta")
         if result.value != 0:  # UserConsentVerificationResult.Verified
             raise StorageError("o Windows Hello não confirmou a operação")
@@ -118,21 +123,52 @@ def _studio_window(user32, hwnd):
         raise StorageError("traga a janela do Lia Studio para a frente e tente novamente")
 
 
-def confirm_in_window(hwnd, message):
+def _check_space(user32, hwnd, message):
+    """Refuse oversized summaries before opening a non-scrolling native prompt."""
+    class MonitorInfo(C.Structure):
+        _fields_ = [("size", W.DWORD), ("bounds", W.RECT), ("work", W.RECT), ("flags", W.DWORD)]
+
+    monitor = _signature(user32, "MonitorFromWindow", W.HANDLE, W.HWND, W.DWORD)(hwnd, 0)
+    info = MonitorInfo(C.sizeof(MonitorInfo))
+    dpi = _signature(user32, "GetDpiForWindow", W.UINT, W.HWND)(hwnd)
+    if not (monitor and dpi and _signature(user32, "GetMonitorInfoW", W.BOOL, W.HANDLE,
+                                          C.POINTER(MonitorInfo))(monitor, C.byref(info))):
+        raise StorageError("não foi possível conferir a área de exibição")
+    width = (info.work.right - info.work.left) * 96 // dpi
+    height = (info.work.bottom - info.work.top) * 96 // dpi
+    columns = max(1, min(80, (width - 180) // 11))
+    rows = sum(1 + max(0, len(line.encode("utf-16-le")) // 2 - 1) // columns for line in message.split("\n"))
+    if width < 480 or 160 + rows * 22 > height:
+        raise SummaryTooLarge("Reduza o escopo para conferir todos os campos no Windows.")
+
+
+def confirm_in_window(hwnd, message, deadline=None):
     """Only a visible, foreground window owned by this process can host a prompt."""
     user32 = C.WinDLL("user32", use_last_error=True, winmode=_SYSTEM32)
     _studio_window(user32, hwnd)
+    if deadline is None:
+        deadline = monotonic() + 90
+    if deadline <= monotonic():
+        raise StorageError("a confirmação expirou")
+    _check_space(user32, hwnd, message)
+    # Hello may abbreviate long messages. Verify presence first, then always
+    # require the complete Studio summary. A refusal never opens the modal.
     try:
-        verify_at_desktop(message, hwnd=hwnd)
+        verify_at_desktop("Lia Studio — verificar presença para conferir a operação na janela.",
+                          hwnd=hwnd, deadline=deadline)
     except HelloUnavailable:
-        _studio_window(user32, hwnd)
-        dialog = _signature(user32, "MessageBoxW", C.c_int, W.HWND, W.LPCWSTR, W.LPCWSTR, W.UINT)
-        # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2. Closing or an error denies.
-        if dialog(hwnd, message, "Lia Studio — confirmar operação", 0x134) != 6:
-            raise StorageError("operação recusada na janela do Studio")
+        pass
+    _studio_window(user32, hwnd)
+    _check_space(user32, hwnd, message)
+    dialog = _signature(user32, "MessageBoxTimeoutW", C.c_int, W.HWND, W.LPCWSTR, W.LPCWSTR,
+                        W.UINT, W.WORD, W.DWORD)
+    remaining = int((deadline - monotonic()) * 1000)
+    # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2. A timeout or error denies.
+    if remaining <= 0 or dialog(hwnd, message, "Lia Studio — confirmar operação", 0x134, 0, remaining) != 6:
+        raise StorageError("operação recusada na janela do Studio")
 
 
-def verify_at_desktop(message, *, hwnd=None):
+def verify_at_desktop(message, *, hwnd=None, deadline=None):
     user32 = C.WinDLL("user32", use_last_error=True, winmode=_SYSTEM32)
     foreground = _signature(user32, "GetForegroundWindow", W.HWND)()
     visible = _signature(user32, "IsWindowVisible", W.BOOL, W.HWND)
@@ -155,7 +191,7 @@ def verify_at_desktop(message, *, hwnd=None):
         _check(activation)
         request = _method(factory, 6, _HRESULT, W.HWND, _PTR, C.c_char_p, C.POINTER(_PTR))
         _check(request(factory, foreground, prompt, _VERIFICATION, C.byref(operation)))
-        _verification_result(operation)
+        _verification_result(operation, deadline)
     finally:
         _release(operation)
         _release(factory)

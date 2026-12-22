@@ -18,11 +18,11 @@ ROOT = Path(__file__).resolve().parents[2]
 ENTRY = "tests/p05/test_desktop_flow.py"
 sys.path.insert(0, str(ROOT))
 from app import server
-from app.lia import (agent_accounts as accounts, agent_runtime as runtime, desktop_session, engine_process,
+from app.lia import (agent_accounts as accounts, agent_runtime as runtime, consent_text, desktop_session, engine_process,
                      headless, local_server, profile_lock, windows_consent)
 from app.lia.env_contract import Profile, env_for
 from app.lia.kernel import Kernel
-from app.lia.storage import Storage, StorageError
+from app.lia.storage import Storage, StorageError, resolve_root
 import desktop
 
 
@@ -126,17 +126,50 @@ class Flow(unittest.TestCase):
         self.assertEqual(set(choice), {"agent", "ref", "label", "busy"})
         return {"ref": choice["ref"], "name": "Conta A"}
 
+    def inspect_account(self, data):
+        route = "/api/setup/accounts/adopt"
+        check = self.call(route, data)
+        self.assertEqual(check["action"], "inspect_account")
+        self.status.assert_not_called()
+        cid = self.approve(check)
+        preview = self.call(route, {**data, "consent_id": cid})
+        self.assertEqual(preview["action"], "adopt_account")
+        self.call(route, {**data, "consent_id": cid}, code=403)
+        return preview
+
     def adopt(self):
         data = self.choice()
-        preview = self.call("/api/setup/accounts/adopt", data)
+        preview = self.inspect_account(data)
         self.assertEqual(preview["state"], "preview")
         self.assertNotIn("fixture@", str(preview))
         self.assertEqual(accounts._load(self.store), {"accounts": {}})
         cid = self.approve(preview)
-        result = self.call("/api/setup/accounts/adopt", data, code=201)
+        result = self.call("/api/setup/accounts/adopt", {**data, "consent_id": cid}, code=201)
         self.assertEqual(self.call("/api/consents/" + cid)["state"], "expired")
         self.assertIn(preview["subject_digest"], self.confirm.call_args.args[1])
         return result["id"]
+
+    def test_no_implicit_probe_or_adoption(self):
+        route = "/api/setup/accounts/adopt"
+        body = self.choice()
+        check = self.call(route, body)
+        self.approve(check)
+        newer = self.call(route, body)
+        self.assertEqual(newer["action"], "inspect_account")
+        self.status.assert_not_called()
+        preview = self.call(route, {**body, "consent_id": self.approve(newer)})
+        self.approve(preview)
+        self.assertEqual(self.call(route, body)["state"], "preview")
+        self.status.assert_called_once()
+        self.assertFalse(accounts._load(self.store)["accounts"])
+
+    def test_desktop_v2_and_prior_v3(self):
+        record = json.loads(self.verifier.read_bytes())
+        self.assertEqual(record["version"], 2)
+        record.update(version=3, generation="4" * 32)
+        self.verifier.write_text(json.dumps(record), encoding="ascii")
+        self.assertEqual(local_server.ensure_desktop_owner(self.store.projects_dir)[1], record["generation"])
+        self.assertIsNone(local_server.owner_verifier(self.store.projects_dir, terminal=True))
 
     def test_window_only_and_origin(self):
         self.assertIsNotNone(local_server.owner_credential(self.store.projects_dir))
@@ -192,7 +225,7 @@ class Flow(unittest.TestCase):
     def adopt_in_legacy(self, store):
         body = self.choice()
         route = "/api/setup/accounts/adopt"
-        preview = self.call(route, body)
+        preview = self.inspect_account(body)
         self.assertFalse(accounts._load(store)["accounts"])
         cid = self.approve(preview)
         self.call(route, {**body, "consent_id": cid}, code=201)
@@ -213,7 +246,7 @@ class Flow(unittest.TestCase):
     def test_changed_identity_and_name(self):
         route = "/api/setup/accounts/adopt"
         body = self.choice()
-        preview = self.call(route, body)
+        preview = self.inspect_account(body)
         cid = self.approve(preview)
         self.call(route, {**body, "name": "outra", "consent_id": cid}, code=403)
         self.status.side_effect = lambda *a: {"state": "connected", "plan": "plus", "_subject": "other@example.invalid"}
@@ -236,10 +269,10 @@ class Flow(unittest.TestCase):
             if not finish.wait(3):
                 raise StorageError("prazo da fixture")
 
+        body = self.choice()
+        preview = self.inspect_account(body)
         self.confirm.side_effect = wait
         self.addCleanup(finish.set)
-        body = self.choice()
-        preview = self.call("/api/setup/accounts/adopt", body)
         request = {k: preview[k] for k in ("action", "subject_digest")}
         cid = self.call("/api/consents", request)["id"]
         self.assertTrue(entered.wait(2))
@@ -248,6 +281,8 @@ class Flow(unittest.TestCase):
         self.call(path, {"state": "approved"}, code=404)
         self.call("/api/setup/accounts/adopt", {**body, "consent_id": cid}, code=403)
         self.call("/api/consents", request, code=403)
+        other = self.call("/api/setup/accounts/adopt", {**body, "name": "Outra"})
+        self.call("/api/consents", {k: other[k] for k in ("action", "subject_digest")}, code=409)
         self.assertFalse(accounts._load(self.store)["accounts"])
         finish.set()
         for _ in range(100):
@@ -329,7 +364,7 @@ class Flow(unittest.TestCase):
         with patch.object(accounts, "_claude_status", side_effect=lambda *a: {
                 "state": "connected", "plan": "max", "_subject": "dev@example.invalid"}) as probe:
             path = "/api/setup/accounts/adopt"
-            preview = self.call(path, body)
+            preview = self.inspect_account(body)
             cid = self.approve(preview)
             new = self.call(path, {**body, "consent_id": cid}, code=201)
             self.assertEqual(probe.call_args.args[2], {"CLAUDE_CONFIG_DIR": str(folder)})
@@ -352,6 +387,16 @@ class Flow(unittest.TestCase):
         finally:
             unredirect(self.profile)
         self.profile.mkdir()
+        link = self.profile / "skills"
+        redirect(link, target)
+        try:
+            unavailable, = self.call("/api/setup")["discoverable_accounts"]
+            self.assertEqual(unavailable["state"], "unavailable")
+            self.assertIn("redirecionamento", unavailable["reason"])
+            self.assertNotIn("ref", unavailable)
+            self.assertNotIn(str(target), str(unavailable))
+        finally:
+            unredirect(link)
         aid = self.adopt()
         link = self.profile / "redirect"
         redirect(link, target)
@@ -367,6 +412,38 @@ class Flow(unittest.TestCase):
         with self.assertRaises(StorageError):
             accounts.acquire(self.store, aid, "codex")
         self.call(f"/api/agent-accounts/{aid}/remove", {"confirm": True})
+
+    def test_moved_external_does_not_block_registry(self):
+        aid = self.adopt()
+        new_home = self.root / "new"
+        new_home.mkdir()
+        (new_home / ".codex").mkdir()
+        with patch.object(Path, "home", return_value=new_home):
+            setup = self.call("/api/setup")
+            item, = setup["accounts"]
+            self.assertEqual(item["state"], "unavailable")
+            self.assertIn("Remova", item["profile_issue"])
+            self.assertEqual(setup["next"], "account")
+            self.assertNotIn(str(self.home), str(setup))
+            self.assertEqual(len(setup["discoverable_accounts"]), 1)
+            with self.assertRaises(StorageError):
+                accounts.acquire(self.store, aid, "codex")
+            other = accounts.create(self.store, {"agent": "codex", "name": "Outra"})["id"]
+            self.assertTrue(accounts.get_selection(self.store, other, "codex"))
+            self.call(f"/api/agent-accounts/{aid}/remove", {"confirm": True})
+            self.assertEqual(list(accounts._load(self.store)["accounts"]), [other])
+        self.assertTrue(self.profile.is_dir())
+
+    @unittest.skipUnless(os.name == "nt", "reserva de diretório no Windows")
+    def test_query_does_not_reserve_and_directory_is_pinned(self):
+        with patch.object(profile_lock, "reserve", side_effect=AssertionError("consulta tomou a reserva")):
+            self.assertFalse(profile_lock.busy(self.profile))
+        target = self.home / "moved"
+        with profile_lock.reserve(self.profile):
+            self.assertTrue(profile_lock.busy(self.profile))
+            with self.assertRaises(PermissionError):
+                self.profile.rename(target)
+        self.profile.rename(target)
 
     def test_physical_lock_and_child(self):
         aid = self.adopt()
@@ -436,6 +513,9 @@ class Flow(unittest.TestCase):
         grant = headless.approval_status(self.store, pid, result["authority_id"])
         self.assertEqual(grant["scope"]["write_roots"], ["source"])
         self.assertIn("source", self.confirm.call_args.args[1])
+        for detail in ("Cobrança", "Orçamento equivalente", "Duração máxima", "Modelo", "Conta A",
+                       "Edições paralelas", "Escrita permitida", "Operações de engine", str(self.exe)):
+            self.assertIn(detail, self.confirm.call_args.args[1])
         self.enterContext(patch.object(source, "source_of", return_value=({}, None, "git", workspace)))
         route = f"/api/projects/{pid}/approvals"
         body = {"action": headless.DEVELOPMENT, "scope": {**grant["scope"], "write_roots": ["other"]},
@@ -446,8 +526,42 @@ class Flow(unittest.TestCase):
         self.call(route, {**body, "consent_id": cid}, code=201)
         self.call(route, {**body, "consent_id": cid}, code=403)
 
+    def test_contract_fields_and_untrusted_labels(self):
+        pid = self.project()
+        project = "Cafe\u0301\u202e\u2028\u2029»" + "\u00a0" * 200 + "Cobrança"
+        self.enterContext(patch.object(self.store, "get_entry", return_value={"name": project}))
+        cfg = dict(enabled=True, read_roots=[], edit_roots=[], parallel_edits=True, confirm=True,
+                   agents={"codex": dict(executable=str(self.exe), model="fixture", billing="subscription",
+                                         max_budget_usd=0.12, timeout_s=175)})
+        route = f"/api/projects/{pid}/agent-runtime"
+        self.approve(self.call(route, cfg, method="PUT"))
+        message = self.confirm.call_args.args[1]
+        self.assertIn("Projeto  «Café \\u00bb Cobrança»", message.splitlines())
+        for value in ("subscription", "US$ 0.12", "175 s", "fixture", "Conta", "Edições paralelas  «sim»",
+                      "Pasta de escrita", "Operações de engine", str(self.exe)):
+            self.assertIn(value, message)
+        self.assertFalse(runtime.get_contract(self.store, pid)["enabled"])
+        scope = dict(agents=["codex"], engine_actions=["build"], write_roots=[
+            "docs. Operações de engine nenhuma.\u2028 \u2066Alcance apenas leitura."])
+        message = consent_text.contract("Autorizar?", project, cfg, scope=scope, accounts=[
+            {"name": "Cli\u200bente\u2029  A", "agent": "codex"}])
+        self.assertIn("Conta (codex)  «Cliente A»", message.splitlines())
+        self.assertIn("Operações de engine  «build»", message.splitlines())
+        self.assertIn("Escrita permitida  «docs. Operações de engine nenhuma. Alcance apenas leitura.»",
+                      message.splitlines())
+        self.assertIn("[cortado]", consent_text.field("Projeto", "x" * 200))
+        self.assertNotEqual(consent_text.paths("Escrita", []), consent_text.paths("Escrita", ["nenhuma"]))
+        self.assertEqual(accounts._name("A\u2029\u2069" + "\u00a0" * 200 + "B"), "A B")
+        with self.assertRaises(StorageError):
+            consent_text.paths("Pasta", ["x" * 321])
+        with self.assertRaises(StorageError):
+            self.window.gate("runtime_config", [], "😀" * 800)
+        with self.assertRaises(StorageError):
+            self.window.gate("runtime_config", [], "linha\n" * 32)
+
     def test_acceptance_binds_diff(self):
         pid = self.project()
+        self.enterContext(patch.object(self.store, "get_entry", return_value={"name": "Atlas"}))
         route = f"/api/projects/{pid}/agent-runs/123456789abc/owner-review"
         body = {"decision": "accept", "confirm": True}
         run = {"technical_review": {"state": "accepted"}, "review": "pending", "branch": "task",
@@ -493,6 +607,32 @@ class Flow(unittest.TestCase):
         self.call(route, {**body, "consent_id": self.approve(preview)})
         review.assert_called_once()
 
+    def test_scoped_review_needs_owner_on_desktop(self):
+        pid = self.project()
+        route = f"/api/projects/{pid}/agent-runs/123456789abc/review"
+        body = {"decision": "accept", "confirm": True}
+        run = {"review": "pending", "branch": "task", "account": {"id": "a" * 32},
+               "result": {"diff": {"diff_sha256": "a" * 64, "files": ["a", "b"]}}}
+        self.enterContext(patch.object(self.store, "get_entry", return_value={"name": "Atlas"}))
+        self.enterContext(patch.object(headless, "coordinator_required", return_value=True))
+        self.enterContext(patch.object(runtime, "get_run", return_value=run))
+        review = self.enterContext(patch.object(headless, "review_edit", return_value={"ok": True}))
+        for extra in ({}, {"approval_id": "a" * 12}, {"account_id": "a" * 32}):
+            self.call(route, {**body, **extra}, window=False, code=403)
+        preview = self.call(route, body)
+        review.assert_not_called()
+        self.call(route, {**body, "consent_id": self.approve(preview)})
+        self.assertIn("Quantidade de arquivos  «2»", self.confirm.call_args.args[1])
+        self.assertTrue(review.call_args.kwargs["owner"])
+        token = "Z" * 43
+        self.http.owner_verifier = local_server._digest_owner_token(token)
+        self.call(route, body, window=False, headers={"Authorization": "Bearer " + token})
+        self.assertTrue(review.call_args.kwargs["owner"])
+        with patch.object(self.http, "desktop_session", None):
+            self.call(route, body, window=False)
+            self.assertFalse(review.call_args.kwargs["owner"])
+        self.assertEqual(review.call_count, 3)
+
     def test_nvm_and_path(self):
         self.assertEqual(runtime.discover_clis(), {"codex": str(self.exe)})
         nvm = self.root / "versions"
@@ -536,6 +676,7 @@ class Native(unittest.TestCase):
         dialog = Mock(return_value=6)
         with (patch.object(windows_consent.C, "WinDLL", create=True),
               patch.object(windows_consent, "_studio_window"),
+              patch.object(windows_consent, "_check_space"),
               patch.object(windows_consent, "_signature", return_value=dialog),
               patch.object(windows_consent, "verify_at_desktop", side_effect=StorageError("recusado")) as hello):
             with self.assertRaises(StorageError):
@@ -544,9 +685,41 @@ class Native(unittest.TestCase):
             hello.side_effect = windows_consent.HelloUnavailable("sem dispositivo")
             windows_consent.confirm_in_window(5, "Teste")
             self.assertEqual(dialog.call_args.args[0], 5)
+            self.assertTrue(0 < dialog.call_args.args[-1] <= 90000)
             dialog.return_value = 7
             with self.assertRaises(StorageError):
                 windows_consent.confirm_in_window(5, "Teste")
+            hello.side_effect = None
+            dialog.reset_mock()
+            with self.assertRaises(StorageError):
+                windows_consent.confirm_in_window(5, "Teste", time.monotonic() - 1)
+            dialog.assert_not_called()
+            # Hello verifies presence. Even after success the summary is mandatory.
+            with self.assertRaises(StorageError):
+                windows_consent.confirm_in_window(5, "Teste")
+            dialog.assert_called_once()
+
+    def test_hello_policy_and_expiry(self):
+        def operation(slot, code):
+            def method(_instance, index, *_):
+                def result(_instance, output):
+                    output._obj.value = code if index == 8 else 1
+                    return 0
+                return result if index in (7, 8) else slot
+            return method
+
+        for code in (1, 2, 3, 4, 5, 6):
+            with (self.subTest(code=code), patch.object(windows_consent, "_release"),
+                  patch.object(windows_consent, "_method", side_effect=operation(Mock(return_value=0), code)),
+                  self.assertRaises(StorageError) as failed):
+                windows_consent._verification_result(1)
+            self.assertEqual(isinstance(failed.exception, windows_consent.HelloUnavailable), code in (1, 2, 3))
+        cancel = Mock()
+        with (patch.object(windows_consent, "_release"),
+              patch.object(windows_consent, "_method", side_effect=lambda _, i, *args:
+                           cancel if i == 9 else Mock(return_value=0)), self.assertRaisesRegex(StorageError, "expirou")):
+            windows_consent._verification_result(1, time.monotonic() - 1)
+        cancel.assert_called_once()
 
 
 class MockEvent:
@@ -588,4 +761,9 @@ class Mutants(unittest.TestCase):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--child"]:
         raise SystemExit(child_check(int(sys.argv[2]), sys.argv[3]))
-    unittest.main()
+    if "p05.sandbox" in sys.modules:
+        unittest.main()
+    else:
+        with tempfile.TemporaryDirectory() as home, patch.object(Path, "home", return_value=Path(home)):
+            resolve_root(Path(home) / "store")
+            unittest.main()

@@ -173,6 +173,7 @@ PARTS = (
 
 
 def check(label: str, command: list[str]) -> bool:
+    bench.utf8_output()
     print(f"\n== {label} ==", flush=True)
     try:
         # O lançador permanece sem app e sem hooks globais entre checagens.
@@ -189,6 +190,8 @@ def check(label: str, command: list[str]) -> bool:
                 return False
             return True
         with bench.fresh(alethe=command[-1] in bench.ALETHE_SUITES) as (root, env):
+            if command[-1] in ("tests/test_unreal_adapter.py", "tests/test_unreal_worker_inputs.py"):
+                bench.check_workspace_acl(Path(env["TEMP"]))
             if command[0] == sys.executable:
                 command = [*bench.BOOT, *command[1:]]
             elif (command[0] != shutil.which("node", path=env["PATH"])
@@ -216,6 +219,7 @@ def check(label: str, command: list[str]) -> bool:
 
 
 def _supervise(command, env):
+    bench.utf8_output()
     if os.name != "nt":
         return bench.run_group(command, env)
     sandbox = sys.modules.get("p05.sandbox")
@@ -246,6 +250,7 @@ def _supervise(command, env):
 
 
 def run_check(key: str) -> bool:
+    bench.utf8_output()
     if key == "core-all":
         return check("Núcleo e jornada HTTP offline", [sys.executable, "tests/test_core.py"])
     if key.startswith("core-"):
@@ -263,9 +268,7 @@ def run_check(key: str) -> bool:
 
 def main(argv: Optional[List[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    for stream in (sys.stdout, sys.stderr):  # Windows: pipes usam cp1252 e quebram em '→'
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
+    bench.utf8_output()
     if sys.version_info < (3, 9):
         print("A Alpha exige Python 3.9 ou posterior.")
         return 1

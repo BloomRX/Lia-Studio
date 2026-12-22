@@ -86,6 +86,19 @@ class TestPublicPaths(unittest.TestCase):
 
 
 class TestParts(unittest.TestCase):
+    def test_imported_check_writes_unicode_on_legacy_pipes(self):
+        out, err = io.BytesIO(), io.BytesIO()
+        with (io.TextIOWrapper(out, encoding="cp1252") as output, io.TextIOWrapper(err, encoding="cp1252") as errors,
+              redirect_stdout(output), redirect_stderr(errors),
+              patch.object(verify_alpha.bench, "fresh", side_effect=verify_alpha.bench.Violation("✓"))):
+            self.assertFalse(verify_alpha.check("v2_ui → ✓", ["node", "tests/test_v2_ui.cjs"]))
+            print("Erro da fixture → ✓", file=sys.stderr)
+            output.flush()
+            errors.flush()
+            self.assertIn("v2_ui → ✓", out.getvalue().decode("utf-8"))
+            self.assertIn("Falha de isolamento", err.getvalue().decode("utf-8"))
+            self.assertIn("Erro da fixture → ✓", err.getvalue().decode("utf-8"))
+
     def test_core_selectors_cover_every_test_once(self):
         tree = ast.parse((ROOT / "tests" / "test_core.py").read_text(encoding="utf-8"))
         by_class = {

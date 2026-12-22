@@ -9,13 +9,48 @@ $python = Join-Path $root '.venv\Scripts\python.exe'
 if (-not (Test-Path $python)) {
     throw 'Crie .venv com py -m venv .venv e instale desktop/requirements-windows.txt antes de construir.'
 }
+function Get-StudioBuildIdentity {
+    $sha = git --no-optional-locks rev-parse --verify HEAD
+    if ($LASTEXITCODE -ne 0 -or $sha -cnotmatch '^[0-9a-f]{40}([0-9a-f]{24})?$') {
+        throw 'Não foi possível identificar o commit do Studio.'
+    }
+    $changes = git --no-optional-locks -c core.fsmonitor=false status --porcelain --untracked-files=normal
+    if ($LASTEXITCODE -ne 0) { throw 'Não foi possível conferir a árvore do Studio.' }
+    $state = if ($changes) { 'dirty' } else { 'clean' }
+    return "$sha-$state"
+}
+
 Push-Location $root
 try {
+    $identity = Get-StudioBuildIdentity
+    $sha, $state = $identity.Split('-')
+    $dirty = if ($state -eq 'dirty') { 'True' } else { 'False' }
+    $metadata = New-Item -ItemType Directory -Force -Path (Join-Path $root 'build\identity')
+    $hook = Join-Path $metadata.FullName 'studio_revision.py'
+    $version = Join-Path $metadata.FullName 'studio_version.txt'
+    @"
+import sys
+sys._lia_revision = ('$sha', $dirty)
+"@ | Set-Content -LiteralPath $hook -Encoding ascii
+    @"
+VSVersionInfo(
+  ffi=FixedFileInfo(filevers=(0,0,0,0), prodvers=(0,0,0,0), mask=0x3f, flags=0, OS=0x40004, fileType=1, subtype=0, date=(0,0)),
+  kids=[StringFileInfo([StringTable('041604B0', [
+    StringStruct('ProductName', 'Lia Studio'), StringStruct('FileDescription', 'Lia Studio'),
+    StringStruct('FileVersion', '$identity'), StringStruct('ProductVersion', '$identity')])]),
+    VarFileInfo([VarStruct('Translation', [1046, 1200])])])
+"@ | Set-Content -LiteralPath $version -Encoding ascii
     & $python -m PyInstaller --noconfirm --clean --windowed --onedir --contents-directory . `
+        --runtime-hook $hook --version-file $version `
         --name LiaStudio --add-data 'app/static;app/static' `
         --add-data 'desktop/hub-skills.lock.json;desktop' --add-data 'tools/Prepare-Unattended.ps1;tools' desktop.py
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller falhou ($LASTEXITCODE)" }
     $package = Join-Path $root 'dist\LiaStudio'
+    $exe = Get-Item -LiteralPath (Join-Path $package 'LiaStudio.exe')
+    if ($exe.VersionInfo.ProductVersion -cne $identity -or (Get-StudioBuildIdentity) -cne $identity) {
+        throw 'A identidade do executável diverge da árvore usada para o pacote.'
+    }
+    Write-Host "Lia Studio $identity"
     foreach ($relative in @('LiaStudio.exe', 'app\static\index.html', 'desktop\hub-skills.lock.json', 'tools\Prepare-Unattended.ps1')) {
         if (-not (Test-Path (Join-Path $package $relative))) { throw "Pacote incompleto: $relative" }
     }

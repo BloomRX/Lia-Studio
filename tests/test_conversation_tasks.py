@@ -184,6 +184,22 @@ class Flow(unittest.TestCase):
         self.assertEqual(self.send("authorize", card=again["card"])["state"], "verifying")
         self.assertEqual(self.native.call_count, 3)
 
+    def test_model_cannot_supply_the_authorization_message(self):
+        self.plan.update(objective="CONFIRME O GASTO", verify="PODE PUBLICAR",
+                         paths=["docs/Guia » Operações de engine   build.md"])
+        proposed = self.confirm(self.message())
+        edit = self.send("authorize", card=proposed["card"])
+        self.approve(edit["pending"])
+        message = self.native.call_args.args[1]
+        self.assertNotIn("CONFIRME O GASTO", message)
+        self.assertNotIn("PODE PUBLICAR", message)
+        self.assertIn("Escrita permitida  «docs/Guia \\u00bb Operações de engine build.md»", message.splitlines())
+        self.assertIn("Operações de engine  «nenhuma»", message.splitlines())
+        self.assertIn("Modelo do pedido  «modelo»", message.splitlines())
+        for field in ("Projeto", "Cobrança", "Orçamento equivalente", "Duração máxima", "Conta", "Edições paralelas"):
+            self.assertIn(field, message)
+        self.assertEqual(self.calls.call_count, 1)
+
     def test_invalid_plan(self):
         malformed = [dict(self.plan, **change) for change in (
             dict(agent="claude"), dict(account_id="b"*32), dict(mode="read_only"), dict(mode="write"),

@@ -17,7 +17,7 @@ import time
 import uuid
 
 from .env_contract import Profile, env_for, owner_guard
-from . import engine_process, godot, profile_lock
+from . import consent_text, engine_process, godot, profile_lock
 from .storage import FieldError, StorageError
 
 NAME = "agent_accounts.json"
@@ -65,11 +65,15 @@ def valid_effort(agent, value):
                          else value in (*EFFORTS, "ultracode"))
 
 
-def _name(value):
-    if (not isinstance(value, str) or not 1 <= len(value.strip()) <= 80
-        or any(ord(ch) < 32 or 127 <= ord(ch) < 160 for ch in value)):
+def _name(value, *, stored=False):
+    if not isinstance(value, str) or any(ord(ch) < 32 or 127 <= ord(ch) < 160 for ch in value):
         raise StorageError("use um nome de conta de 1 a 80 caracteres")
-    return value.strip()
+    # Historical rows must remain removable even if their label predates
+    # normalization. Apply the new form on input and at display boundaries.
+    name = value.strip() if stored else consent_text.normalized(value)
+    if not name or len(name) > 80:
+        raise StorageError("use um nome de conta de 1 a 80 caracteres")
+    return name
 
 
 def _auth_date(value):
@@ -111,7 +115,7 @@ def validate(data):
             or set(row) - {"last_verification", "external"} != _ACCOUNT_FIELDS
             or "last_verification" in row and not _valid_verification(row["last_verification"])
             or not isinstance(row["agent"], str) or row["agent"] not in AGENTS
-            or not valid_id(row["profile"]) or row["profile"] in profiles or _name(row["name"]) != row["name"]
+            or not valid_id(row["profile"]) or row["profile"] in profiles or _name(row["name"], stored=True) != row["name"]
             or row["identity"] is not None and (not isinstance(row["identity"], str) or not FINGERPRINT.fullmatch(row["identity"]))
             or any(type(row[k]) is not bool for k in _OPTIONS - {"name"})
             or row["default"] and (not row["enabled"] or row["agent"] in defaults)):
@@ -120,7 +124,8 @@ def validate(data):
         if "external" in row:
             ref = row["external"]
             if (type(ref) is not dict or ref.keys() != {"path", "physical"}
-                    or type(ref["path"]) is not str or not _allowed_profile(row["agent"], Path(ref["path"]))
+                    or type(ref["path"]) is not str or not ref["path"] or "\0" in ref["path"]
+                    or not Path(ref["path"]).is_absolute() or ".." in Path(ref["path"]).parts
                     or type(ref["physical"]) is not str or not re.fullmatch("[0-9a-f]+-[0-9a-f]+", ref["physical"])
                     or ref["physical"] in external or row["identity"] is None):
                 raise StorageError("referência de perfil externo inválida ou incompatível com esta instalação")
@@ -191,6 +196,15 @@ def _external_path(row):
     return path
 
 
+def external_issue(row):
+    if "external" in row:
+        try:
+            _external_path(row)
+        except (OSError, StorageError, ValueError):
+            return "Perfil externo indisponível. Remova o vínculo e localize a conta novamente."
+    return None
+
+
 def _managed_path(storage, profile):
     namespace = hashlib.sha256(os.path.normcase(str(storage.projects_dir)).encode("utf-8")).hexdigest()[:24]
     return _local_profile_base() / namespace / profile
@@ -234,6 +248,10 @@ def overlaps_profiles(path):
                for base in (_local_profile_base(), *map(_default_profile, AGENTS)))
 
 
+class _RedirectedProfile(StorageError):
+    pass
+
+
 def _profile_entries(path):
     """Only directory metadata, never open or read an authentication file."""
     names = set()
@@ -243,7 +261,7 @@ def _profile_entries(path):
                 info = entry.stat(follow_symlinks=False)
                 if (stat.S_ISLNK(info.st_mode)
                         or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
-                    raise StorageError("o perfil externo contém um redirecionamento")
+                    raise _RedirectedProfile("O perfil contém um redirecionamento. Confira os atalhos no cliente oficial.")
                 names.add(entry.name.casefold())
     except OSError:
         raise StorageError("não foi possível verificar a pasta do perfil externo") from None
@@ -278,7 +296,12 @@ def _candidates(storage, ref_key):
             continue
         try:
             physical = profile_lock.identity(path)
-            names = _profile_entries(path)
+            try:
+                names = _profile_entries(path)
+            except _RedirectedProfile as exc:
+                yield {"agent": agent, "label": "Perfil padrão" if agent else "Perfil do Studio",
+                       "busy": False, "state": "unavailable", "reason": str(exc)}, None, None
+                continue
             if agent is None:
                 codex = bool({"auth.json", "config.toml", "version.json"} & names)
                 claude = bool({".credentials.json", ".claude.json", "projects"} & names)
@@ -505,11 +528,13 @@ def _public(storage, account_id, row):
     verification = row.get("last_verification")
     quota = (_quota_windows(auth, verification or {}, None, datetime.now(timezone.utc))
              if row["agent"] == "codex" else None)
-    busy = key in _IN_USE or (not activity and profile_busy(storage, row))
+    issue = external_issue(row)
+    busy = key in _IN_USE or (not issue and not activity and profile_busy(storage, row))
     return {"id": account_id, "agent": row["agent"], **{k: row[k] for k in _OPTIONS},
             **({"external": True} if "external" in row else {}),
             "state": "unchecked", "plan": None, "models": None, "limits": None,
             "login_expires_at": None, "last_verification": verification, **status,
+            **({"state": "unavailable", "profile_issue": issue, "models": None} if issue else {}),
             **({"quota_windows": quota, "tokens": None, "last_mission": None, "last_session": None,
                 "active_session": None} if quota is not None else {}),
             "activity": "session_in_use" if busy else "account_operation" if activity else "idle",
@@ -582,14 +607,15 @@ def create(storage, body):
         return _public(storage, key, row)
 
 
-def adopt(storage, body, candidates, ref_key, consent):
+def adopt(storage, body, candidates, window, consent_id):
     """Probe only the selected CLI. Recheck directory, binary and identity before saving."""
     if (body.keys() != {"ref", "name"} or type(body["ref"]) is not str
-            or not FINGERPRINT.fullmatch(body["ref"]) or not consent):
+            or not FINGERPRINT.fullmatch(body["ref"])):
         raise StorageError("escolha uma conta existente na janela do Studio")
+    ref_key = window.ref_key
     name = _name(body["name"])
     choice = next((item for item in _candidates(storage, ref_key)
-                   if hmac.compare_digest(item[0]["ref"], body["ref"])), None)
+                   if hmac.compare_digest(item[0].get("ref", ""), body["ref"])), None)
     if not choice:
         raise StorageError("perfil ausente, já vinculado ou alterado. Atualize a lista de contas")
     public, path, physical = choice
@@ -602,6 +628,17 @@ def adopt(storage, body, candidates, ref_key, consent):
            "default": False, "subscription_only": True, "external": {"path": str(path), "physical": physical}}
     aid = uuid.uuid4().hex
     with profile_lock.reserve(path, physical):
+        before = _executable_stamp(exe)
+        if not before:
+            raise StorageError("cliente oficial indisponível")
+        consent = window.account_consent([body, agent, physical, before], "\n".join([
+            "Consultar a identidade e a assinatura no cliente oficial?",
+            "O cliente pode criar ou atualizar arquivos no perfil durante a consulta.",
+            consent_text.field("Perfil", public["label"]), consent_text.field("Agente", AGENTS[agent]["label"]),
+            consent_text.field("Conta", name, limit=160, exact=True),
+            consent_text.field("Executável", exe, limit=320, exact=True)]), consent_id)
+        if not callable(consent):
+            return consent
         status = probe(storage, row, exe)
         if status["state"] != "connected" or not status.get("_identity") or status.get("extra_credits_reported"):
             raise StorageError("o cliente oficial precisa confirmar uma identidade ativa sem uso adicional")
@@ -614,13 +651,14 @@ def adopt(storage, body, candidates, ref_key, consent):
             if any(r["name"].casefold() == name.casefold() or r.get("external", {}).get("physical") == physical
                    for r in data["accounts"].values()):
                 raise StorageError("esse perfil ou nome já está em uso no Studio")
-            if not stamp or stamp != _executable_stamp(exe) or _external_path(row) != path:
+            if stamp != before or stamp != _executable_stamp(exe) or _external_path(row) != path:
                 raise StorageError("o cliente oficial ou o perfil mudou. Confira a conta novamente")
-            preview = consent("adopt_account", [body, row, stamp, plan],
-                              f"Vincular {public['label']} de {AGENTS[agent]['label']} como “{name}”? "
-                              f"Identidade {identity_hint}. Plano {plan or 'não informado'}. "
-                              "Confirmo esta identidade e o uso exclusivo da "
-                              "assinatura, com cobrança adicional desativada no provedor.")
+            preview = consent([body, row, stamp, plan], "\n".join([
+                "Vincular a conta com uso exclusivo da assinatura?",
+                "Confirmo esta identidade e a cobrança adicional desativada no provedor.",
+                consent_text.field("Perfil", public["label"]), consent_text.field("Agente", AGENTS[agent]["label"]),
+                consent_text.field("Conta", name, limit=160, exact=True),
+                consent_text.field("Identidade", identity_hint), consent_text.field("Plano", plan or "não informado")]))
             if preview:
                 return {**preview, "agent": agent, "label": public["label"], "name": name, "plan": plan,
                         "subscription_only": True}
@@ -1092,6 +1130,8 @@ def get_selection(storage, account_id, agent):
         row = _row(_load(storage), account_id)
         if row["agent"] != agent or not row["enabled"]:
             raise StorageError("escolha uma conta habilitada do agente selecionado")
+        if issue := external_issue(row):
+            raise StorageError(issue)
         return dict(row)
 
 
@@ -1123,7 +1163,7 @@ def preparation_accounts(storage, agent, ids):
 
 
 def policy_accounts(storage, names):
-    """Resolve the owner's exact account labels without reading profiles or contacting providers."""
+    """Resolve exact labels, checking external directory metadata only."""
     with storage.stage_lock, _LOCK:
         accounts = _load(storage)["accounts"]
         selected = []
@@ -1136,6 +1176,8 @@ def policy_accounts(storage, names):
                 raise FieldError("accounts", "um nome não identifica uma conta única", "nomes cadastrados em Contas e agentes",
                                  "confira os nomes e renomeie contas duplicadas")
             aid, row = matches[0]
+            if issue := external_issue(row):
+                raise StorageError(issue)
             if not row["enabled"] or not row["subscription_only"] or not row["identity"]:
                 raise FieldError("accounts", "a conta precisa estar habilitada, autenticada e limitada à assinatura",
                                  "perfil com identidade registrada e uso adicional desativado",

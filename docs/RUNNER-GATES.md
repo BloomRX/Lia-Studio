@@ -82,9 +82,15 @@ O prazo interno de 180 s do B20 permanece inalterado.
   validação de escrita e remoção após conferir a identidade. A raiz permanece.
   A pasta da tentativa recebe Controle Total só para o usuário que a criou:
   a bancada rebaixa a integridade das pastas de trabalho (`icacls
-  /setintegritylevel`) e isso exige WRITE_OWNER, que uma raiz fora do perfil
-  não herda (o `%TEMP%` do usuário herda). Sem isso as partes 7 e 8 falham com
-  código 5.
+  /setintegritylevel`) e isso exige WRITE_OWNER. Uma raiz curta com apenas
+  Modificar pode negar essa operação com código 5. O preflight testa WRITE_OWNER
+  e WRITE_DAC numa subpasta que herdou a permissão, sem modificar a raiz.
+  Ao executar `verify_alpha.py` diretamente, a bancada herda a ACL do TEMP
+  informado e verifica ambos os direitos antes de `unreal_adapter` e
+  `unreal_worker_inputs`. Sem eles, a preparação pode falhar antes de sinalizar
+  a partida do worker. Aumentar o tempo de espera não concede a permissão.
+- O runner, o verificador e o supervisor configuram stdout e stderr em UTF-8,
+  inclusive quando chamados por importação com pipes em outra página de código.
 - Um mutex global com o caminho normalizado reserva o worktree. Antes de cada
   rodada, o PowerShell consulta o CIM local por contagens de verificadores,
   scripts diretos e engines vinculados ao caminho. Uma chamada relativa sem

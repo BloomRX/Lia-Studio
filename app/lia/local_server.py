@@ -11,6 +11,7 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
 import tempfile
 
 from .env_contract import Profile, env_for, redact
@@ -54,13 +55,20 @@ def ensure_desktop_owner(root):
     credential = owner_credential(root)
     if credential is None:
         # A fresh generation also invalidates grants orphaned by a missing verifier.
-        record = {"version": 3, "generation": secrets.token_hex(16),
+        record = {"version": 2, "generation": secrets.token_hex(16),
                   "verifier": _digest_owner_token(secrets.token_urlsafe(32)).decode("ascii")}
+        # Empty, generation-specific marker. Older servers ignore it and a reset
+        # (including one by an old server) automatically supersedes it.
+        _desktop_marker(root, record["generation"]).touch(exist_ok=False)
         _create_verifier(root, json.dumps(record).encode("ascii"))
         credential = owner_credential(root)
     if credential is None:
         raise StorageError("verificador local do proprietário ausente")
     return credential
+
+
+def _desktop_marker(root, generation):
+    return root / (".lia-owner-desktop-" + generation)
 
 
 def _owner_file(root):
@@ -76,7 +84,7 @@ def _owner_file(root):
 
 
 def owner_credential(root, *, terminal=False):
-    """V1/V2 have a terminal bearer. V3 is an automatically enrolled desktop."""
+    """Desktop enrollment uses v2 with a discarded bearer. Read earlier v3 builds too."""
     found = _owner_file(root)
     if found is None:
         return None
@@ -97,7 +105,7 @@ def owner_credential(root, *, terminal=False):
             or not re.fullmatch(r"[0-9a-f]{64}", record["verifier"])
             or not isinstance(record["generation"], str) or not OWNER_GENERATION.fullmatch(record["generation"])):
         raise StorageError("verificador local do proprietário inválido")
-    if terminal and record["version"] == 3:
+    if terminal and (record["version"] == 3 or _desktop_marker(root, record["generation"]).exists()):
         return None
     return record["verifier"].encode("ascii"), record["generation"]
 
@@ -168,8 +176,14 @@ def owner_token_spans(value, verifier):
 
 
 def source_revision(root):
-    """Snapshot once per server startup. Packaged installs without Git report unknown."""
+    """The PyInstaller runtime hook and the PE resource share one build snapshot."""
     identity = {"revision": None, "revision_dirty": None}
+    if getattr(sys, "frozen", False):
+        revision, dirty = getattr(sys, "_lia_revision", (None, None))
+        if (type(revision) is str and re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", revision)
+                and type(dirty) is bool):
+            return {"revision": revision, "revision_dirty": dirty}
+        return identity
     if not (root / ".git").exists():
         return identity
     prefix = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root)]

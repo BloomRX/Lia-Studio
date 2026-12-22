@@ -96,6 +96,19 @@ class TestDesktopShell(unittest.TestCase):
         self.assertEqual(view.headless["store"], storage_id(server.storage.projects_dir))
         self.assertNotIn(token, json.dumps(view.headless))
 
+    def test_packaged_health_uses_embedded_identity_without_git(self):
+        from app import server
+        for dirty in (False, True):
+            view = FakeWebView()
+            with (mock.patch.object(sys, "frozen", True, create=True),
+                  mock.patch.object(sys, "_lia_revision", ("a" * 40, dirty), create=True)):
+                desktop.run_window(view)
+            health = json.loads(view.health)
+            self.assertEqual(health["revision"], "a" * 40)
+            self.assertIs(health["revision_dirty"], dirty)
+        with mock.patch.object(sys, "frozen", True, create=True):
+            self.assertIsNone(server.local_server.source_revision(server.ROOT_DIR)["revision"])
+
     def test_server_is_closed_even_when_webview_fails(self):
         view = FakeWebView(fail=True)
         with self.assertRaisesRegex(RuntimeError, "GUI não abriu"):
@@ -173,4 +186,10 @@ class TestDesktopShell(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    with contextlib.ExitStack() as stack:
+        if "p05.sandbox" not in sys.modules:
+            from app.lia.storage import resolve_root
+            home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+            stack.enter_context(mock.patch.object(Path, "home", return_value=home))
+            resolve_root(home / "store")
+        unittest.main(verbosity=2)

@@ -25,16 +25,21 @@ def identity(path):
     raise StorageError("perfil local indisponível")
 
 
-def _windows(key):
+def _kernel():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True, winmode=0x800)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    kernel.CloseHandle.restype = wintypes.BOOL
+    return kernel
+
+
+def _windows(key, path):
     # A CLI waiter may finish on another thread. Reserve by the lifetime of
     # the non-inheritable kernel object so any thread can close the handle.
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True, winmode=0x800)
+    kernel = _kernel()
     create = kernel.CreateMutexW
     create.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
     create.restype = wintypes.HANDLE
     close = kernel.CloseHandle
-    close.argtypes = (wintypes.HANDLE,)
-    close.restype = wintypes.BOOL
     ctypes.set_last_error(0)
     handle = create(None, False, "Global\\LiaStudioProfile-" + key)
     error = ctypes.get_last_error()
@@ -43,7 +48,27 @@ def _windows(key):
     if error == 183:  # ERROR_ALREADY_EXISTS
         close(handle)
         raise Busy("perfil em uso em outra janela")
-    return lambda: close(handle)
+    try:
+        pin = kernel.CreateFileW
+        pin.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+        pin.restype = wintypes.HANDLE
+        # OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT. Allow CLI
+        # reads/writes but never share DELETE (rename or replacement).
+        # FILE_LIST_DIRECTORY participates in sharing checks. An attributes-only
+        # handle does not prevent the directory from being renamed on Windows.
+        folder = pin(str(path), 0x01, 1 | 2, None, 3, 0x02200000, None)
+        if folder in (None, wintypes.HANDLE(-1).value):
+            raise StorageError("não foi possível proteger a pasta do perfil")
+    except BaseException:
+        close(handle)
+        raise
+
+    def release():
+        close(folder)
+        close(handle)
+
+    return release
 
 
 def _posix(path):
@@ -65,7 +90,7 @@ def reserve(path, expected=None):
     key = identity(path)
     if expected is not None and expected != key:
         raise StorageError("a pasta do perfil mudou")
-    release = _windows(key) if os.name == "nt" else _posix(path)
+    release = _windows(key, path) if os.name == "nt" else _posix(path)
     try:
         if identity(path) != key:
             raise StorageError("a pasta do perfil mudou")
@@ -75,6 +100,18 @@ def reserve(path, expected=None):
 
 
 def busy(path):
+    if os.name == "nt":
+        kernel = _kernel()
+        query = kernel.OpenMutexW
+        query.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+        query.restype = wintypes.HANDLE
+        handle = query(0x00100000, False, "Global\\LiaStudioProfile-" + identity(path))
+        if not handle:
+            if ctypes.get_last_error() == 2:  # ERROR_FILE_NOT_FOUND
+                return False
+            raise StorageError("não foi possível consultar a reserva do perfil")
+        kernel.CloseHandle(handle)
+        return True
     try:
         with reserve(path):
             return False

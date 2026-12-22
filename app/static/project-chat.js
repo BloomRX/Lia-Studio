@@ -41,13 +41,19 @@ window.LiaConversation = (() => {
       result = await api("GET", "/api/consents/" + encodeURIComponent(id));
     }
     if (result.state !== "approved" || !id) throw new Error(result.state === "denied"
-      ? "Permissão recusada. Nada foi iniciado." : "Confirmação vencida. Confira o cartão e tente novamente.");
+      ? result.reason || "Permissão recusada. Nada foi iniciado." : "Confirmação vencida. Confira o cartão e tente novamente.");
     return id;
   }
 
   async function adopt(ref, name, current) {
     const path = "/api/setup/accounts/adopt";
-    const preview = await api("POST", path, {ref, name});
+    const check = await api("POST", path, {ref, name});
+    if (!current()) return;
+    if (check.state !== "preview" || check.action !== "inspect_account" || !check.subject_digest)
+      throw new Error("Não foi possível preparar a consulta da conta.");
+    const permission = await consent({action: check.action, subject_digest: check.subject_digest}, current);
+    if (!current() || !permission) return;
+    const preview = await api("POST", path, {ref, name, consent_id: permission});
     if (!current()) return;
     if (preview.state !== "preview" || preview.action !== "adopt_account" || !preview.subject_digest)
       throw new Error("Não foi possível conferir a conta. Atualize a lista e tente novamente.");
@@ -167,7 +173,13 @@ window.LiaConversation = (() => {
       for (const account of [...setup.accounts].sort(codexFirst)) {
         const option = prefs.options.find(item => item.account_id === account.id);
         const line = row(el("strong", account.name), el("span", names[account.agent]));
-        if (option && !option.reason && account.agent === "codex") {
+        if (account.profile_issue) {
+          line.append(note(account.profile_issue), button("Remover vínculo e localizar novamente", async () => {
+            if (!confirm("Remover apenas o vínculo do Studio e procurar os perfis disponíveis?")) return;
+            await api("POST", "/api/agent-accounts/" + encodeURIComponent(account.id) + "/remove", {confirm: true});
+            await loadAccounts();
+          }));
+        } else if (option && !option.reason && account.agent === "codex") {
           const pick = {agent: account.agent, account_id: account.id, model: "", effort: ""};
           const roles = {chat: pick};
           if (!prefs.configured.includes("coordinator")) roles.coordinator = pick;
@@ -187,6 +199,10 @@ window.LiaConversation = (() => {
         options.append(line);
       }
       for (const found of [...setup.discoverable_accounts].sort(codexFirst)) {
+        if (found.state === "unavailable") {
+          options.append(row(el("strong", found.label), el("span", names[found.agent]), note(found.reason)));
+          continue;
+        }
         const use = button(found.busy ? "Conta ocupada" : "Usar conta existente", async () => {
           status.textContent = "Confira a conta na janela do Studio.";
           const name = setup.accounts.some(a => a.name.toLowerCase() === found.label.toLowerCase())
@@ -377,5 +393,5 @@ window.LiaConversation = (() => {
       accounts.append(row(button("Tentar novamente", () => renderProject(pid)), accountLink()));
     }
   }
-  return {mount, open, create, available, get desktop() { return desktop; }};
+  return {mount, open, create, available, consent, get desktop() { return desktop; }};
 })();

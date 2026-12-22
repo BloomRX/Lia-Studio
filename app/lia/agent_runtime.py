@@ -31,7 +31,7 @@ from pathlib import Path
 from time import monotonic, sleep
 
 from .env_contract import Profile, env_for, redact
-from . import (agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, engine_process, godot,
+from . import (agent_accounts, agent_brief, agent_budget, agent_observation, codex_transport, consent_text, engine_process, godot,
                godot_runs, hub_skills, planning, resource_admission, snapshot_git, validation_sessions)
 from .storage import FieldError, StorageError
 
@@ -246,11 +246,8 @@ def save_config(storage, pid, data, *, consent=None) -> dict:
             stamps = {key: agent_accounts._executable_stamp(item["executable"]) for key, item in cfg["agents"].items()}
             if not all(stamps.values()):
                 raise StorageError("um cliente autorizado está indisponível")
-            clients = ", ".join(f"{key} ({item['executable']})" for key, item in cfg["agents"].items())
             preview = consent("runtime_config", [pid, previous, cfg, stamps],
-                              f"Autorizar agentes no projeto {pid}? Clientes {clients or 'nenhum'}. "
-                              f"Escrita em {', '.join(cfg['edit_roots']) or 'nenhuma pasta'}. "
-                              f"Leitura em {', '.join(cfg['read_roots']) or 'nenhuma pasta adicional'}.")
+                              consent_text.contract("Autorizar o contrato de agentes?", entry.get("name", pid), cfg))
             if preview:
                 return preview
         storage.write_history(pid, CONFIG, cfg)
@@ -269,7 +266,8 @@ def set_parallel_edits(storage, pid, data, *, consent=None):
         if config.get("parallel_edits", True) != data["parallel_edits"]:
             if consent and data["parallel_edits"]:
                 preview = consent("parallel_edits", [pid, config, data],
-                                  f"Autorizar edições simultâneas no projeto {pid}?")
+                                  consent_text.contract("Autorizar edições simultâneas?", entry.get("name", pid),
+                                                        {**config, "parallel_edits": True}))
                 if preview:
                     return preview
             config["parallel_edits"] = data["parallel_edits"]

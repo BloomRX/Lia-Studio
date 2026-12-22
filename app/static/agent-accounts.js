@@ -150,9 +150,10 @@ function agentAccountCard(account, agent, draft = {}, compact = false) {
   const state = agentAccountStates.get(account.state) || "Estado de autenticação indisponível";
   const login = ["connected", "expired", "limited", "api_paid", "unsupported_auth", "identity_changed",
     "identity_unavailable"].includes(account.state) ? "Reautenticar" : "Conectar";
-  const cli = agent.available ? "" : " disabled";
+  const cli = agent.available && !account.profile_issue ? "" : " disabled";
   return `<form class="card history-form history-list" data-account-id="${id}" aria-labelledby="account-heading-${id}">
     <h3 id="account-heading-${id}">${esc(account.name)}</h3>
+    ${account.profile_issue ? `<p class="banner warn">${esc(account.profile_issue)}</p>` : ""}
     <p>${esc(agent.label)} · ${historical ? "Última verificação salva · " : ""}${esc(state)}${verification ? ` · Verificada em ${esc(agentAccountDate(verification.verified_at))}` : ""}${account.default ? " · Padrão" : ""}${account.enabled ? "" : " · Desabilitada no Studio"}</p>
     ${agent.available ? "" : '<p class="muted">CLI oficial indisponível neste computador.</p>'}
     ${agent.native ? '<p class="muted">As sessões são abertas no CLI oficial.</p>' : ""}
@@ -171,12 +172,12 @@ function agentAccountCard(account, agent, draft = {}, compact = false) {
       <label><input type="checkbox" name="subscription_only" aria-describedby="account-billing-note"${values.subscription_only ? " checked" : ""} /> Confirmei o uso exclusivo da franquia incluída</label>
       <div class="actions">
         <button type="submit" id="account-save-${id}">Salvar alterações</button>
-        <button type="button" id="account-login-${id}" class="ghost" data-account-action="login"${account.state === "connecting" ? " disabled" : cli}>${login}</button>
+        ${account.external ? "" : `<button type="button" id="account-login-${id}" class="ghost" data-account-action="login"${account.state === "connecting" ? " disabled" : cli}>${login}</button>`}
         <button type="button" id="account-status-${id}" class="ghost" data-account-action="status"${cli}>${agent.id === "codex" ? "Verificar e atualizar catálogo" : "Verificar autenticação"}</button>
         ${account.agent === "claude" ? `<button type="button" id="account-inspect-${id}" class="ghost" data-account-action="inspect"
           aria-describedby="account-native-help-${id}"${account.client_open || account.state === "connecting" ? " disabled" : cli}>Consultar modelos e uso no Claude Code</button>` : ""}
-        <button type="button" id="account-logout-${id}" class="ghost" data-account-action="logout"${cli}>Desconectar</button>
-        <button type="button" id="account-remove-${id}" class="ghost" data-account-action="remove">Remover perfil</button>
+        ${account.external ? "" : `<button type="button" id="account-logout-${id}" class="ghost" data-account-action="logout"${cli}>Desconectar</button>`}
+        <button type="button" id="account-remove-${id}" class="ghost" data-account-action="remove">${account.external ? "Remover vínculo" : "Remover perfil"}</button>
       </div>
     </fieldset>
     ${compact ? "</details>" : ""}

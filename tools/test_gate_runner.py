@@ -83,12 +83,14 @@ class Rules(unittest.TestCase):
               patch.object(gate, "grant_user", lambda folder: order.append(("grant", folder.name))),
               patch.object(Path, "stat", return_value=SimpleNamespace(st_ino=2, st_dev=1)),
               patch.object(Path, "resolve", lambda p, **kw: p),
-              patch.object(Path, "write_bytes"), patch.object(Path, "unlink"),
+              patch.object(Path, "write_bytes"), patch.object(Path, "unlink"), patch.object(Path, "rmdir"),
+              patch.object(gate.bench, "check_workspace_acl", side_effect=lambda p: order.append(("acl", p.name))),
               patch.object(gate.os.path, "samestat", return_value=True), patch.object(gate.shutil, "rmtree")):
             with gate.scratch(BASE) as folder:
                 pass
-        self.assertEqual([step for step, _ in order[-2:]], ["mkdir", "grant"])
-        self.assertEqual(order[-1][1], folder.name)
+        self.assertEqual([step for step, _ in order[-4:]], ["mkdir", "grant", "mkdir", "acl"])
+        self.assertEqual(order[-3][1], folder.name)
+        self.assertEqual(order[-1][1], ".acl")
 
     def test_grant_user(self):
         sid = "S-1-5-21-1-2-3-1001"
@@ -104,6 +106,26 @@ class Rules(unittest.TestCase):
             with self.subTest(reason=reason), patch.object(gate.subprocess, "run", side_effect=[first, second]):
                 with self.assertRaisesRegex(gate.EnvironmentFault, reason):
                     gate.grant_user(BASE / "g1")
+
+    def test_inherited_acl_refusal_blocks_and_cleans_scratch(self):
+        with (patch.object(Path, "mkdir"), patch.object(gate, "grant_user"),
+              patch.object(Path, "resolve", lambda p, **kw: p), patch.object(Path, "stat"),
+              patch.object(Path, "write_bytes"), patch.object(Path, "unlink"),
+              patch.object(gate.os.path, "samestat", return_value=True), patch.object(gate.shutil, "rmtree") as clean,
+              patch.object(gate.bench, "check_workspace_acl", side_effect=gate.bench.Violation(
+                  "Win32 5 WRITE_OWNER /setintegritylevel")), self.assertRaisesRegex(
+                      gate.EnvironmentFault, "Win32 5 WRITE_OWNER /setintegritylevel")):
+            with gate.scratch(BASE):
+                self.fail("a bancada não herdou WRITE_OWNER")
+        clean.assert_called_once()
+
+    def test_imported_main_uses_utf8_on_pipes(self):
+        data = io.BytesIO()
+        with io.TextIOWrapper(data, encoding="cp1252", errors="strict") as stream, redirect_stdout(stream):
+            with patch.object(gate, "inventory", return_value={"v2_ui → ✓": {}}):
+                self.assertEqual(gate.main(["--list"]), 0)
+            stream.flush()
+            self.assertEqual(data.getvalue().decode("utf-8").strip(), "v2_ui → ✓")
 
     def test_exclusive(self):
         from app.lia import windows_process_launch

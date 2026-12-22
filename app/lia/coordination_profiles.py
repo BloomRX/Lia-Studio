@@ -114,8 +114,10 @@ def account(store, aid, row, clis, catalogs, now, ttl):
     models = catalog.get("models", {}) if agent == "codex" else {m: levels.copy() for m, levels in CLAUDE.items()}
     expiry = registry._auth_date(saved.get("login_expires_at"))
     windows = observation(saved) if agent == "codex" else {}
-    reason = None
-    if not row["enabled"]:
+    reason = registry.external_issue(row)
+    if reason:
+        models = {}
+    elif not row["enabled"]:
         reason = "Conta desabilitada."
     elif (not row["identity"] or saved.get("state") in ("identity_changed", "identity_unavailable")
           or live.get("_identity", row["identity"]) != row["identity"]):

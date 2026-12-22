@@ -2,7 +2,7 @@
 import re
 
 from . import agent_runtime as runtime, conversation_plan as plans, conversation_runs as runs
-from . import headless, local_model_chat, project_source, resource_admission
+from . import consent_text, headless, local_model_chat, project_source, resource_admission
 from .conversation_adapter import window_consent
 from .coordination_profiles import digest
 from .env_contract import redact
@@ -87,15 +87,13 @@ def _policy(store, pid, turn, body, window):
             turn.pop("pending", None)
             return workspace, grant["id"]
     policy = dict(path=str(descriptor), accounts=[choice["name"]], write_roots=paths, engine_actions=[])
-    conversation = dict(pid=pid, mode=req["mode"], account_id=req["account_id"])
+    conversation = dict(pid=pid, mode=req["mode"], account_id=req["account_id"],
+                        model=choice["model"], effort=choice["effort"])
     preview = headless.development_policy(store, policy, conversation=conversation)
     if (preview["workspace"] != workspace or preview["write_roots"] != paths or preview["engine_actions"]
             or preview["accounts"] != [{"name": choice["name"], "agent": choice["agent"]}]):
         raise StorageError("A prévia não corresponde ao cartão. Peça outro plano.")
-    scope = "Somente leitura do projeto" if not paths else "Leitura do projeto e edição apenas de " + ", ".join(paths)
-    text = (f"{entry['name']} ({workspace}). Conta {choice['name']} ({choice['agent']}). {scope}. "
-            "O conteúdo pode ser enviado ao provedor. Apenas franquia da assinatura. "
-            "Válido para próximos pedidos no mesmo escopo.")
+    text = preview.pop("confirmation")
     if not _consent(window, pid, turn, body, "development_scope", preview, text):
         return None
     applied = headless.development_policy(store, dict(policy, revision=preview["revision"], confirm=True),
@@ -114,8 +112,8 @@ def _accept(store, pid, turn, body, window):
     run, sha = headless._technical_scope(store, pid, rid)
     if sha != turn["diff_sha256"] or run["branch"] != turn["branch"]:
         raise StorageError("A entrega mudou desde a revisão. Confira o histórico.")
-    text = (f"Aceitar a entrega de {store.get_entry(pid)['name']} na branch {turn['branch']}? "
-            f"Arquivos {', '.join(turn['files'])}. Diff SHA-256 {sha}. A branch do projeto ficará intacta.")
+    text = consent_text.delivery("Aceitar a entrega na branch da tarefa? A branch do projeto ficará intacta.",
+                                 store.get_entry(pid)["name"], rid, run, sha, files=turn["files"])
     if not _consent(window, pid, turn, body, "owner_review", [rid, sha, turn["branch"]], text):
         return
     decision = {"decision": "accept", "confirm": True}

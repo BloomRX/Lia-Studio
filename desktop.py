@@ -84,6 +84,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     httpd.desktop_session = DesktopSession(projects_dir)
     try:
         with runtime_owner.owned_runtime(projects_dir, httpd, "desktop") as owner:
+            httpd.running_revision = server.local_server.source_revision(server.ROOT_DIR)
             owner.start_http()
             port = httpd.server_address[1]
             # Nunca incluir dados do Dev na URL ou abrir endereço público.

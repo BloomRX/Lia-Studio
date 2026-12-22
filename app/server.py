@@ -208,7 +208,7 @@ def _consent(handler, body):
     def gate(action, subject, message, *, preview_only=False, require=False):
         if preview_only and consent_id is not None:
             raise StorageError("confirme a política com a revisão da prévia")
-        return window.gate(action, subject, message, consent_id, require=require, implicit=not preview_only)
+        return window.gate(action, subject, message, consent_id, require=require)
 
     return gate
 
@@ -217,7 +217,7 @@ def _setup(handler):
     session = _require_window(handler)
     clis = agent_runtime.discover_clis()
     accounts = agent_accounts.list_accounts(storage, clis)["accounts"]
-    ready = any(a["enabled"] and a["subscription_only"] and a["agent"] in clis
+    ready = any(a["enabled"] and not a.get("profile_issue") and a["subscription_only"] and a["agent"] in clis
                 and (a["last_verification"] or {}).get("state") == "connected" for a in accounts)
     ready_owner = session.credential == local_server.owner_credential(storage.projects_dir)
     return {"owner": "ready" if ready_owner else "needs_consent",
@@ -630,12 +630,13 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                 scoped = getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid)
                 if not scoped and (_desktop(handler) or body.get("decision") == "accept"):
                     _require_local_owner(handler)
-                if (_desktop(handler) and not _bearer(handler) and body.get("decision") == "accept"
-                        and (not scoped or "Cookie" in handler.headers)):
+                # A worker may reach loopback without cookies. Only the owner
+                # can accept its work here, including under a standing grant.
+                if _desktop(handler) and not _bearer(handler) and body.get("decision") == "accept":
                     consent = _consent(handler, body)
                     with storage.stage_lock:
                         run = agent_runtime.get_run(storage, pid, sub[1])
-                        preview = headless.delivery_consent(consent, pid, sub[1], run, body,
+                        preview = headless.delivery_consent(storage, consent, pid, sub[1], run, body,
                                                             "technical_review" if scoped else "accept_delivery")
                         if preview:
                             return preview
@@ -927,8 +928,10 @@ class Handler(BaseHTTPRequestHandler):
                 return _setup(self), 200
             if parts == ["api", "setup", "accounts", "adopt"] and method == "POST":
                 window = _require_window(self)
-                return agent_accounts.adopt(storage, body, agent_runtime.discover_clis(), window.ref_key,
-                                            _consent(self, body))
+                if "consent_id" in body and not agent_accounts.valid_id(body["consent_id"]):
+                    raise StorageError("identificador de confirmação inválido")
+                consent_id = body.pop("consent_id", None)
+                return agent_accounts.adopt(storage, body, agent_runtime.discover_clis(), window, consent_id)
             if parts == ["api", "consents"] and method == "POST":
                 return _require_window(self).request(body), 200
             if len(parts) == 3 and parts[:2] == ["api", "consents"] and method == "GET":

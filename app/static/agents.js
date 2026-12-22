@@ -12,6 +12,17 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     return data;
   };
   const call = (method, path, body) => request(method, base + path, body);
+  const authorize = async (method, path, body) => {
+    const preview = await call(method, path, body);
+    if (preview.state !== "preview") return preview;
+    const current = () => root.isConnected && document.getElementById("agent-panel") === root;
+    const id = await window.LiaConversation.consent(
+      {action: preview.action, subject_digest: preview.subject_digest}, current);
+    if (!id || !current()) throw new Error("A tela mudou. Confira a operação novamente.");
+    const applied = await call(method, path, {...body, consent_id: id});
+    if (applied.state === "preview") throw new Error("A operação ainda exige confirmação.");
+    return applied;
+  };
   const h = (tag, props = {}, ...kids) => {
     const node = Object.assign(document.createElement(tag), props);
     kids.forEach(k => node.append(k));
@@ -75,7 +86,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       `Habilitado: ${enabled.checked ? "SIM" : "não"}\nTeto de custo EQUIVALENTE por execução (não é cobrança): US$ ${budget.value}; tempo: ${timeout.value}s.\n` +
       `Orçamento financeiro adicional: ZERO. API paga é recusada. Flags e Job Object não são sandbox.`)) return;
     try {
-      cfg = { ...(await call("PUT", "/agent-runtime", { enabled: enabled.checked, agents,
+      cfg = { ...(await authorize("PUT", "/agent-runtime", { enabled: enabled.checked, agents,
         edit_roots: lines(editRoots.value), read_roots: lines(readRoots.value), confirm: true })), candidates: cfg.candidates };
       showStatus();
     } catch (e) { status.textContent = "Não foi possível salvar: " + e.message; }
@@ -585,7 +596,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
           const b = h("button", { type: "button", className: decision === "reject" ? "ghost" : "" }, label);
           b.onclick = async () => {
             if (!confirm(label + "?")) return;
-            try { await call("POST", `/agent-runs/${r.id}/review`, { decision, confirm: true }); refresh(); } catch (e) { notify(e.message); }
+            try { await authorize("POST", `/agent-runs/${r.id}/review`, { decision, confirm: true }); refresh(); } catch (e) { notify(e.message); }
           };
           card.append(b);
         }

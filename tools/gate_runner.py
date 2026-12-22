@@ -20,6 +20,8 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+from p05 import bench
 from app.lia import engine_process
 from app.lia.coord import policy, resources
 from app.lia.env_contract import Profile, env_for, owner_guard
@@ -108,14 +110,17 @@ def grant_user(folder):
     # A pasta e exclusiva desta tentativa: o grant vale so para o usuario que a criou.
     system = Path(os.environ.get("SYSTEMROOT", "")) / "System32"
     who = subprocess.run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True,
-                         stdin=subprocess.DEVNULL, timeout=30, check=False)
+                         stdin=subprocess.DEVNULL, timeout=30, check=False,
+                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     sid = re.search(r'"(S-1-[0-9-]+)"', who.stdout.decode("ascii", "replace"))
     if who.returncode or not sid:
         raise EnvironmentFault("SID do usuario indisponivel")
     grant = subprocess.run([str(system / "icacls.exe"), str(folder), "/grant", f"*{sid[1]}:(OI)(CI)F"],
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=30, check=False)
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=30, check=False,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if grant.returncode:
-        raise EnvironmentFault(f"icacls /grant recusado (rc={grant.returncode})")
+        raise EnvironmentFault(f"TEMP: icacls /grant recusado (rc={grant.returncode}). Verifique WRITE_DAC "
+                               "para conceder WRITE_OWNER herdável antes de /setintegritylevel.")
 
 
 @contextmanager
@@ -127,14 +132,21 @@ def scratch(root):
         raise EnvironmentFault(f"TEMP com {length} unidades UTF-16, limite {TEMP_LIMIT}")
     root.mkdir(parents=True, exist_ok=True)
     folder.mkdir()
-    grant_user(folder)
     identity = folder.stat()
     try:
         if folder.resolve(strict=True) != folder:
             raise Blocked("TEMP redirecionado")
+        grant_user(folder)
         probe = folder / ".write"
         probe.write_bytes(b"ok")
         probe.unlink()
+        inherited = folder / ".acl"
+        inherited.mkdir()
+        try:
+            bench.check_workspace_acl(inherited)
+        except bench.Violation as exc:
+            raise EnvironmentFault(str(exc)) from exc
+        inherited.rmdir()
         yield folder
     finally:
         if folder.resolve() != folder or not os.path.samestat(identity, folder.stat()):
@@ -554,6 +566,7 @@ def run(options, plan):
 
 
 def main(argv=None):
+    bench.utf8_output()
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", help="nova pasta absoluta fora de Git")
@@ -602,5 +615,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     raise SystemExit(main())

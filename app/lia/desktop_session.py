@@ -72,23 +72,40 @@ class DesktopSession:
             if ticket["until"] <= now and ticket["state"] in ("preview", "pending", "approved"):
                 ticket.update(state="expired", reason="A confirmação expirou.")
 
-    def gate(self, action, subject, description, consent_id=None, *, require=False, implicit=False,
-             subject_digest=None):
+    def account_consent(self, scope, message, consent_id):
+        """Authorize the CLI probe first, then bind adoption to the observed identity."""
+        if consent_id is None:
+            return self.gate("inspect_account", scope, message)
+        binding = _digest(scope)
+        with self._lock:
+            self._current()
+            for ticket in self._tickets.values():
+                if (ticket.get("id") == consent_id and ticket["action"] == "adopt_account"
+                        and ticket["state"] == "approved" and ticket.get("probe") == binding):
+                    # Only this request may recheck the CLI. The full fingerprint
+                    # and deadline are still mandatory after the probe.
+                    del ticket["probe"]
+                    return lambda subject, text: self.gate("adopt_account", subject, text, consent_id)
+        self.gate("inspect_account", scope, message, consent_id, require=True)
+        return lambda subject, text: self.gate("adopt_account", subject, text, probe=binding)
+
+    def gate(self, action, subject, description, consent_id=None, *, require=False,
+             subject_digest=None, probe=None):
         """Return a preview, or consume exactly one approval of the recomputed subject."""
-        fingerprint = _digest([action, subject])
+        fingerprint = _digest([action, subject, description])
         with self._lock:
             self._current()
             if consent_id is not None and (type(consent_id) is not str or not consent_id):
                 raise _denied()
-            if consent_id or require or implicit:
+            if consent_id:
                 for digest, ticket in self._tickets.items():
                     if (ticket["state"] == "approved" and ticket["fingerprint"] == fingerprint
                             and (subject_digest is None or subject_digest == digest)
-                            and (consent_id is None or ticket["id"] == consent_id)):
+                            and ticket["id"] == consent_id):
                         ticket.update(state="expired", reason="Confirmação já utilizada.")
                         return None
-                if consent_id or require:
-                    raise _denied()
+            if consent_id or require:
+                raise _denied()
             # Nonce prevents a previously presented digest from being resubmitted even
             # if a future preview has identical inputs. Keep at most one per subject.
             for digest, ticket in list(self._tickets.items()):
@@ -105,10 +122,12 @@ class DesktopSession:
                 else:
                     raise StorageError("aguarde as confirmações em andamento")
             digest = _digest([fingerprint, secrets.token_hex(16)])
-            if len(description) > 1600 or any(unicodedata.category(c) in ("Cf", "Cc", "Cs") for c in description):
+            message = f"{description}\n\nPrévia SHA-256 {digest}"
+            if (any(c != "\n" and unicodedata.category(c) in ("Cf", "Cc", "Cs", "Zl", "Zp") for c in message)
+                    or len(message.encode("utf-16-le")) > 3200 or message.count("\n") >= 32):
                 raise StorageError("simplifique os nomes ou o escopo para conferir a operação no Windows")
-            self._tickets[digest] = dict(action=action, fingerprint=fingerprint, state="preview", reason="",
-                                         message=f"{description}\n\nPrévia SHA-256 {digest}", until=monotonic() + self.TTL)
+            self._tickets[digest] = dict(action=action, fingerprint=fingerprint, state="preview", reason="", probe=probe,
+                                         message=message, until=monotonic() + self.TTL)
             return {"state": "preview", "action": action, "subject_digest": digest}
 
     def request(self, body):
@@ -118,8 +137,11 @@ class DesktopSession:
         with self._lock:
             self._current()
             ticket = self._tickets.get(body["subject_digest"])
-            if not ticket or ticket["state"] != "preview" or ticket["action"] != body["action"] or self._prompt_active:
+            if not ticket or ticket["state"] != "preview" or ticket["action"] != body["action"]:
                 raise _denied()
+            if self._prompt_active:
+                raise FieldError("consent_id", "há uma confirmação aberta no Windows",
+                                 "uma confirmação por vez", "conclua a confirmação aberta e tente novamente", status=409)
             self._prompt_active = True
             ticket.update(id=secrets.token_hex(16), state="pending")
             try:
@@ -132,8 +154,11 @@ class DesktopSession:
 
     def _confirm(self, ticket, hwnd):
         approved = False
+        reason = "O Windows não confirmou a operação."
         try:
-            approved = windows_consent.confirm_in_window(hwnd, ticket["message"]) is None
+            approved = windows_consent.confirm_in_window(hwnd, ticket["message"], ticket["until"]) is None
+        except windows_consent.SummaryTooLarge as exc:
+            reason = str(exc)
         except Exception:
             pass  # Do not expose native errors or treat a failed verification as consent.
         finally:
@@ -145,7 +170,7 @@ class DesktopSession:
                     elif approved:
                         ticket.update(state="approved")
                     else:
-                        ticket.update(state="denied", reason="O Windows não confirmou a operação.")
+                        ticket.update(state="denied", reason=reason)
 
     def status(self, consent_id):
         with self._lock:

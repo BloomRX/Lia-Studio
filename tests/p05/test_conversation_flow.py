@@ -142,7 +142,9 @@ class WindowFlow(unittest.TestCase):
         found, = setup["discoverable_accounts"]
         self.assertEqual(found["agent"], "codex")
         choice = {"ref": found["ref"], "name": "Oficina"}
-        preview = self.call(ADOPT, choice)
+        inspection = self.call(ADOPT, choice)
+        self.assertEqual(inspection["action"], "inspect_account")
+        preview = self.call(ADOPT, dict(choice, consent_id=self.approve(inspection)))
         self.assertEqual(preview["action"], "adopt_account")
         self.assertFalse(self.call(SETUP)["accounts"])
         cid = self.approve(preview)
@@ -209,7 +211,7 @@ class WindowFlow(unittest.TestCase):
         self.assertEqual(self.call(route)["review"], "accepted")
         self.assertEqual(snapshot_git.output(REPO, "rev-parse", "HEAD"), base)
         self.assertFalse((REPO / "guia.md").exists())
-        self.assertEqual(self.native.call_count, 5)
+        self.assertEqual(self.native.call_count, 6)
         (ROOT / "expected.json").write_text(json.dumps([pid, done["card"], base]), "ascii")
 
     def restarted(self):

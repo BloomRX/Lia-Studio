@@ -447,7 +447,7 @@ class UnrealAdapterTest(unittest.TestCase):
                                             {"scope": {"engine_actions": ["test"]}}, lambda _: None)
         started, cancel = threading.Event(), threading.Event()
         launch = engine_process.start
-        handles, runs = [], []
+        handles, runs, startup_errors = [], [], []
 
         def start_waiting_process(_argv, cwd, env, **options):
             self.assertIsInstance(options["appcontainer"], windows_appcontainer.Profile)
@@ -460,7 +460,11 @@ class UnrealAdapterTest(unittest.TestCase):
             return job
 
         def start_tool(*_):
-            run = ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+            try:
+                run = ua.run(self.store, self.pid, payload, installs=installs, prepared_root=root)
+            except Exception as exc:
+                startup_errors.append(exc)
+                raise
             runs.append(run["id"])
             started.set()
             return None, (run["id"], project.parent, project, None)
@@ -469,7 +473,10 @@ class UnrealAdapterTest(unittest.TestCase):
               patch.object(engine_process, "start", side_effect=start_waiting_process), ThreadPoolExecutor(1) as pool):
             pending = pool.submit(worker, "lia_unreal_test", {"test_filter": "Project"}, cancel.is_set)
             try:
-                self.assertTrue(started.wait(10))
+                if not started.wait(10):
+                    if startup_errors:
+                        raise startup_errors[0]
+                    self.fail("worker Unreal não iniciou em 10 s")
                 self.assertEqual(_winapi.WaitForSingleObject(handles[0], 0), _winapi.WAIT_TIMEOUT)
             finally:
                 cancel.set()

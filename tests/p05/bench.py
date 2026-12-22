@@ -33,6 +33,39 @@ class Violation(RuntimeError):
     pass
 
 
+def utf8_output():
+    # run_check and the bootstrap supervisor can be called without main().
+    # A pipe on Windows can have a different codec in each of these processes.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def check_workspace_acl(folder):
+    """Test effective rights on a disposable directory without changing its ACL."""
+    if os.name != "nt":
+        return
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    kernel = c.WinDLL("kernel32", use_last_error=True, winmode=0x800)
+    opened = kernel.CreateFileW
+    opened.argtypes = (w.LPCWSTR, w.DWORD, w.DWORD, w.LPVOID, w.DWORD, w.DWORD, w.HANDLE)
+    opened.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = (w.HANDLE,)
+    kernel.CloseHandle.restype = w.BOOL
+    for access, right, operation in ((0x80000, "WRITE_OWNER", "/setintegritylevel"),
+                                     (0x40000, "WRITE_DAC", "/grant")):
+        handle = opened(str(folder), access, 7, None, 3, 0x02200000, None)
+        if handle == w.HANDLE(-1).value:
+            error = c.get_last_error()
+            reason = "acesso negado" if error == 5 else "direito não confirmado"
+            raise Violation(f"TEMP do AppContainer: {reason} (Win32 {error}) para {right}, "
+                            f"necessário a icacls {operation} antes de iniciar o worker Unreal. "
+                            "Use o gate_runner com TEMP curto e exclusivo que herde controle total.")
+        kernel.CloseHandle(handle)
+
+
 def inside(path, root):
     # Recusar primeiro por nome. Nunca resolver, testar existência ou abrir
     # uma raiz externa recebida via ambiente.

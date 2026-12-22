@@ -29,7 +29,7 @@ const principal = {agent: "codex", account_id: "a", effort: "", model: ""};
 const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
-async function fixture({empty, denied, claude, turns = []} = {}) {
+async function fixture({empty, denied, claude, moved, turns = []} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
   const composer = input.parentElement = new Node("section");
@@ -43,6 +43,10 @@ async function fixture({empty, denied, claude, turns = []} = {}) {
     accounts: empty ? [] : [{agent: "codex", id: "a", name: "Oficina"}],
     discoverable_accounts: empty ? [{ref: "opaque", label: "Pessoal", agent: "codex", busy: false},
       {ref: "other", label: "Outra", agent: "codex", busy: true}] : []};
+  if (moved) {
+    setup.accounts.push({id: "moved", agent: "codex", name: "Anterior", profile_issue: "Pasta alterada."});
+    setup.discoverable_accounts.push({agent: "codex", label: "Perfil", state: "unavailable", reason: "Redirecionamento."});
+  }
   if (claude) {
     setup.accounts.unshift({agent: "claude", id: "c", name: "Claude"});
     if (claude === "only") prefs.roles.executors = [];
@@ -51,11 +55,15 @@ async function fixture({empty, denied, claude, turns = []} = {}) {
   const api = async (method, url, data, headers) => {
     calls.push([method, url, data && JSON.parse(JSON.stringify(data)), headers]);
     if (url === "/api/setup") return setup;
+    if (url === "/api/agent-accounts/moved/remove") {
+      setup.accounts = setup.accounts.filter(item => item.id !== "moved");
+      return {removed: true};
+    }
     if (url === "/api/preferences/roles") return prefs;
-    if (url === "/api/consents") return {id: "native", state: "pending"};
-    if (url === "/api/consents/native") return {state: denied ? "denied" : "approved"};
-    if (url === "/api/setup/accounts/adopt") return data.consent_id ? {id: "a"} :
-      {state: "preview", action: "adopt_account", subject_digest: "d"};
+    if (url === "/api/consents") return {id: data.action === "inspect_account" ? "inspect" : "native", state: "pending"};
+    if (["/api/consents/native", "/api/consents/inspect"].includes(url)) return {state: denied ? "denied" : "approved"};
+    if (url === "/api/setup/accounts/adopt") return data.consent_id === "native" ? {id: "a"} :
+      {state: "preview", action: data.consent_id ? "adopt_account" : "inspect_account", subject_digest: "d"};
     if (url.endsWith("/diff")) return {diff: "+<script>"};
     if (url !== "/api/projects/p/conversation") throw Error(url);
     if (method === "GET") return {turns};
@@ -65,7 +73,7 @@ async function fixture({empty, denied, claude, turns = []} = {}) {
     if (data.action === "adjust") return {...item, state: "discarded"};
     throw Error("ação inesperada");
   };
-  vm.runInNewContext(source, {window, api, crypto: {randomUUID: () => "abc"},
+  vm.runInNewContext(source, {window, api, confirm: () => true, crypto: {randomUUID: () => "abc"},
     document: {createElement: tag => new Node(tag), getElementById: id => ({
       "project-conversation": root, "lia-chat-send": send, "lia-chat-prompt": input})[id]},
     setTimeout: fn => setImmediate(fn), Option: class extends Node {
@@ -76,7 +84,17 @@ async function fixture({empty, denied, claude, turns = []} = {}) {
     find: label => root.all.find(n => n.textContent === label)};
 }
 
-test("Conta ocupada, adoção por referência e consentimento único", async () => {
+test("Vínculo indisponível permite remover e repetir a descoberta sem consultar o CLI", async () => {
+  const {find, calls} = await fixture({empty: true, moved: true});
+  assert.ok(find("Pasta alterada."));
+  assert.ok(find("Redirecionamento."));
+  await find("Remover vínculo e localizar novamente").click();
+  assert.ok(!find("Pasta alterada."));
+  assert.equal(calls.filter(c => c[1] === "/api/setup").length, 2);
+  assert.deepEqual(calls.filter(c => c[0] === "POST").map(c => c[1]), ["/api/agent-accounts/moved/remove"]);
+});
+
+test("Conta ocupada, consulta e adoção com consentimentos distintos", async () => {
   const {find, calls, send} = await fixture({empty: true});
   assert.equal(send.disabled, true);
   assert.equal(find("Conta ocupada").disabled, true);
@@ -84,10 +102,12 @@ test("Conta ocupada, adoção por referência e consentimento único", async () 
   await find("Usar conta existente").click();
   const requests = calls.filter(c => c[0] === "POST");
   assert.deepEqual(requests[0][2], {ref: "opaque", name: "Pessoal"});
-  assert.deepEqual(requests[1][2], {action: "adopt_account", subject_digest: "d"});
-  assert.deepEqual(requests[2][2], {ref: "opaque", name: "Pessoal", consent_id: "native"});
-  assert.equal(requests[2][3], undefined);
-  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[1][2], {action: "inspect_account", subject_digest: "d"});
+  assert.deepEqual(requests[2][2], {ref: "opaque", name: "Pessoal", consent_id: "inspect"});
+  assert.deepEqual(requests[3][2], {action: "adopt_account", subject_digest: "d"});
+  assert.deepEqual(requests[4][2], {ref: "opaque", name: "Pessoal", consent_id: "native"});
+  assert.equal(requests[4][3], undefined);
+  assert.equal(requests.length, 5);
 });
 
 test("Claude exige terminal antes do envio e Codex continua elegível mesmo em segundo lugar", async () => {
