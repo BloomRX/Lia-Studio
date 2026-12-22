@@ -533,7 +533,7 @@ def _development_revision(config):
     return runtime._revision({key: value for key, value in config.items() if key != "parallel_edits"})
 
 
-def grant_development(storage, pid, body):
+def grant_development(storage, pid, body, *, consent=None):
     if body.keys() != {"action", "scope", "revision"} or body["action"] != DEVELOPMENT:
         raise StorageError("informe action=development_scope, scope e revision")
     scope = _development_scope(body["scope"])
@@ -551,7 +551,27 @@ def grant_development(storage, pid, body):
             raise StorageError("o escopo exige agentes já aprovados no contrato do projeto")
         if scope["engine_actions"] and kind != "unreal":
             raise StorageError("build e Automation por esta autoridade exigem um projeto Unreal")
+        if consent:
+            stamps = [agent_accounts._executable_stamp(current["agents"][a]["executable"]) for a in scope["agents"]]
+            if not all(stamps):
+                raise StorageError("um executável autorizado está indisponível")
+            registry = agent_accounts._load(storage)
+            rows = registry["accounts"]
+            names = [agent_accounts._row(registry, aid)["name"] for aid in scope["account_ids"]]
+            preview = consent(DEVELOPMENT, [pid, body, str(workspace), current, generation, stamps,
+                                            {aid: rows[aid] for aid in scope["account_ids"]}, _approvals(storage, pid)],
+                              _scope_message(workspace, scope, names))
+            if preview:
+                return {**preview, "workspace": str(workspace), "scope": scope}
         return _write_development_grant(storage, pid, scope, workspace, current, generation)
+
+
+def _scope_message(workspace, scope, names):
+    return (f"Autorizar desenvolvimento em {workspace}? Agentes {', '.join(scope['agents'])}. "
+            f"Contas {', '.join(names) or 'sem conta vinculada'}. "
+            f"Escrita em {', '.join(scope['write_roots'])}. "
+            f"Operações de engine {', '.join(scope['engine_actions']) or 'nenhuma'}. "
+            f"Alcance {scope.get('request_id', 'tarefas seguintes neste escopo')}.")
 
 
 def _write_development_grant(storage, pid, scope, workspace, config, generation, *, from_policy=False):
@@ -592,7 +612,7 @@ def _initial_contract(workspace, agents, current):
                                    "confirm": True, **parallel})
 
 
-def development_policy(storage, body):
+def development_policy(storage, body, *, consent=None):
     """Preview or apply a workspace policy using the existing runtime and grant records."""
     required = {"path", "accounts", "write_roots", "engine_actions"}
     if type(body) is not dict:
@@ -649,10 +669,16 @@ def development_policy(storage, body):
                    "accounts": [{"name": row["name"], "agent": row["agent"]} for _, row in accounts],
                    "write_roots": scope["write_roots"], "engine_actions": scope["engine_actions"], "additional_budget_usd": 0}
         if not apply:
+            if consent:
+                preview.update(consent("development_policy", [body, revision],
+                                       _scope_message(workspace, scope, names), preview_only=True))
             return preview
         if body["revision"] != revision:
             raise FieldError("revision", "a política ou o projeto mudou", "revisão SHA-256 da prévia vigente",
                              "gere e confira outra prévia antes de confirmar", status=409)
+        if consent:
+            consent("development_policy", [{k: body[k] for k in required}, revision],
+                    _scope_message(workspace, scope, names), require=True)
         linked = project_source.link(storage, {"path": str(descriptor)}, expected_digest=descriptor_hash)
         if pid != linked["project_id"]:
             pid = linked["project_id"]
@@ -830,7 +856,7 @@ def request_approval(storage, pid, body):
         return request, 201
 
 
-def decide_approval(storage, pid, approval_id, body):
+def decide_approval(storage, pid, approval_id, body, *, consent=None):
     decision = body.get("decision")
     target = {"approve": "approved", "deny": "denied", "revoke": "revoked"}
     if body.keys() != {"decision"} or type(decision) is not str or decision not in target:
@@ -854,6 +880,12 @@ def decide_approval(storage, pid, approval_id, body):
                 runtime.integration_proof(run, Path(run["cwd"]), digest, request["commit"])
             elif run["execution_policy"]["write_paths"] != request["write_paths"]:
                 raise StorageError("o escopo desta solicitação mudou")
+            if consent:
+                preview = consent("approve_delivery", [pid, approval_id, request],
+                                  f"Autorizar {request['action']} no projeto {pid}, entrega {request['run_id']}? "
+                                  f"Diff {digest}.")
+                if preview:
+                    return preview
         records = _approvals(storage, pid)
         record = {**records[approval_id], "state": target[decision], "decisions": [*request["decisions"],
                   {"decision": decision, "actor": "owner", "recorded_at": godot_runs._now()}]}
@@ -929,7 +961,16 @@ def review_edit(storage, pid, rid, body):
         return runtime.accept_technically(storage, pid, rid, grant)
 
 
-def accept_as_owner(storage, pid, rid, body):
+def delivery_consent(consent, pid, rid, run, body, action):
+    diff = ((run.get("result") or {}).get("diff") or {}).get("diff_sha256")
+    if not diff or run.get("review") != "pending":
+        raise StorageError("não há entrega com diff pendente para conferir")
+    label = "Aceitar a entrega" if action == "accept_delivery" else "Confirmar o aceite técnico"
+    return consent(action, [pid, rid, body, run],
+                   f"{label} {rid} do projeto {pid} na branch {run['branch']}? Diff SHA-256 {diff}.")
+
+
+def accept_as_owner(storage, pid, rid, body, *, consent=None):
     if body.get("decision") != "accept" or body.get("confirm") is not True or body.keys() != {"decision", "confirm"}:
         raise FieldError("decision", "esta rota conclui o aceite administrativo de uma entrega revisada tecnicamente",
                          "decision=accept, confirm=true", "confira a entrega antes de registrar o aceite")
@@ -938,6 +979,10 @@ def accept_as_owner(storage, pid, rid, body):
         if (run.get("technical_review") or {}).get("state") != "accepted":
             raise FieldError("technical_review", "a edição ainda não tem aceite técnico confirmado", "estado accepted",
                              "conclua a revisão técnica do worktree antes de registrar o aceite", status=409)
+        if consent:
+            preview = delivery_consent(consent, pid, rid, run, body, "accept_delivery")
+            if preview:
+                return preview
         return runtime.review(storage, pid, rid, body)
 
 

@@ -122,7 +122,7 @@ def account(store, aid, row, clis, catalogs, now, ttl):
         reason = "Identidade ausente ou divergente."
     elif not row["subscription_only"]:
         reason = "Confirme o uso exclusivo da assinatura."
-    elif registry._busy(key):
+    elif registry._busy(key) or registry.profile_busy(store, row):
         reason = "Conta em uso."
     elif stamp is None:
         reason = "Cliente oficial indisponível."

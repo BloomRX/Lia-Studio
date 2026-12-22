@@ -200,6 +200,7 @@ def fresh(*, alethe=False):
         # A descoberta do shim npm também deve terminar aqui, mesmo quando
         # node e um cliente oficial compartilham o diretório de instalação.
         (tools / "codex.cmd").touch()
+        (tools / "claude.cmd").touch()
         for name in FAKES:
             # A política troca os marcadores pela fixture Python antes do spawn.
             marker = tools / (name + SUFFIX)

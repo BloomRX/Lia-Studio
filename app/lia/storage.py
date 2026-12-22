@@ -36,6 +36,7 @@ INDEX_VERSION = 2
 RECOVERY_ACTION = ("Gravações bloqueadas. Verifique o espaço e as permissões, reinicie o Studio "
                    "e confira a Integridade em Dados locais antes de repetir a ação.")
 SCHEMA_VERSION = 2
+EXTERNAL_ACCOUNTS_VERSION = 3
 PREFERENCES_FILE = "preferences.json"
 ROLES_FILE = "coordination_profiles.json"
 CAPABILITIES_FILE = "agent_capabilities.json"
@@ -202,6 +203,11 @@ def _validate_description(value: str) -> None:
         raise StorageError("informe uma descrição de até 2.000 caracteres")
 
 
+def _external_accounts(name, data):
+    return (name == "agent_accounts.json" and isinstance(data, dict) and isinstance(data.get("accounts"), dict)
+            and any(isinstance(row, dict) and "external" in row for row in data["accounts"].values()))
+
+
 def _decode_json(text: str, name: str) -> Any:
     """Lê v1 sem envelope e v2 com envelope, sem regravar ao ler."""
     try:
@@ -230,9 +236,12 @@ def _decode_json(text: str, name: str) -> Any:
     if isinstance(raw, dict) and "schema_version" in raw:
         if name == PREFERENCES_FILE and raw["schema_version"] == SCHEMA_VERSION and set(raw) != {"schema_version", "data"}:
             raise StorageError("estrutura inválida nas preferências gerais")
-        if type(raw.get("schema_version")) is not int or raw["schema_version"] != SCHEMA_VERSION or "data" not in raw:
+        version = EXTERNAL_ACCOUNTS_VERSION if _external_accounts(name, raw.get("data")) else SCHEMA_VERSION
+        if type(raw.get("schema_version")) is not int or raw["schema_version"] != version or "data" not in raw:
             raise StorageError(f"versão ou formato incompatível em {name}")
         raw = raw["data"]
+    elif _external_accounts(name, raw):
+        raise StorageError("perfis externos exigem a versão compatível do cadastro de contas")
     expected = list if name in {"decisions.json", "modules.json", "qa.json", "evidence.json", "sessions.json", "attempt_events.json", "validation_sessions.json", "code_changes.json", "draft_jobs.json", "assets.json", "run_history.json", "godot_runs.json", "editor_runs.json", "unreal_runs.json", "agent_runs.json", "agent_chains.json"} else dict
     if not isinstance(raw, expected):
         raise StorageError(f"estrutura inválida em {name} (esperado {expected.__name__})")
@@ -1511,7 +1520,8 @@ class Storage:
 
     def _write_json(self, path: Path, data: Any, *, expected: str | None = None) -> None:
         name = path.name
-        payload = data if name == INDEX_FILE else {"schema_version": SCHEMA_VERSION, "data": data}
+        version = EXTERNAL_ACCOUNTS_VERSION if _external_accounts(name, data) else SCHEMA_VERSION
+        payload = data if name == INDEX_FILE else {"schema_version": version, "data": data}
         try:
             content = json.dumps(payload, ensure_ascii=False, indent=2)
             if name in _EXACT_JSON_FILES:

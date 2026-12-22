@@ -135,18 +135,49 @@ def _revision(cfg) -> str:
     return hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def _npm_prefixes(agent):
+    # Resolve the active nvm link to a concrete version. Never execute a shim.
+    terminal = shutil.which(f"{agent}.cmd")
+    if terminal:
+        yield Path(terminal).parent
+    if active := os.environ.get("NVM_SYMLINK"):
+        yield Path(active)
+    if roaming := os.environ.get("APPDATA"):
+        yield Path(roaming) / "npm"
+    for folder, subdir in ((os.environ.get("NVM_HOME"), ""), (os.environ.get("LOCALAPPDATA"), "nvm"),
+                           (roaming, "nvm")):
+        if not folder:
+            continue
+        root = Path(folder) / subdir
+        try:
+            versions = [p for p in godot._local_path(root).iterdir() if re.fullmatch(r"v\d+\.\d+\.\d+", p.name)]
+            yield from sorted(versions, key=lambda p: tuple(map(int, p.name[1:].split("."))), reverse=True)
+        except (OSError, StorageError):
+            continue
+
+
 def _npm_executables(agent):
-    appdata = os.environ.get("APPDATA")
-    fallback = Path(appdata) / "npm" if appdata else None
-    terminal = shutil.which("codex.cmd") if agent == "codex" else None
-    prefixes = dict.fromkeys((Path(terminal).parent if terminal else None, fallback))
-    pattern = ("@openai/codex/node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe" if agent == "codex"
-               else "@anthropic-ai/claude-code/bin/claude.exe")
-    for prefix in prefixes:
-        if prefix is not None and prefix.is_absolute():
-            for path in sorted((prefix / "node_modules").glob(pattern)):
-                if exe := agent_accounts.validate_executable(agent, str(path)):
-                    yield exe
+    patterns = (("@openai/codex/node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe",
+                 "@openai/codex/node_modules/@openai/codex-win32-*/vendor/*/codex/codex.exe",
+                 "@openai/codex/vendor/*/codex/codex.exe", "@openai/codex-win32-*/vendor/*/bin/codex.exe")
+                if agent == "codex" else ("@anthropic-ai/claude-code/bin/claude.exe",
+                                          "@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-win32-*/claude.exe",
+                                          "@anthropic-ai/claude-code-win32-*/claude.exe"))
+    seen = set()
+    for prefix in _npm_prefixes(agent):
+        if not prefix.is_absolute() or str(prefix).startswith(("//", "\\\\")):
+            continue
+        try:
+            packages = godot._local_path(prefix.resolve(strict=True) / "node_modules")
+            if packages in seen:
+                continue
+            seen.add(packages)
+            for pattern in patterns:
+                for path in sorted(packages.glob(pattern)):
+                    if exe := agent_accounts.validate_executable(agent, str(path)):
+                        yield exe
+        except (OSError, RuntimeError, StorageError):
+            continue
 
 
 def discover_clis() -> dict:
@@ -202,19 +233,31 @@ def prepare_config(data) -> dict:
     return cfg
 
 
-def save_config(storage, pid, data) -> dict:
+def save_config(storage, pid, data, *, consent=None) -> dict:
     cfg = prepare_config(data)
     with storage.stage_lock:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):
             raise StorageError("reabra o projeto antes de configurar o runtime")
-        if "parallel_edits" not in cfg and "parallel_edits" in (previous := _load_config(storage, pid)):
+        previous = _load_config(storage, pid)
+        if "parallel_edits" not in cfg and "parallel_edits" in previous:
             cfg["parallel_edits"] = previous["parallel_edits"]
+        if consent and cfg["enabled"] and cfg != previous:
+            stamps = {key: agent_accounts._executable_stamp(item["executable"]) for key, item in cfg["agents"].items()}
+            if not all(stamps.values()):
+                raise StorageError("um cliente autorizado está indisponível")
+            clients = ", ".join(f"{key} ({item['executable']})" for key, item in cfg["agents"].items())
+            preview = consent("runtime_config", [pid, previous, cfg, stamps],
+                              f"Autorizar agentes no projeto {pid}? Clientes {clients or 'nenhum'}. "
+                              f"Escrita em {', '.join(cfg['edit_roots']) or 'nenhuma pasta'}. "
+                              f"Leitura em {', '.join(cfg['read_roots']) or 'nenhuma pasta adicional'}.")
+            if preview:
+                return preview
         storage.write_history(pid, CONFIG, cfg)
     return {**cfg, "revision": _revision(cfg)}
 
 
-def set_parallel_edits(storage, pid, data):
+def set_parallel_edits(storage, pid, data, *, consent=None):
     if set(data) - {"parallel_edits", "revision"} or type(data.get("parallel_edits")) is not bool:
         raise FieldError("parallel_edits", "configuração incompleta ou tipo inválido",
                          "booleano e revision vigente", "envie apenas parallel_edits e revision")
@@ -224,6 +267,11 @@ def set_parallel_edits(storage, pid, data):
         config = _load_config(storage, pid)
         check_revision(config, data.get("revision"))
         if config.get("parallel_edits", True) != data["parallel_edits"]:
+            if consent and data["parallel_edits"]:
+                preview = consent("parallel_edits", [pid, config, data],
+                                  f"Autorizar edições simultâneas no projeto {pid}?")
+                if preview:
+                    return preview
             config["parallel_edits"] = data["parallel_edits"]
             storage.write_history(pid, CONFIG, config)
         return {"parallel_edits": config.get("parallel_edits", True), "revision": _revision(config)}

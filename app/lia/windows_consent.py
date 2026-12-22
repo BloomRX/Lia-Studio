@@ -1,7 +1,8 @@
-"""Windows 11 desktop verification for local owner credential recovery."""
+"""Confirmação local. A recuperação de credenciais exige sempre Windows Hello."""
 from __future__ import annotations
 
 import ctypes as C
+import os
 from ctypes import wintypes as W
 from time import monotonic, sleep
 from uuid import UUID
@@ -15,6 +16,10 @@ _ASYNC_INFO = UUID("00000036-0000-0000-c000-000000000046").bytes_le
 _PTR = C.c_void_p
 _HRESULT = C.c_long
 _SYSTEM32 = 0x00000800  # LOAD_LIBRARY_SEARCH_SYSTEM32
+
+
+class HelloUnavailable(StorageError):
+    """Ausência do dispositivo ou da configuração. Recusa nunca faz fallback."""
 
 
 def _signature(dll, name, result, *args):
@@ -94,19 +99,44 @@ def _verification_result(operation):
             raise StorageError("o Windows Hello não confirmou a redefinição")
         result = C.c_int()
         _check(_method(operation, 8, _HRESULT, C.POINTER(C.c_int))(operation, C.byref(result)))
+        if result.value in (1, 2):  # DeviceNotPresent, NotConfiguredForUser
+            raise HelloUnavailable("Windows Hello indisponível para esta conta")
         if result.value != 0:  # UserConsentVerificationResult.Verified
-            raise StorageError("o Windows Hello não confirmou a redefinição")
+            raise StorageError("o Windows Hello não confirmou a operação")
     finally:
         if status.value == 0:
             _method(info, 9, _HRESULT)(info)  # Cancel pending operation.
         _release(info)
 
 
-def verify_at_desktop(message):
+def _studio_window(user32, hwnd):
+    pid = W.DWORD()
+    _signature(user32, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))(hwnd, C.byref(pid))
+    if (not hwnd or pid.value != os.getpid()
+            or _signature(user32, "GetForegroundWindow", W.HWND)() != hwnd
+            or not _signature(user32, "IsWindowVisible", W.BOOL, W.HWND)(hwnd)):
+        raise StorageError("traga a janela do Lia Studio para a frente e tente novamente")
+
+
+def confirm_in_window(hwnd, message):
+    """Only a visible, foreground window owned by this process can host a prompt."""
+    user32 = C.WinDLL("user32", use_last_error=True, winmode=_SYSTEM32)
+    _studio_window(user32, hwnd)
+    try:
+        verify_at_desktop(message, hwnd=hwnd)
+    except HelloUnavailable:
+        _studio_window(user32, hwnd)
+        dialog = _signature(user32, "MessageBoxW", C.c_int, W.HWND, W.LPCWSTR, W.LPCWSTR, W.UINT)
+        # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2. Closing or an error denies.
+        if dialog(hwnd, message, "Lia Studio — confirmar operação", 0x134) != 6:
+            raise StorageError("operação recusada na janela do Studio")
+
+
+def verify_at_desktop(message, *, hwnd=None):
     user32 = C.WinDLL("user32", use_last_error=True, winmode=_SYSTEM32)
     foreground = _signature(user32, "GetForegroundWindow", W.HWND)()
     visible = _signature(user32, "IsWindowVisible", W.BOOL, W.HWND)
-    if not foreground or not visible(foreground):
+    if not foreground or not visible(foreground) or hwnd is not None and hwnd != foreground:
         raise StorageError("abra um terminal visível na área de trabalho do proprietário")
     rt = C.WinDLL("combase", winmode=_SYSTEM32)
     initialize = _signature(rt, "RoInitialize", _HRESULT, C.c_int)
@@ -119,7 +149,10 @@ def verify_at_desktop(message):
     try:
         _check(create_string(_VERIFIER, len(_VERIFIER), C.byref(name)))
         _check(create_string(message, len(message.encode("utf-16-le")) // 2, C.byref(prompt)))
-        _check(activate(name, _INTEROP, C.byref(factory)))
+        activation = activate(name, _INTEROP, C.byref(factory))
+        if activation & 0xffffffff in (0x80040154, 0x80004002):
+            raise HelloUnavailable("Windows Hello indisponível neste sistema")
+        _check(activation)
         request = _method(factory, 6, _HRESULT, W.HWND, _PTR, C.c_char_p, C.POINTER(_PTR))
         _check(request(factory, foreground, prompt, _VERIFICATION, C.byref(operation)))
         _verification_result(operation)
