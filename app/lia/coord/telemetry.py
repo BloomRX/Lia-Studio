@@ -50,7 +50,7 @@ def official(api, result):
         if name in windows or type(entry["resets_at"]) is not int:
             return {}
         windows[name] = {"remaining_percent": 100 - entry["used_percent"],
-                         "resets_at": dt.datetime.fromtimestamp(entry["resets_at"], dt.UTC).isoformat()}
+                         "resets_at": dt.datetime.fromtimestamp(entry["resets_at"], dt.timezone.utc).isoformat()}
     return windows
 
 

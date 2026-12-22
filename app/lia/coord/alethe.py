@@ -43,7 +43,7 @@ def is_worker():
 
 
 def _clock():
-    return dt.datetime.now(dt.UTC)
+    return dt.datetime.now(dt.timezone.utc)
 
 
 def _gate_queue(api, directory, revalidate):

@@ -719,6 +719,18 @@ class Isolation(unittest.TestCase):
         with self.assertRaises(bench.Violation):
             policy._git(["status", "--porcelain"], repo, {})
 
+    def test_delivery_only_in_disposable_chat_repository(self):
+        policy = launch.LaunchPolicy(sandbox.ROOT, "test_conversation_flow", refuse, set())
+        repo = sandbox.ROOT / "Atlas"
+        repo.mkdir(exist_ok=True)
+        command = ["update-ref", "--no-deref", "refs/heads/main", "a"*40, "b"*40]
+        self.assertEqual(policy._git(command, repo, {})[0][1:], command)
+        for args, target in [(command, bench.REPO), (command, sandbox.ROOT / "tmp"),
+                             (command[:-1], repo), ([*command[:2], "refs/remotes/origin/main", *command[3:]], repo),
+                             (["read-tree", "--reset", "-u", *command[3:]], repo), (["push", "origin"], repo)]:
+            with self.assertRaises(bench.Violation):
+                policy._git(args, target, {})
+
     def test_N3_unregistered_loopback(self):
         self.probe("N-3")
         self.probe("N-3-revoke")

@@ -133,6 +133,29 @@ def _allowed(args, target, root, *, literal=False):
                           ["rev-list", "--parents", "-1"]) and sha(args[-1]))
 
 
+def _chat_fixture(suite, target, root):
+    return (suite == "test_conversation_flow" and target == root / "Atlas"
+            or suite == "test_conversation_tasks" and target.parent.parent == root / "tmp"
+            and re.fullmatch("lia-chat-[0-9a-f]{32}", target.parent.name) and target.name == "repo")
+
+
+def _delivery(args, suite):
+    """Somente repositórios descartáveis do Chat. Não ampliar a gramática dos outros testes."""
+    if _new_project(args) or tuple(args) in {
+            ("symbolic-ref", "HEAD"), ("rev-parse", "--absolute-git-dir"), ("ls-files", "-v", "-z")}:
+        return True
+    if suite == "test_conversation_tasks" and tuple(args) in {
+            ("restore", "--staged", "rascunho"), ("branch", "outra"), ("rev-parse", "refs/heads/main"),
+            ("symbolic-ref", "HEAD", "refs/heads/outra"), ("symbolic-ref", "HEAD", "refs/heads/main")}:
+        return True
+    if len(args) < 3 or not all(_HASH.fullmatch(v) for v in args[-2:]):
+        return False
+    return (args[:-2] in (["read-tree", "-m", "-u"], ["read-tree", "-n", "-m", "-u"],
+                         ["update-ref", "--no-deref", "refs/heads/main"],
+                         ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--numstat"])
+            or suite == "test_conversation_tasks" and args[:-2] == ["update-ref", "refs/heads/main"])
+
+
 def prepare(policy, args, cwd, env):
     root = policy.root
     if cwd == REPO and args == ["ls-files", "-z"]:
@@ -153,6 +176,8 @@ def prepare(policy, args, cwd, env):
                 policy.deny("git -c")
         elif option == "--literal-pathspecs":
             literal = True
+        elif option == "--no-replace-objects" and seen_c and _chat_fixture(policy.suite, target, root):
+            continue
         elif option != "--no-optional-locks":
             policy.deny("git opção global")
     if target == REPO:
@@ -164,7 +189,7 @@ def prepare(policy, args, cwd, env):
                         [*prefix, "status", "--porcelain", "--untracked-files=no"]):
             policy.deny("git checkout")
     elif (not _local(target, root) or not (_allowed(rest, target, root, literal=literal)
-          or policy.suite == "test_conversation_flow" and target == root / "Atlas" and _new_project(rest))
+          or _chat_fixture(policy.suite, target, root) and _delivery(rest, policy.suite))
           or not _local_repository(target, root)):
         policy.deny("git argumentos")
 

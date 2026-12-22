@@ -694,7 +694,7 @@ def validate_entries(records) -> None:
             raise StorageError("registro do Agent Runtime inválido")
         if "execution_policy" in r:
             policy = r["execution_policy"]
-            optional = {"write_paths", "base_commit", "authority_id", "engine_actions", "specs", "session_strategy",
+            optional = {"write_paths", "base_commit", "target_branch", "authority_id", "engine_actions", "specs", "session_strategy",
                         "dynamic_tools", "unreal_contained", "editor_operations", "unattended"}
             if (not isinstance(policy, dict) or policy.keys() - optional != {"estimated_prompt_tokens", "tier", "effort", "budget"}
                     or type(policy["estimated_prompt_tokens"]) is not int or policy["estimated_prompt_tokens"] < 0
@@ -709,8 +709,10 @@ def validate_entries(records) -> None:
                 if r["mode"] != "edit" or type(base) is not str or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base):
                     raise StorageError("escopo de edição incompatível com o modo")
                 write_paths(policy["write_paths"])
-            elif "base_commit" in policy:
+            elif "base_commit" in policy or "target_branch" in policy:
                 raise StorageError("commit base sem escopo de edição")
+            if "target_branch" in policy and type(policy["target_branch"]) is not str:
+                raise StorageError("branch de destino inválida")
             if "specs" in policy:
                 spec_references(policy["specs"])
             if "session_strategy" in policy and (policy["session_strategy"] != "checkpoint_new_session"
@@ -1471,10 +1473,13 @@ def _run(storage, pid, data, account, account_guard, *, authority=None, authoriz
         cwd = storage.project_path(pid) / "agent_worktrees" / rid
 
     base = None
+    target_branch = None
     if specs or authority and mode == "edit":
         if mode != "edit" or not paths:
             raise StorageError("o fluxo de desenvolvimento exige uma edição com arquivos declarados")
         base = prior["execution_policy"]["base_commit"] if prior else _git_out(workspace, "rev-parse", "HEAD")
+        if unattended and not prior and task.get("operational_request", {}).get("id", "").startswith("task_"):
+            target_branch = snapshot_git.output(workspace, "branch", "--show-current")
         if specs:
             _check_specs(workspace, base, specs, paths, cwd=cwd if prior else None)
     grants = authority["scope"]["engine_actions"] if authority else ()
@@ -1704,6 +1709,8 @@ def _run(storage, pid, data, account, account_guard, *, authority=None, authoriz
         if paths:
             base = prior["execution_policy"]["base_commit"] if prior else _git_out(cwd, "rev-parse", "HEAD")
             record["execution_policy"].update(write_paths=paths, base_commit=base)
+            if target_branch is not None:
+                record["execution_policy"]["target_branch"] = target_branch
         if specs:
             record["execution_policy"]["specs"] = specs
         if authority:
@@ -1973,7 +1980,8 @@ def _reconciliation_entries(cwd, tree, paths):
 
 def integration_proof(run, cwd, digest, commit):
     base = _reconciliation_base(run, cwd, digest)
-    staged = _git_out(cwd, "write-tree")
+    output = snapshot_git.output if run.get("execution_policy", {}).get("unattended") else _git_out
+    staged = output(cwd, "write-tree")
     options = ["--no-renames"] if run.get("execution_policy", {}).get("base_commit") else []
     patch = _git(cwd, "diff", "--binary", "--no-ext-diff", "--no-textconv", *options, base, staged)
     if patch.returncode or hashlib.sha256(patch.stdout).hexdigest() != digest:

@@ -97,7 +97,7 @@ def observation(verification):
         if name in result or limit["resets_at"] is None:
             return {}
         try:
-            reset = dt.datetime.fromtimestamp(limit["resets_at"], dt.UTC)
+            reset = dt.datetime.fromtimestamp(limit["resets_at"], dt.timezone.utc)
         except (OSError, OverflowError, ValueError):
             return {}
         result[name] = {"remaining_percent": 100 - limit["used_percent"], "resets_at": reset.isoformat()}
@@ -248,7 +248,7 @@ def preferences(store, update=None, *, probe_local=False):
     pressure = resources.decision(resources.sample(store.projects_dir), resources.Limits()) == "segurar"
     clis = agent_runtime.discover_clis()
     with store.kernel.request(), store.stage_lock:
-        contract, scopes = _snapshot(store, dt.datetime.now(dt.UTC), resources.Limits().quota_ttl_seconds, clis)
+        contract, scopes = _snapshot(store, dt.datetime.now(dt.timezone.utc), resources.Limits().quota_ttl_seconds, clis)
         accounts = contract["accounts"]
         saved = contract["preferences"]
         if update is not None:

@@ -239,6 +239,21 @@ class WindowFlow(unittest.TestCase):
         self.assertEqual(snapshot_git.output(Path(run["cwd"]), "rev-parse", "HEAD"), run["technical_review"]["commit"])
         self.assertEqual(snapshot_git.output(REPO, "rev-parse", "HEAD"), base)
         self.native.assert_not_called()
+        self.chat = project + "/conversation"
+        commit = run["technical_review"]["commit"]
+        self.assertEqual(done["target_branch"], "main")
+        apply = dict(id=KEY, action="apply", card=card)
+        self.call(self.chat, apply, window=False, status=403)
+        preview = self.call(self.chat, apply)
+        self.assertEqual(preview["pending"]["action"], "apply_delivery")
+        self.assertEqual(snapshot_git.output(REPO, "rev-parse", "HEAD"), base)
+        applied = self.confirm(preview, "completed")
+        self.assertEqual(applied["application"], dict(state="applied", branch="main", base=base, commit=commit))
+        self.assertEqual(self.call(self.chat, apply), applied)
+        self.assertEqual(self.call(route)["integration"]["commit"], commit)
+        self.assertEqual(snapshot_git.output(REPO, "rev-parse", "HEAD"), commit)
+        self.assertEqual((REPO / "guia.md").read_bytes(), b"# Atlas\n")
+        self.native.assert_called_once()
 
     def phase(self, phase):
         from app import server

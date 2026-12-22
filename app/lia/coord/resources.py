@@ -62,7 +62,7 @@ def sample(directory, *, queue=None, config=None, source=None, inventory=None, p
     if inventory is not None and view:
         inventory.update(view)
     top = processes.consumers(view["rows"]) if view else None
-    measured = dt.datetime.fromisoformat(view["observed_at"]) if view else dt.datetime.now(dt.UTC)
+    measured = dt.datetime.fromisoformat(view["observed_at"]) if view else dt.datetime.now(dt.timezone.utc)
     pressure = host.status(cpu_since=since or ())
     commit, count = _performance()
     ram = pressure["memory_available_bytes"]
@@ -73,7 +73,7 @@ def sample(directory, *, queue=None, config=None, source=None, inventory=None, p
     disk = shutil.disk_usage(directory).free // host.MIB
     return {
         "observed_at": measured.isoformat(),
-        "age_seconds": (dt.datetime.now(dt.UTC) - measured).total_seconds(),
+        "age_seconds": (dt.datetime.now(dt.timezone.utc) - measured).total_seconds(),
         "sample_seconds": view["sample_seconds"] if view else None, "consumers": top,
         "ram_mib": None if ram is None else ram // host.MIB,
         "reserved_mib": pressure["memory_startup_reserved_bytes"] // host.MIB,
@@ -94,7 +94,7 @@ def check(name, snapshot, result):
 def decision(snapshot, limits, memory_mib=0):
     if "observed_at" in snapshot:
         observed = dt.datetime.fromisoformat(snapshot["observed_at"])
-        snapshot["age_seconds"] = (dt.datetime.now(dt.UTC) - observed).total_seconds()
+        snapshot["age_seconds"] = (dt.datetime.now(dt.timezone.utc) - observed).total_seconds()
     if (not 0 <= snapshot.get("age_seconds", 0) <= 2
             or "consumers" in snapshot and snapshot["consumers"] is None
             or limits.vram_mib is not None and (snapshot.get("vram_mib") or 0) < limits.vram_mib):

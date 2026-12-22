@@ -1,10 +1,14 @@
 """Bancada da janela. Não abre o desktop nem consulta um provedor."""
 import json
+import inspect
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
+import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import uuid
@@ -33,10 +37,66 @@ def prompts():
         "autorizar": contract(["guia.md"]),
         "aceite": consent_text.delivery("Aceitar a entrega na branch da tarefa? A branch do projeto ficará intacta.",
                                         "Atlas", "abc", {"branch": "lia/agent/abc"}, "d" * 64, files=["guia.md"]),
+        "aplicar": consent_text.delivery("Aplicar ao projeto por avanço local da branch?", "Atlas", "abc",
+                                         {"branch": "lia/agent/abc"}, "d"*64, files=["guia.md"], commit="c"*40)
+                   + "\nBranch de destino  «main»\nBase  «" + "b"*40 + "»\nResumo Git  «Linhas +1 / -0 · Binários 0»",
     }
 
 
 class Supervisor(unittest.TestCase):
+    def folder(self):
+        # O mkdir(0700) do TemporaryDirectory no Windows 3.13+ restringe o segundo SID da bancada.
+        folder = Path(tempfile.gettempdir()).resolve() / ("homologa-" + uuid.uuid4().hex)
+        folder.mkdir()
+        self.addCleanup(shutil.rmtree, folder)
+        return folder
+
+    def test_paths_without_is_junction(self):
+        out = self.folder()
+        with self.subTest(path="externo"):
+            root = out / "perfil"
+            root.mkdir()
+            with patch.object(Path, "is_junction", create=True, side_effect=AssertionError("Python 3.12")), \
+                    patch.object(h, "REPO", out / "studio"), patch.object(os.path, "lexists", return_value=False):
+                self.assertEqual(h.external(out), out)
+                original = Path.lstat
+
+                def reparse(path):
+                    return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                                           st_ino=42) if path == out else original(path)
+
+                with patch.object(Path, "lstat", reparse):
+                    with self.assertRaises(RuntimeError):
+                        h.external(root)
+                    with self.assertRaises(RuntimeError):
+                        h.cleanup(root, out)
+                self.assertTrue(root.is_dir())
+                h.cleanup(root, out)
+                self.assertFalse(root.exists())
+
+    def test_safe_failure(self):
+        private = "nome-privado/segredo-de-teste"
+        out = self.folder() / "caso"
+        with self.subTest(source="supervisor"):
+            with patch.object(shutil, "which", side_effect=PermissionError(13, private, private)):
+                self.assertEqual(h.run_case(out), "FALHA")
+            result = json.loads((out / "resultado.json").read_text("utf-8"))
+            self.assertEqual((result["etapa"], result["ultima_acao"], result["errno"]),
+                             ("preparar", "localizar Git", 13))
+            self.assertEqual(result["causa"], "acesso negado")
+            self.assertTrue(result["perfil_removido"])
+            self.assertNotIn(private, str(result))
+            journey = h.Journey(Mock(), out / "perfil", "fonte")
+            with patch.object(h, "wait_for", side_effect=TimeoutError(private)):
+                try:
+                    journey.step("plano", "conteúdo privado", "resultado")
+                except TimeoutError as error:
+                    journey.report("FALHA", error)
+            child = json.loads((out / "fonte.json").read_text("utf-8"))
+            self.assertEqual((child["etapa"], child["ultima_acao"], child["causa"]),
+                             ("plano", "acionar controle", "tempo esgotado"))
+            self.assertNotIn(private, str(child))
+
     def test_reject_git_and_missing_profile(self):
         with self.assertRaises(RuntimeError):
             h.external(h.REPO / "tools")
@@ -129,7 +189,7 @@ class Supervisor(unittest.TestCase):
         window = Mock()
         window.evaluate_js.return_value = True
         replay = h.Journey(window, h.REPO, "reabrir")
-        with patch.object(replay, "record") as record:
+        with patch.object(replay, "record") as record, patch.object(replay, "report"):
             replay.run()
         self.assertEqual(record.call_args.args, ("persistencia",))
         program = "\n".join(c.args[0] for c in window.evaluate_js.call_args_list)
@@ -138,12 +198,13 @@ class Supervisor(unittest.TestCase):
         for operation in ("fetch(", "/api/", "click(send)", "document.cookie", "localStorage"):
             self.assertNotIn(operation, program)
 
-    def test_source_requires_all_five_confirmations_and_both_small_window_checks(self):
+    def test_source_requires_all_confirmations_and_both_small_window_checks(self):
         window = Mock()
         window.native.Handle.ToInt64.return_value = 17
         messages = prompts()
         for missing in (None, *messages):
             journey = h.Journey(window, h.REPO, "fonte")
+            journey.base = "b"*40
 
             def evaluate(script):
                 self.assertNotIn("/api/", script)
@@ -154,20 +215,33 @@ class Supervisor(unittest.TestCase):
                 return True
 
             window.evaluate_js.side_effect = evaluate
-            with patch.object(journey, "record") as record, patch.object(Path, "touch"), \
+            def refuse(project):
+                journey.step("conflito", "click(find('button','Aplicar ao projeto'))", "true")
+
+            with patch.object(journey, "record") as record, patch.object(journey, "report"), patch.object(Path, "touch"), \
+                    patch.object(journey, "refuse_conflict", refuse), patch.object(journey, "check_applied") as check, \
                     patch.object(Path, "exists", side_effect=lambda: journey.stage == "abrir"):
                 if missing:
                     with self.assertRaises(RuntimeError):
                         journey.run()
                     self.assertNotIn(missing, journey.consents)
-                    if missing != "aceite":
+                    if missing not in ("aceite", "aplicar"):
                         continue
                 else:
                     journey.run()
                     self.assertEqual(journey.consents, list(messages))
-                self.assertEqual([item.args[0] for item in record.call_args_list], [
+                    check.assert_called_once()
+                    self.assertEqual(journey.commit, "c"*40)
+                    scripts = [c.args[0].split("return !!(")[-1] for c in window.evaluate_js.call_args_list]
+                    self.assertTrue(any("Plano do Principal" in s and "decisionVisible()" in s for s in scripts))
+                    self.assertTrue(any("Aguardando aceite" in s and "decisionVisible()" in s for s in scripts))
+                    self.assertTrue(any("click(" in s and "Cancelar tarefa" in s for s in scripts))
+                expected = [
                     "abrir", "segunda-recusada", "contas", "adotar", "nome", "criar", "janela-760",
-                    "selecionar", "mensagem", "conversa-760", "plano", "autorizar", "andamento", "diff", "aceite"])
+                    "selecionar", "mensagem", "conversa-760", "tarefa-longa", "cancelar", "plano",
+                    "autorizar", "andamento", "diff", "aceite"]
+                self.assertEqual([item.args[0] for item in record.call_args_list],
+                                 expected if missing == "aceite" else expected + ["conflito", "aplicar"])
                 window.resize.assert_any_call(760, 700)
 
     if os.name == "nt":
@@ -214,9 +288,7 @@ class Supervisor(unittest.TestCase):
             from app.lia import agent_runtime, agent_accounts, engine_process
             from app.lia.env_contract import Profile, env_for
 
-            root = Path.cwd() / ("tmp-homologa-" + uuid.uuid4().hex)
-            root.mkdir()
-            self.addCleanup(shutil.rmtree, root)
+            root = self.folder()
             git = Path(shutil.which("git.exe")).resolve(strict=True)
             env = h.prepare(root, git)
             exe = str(root / "bin/codex.exe")
@@ -265,6 +337,15 @@ class Supervisor(unittest.TestCase):
             answer = json.loads(json.loads(plan.stdout.splitlines()[1])["item"]["text"])
             self.assertEqual(answer["account_id"], aid)
             self.assertEqual(answer["paths"], ["guia.md"])
+            long_task = "Como Principal, proponha uma tarefa.\nAguarde o cancelamento de teste"
+            waiting = engine_process.start(script(project, long_task, "read_only"), project, scoped)
+            try:
+                time.sleep(.4)
+                self.assertTrue(waiting.cancel())
+                self.assertEqual(waiting.wait(5)["exit_code"], engine_process.CANCEL_EXIT_CODE)
+            finally:
+                waiting.close()
+            self.assertEqual(waiting.resource_usage()["job_active_processes"], 0)
             bad = script(project, "Criar guia.md", "edit")
             self.assertNotEqual(call(bad, project).returncode, 0)
             self.assertFalse((project / "guia.md").exists())
@@ -273,6 +354,24 @@ class Supervisor(unittest.TestCase):
             self.assertEqual(call(cmd, task).returncode, 0)
             self.assertEqual((task / "guia.md").read_bytes(), b"# Atlas\n")
             self.assertNotEqual(call(cmd, task).returncode, 0)
+
+
+class Mutants(unittest.TestCase):
+    def test_mutations(self):
+        for name, old, new, case in [
+            ("external", "and ordinary(path)", "", "paths_without_is_junction"),
+            ("cleanup", "and ordinary(root)", "", "paths_without_is_junction"),
+            ("failure", "causa=causes[kind]", "causa=str(error)", "safe_failure"),
+        ]:
+            with self.subTest(name=name):
+                source = inspect.getsource(getattr(h, name))
+                self.assertEqual(source.count(old), 1)
+                namespace = {}
+                exec(compile(source.replace(old, new), "<mutante>", "exec"), vars(h), namespace)
+                with patch.object(h, name, namespace[name]):
+                    result = Supervisor("test_" + case).run()
+                self.assertFalse(result.errors, result.errors)
+                self.assertTrue(result.failures, "sobreviveu " + old)
 
 
 if __name__ == "__main__":

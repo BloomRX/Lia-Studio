@@ -1,7 +1,9 @@
 """Transições da conversa. O navegador só devolve o ID e a revisão do cartão."""
 import re
+from uuid import uuid4
 
 from . import agent_runtime as runtime, conversation_plan as plans, conversation_runs as runs
+from . import conversation_delivery as delivery
 from . import consent_text, headless, local_model_chat, project_source, resource_admission
 from .conversation_adapter import window_consent
 from .coordination_profiles import digest
@@ -11,7 +13,7 @@ from .storage import StorageError
 _FIELDS = {
     "message": {"kind", "message", "selection", "confirm"}, "refresh": set(), "adjust": {"card"},
     "authorize": {"card"}, "accept": {"card"}, "confirm": {"subject_digest", "consent_id"},
-    "retry": {"card"},
+    "retry": {"card"}, "cancel": {"card"}, "apply": {"card"},
 }
 
 
@@ -123,6 +125,45 @@ def _accept(store, pid, turn, body, window):
     turn["state"] = "completed"
 
 
+def _apply(store, pid, turn, body, window):
+    if turn.get("application", {}).get("state") == "applied":
+        return
+    root, target, position, text = delivery.inspect_delivery(store, pid, turn)
+    if position != "advanced":
+        if not _consent(window, pid, turn, body, "apply_delivery", [str(root), target, position], text):
+            return
+        turn["application"] = target
+        runs.save(store, pid, turn)
+    turn.pop("pending", None)
+    delivery.advance(store, pid, turn, root, target, position)
+
+
+def _cancel(store, pid, turn):
+    rid = turn["run_id"]
+    run = runtime.get_run(store, pid, rid)
+    task = runtime.task_of(store, pid, run["module_id"], run["task_id"])
+    if task.get("operational_request", {}).get("id") != runs.request(turn)["request_id"]:
+        raise StorageError("A execução não corresponde a esta mensagem.")
+    if run.get("finished_at") or run["status"] == "interrupted":
+        runs.refresh(store, pid, turn)
+    else:
+        result = runtime.cancel(store, pid, rid, {"confirm": True})
+        turn["state"] = "cancelled" if result["status"] == "cancelled" else "cancelling"
+    runs.save(store, pid, turn)
+
+
+def _retry(store, pid, previous):
+    # Outra solicitação começa pela leitura. O plano anterior nunca autoriza a nova edição.
+    choice = previous["principal"]
+    turn = _new(store, dict(id=uuid4().hex, kind=previous["kind"], message=previous["message"], confirm=True,
+                            selection={k: choice[k] for k in ("agent", "account_id", "model", "effort")}))
+    history = store.read_structured(pid, runs.NAME)
+    history[previous["id"]] = dict(previous, retry_id=turn["id"])
+    history[turn["id"]] = turn
+    store.write_history(pid, runs.NAME, history)
+    return turn
+
+
 def _launch(store, pid, turn, target):
     turn["state"] = "starting"
     runs.save(store, pid, turn)
@@ -187,11 +228,21 @@ def transition(store, pid, body, window):
                     raise StorageError("Confira a prévia atual.")
             elif body["card"] != _card(pid, turn):
                 return public(pid, turn)
+            if action == "cancel" and turn["state"] in ("working", "queued") and turn.get("run_id"):
+                _cancel(store, pid, turn)
+                return public(pid, turn)
+            if action == "retry" and turn["state"] == "blocked" and turn["kind"] != "local":
+                if turn.get("retry_id"):
+                    return public(pid, turn)
+                turn = _retry(store, pid, turn)
             if action == "adjust" and turn["state"] in ("proposed", "requested"):
                 turn.pop("pending", None)
                 turn["state"] = "discarded"
             elif turn["state"] == "review" and action in ("accept", "confirm"):
                 _accept(store, pid, turn, body, window)
+            elif (turn["state"] == "completed" and turn.get("files") and action in ("apply", "confirm")
+                  and turn.get("plan", {}).get("mode") == "edit"):
+                _apply(store, pid, turn, body, window)
             elif ((turn["state"] == "requested" and action in ("message", "retry", "confirm"))
                   or (turn["state"] == "proposed" and action in ("authorize", "confirm"))):
                 try:

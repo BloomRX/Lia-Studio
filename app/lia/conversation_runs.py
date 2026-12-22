@@ -9,14 +9,15 @@ from .env_contract import redact
 from .storage import StorageError
 
 NAME = "conversation.json"
-ACTIVE = ("starting", "queued", "working", "verifying")
-STATES = (*ACTIVE, "requested", "proposed", "blocked", "review", "completed", "discarded")
+ACTIVE = ("starting", "queued", "working", "verifying", "cancelling")
+STATES = (*ACTIVE, "requested", "proposed", "blocked", "review", "completed", "discarded", "cancelled")
 
 
 def validate(history):
     """Uma recuperação de backup não pode transformar um registro parcial em tarefa."""
     fields = {"id", "message", "kind", "state", "principal", "executor", "plan", "pending",
-              "run_id", "principal_run", "model", "answer", "reason", "files", "stat", "branch", "diff_sha256"}
+              "run_id", "principal_run", "model", "answer", "reason", "files", "stat", "branch", "diff_sha256",
+              "target_branch", "application", "retry_id"}
     try:
         for key, turn in history.items():
             if (not re.fullmatch("[a-f0-9]{32}", key) or turn["id"] != key or turn.keys() - fields
@@ -31,13 +32,28 @@ def validate(history):
                 raise ValueError
             if "pending" in turn:
                 item = turn["pending"]
-                expected = {"requested": "development_scope", "proposed": "development_scope", "review": "owner_review"}
+                expected = {"requested": "development_scope", "proposed": "development_scope", "review": "owner_review",
+                            "completed": "apply_delivery"}
                 if (set(item) != {"action", "subject_digest"} or item["action"] != expected[turn["state"]]
                         or not re.fullmatch("[a-f0-9]{64}", item["subject_digest"])):
                     raise ValueError
-            if turn["state"] == "review" and (not re.fullmatch("[a-f0-9]{12}", turn["run_id"])
+            if "retry_id" in turn and (turn["state"] != "blocked" or turn["retry_id"] == key
+                    or not re.fullmatch("[a-f0-9]{32}", turn["retry_id"]) or turn["retry_id"] not in history):
+                raise ValueError
+            if "target_branch" in turn and type(turn["target_branch"]) is not str:
+                raise ValueError
+            if "application" in turn:
+                item = turn["application"]
+                if (turn["state"] != "completed" or set(item) != {"branch", "base", "commit", "state"}
+                        or item["state"] not in ("prepared", "applied") or not plans.plain(item["branch"], 240)
+                        or not all(runtime.GIT_REVISION.fullmatch(item[k]) for k in ("base", "commit"))):
+                    raise ValueError
+            delivery = turn["state"] == "review" or "application" in turn or (
+                turn["state"] == "completed" and ("pending" in turn or "files" in turn))
+            if delivery and (not re.fullmatch("[a-f0-9]{12}", turn["run_id"])
                     or not re.fullmatch("[a-f0-9]{64}", turn["diff_sha256"])
-                    or turn["plan"]["mode"] != "edit" or not set(turn["files"]) <= set(turn["plan"]["paths"])):
+                    or turn["plan"]["mode"] != "edit" or not isinstance(turn["files"], list)
+                    or not set(turn["files"]) <= set(turn["plan"]["paths"])):
                 raise ValueError
     except (KeyError, ValueError, TypeError, AttributeError, StorageError):
         raise StorageError("Histórico da conversa inválido. Confira a integridade em Dados locais.") from None
@@ -91,6 +107,9 @@ def start(store, pid, turn, workspace, authority_id):
 
 def _finish(store, pid, turn, run):
     result = run.get("result") or {}
+    if run["status"] == "cancelled" and result.get("code") in ("cancelled", "cancelled_while_queued"):
+        turn["state"] = "cancelled"
+        return
     if run["status"] != "completed" or result.get("scope_violation"):
         code = result.get("error_kind") or result.get("code")
         block(turn, {
@@ -165,8 +184,13 @@ def refresh(store, pid, turn):
                 return
             turn.update(state="review", files=diff["files"], branch=run["branch"],
                         diff_sha256=diff["diff_sha256"], stat=diff["stat"])
+            if "target_branch" in run.get("execution_policy", {}):
+                turn["target_branch"] = run["execution_policy"]["target_branch"]
+    elif run["status"] == "cancellation_pending":
+        turn["state"] = "cancelling"
     elif run["status"] == "queued":
-        turn["state"] = "queued"
+        if turn["state"] != "cancelling":
+            turn["state"] = "queued"
     elif run["status"] == "interrupted" or run.get("finished_at"):
         _finish(store, pid, turn, run)
     else:

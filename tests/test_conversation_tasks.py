@@ -19,6 +19,8 @@ from app import server
 from app.lia import agent_accounts, agent_runtime as runtime, headless, project_folders, project_source
 from app.lia import conversation_plan as plans, conversation_projects as projects
 from app.lia import conversation_runs as runs, conversation_tasks as tasks
+from app.lia import conversation_delivery as delivery, snapshot_git
+from app.lia.env_contract import owner_guard
 from app.lia import desktop_session, local_server, windows_consent
 from app.lia.storage import Storage, StorageError
 
@@ -92,7 +94,7 @@ class Flow(unittest.TestCase):
         return {"id": rid}
 
     def call(self, path, body=None, status=200, window=True):
-        conn = http.client.HTTPConnection(*self.http.server_address, timeout=5)
+        conn = http.client.HTTPConnection(*self.http.server_address, timeout=45 if hasattr(self, "base") else 5)
         try:
             conn.request("POST" if body else "GET", path, json.dumps(body) if body else None,
                          self.headers if window else {})
@@ -285,6 +287,181 @@ class Flow(unittest.TestCase):
                 self.assertEqual(self.send("refresh")["state"], expected)
         self.assertEqual(self.calls.call_count, 1)
 
+    def test_cancel(self):
+        for number, status in enumerate(("running", "queued"), 1):
+            self.key = str(number)*32
+            plan = self.message()
+            if "pending" in plan:
+                plan = self.confirm(plan)
+            turn = self.store.read_structured(self.pid, runs.NAME)[self.key]
+            rid = turn.pop("principal_run")
+            turn.pop("plan")
+            turn.update(state="working" if status == "running" else "queued", run_id=rid)
+            runs.save(self.store, self.pid, turn)
+            run = dict(runtime.get_run(self.store, self.pid, rid), status=status, finished_at=None)
+            card = self.send()["turns"][-1]["card"]
+            with patch.object(runtime, "get_run", return_value=run), patch.object(
+                    runtime, "cancel", return_value={"status": "cancellation_pending"}) as cancel:
+                self.send("cancel", card=card, window=False, status=403)
+                self.send("cancel", card="stale")
+                cancel.assert_not_called()
+                self.assertEqual(self.send("cancel", card=card)["state"], "cancelling")
+                self.send("cancel", card=card)
+                cancel.assert_called_once_with(self.store, self.pid, rid, {"confirm": True})
+                run.update(status="cancelled", finished_at="now", result={"code": "cancelled"})
+                self.assertEqual(self.send("refresh")["state"], "cancelled")
+
+    def test_retry_blocked(self):
+        original = self.plan
+        self.plan = {}
+        blocked = self.confirm(self.message())
+        self.assertEqual(blocked["state"], "blocked")
+        self.plan = original
+        retry = self.send("retry", card=blocked["card"])
+        self.assertNotEqual(retry["id"], self.key)
+        self.assertEqual(retry["state"], "proposed")
+        self.assertEqual(retry["plan"], original)
+        self.send("retry", card=blocked["card"])
+        self.assertEqual(self.calls.call_count, 2)
+        old, new = self.send()["turns"]
+        self.assertEqual(old["retry_id"], new["id"])
+        self.assertEqual(old["state"], "blocked")
+
+    def accepted(self):
+        if owner_guard.root is None:
+            self.enterContext(patch.object(owner_guard, "_state", (self.temp, frozenset())))
+        def release_objects():
+            for item in (self.root / ".git/objects").glob("??/*"):
+                if item.is_file() and not item.is_symlink():
+                    item.chmod(0o600)
+        self.addCleanup(release_objects)
+        projects.initialize(self.root)
+        git = snapshot_git.output
+        self.assertEqual(Path(git(self.root, "rev-parse", "--show-toplevel")), self.root)
+        self.base = git(self.root, "rev-parse", "HEAD")
+        plan = self.confirm(self.message())
+        started = self.confirm(self.send("authorize", card=plan["card"]))
+        rid = started["run_id"]
+        cwd = self.store.project_path(self.pid) / "agent_worktrees" / rid
+        cwd.parent.mkdir(exist_ok=True)
+        git(self.root, "worktree", "add", "-b", "lia/agent/" + rid, str(cwd), self.base)
+        (cwd / "docs").mkdir()
+        (cwd / "docs/guia.md").write_bytes(b"Atlas\n")
+        policy = dict(estimated_prompt_tokens=1, tier="T1", effort="low", budget={}, unattended=True,
+                      base_commit=self.base, write_paths=self.plan["paths"], target_branch="main")
+        run = runtime._update(self.store, self.pid, rid, cwd=str(cwd), execution_policy=policy)
+        diff, violation = runtime._capture_diff(self.store, self.pid, run, cwd)
+        self.assertIsNone(violation)
+        runtime._update(self.store, self.pid, rid, result={"code": "exit_zero", "diff": diff})
+        review = self.send("refresh")
+        runtime.accept_technically(self.store, self.pid, rid, {"id": "a"*12, "diff_sha256": diff["diff_sha256"]})
+        done = self.confirm(self.send("accept", card=review["card"]))
+        self.sha = git(cwd, "rev-parse", "HEAD")
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), self.base)
+        self.assertEqual(done["target_branch"], "main")
+        return done
+
+    def test_apply(self):
+        done = self.accepted()
+        self.send("apply", card=done["card"], window=False, status=403)
+        self.send("apply", card=done["card"], commit=self.base, status=400)
+        self.send("apply", card="stale")
+        hook = self.root / ".git/hooks/reference-transaction"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        preview = self.send("apply", card=done["card"])
+        self.assertEqual(preview["pending"]["action"], "apply_delivery")
+        self.assertEqual(snapshot_git.output(self.root, "rev-parse", "HEAD"), self.base)
+        before = self.native.call_count
+        self.send("confirm", consent_id="0"*32, subject_digest=preview["pending"]["subject_digest"], status=403)
+        applied = self.confirm(preview)
+        self.assertEqual(self.native.call_count, before + 1)
+        for value in (self.base, self.sha, "Branch de destino  «main»", "docs/guia.md", "Linhas +1 / -0"):
+            self.assertIn(value, self.native.call_args.args[1])
+        self.assertNotIn(self.plan["objective"], self.native.call_args.args[1])
+        self.assertEqual(applied["application"]["state"], "applied")
+        self.assertEqual(snapshot_git.output(self.root, "rev-parse", "HEAD"), self.sha)
+        self.assertEqual(snapshot_git.output(self.root, "status", "--porcelain"), "")
+        self.assertEqual((self.root / "docs/guia.md").read_text(), "Atlas\n")
+        self.assertEqual(runtime.get_run(self.store, self.pid, done["run_id"])["integration"]["commit"], self.sha)
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            self.assertEqual(self.send()["turns"], [applied])
+            self.assertEqual(self.send("apply", card=applied["card"]), applied)
+            self.assertEqual(self.send("apply", card=done["card"]), applied)
+
+    def test_apply_conflict(self):
+        done = self.accepted()
+        git = snapshot_git.output
+        local = self.root / "rascunho"
+        local.write_bytes(b"preservar")
+        self.assertIn("locais", self.send("apply", card=done["card"], status=400)["error"])
+        self.assertEqual(local.read_bytes(), b"preservar")
+        git(self.root, "add", "--", "rascunho")
+        self.send("apply", card=done["card"], status=400)
+        git(self.root, "restore", "--staged", "rascunho")
+        local.unlink()
+        preview = self.send("apply", card=done["card"])
+        cid = self.approve(preview["pending"])
+        git(self.root, "branch", "outra")
+        git(self.root, "symbolic-ref", "HEAD", "refs/heads/outra")
+        self.send("confirm", consent_id=cid, subject_digest=preview["pending"]["subject_digest"], status=400)
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), self.base)
+        self.assertEqual(git(self.root, "rev-parse", "refs/heads/main"), self.base)
+        self.assertFalse((self.root / "docs/guia.md").exists())
+        git(self.root, "symbolic-ref", "HEAD", "refs/heads/main")
+        tree = git(self.root, "write-tree")
+        other = git(self.root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                    "commit-tree", tree, "-p", self.base, "-m", "outra base")
+        git(self.root, "update-ref", "refs/heads/main", other, self.base)
+        self.assertIn("Conflito", self.send("apply", card=done["card"], status=400)["error"])
+        self.assertEqual(git(self.root, "rev-parse", "HEAD"), other)
+        self.assertFalse((self.root / "docs/guia.md").exists())
+        self.assertNotIn("integration", runtime.get_run(self.store, self.pid, done["run_id"]))
+
+    def test_apply_recover(self):
+        done = self.accepted()
+        preview = self.send("apply", card=done["card"])
+        cid = self.approve(preview["pending"])
+        with patch.object(runtime, "reconcile_integration", side_effect=StorageError("queda")):
+            self.send("confirm", consent_id=cid, subject_digest=preview["pending"]["subject_digest"], status=400)
+        before = self.native.call_count
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            pending, = self.send()["turns"]
+            self.assertEqual(pending["application"]["state"], "prepared")
+            applied = self.send("apply", card=pending["card"])
+            self.assertEqual(applied["application"]["state"], "applied")
+            self.assertEqual(self.native.call_count, before)
+
+    def test_apply_recover_index(self):
+        done = self.accepted()
+        preview = self.send("apply", card=done["card"])
+        cid = self.approve(preview["pending"])
+        original = delivery._git
+
+        def interrupted(root, *args):
+            if args[0] == "update-ref":
+                raise StorageError("queda")
+            return original(root, *args)
+
+        with patch.object(delivery, "_git", interrupted):
+            self.send("confirm", consent_id=cid, subject_digest=preview["pending"]["subject_digest"], status=400)
+        self.assertEqual(snapshot_git.output(self.root, "rev-parse", "HEAD"), self.base)
+        with patch.object(server, "storage", Storage(self.store.projects_dir)):
+            pending, = self.send()["turns"]
+            self.assertEqual(pending["application"]["state"], "prepared")
+            path = self.root / "docs/guia.md"
+            # Restaure os bytes exatos que o checkout materializou, inclusive CRLF no Windows.
+            checkout = path.read_bytes()
+            self.assertEqual(checkout.replace(b"\r\n", b"\n"), b"Atlas\n")
+            path.write_bytes(b"alterado")
+            self.send("apply", card=pending["card"], status=400)
+            self.assertEqual(path.read_bytes(), b"alterado")
+            path.write_bytes(checkout)
+            applied = self.confirm(self.send("apply", card=pending["card"]))
+            self.assertEqual(applied["application"]["state"], "applied")
+            self.assertEqual(snapshot_git.output(self.root, "rev-parse", "HEAD"), self.sha)
+
     def test_corrupt_diff(self):
         plan = self.confirm(self.message())
         started = self.confirm(self.send("authorize", card=plan["card"]))
@@ -391,6 +568,14 @@ class Flow(unittest.TestCase):
 class Mutants(unittest.TestCase):
     def test_mutations(self):
         for module, name, old, new, case in [
+            (tasks, "_cancel", 'runtime.cancel(store, pid, rid, {"confirm": True})',
+             '{"status": "cancellation_pending"}', "cancel"),
+            (tasks, "_retry", 'id=uuid4().hex', 'id=previous["id"]', "retry_blocked"),
+            (delivery, "_position", 'if status.stdout:', 'if False:', "apply_conflict"),
+            (delivery, "_position", 'ref != "refs/heads/" + target["branch"]', "False", "apply_conflict"),
+            (delivery, "inspect_delivery", 'commit=commit)', 'commit=base)', "apply"),
+            (delivery, "advance", 'runtime.reconcile_integration(store, pid, turn["run_id"], commit)',
+             'pass', "apply_recover"),
             (plans, "parse", 'plan["account_id"] != executor["account_id"]', "False", "invalid_plan"),
             (plans, "parse", 'plan["agent"] != executor["agent"]', "False", "invalid_plan"),
             (plans, "parse", "object_pairs_hook=_unique", "object_pairs_hook=dict", "invalid_plan"),

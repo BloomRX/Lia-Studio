@@ -21,7 +21,8 @@ class Node {
   replaceChildren(...nodes) { this.children = nodes; this.value = ""; }
   setAttribute(k, v) { this[k] = v; }
   focus() { this.focused = true; }
-  scrollIntoView() {}
+  scrollIntoView(options) { this.scrolled = options; }
+  addEventListener(name, handler) { this["on" + name] = handler; }
   contains(node) { return this.all.includes(node); }
   click() { if (!this.disabled) return this.onclick(); }
 }
@@ -29,10 +30,12 @@ const principal = {agent: "codex", account_id: "a", effort: "", model: ""};
 const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
-async function fixture({empty, denied, claude, moved, unavailable, profile = "Pessoal", turns = []} = {}) {
+async function fixture({empty, denied, claude, moved, unavailable, profile = "Pessoal", turns = [],
+  respond, code = source} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
   const composer = input.parentElement = new Node("section");
+  const scroll = Object.assign(new Node("div"), {scrollTop: 250, scrollHeight: 500, clientHeight: 250});
   const item = {id: "id", message: "Organize", principal: {...principal, name: "Oficina"}, executor, plan,
     state: "proposed", card: "c"};
   const window = {LiaV2Shell: {accountsHref: "#/config/v2/accounts"}};
@@ -77,20 +80,21 @@ async function fixture({empty, denied, claude, moved, unavailable, profile = "Pe
     if (url.endsWith("/diff")) return {diff: "+<script>"};
     if (url !== "/api/projects/p/conversation") throw Error(url);
     if (method === "GET") return {turns};
+    if (respond) return respond(data, item);
     if (data.action === "message") return item;
     if (data.action === "authorize") return {...item, pending: {action: "development_scope", subject_digest: "d"}};
     if (data.action === "confirm") return {...item, state: "review", files: ["guia.md"], run_id: "run"};
     if (data.action === "adjust") return {...item, state: "discarded"};
     throw Error("ação inesperada");
   };
-  vm.runInNewContext(source, {window, api, confirm: () => true, crypto: {randomUUID: () => "abc"},
-    document: {createElement: tag => new Node(tag), getElementById: id => ({
-      "project-conversation": root, "lia-chat-send": send, "lia-chat-prompt": input})[id]},
+  const document = {createElement: tag => new Node(tag), getElementById: id => ({
+    "project-conversation": root, "lia-chat-scroll": scroll, "lia-chat-send": send, "lia-chat-prompt": input})[id]};
+  vm.runInNewContext(code, {window, api, confirm: () => true, crypto: {randomUUID: () => "abc"}, document,
     setTimeout: fn => setImmediate(fn), Option: class extends Node {
       constructor(label, value) { super("option"); this.value = value; this.textContent = label; }
     }, LiaV2: {button: text => Object.assign(new Node("button"), {textContent: text})}});
   await window.LiaConversation.mount("p", {draft: "Organize"});
-  return {root, calls, input, send, mode: composer.all.find(n => n.tag === "select"), composer, window,
+  return {root, calls, input, send, mode: composer.all.find(n => n.tag === "select"), composer, window, document, scroll,
     find: label => root.all.find(n => n.tag === "button" && n.children.some(c => c.textContent === label)) ||
       root.all.find(n => n.textContent === label)};
 }
@@ -258,4 +262,61 @@ test("Reabrir só lê o plano persistido", async () => {
   const {find, calls} = await fixture({turns: [{id: "abc", message: "Teste", executor, plan, state: "proposed"}]});
   assert.ok(find("Autorizar e iniciar"));
   assert.ok(calls.every(c => c[0] === "GET"));
+});
+
+async function checkTransition(code, state, manual) {
+  const view = await fixture({code, turns: [{id: "id", message: "A", run_id: "run", card: "a", state: "working"}],
+    respond: (body, item) => ({...item, state, kind: "task", card: "b", reason: "Interrompida"})});
+  view.document.activeElement = view.input;
+  view.input.value = "continuo digitando";
+  if (manual) {
+    view.scroll.scrollTop = 10;
+    view.scroll.onscroll();
+  }
+  await new Promise(setImmediate);
+  const heading = view.root.all.find(n => n.className === "chat-heading");
+  const [title, action] = {proposed: ["Plano do Principal", "Autorizar e iniciar"],
+    review: ["Aguardando aceite", "Aceitar entrega"], blocked: ["Bloqueada", "Tentar de novo"]}[state];
+  assert.ok(heading.contains(view.find(title)) && heading.contains(view.find(action)));
+  assert.equal(heading.scrolled?.block, manual ? undefined : "start");
+  assert.ok(!view.find(title).focused);
+  assert.equal(view.input.value, "continuo digitando");
+  assert.equal(view.calls.filter(c => c[2]?.action === "refresh").length, 1);
+}
+
+test("Decisões assíncronas mostram título e botões uma vez e respeitam a rolagem manual", async () => {
+  for (const state of ["proposed", "review", "blocked"]) {
+    for (const manual of [true, false]) await checkTransition(source, state, manual);
+  }
+  for (const [from, to, manual] of [["&& following &&", "&& true &&", true],
+    ["decision ? heading : card", "card", false]]) {
+    assert.equal(source.split(from).length, 2);
+    await assert.rejects(checkTransition(source.replace(from, to), "review", manual), {code: "ERR_ASSERTION"});
+  }
+});
+
+test("Cancelar, repetir e aplicar usam a revisão do cartão, preservam o editor e exigem a janela", async () => {
+  const turn = {kind: "task", message: "Preparar", run_id: "run", card: "a", id: "id"};
+  const view = await fixture({turns: [{...turn, state: "working"}], respond(body, item) {
+    if (body.action === "cancel") return {...turn, state: "cancelled", card: "b"};
+    throw Error("consulta obsoleta");
+  }});
+  await view.find("Cancelar tarefa").click();
+  assert.deepEqual(view.calls.at(-1)[2], {id: "id", action: "cancel", card: "a"});
+  assert.ok(view.find("Cancelada"));
+  const blocked = await fixture({turns: [{...turn, state: "blocked"}], respond: (_, item) => ({...item, id: "new"})});
+  await blocked.find("Tentar de novo").click();
+  assert.deepEqual(blocked.calls.at(-1)[2], {id: "id", action: "retry", card: "a"});
+  assert.ok(blocked.find("Autorizar e iniciar") && !blocked.find("Tentar de novo"));
+  const done = {...turn, state: "completed", target_branch: "main", files: ["guia.md"], executor, plan};
+  const apply = await fixture({turns: [done], respond: body => body.action === "apply"
+    ? {...done, pending: {action: "apply_delivery", subject_digest: "sha"}}
+    : {...done, card: "b", application: {state: "applied", branch: "main", commit: "abcd"}}});
+  apply.document.activeElement = apply.input;
+  assert.ok(apply.find("Branch de destino · main"));
+  await apply.find("Aplicar ao projeto").click();
+  assert.deepEqual(apply.calls.filter(c => c[0] === "POST").map(c => c[2]), [
+    {action: "apply", id: "id", card: "a"}, {action: "apply_delivery", subject_digest: "sha"},
+    {action: "confirm", id: "id", consent_id: "native", subject_digest: "sha"}]);
+  assert.ok(!apply.find("Concluída").focused && !apply.find("Aplicar ao projeto") && apply.find("Commit abcd"));
 });

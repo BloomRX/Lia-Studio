@@ -58,6 +58,11 @@ static class CodexFixture {
         string answer;
         if (mode == "read-only") {
             Require(cwd == Path.Combine(root, "home", "Documents", "Projetos Lia", "Atlas"));
+            if (prompt.Contains("Como Principal, proponha uma tarefa.") &&
+                prompt.EndsWith("\nAguarde o cancelamento de teste", StringComparison.Ordinal)) {
+                Thread.Sleep(60000);
+                throw new InvalidOperationException(); // Só o cancelamento supervisionado encerra a etapa com sucesso.
+            }
             if (prompt.Contains("Como Principal, proponha uma tarefa.") && prompt.Contains("Escreva o guia de teste")) {
                 var ids = Regex.Matches(prompt, "\"account_id\": \"([a-f0-9]{32})\"");
                 Require(ids.Count == 1);

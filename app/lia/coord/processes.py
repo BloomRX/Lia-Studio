@@ -9,7 +9,7 @@ from . import policy
 from .windows_processes import Windows
 
 TICKS = 10_000_000
-EPOCH = dt.datetime(1601, 1, 1, tzinfo=dt.UTC)
+EPOCH = dt.datetime(1601, 1, 1, tzinfo=dt.timezone.utc)
 SHELLS = {"cmd", "bash", "sh", "powershell", "pwsh"}
 AGENTS = {"claude", "codex"}
 WORKLOADS = AGENTS | SHELLS | {"python", "python3", "pythonw", "node", "grep", "rg"}
@@ -212,7 +212,7 @@ def observe(*, queue=None, config=None, source=None, pid=None):
             time.sleep(.26)
         rows = source.snapshot()
         frames.append((time.monotonic(), rows))
-    return inventory(frames, source, dt.datetime.now(dt.UTC), queue=queue, config=config, pid=pid)
+    return inventory(frames, source, dt.datetime.now(dt.timezone.utc), queue=queue, config=config, pid=pid)
 
 
 def consumers(rows):

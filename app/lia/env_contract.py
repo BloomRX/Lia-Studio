@@ -1,6 +1,6 @@
 """Contrato de ambiente dos processos iniciados pelo Studio. O pai é sempre explícito."""
 from collections.abc import Mapping
-from dataclasses import dataclass, field, InitVar
+from dataclasses import dataclass, InitVar
 from enum import Enum, auto
 import hashlib
 import json
@@ -145,15 +145,19 @@ def emit_error(message: str, *, flush=False) -> str:
     return safe
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, eq=False)
 class ChildEnv(Mapping[str, str]):
+    __slots__ = ("profile", "_data")
     profile: Profile
-    _data: Mapping[str, str] = field(repr=False)
+    _data: Mapping[str, str]
     issuer: InitVar[object]
 
     def __post_init__(self, issuer):
         if issuer is not _ISSUER:
             raise TypeError("use env_for para criar o ambiente")
+
+    def __repr__(self):
+        return f"ChildEnv(profile={self.profile!r})"
 
     def __iter__(self):
         return iter(self._data)

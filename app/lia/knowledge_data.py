@@ -1,4 +1,6 @@
 """Revisable technical references for briefs and handoffs, kept in Git."""
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 

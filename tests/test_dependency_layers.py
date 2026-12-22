@@ -11,6 +11,27 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestDependencyLayers(unittest.TestCase):
+    def test_python_39_imports_and_paths(self):
+        # A gramática por si só não detecta atributos ausentes nem anotações avaliadas no import.
+        sources = [ROOT / "desktop.py", ROOT / "run.py", ROOT / "tools/homologa_janela.py"]
+        for folder in ("app", "app/lia", "app/lia/coord"):
+            sources.extend((ROOT / folder).glob("*.py"))
+        for path in sources:
+            with self.subTest(module=path.name):
+                tree = ast.parse(path.read_text(encoding="utf-8"), feature_version=9)
+                deferred = any(isinstance(node, ast.ImportFrom) and node.module == "__future__"
+                               and any(name.name == "annotations" for name in node.names) for node in tree.body)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Attribute):
+                        self.assertNotEqual(node.attr, "is_junction", node.lineno)
+                        if isinstance(node.value, ast.Name) and node.value.id in ("dt", "datetime"):
+                            self.assertNotEqual(node.attr, "UTC", node.lineno)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dataclass":
+                        self.assertFalse({"slots", "kw_only"} & {kw.arg for kw in node.keywords}, node.lineno)
+                    annotation = getattr(node, "annotation", None) or getattr(node, "returns", None)
+                    if annotation and not deferred:
+                        self.assertFalse(any(isinstance(item, ast.BitOr) for item in ast.walk(annotation)), node.lineno)
+
     def test_core_imports_only_stdlib_or_local(self):
         if not hasattr(sys, "stdlib_module_names"):
             self.skipTest("inventário estático de stdlib exige Python 3.10+; Core continua suportando 3.9")

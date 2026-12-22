@@ -21,7 +21,7 @@ import uuid
 TOOL = Path(__file__).resolve()
 REPO = TOOL.parents[1]
 GATE_HUMANO = 3
-CONFIRMATIONS = ("consultar", "adotar", "mensagem", "autorizar", "aceite")
+CONFIRMATIONS = ("consultar", "adotar", "mensagem", "autorizar", "aceite", "aplicar")
 
 
 def require(condition):
@@ -29,12 +29,55 @@ def require(condition):
         raise RuntimeError("condição da bancada não atendida")
 
 
+def failure(error):
+    """Só vocabulário local e códigos numéricos. Nunca serialize args, stderr ou caminhos."""
+    causes = {TimeoutError: "tempo esgotado", PermissionError: "acesso negado",
+              FileNotFoundError: "arquivo ou programa ausente", FileExistsError: "destino ocupado",
+              AttributeError: "atributo indisponível", ImportError: "dependência indisponível",
+              ValueError: "valor inválido", OSError: "falha do sistema",
+              RuntimeError: "condição da bancada não atendida", Exception: "falha inesperada"}
+    cause = error.__cause__ or error
+    kind = next(cls for cls in causes if isinstance(cause, cls))
+    data = dict(erro=kind.__name__, causa=causes[kind])
+    for field in ("errno", "winerror"):
+        value = getattr(cause, field, None)
+        if type(value) is int:
+            data[field] = value
+    trace = error.__traceback__
+    checks = {"external": "a pasta de evidências deve ser local, sem redirecionamento e fora de Git",
+              "cleanup": "o perfil descartável não corresponde à pasta esperada",
+              "check_paths": "o ambiente não está isolado no perfil descartável",
+              "validate_consent": "a confirmação não corresponde à operação esperada",
+              "confirm": "a confirmação não pertence à janela ou à etapa esperada",
+              "prepare": "compilador ou CLI de teste indisponível",
+              "photo": "o Windows não confirmou a captura da janela",
+              "finish": "código de saída inesperado ou descendente ativo",
+              "refuse_conflict": "a recusa não preservou a base de teste",
+              "check_applied": "o HEAD ou o arquivo diverge da entrega confirmada"}
+    while trace:
+        code = trace.tb_frame.f_code
+        if code.co_filename == __file__ and code.co_name != "require":
+            data["linha"] = trace.tb_lineno
+            if kind is RuntimeError:
+                data["causa"] = checks.get(code.co_name, data["causa"])
+        trace = trace.tb_next
+    return data
+
+
+def ordinary(path):
+    from app.lia import project_folders
+
+    try:
+        return project_folders.directory(path) is not None
+    except ValueError:
+        return False
+
+
 def external(path):
     path = path.absolute()
-    require(not str(path).startswith(("\\\\", "//")) and path.is_dir())
+    require(not str(path).startswith(("\\\\", "//")) and ordinary(path))
     for ancestor in (path, *path.parents):
-        require(not ancestor.is_symlink() and not ancestor.is_junction()
-                and ancestor != REPO and not os.path.lexists(ancestor / ".git"))
+        require(ancestor != REPO and not os.path.lexists(ancestor / ".git"))
     require(path.resolve(strict=True) == path)
     return path
 
@@ -109,9 +152,16 @@ def validate_consent(stage, description):
         require([line for line in lines if line.startswith("Escrita permitida  ")] ==
                 ["Escrita permitida  «guia.md»" if writing else "Escrita permitida  — nenhuma"])
         return
-    require(stage == "aceite" and lines[0] == "Aceitar a entrega na branch da tarefa? A branch do projeto ficará intacta."
-            and "Quantidade de arquivos  «1»" in lines and "Arquivo  «guia.md»" in lines
+    require("Quantidade de arquivos  «1»" in lines
+            and [line for line in lines if line.startswith("Arquivo  ")] == ["Arquivo  «guia.md»"]
             and re.search(r"^Diff SHA-256  «[a-f0-9]{64}»$", description, re.M))
+    if stage == "aplicar":
+        require(lines[0] == "Aplicar ao projeto por avanço local da branch?"
+                and "Branch de destino  «main»" in lines and "Resumo Git  «Linhas +1 / -0 · Binários 0»" in lines
+                and re.search(r"^Base  «[a-f0-9]{40}»$", description, re.M)
+                and re.search(r"^Commit  «[a-f0-9]{40}»$", description, re.M))
+        return
+    require(stage == "aceite" and lines[0] == "Aceitar a entrega na branch da tarefa? A branch do projeto ficará intacta.")
 
 
 def photo(window, target):
@@ -155,6 +205,13 @@ const fill = (el, text, type='input') => { if (!visible(el)) return false;
 const send = q('#lia-chat-send'), input = q('#lia-chat-prompt'), mode = q('.v2-composer select');
 const last = q('.chat-turn:last-child');
 const has = text => last?.innerText.includes(text);
+const inChat = e => {
+    if (!visible(e)) return false;
+    const r=e.getBoundingClientRect(), s=q('#lia-chat-scroll').getBoundingClientRect();
+    return r.top>=s.top && r.bottom<=Math.min(s.bottom, innerHeight) && r.left>=s.left && r.right<=s.right;
+};
+const decisionVisible = () => inChat(last.querySelector('h3')) &&
+    last.querySelectorAll('button').length>0 && [...last.querySelectorAll('button')].every(inChat);
 """
 
 
@@ -163,8 +220,10 @@ class Journey:
         self.window, self.root, self.phase = window, root, phase
         self.out = root.parent
         self.stage = "iniciar"
+        self.last = "abrir janela"
         self.consents = []
         self.steps = []
+        self.commit = None
 
     def confirm(self, hwnd, text, deadline):
         require(self.phase == "fonte" and hwnd == self.window.native.Handle.ToInt64()
@@ -173,32 +232,75 @@ class Journey:
         expected = CONFIRMATIONS[len(self.consents)]
         require(self.stage == ("adotar" if expected == "consultar" else expected))
         validate_consent(expected, text)
+        if expected == "aplicar":
+            require("Base  «" + self.base + "»" in text.splitlines())
+            self.commit = re.search(r"^Commit  «([a-f0-9]{40})»$", text, re.M)[1]
+            require(self.commit != self.base)
         self.consents.append(expected)
 
     def js(self, expression):
         return self.window.evaluate_js("(() => {" + DOM + "\nreturn !!(" + expression + ");})()") is True
 
     def record(self, name):
+        if name != "falha":
+            self.last = "capturar janela"
         time.sleep(.25)
         target = self.out / (self.phase + "-" + name + ".png")
         photo(self.window, target)
         self.steps.append({"etapa": name, "captura": target.name})
         self.report("EM_ANDAMENTO")
 
-    def report(self, status):
+    def report(self, status, error=None):
         save(self.out / (self.phase + ".json"), dict(estado=status, etapa=self.stage,
-             passos=self.steps, confirmacoes_simuladas=self.consents))
+             ultima_acao=self.last, passos=self.steps, confirmacoes_simuladas=self.consents,
+             **(failure(error) if error else {})))
 
     def step(self, name, action, expected):
         self.stage = name
         if action:
+            self.last = "acionar controle"
+            self.report("EM_ANDAMENTO")
             wait_for(lambda: self.js(action))
+        self.last = "aguardar resultado na tela"
+        self.report("EM_ANDAMENTO")
         wait_for(lambda: self.js(expected))
         self.record(name)
 
     def message(self, mode, message):
+        self.last = "selecionar modo e enviar"
+        self.report("EM_ANDAMENTO")
         wait_for(lambda: self.js("visible(mode) && [...mode.options].some(o=>o.value==='" + mode + "')"))
         require(self.js("fill(mode,'" + mode + "','change') && fill(input,'" + message + "') && click(send)"))
+
+    def refuse_conflict(self, project):
+        from app.lia.snapshot_git import output as git
+
+        self.stage, self.last = "conflito", "preparar base divergente da fixture"
+        require(self.phase == "fonte" and project == self.root / "home/Documents/Projetos Lia/Atlas"
+                and external(self.root) == self.root)
+        require(ordinary(project) and ordinary(project / ".git") and (self.root / "bancada").is_file())
+        require(Path(git(project, "rev-parse", "--show-toplevel")) == project
+                and git(project, "symbolic-ref", "HEAD") == "refs/heads/main"
+                and not git(project, "status", "--porcelain"))
+        self.base = git(project, "rev-parse", "HEAD")
+        # Apenas o histórico descartável muda. A árvore de arquivos é a mesma.
+        other = git(project, "-c", "commit.gpgSign=false", "-c", "user.name=Fixture",
+                    "-c", "user.email=fixture@example.invalid", "commit-tree", git(project, "write-tree"),
+                    "-p", self.base, "-m", "Base concorrente")
+        git(project, "update-ref", "refs/heads/main", other, self.base)
+        self.step("conflito", "click(find('button','Aplicar ao projeto'))",
+                  "q('#lia-chat-status').innerText.includes('Conflito com a base')")
+        self.last = "conferir recusa sem alterações"
+        require(git(project, "rev-parse", "HEAD") == other and not git(project, "status", "--porcelain")
+                and not (project / "guia.md").exists() and tuple(self.consents) == CONFIRMATIONS[:-1])
+        git(project, "update-ref", "refs/heads/main", self.base, other)
+
+    def check_applied(self, project):
+        from app.lia.snapshot_git import output as git
+
+        self.last = "conferir HEAD e arquivo aplicados"
+        require(git(project, "rev-parse", "HEAD") == self.commit and not git(project, "status", "--porcelain")
+                and (project / "guia.md").read_text(encoding="ascii") == "# Atlas\n")
 
     def run(self):
         self.stage = "abrir"
@@ -213,13 +315,16 @@ class Journey:
         self.record("abrir")
         if self.phase == "reabrir":
             self.step("persistencia", "click(find('.v2-project-tile a','Atlas'))",
-                      "document.querySelectorAll('.chat-turn').length===2 && "
+                      "document.querySelectorAll('.chat-turn').length===3 && "
+                      "q('.chat-turns').innerText.includes('Cancelada') && "
                       "q('.chat-turns').innerText.includes('Podemos montar o guia.') && "
                       "has('Escreva o guia de teste') && has('Criar guia.md') && has('Guia criado.') && "
                       "has('Concluída') && !find('button','Aceitar entrega') && "
+                      "has('Aplicada ao projeto') && !find('button','Aplicar ao projeto') && "
                       "mode?.querySelector('option[value=task]')")
             return
         (self.root / "aberta").touch(exist_ok=False)
+        self.last = "aguardar recusa da segunda instância"
         wait_for((self.root / "recusada").exists, 60)
         self.record("segunda-recusada")
         self.step("contas", "click(q('.home-accounts summary'))",
@@ -251,17 +356,27 @@ class Journey:
                   "return r.top>=s.top && r.bottom<=s.bottom && s.height>=innerHeight*.42 && "
                   "s.bottom<=input.getBoundingClientRect().top && send.getBoundingClientRect().bottom<=innerHeight;})()")
         self.window.resize(1280, 850)
+        self.stage = "tarefa-longa"
+        self.message("task", "Aguarde o cancelamento de teste")
+        self.step("tarefa-longa", None, "has('Trabalhando') && find('button','Cancelar tarefa')")
+        self.step("cancelar", "click(find('button','Cancelar tarefa'))", "has('Cancelada') && !find('button','Cancelar tarefa')")
         self.stage = "pedido"
         self.message("task", "Escreva o guia de teste")
-        self.step("plano", None, "has('Criar guia.md') && has('Plano do Principal') && find('button','Autorizar e iniciar')")
+        self.step("plano", None, "has('Criar guia.md') && has('Plano do Principal') && "
+                  "find('button','Autorizar e iniciar') && decisionVisible()")
         self.step("autorizar", "click(find('button','Autorizar e iniciar'))",
                   "has('Trabalhando') || has('Na fila') || has('Verificando alterações')")
-        self.step("andamento", None, "has('Aguardando aceite') && has('guia.md')")
+        self.step("andamento", None, "has('Aguardando aceite') && has('guia.md') && decisionVisible()")
         self.step("diff", "click(find('.chat-result summary','Ver alterações'))",
                   "find('.chat-result details[open] pre','+# Atlas')")
         self.step("aceite", "click(find('button','Aceitar entrega'))", "has('Concluída') && has('Guia criado.')")
+        project = self.root / "home/Documents/Projetos Lia/Atlas"
+        require(tuple(self.consents) == CONFIRMATIONS[:-1] and not (project / "guia.md").exists())
+        self.refuse_conflict(project)
+        self.step("aplicar", "click(find('button','Aplicar ao projeto'))",
+                  "has('Aplicada ao projeto') && has('main') && !find('button','Aplicar ao projeto')")
         require(tuple(self.consents) == CONFIRMATIONS)
-        require(not (self.root / "home/Documents/Projetos Lia/Atlas/guia.md").exists())
+        self.check_applied(project)
 
 
 def source_window(phase):
@@ -286,13 +401,15 @@ def source_window(phase):
             journey.run()
             journey.stage = "fechar"
             journey.record("fechar")
-            completed.set()
             journey.report("OK")
+            completed.set()
         except Exception as error:
             try:
                 journey.record("falha")
+            except Exception:
+                pass  # A captura pode ser a operação que falhou. Preserve a primeira causa.
             finally:
-                journey.report(type(error).__name__)
+                journey.report("FALHA", error)
         finally:
             journey.window.destroy()
 
@@ -305,9 +422,14 @@ def source_window(phase):
 
     webview.start = start
     result = desktop.main()
-    if phase == "segunda":
-        return 0 if result == 1 and errors == [True] else 1
-    return 0 if result == 0 and not errors and completed.is_set() else 1
+    ok = (result == 1 and errors == [True] if phase == "segunda"
+          else result == 0 and not errors and completed.is_set())
+    if not ok:
+        save(root.parent / (phase + "-erro.json"), dict(
+            estado="FALHA", etapa=phase, ultima_acao="validar encerramento do desktop",
+            causa="segunda instância aceita ou recusa inesperada" if phase == "segunda"
+            else "falha de inicialização ou jornada incompleta", codigo_saida=result))
+    return 0 if ok else 1
 
 
 def prepare(root, git):
@@ -344,12 +466,17 @@ def finish(process, phase, report, timeout, expected=0):
     # O Job controla toda a árvore, inclusive WebView2 e filhos que sobrevivam
     # ao retorno do launcher. Falha ou timeout também exigem contabilidade final.
     try:
+        report.update(etapa=phase, ultima_acao="aguardar encerramento do processo")
         result = process.wait(timeout)
+        if result["exit_code"] != expected:
+            report["codigo_saida"] = result["exit_code"]
         require(result["exit_code"] == expected)
     finally:
         process.close()
         usage = process.resource_usage() or {}
         report["processos"][phase] = usage
+        if usage.get("job_active_processes") != 0:
+            report["ultima_acao"] = "conferir encerramento dos descendentes"
         require(usage.get("job_active_processes") == 0)
 
 
@@ -357,11 +484,13 @@ def source(root, env, report):
     from app.lia import engine_process
 
     def start(phase):
+        report.update(etapa=phase, ultima_acao="iniciar processo da janela")
         return engine_process.start([sys.executable, "-I", "-B", str(TOOL), "--filho", phase],
                                     root, env, unattended=False)
 
     process = start("fonte")
     try:
+        report["ultima_acao"] = "aguardar abertura da janela"
         wait_for(lambda: (root / "aberta").exists() or not process.is_running(), 60)
         require(process.is_running() and (root / "aberta").exists())
         finish(start("segunda"), "segunda", report, 40)
@@ -387,7 +516,7 @@ def package(root, env, report, exe):
 
 
 def cleanup(root, out):
-    require(root == out / "perfil" and root.resolve(strict=True) == root and not root.is_junction())
+    require(root == out / "perfil" and ordinary(root) and root.resolve(strict=True) == root)
 
     def retry(function, path, error):
         item = Path(path)
@@ -403,13 +532,17 @@ def run_case(out, exe=None):
     label = "pacote" if exe else "fonte"
     out.mkdir()
     root = out / "perfil"
-    report = {"estado": "FALHA", "processos": {}, "perfil_removido": False, "etapa": "preparar"}
+    report = {"estado": "FALHA", "processos": {}, "perfil_removido": False, "etapa": "preparar",
+              "ultima_acao": "criar perfil descartável"}
     try:
         root.mkdir()
+        report["ultima_acao"] = "localizar Git"
         git = shutil.which("git.exe")
         require(git)
+        report["ultima_acao"] = "preparar perfil e validar CLI de teste"
         env = prepare(root, Path(git).resolve(strict=True))
         report["etapa"] = label
+        report["ultima_acao"] = "iniciar homologação"
         if exe:
             package(root, env, report, exe)
             report["estado"] = "GATE_HUMANO"
@@ -418,15 +551,16 @@ def run_case(out, exe=None):
             source(root, env, report)
             report["estado"] = "OK"
     except Exception as error:
-        report["erro"] = type(error).__name__
+        report.update(failure(error))
     finally:
         if root.exists():
             try:
                 cleanup(root, out)
                 report["perfil_removido"] = True
-            except (OSError, RuntimeError):
+            except (OSError, RuntimeError) as error:
                 report["estado"] = "FALHA"
                 report["erro_limpeza"] = True
+                report["limpeza"] = dict(etapa="limpeza", ultima_acao="remover perfil", **failure(error))
         save(out / "resultado.json", report)
     return report["estado"]
 
@@ -440,7 +574,14 @@ def main(argv=None):
     if os.name != "nt":
         parser.error("é necessário o Windows com WebView2")
     if options.filho:
-        return source_window(options.filho)
+        try:
+            return source_window(options.filho)
+        except Exception as error:
+            root = external(Path.cwd())
+            require(root.name == "perfil" and (root / "bancada").is_file())
+            save(root.parent / (options.filho + "-erro.json"),
+                 dict(estado="FALHA", etapa=options.filho, ultima_acao="executar janela", **failure(error)))
+            return 1
     if not options.saida:
         parser.error("informe --saida fora da árvore Git")
     out = external(options.saida) / ("janela-" + uuid.uuid4().hex[:12])
@@ -460,5 +601,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as error:
-        print("Falha na homologação:", type(error).__name__, file=sys.stderr)
+        print(json.dumps(dict(etapa="iniciar", ultima_acao="validar bancada", **failure(error))), file=sys.stderr)
         raise SystemExit(1)

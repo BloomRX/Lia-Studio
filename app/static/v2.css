@@ -314,6 +314,8 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .chat-result dd, .chat-copy { white-space: pre-wrap; margin: 0; }
 .chat-result pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 20rem; overflow: auto; }
 .chat-result .chat-actions { margin-top: .875rem; }
+.chat-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; scroll-margin-top: .75rem; }
+.chat-heading .chat-actions { margin-top: 0; }
 .chat-status { grid-column: 1 / -1; color: var(--v2-muted); font-size: .875rem; margin: 0; }
 .chat-status:empty { display: none; }
 .v2-composer .chat-actions { max-width: 22rem; }

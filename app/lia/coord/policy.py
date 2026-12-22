@@ -182,7 +182,7 @@ def select(api, queue, policy, labels, now, busy, candidates, cost):
             continue
         opaque = "codex-" + api.profile_key(home)[:16]
         retry = queue.data.get("quota_backoff", {}).get(opaque)
-        if retry and (_timestamp(retry.get("until")) or dt.datetime.max.replace(tzinfo=dt.UTC)) > now:
+        if retry and (_timestamp(retry.get("until")) or dt.datetime.max.replace(tzinfo=dt.timezone.utc)) > now:
             reasons.append("backoff")
             continue
         sample = quota(policy.get("observations", {}).get(opaque, {}), now, ttl)

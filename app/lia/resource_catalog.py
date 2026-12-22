@@ -1,4 +1,6 @@
 """Read the optional local Resource Catalog SQLite v3 contract."""
+from __future__ import annotations
+
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
