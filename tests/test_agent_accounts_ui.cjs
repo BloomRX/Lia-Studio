@@ -33,7 +33,7 @@ const profiles = [
     state: "expired", plan: "Max", models: [], limits: [], sessions: 3},
 ];
 
-function fixture(serve, accounts = profiles, agents = providers, serveHygiene = () => ({status: "unavailable"})) {
+function fixture(serve, accounts = profiles, agents = providers, serveHygiene = () => ({status: "unavailable"}), script = source) {
   const calls = [];
   const hygieneCalls = [];
   const confirmations = [];
@@ -56,7 +56,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     location: {hash: "#/config/accounts"},
     confirm: message => { confirmations.push(message); return confirmed; },
   };
-  vm.runInNewContext(source, context);
+  vm.runInNewContext(script, context);
   vm.runInNewContext(app, context);
   context.api = async (method, url, body) => {
     if (url === "/api/supervision/hygiene") {
@@ -269,6 +269,46 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   await f.list.onclick(f.event(f.button("remove", f.list.editors[1])));
   assert.equal(f.calls.length, before);
   assert.match(f.confirmations.at(-1), /Remover este perfil/);
+
+  async function noCLI(agents, script = source) {
+    const missing = fixture(response, agents.length ? profiles : [], agents, undefined, script);
+    await missing.context.renderAgentAccounts();
+    assert.equal(missing.addForm.fieldset.disabled, true);
+    assert.equal(missing.controls["account-add-submit"].disabled, true);
+    assert.equal(missing.controls["executor-verify"].disabled, true);
+    assert.match(missing.status.textContent, /Nenhuma CLI.*[Ii]nstale.*PATH.*reinicie/i);
+    assert.equal(missing.retry.hidden, false);
+    if (agents.length) assert.equal(missing.list.editors.length, profiles.length);
+    missing.addForm.fields.name.value = "Teste";
+    await missing.addForm.onsubmit(missing.event(missing.addForm));
+    assert.equal(missing.calls.length, 1);
+    if (agents.length) agents[0].available = true;
+    else agents.push(providers[0]);
+    await missing.retry.onclick();
+    assert.equal(missing.addForm.fieldset.disabled, false);
+    assert.equal(missing.retry.hidden, true);
+    assert.doesNotMatch(missing.status.textContent, /Nenhuma CLI/);
+  }
+  const unavailableAgents = () => providers.map(agent => ({...agent, available: false}));
+  await noCLI([]);
+  await noCLI(unavailableAgents());
+  for (const [original, replacement] of [
+    ["disabled = !anyCLI", "disabled = false"],
+    ["Nenhuma CLI de agente encontrada", "Nenhuma conta cadastrada"],
+    ["agent.id === agentSelect.value && agent.available", "agent.id === agentSelect.value"],
+  ]) {
+    assert.equal(source.split(original).length, 2);
+    await assert.rejects(noCLI(unavailableAgents(), source.replace(original, replacement)), {code: "ERR_ASSERTION"});
+  }
+  const partial = fixture(response, [], [{...providers[0], available: false}, providers[1]]);
+  await partial.context.renderAgentAccounts();
+  assert.equal(partial.addForm.fields.agent.value, "claude");
+  partial.addForm.fields.agent.value = "codex";
+  partial.addForm.fields.agent.onchange();
+  assert.equal(partial.controls["account-add-submit"].disabled, true);
+  partial.addForm.fields.name.value = "Teste";
+  await partial.addForm.onsubmit(partial.event(partial.addForm));
+  assert.equal(partial.calls.length, 1);
 
   let failLoad = true;
   const offline = fixture((method, url, body, data) => {

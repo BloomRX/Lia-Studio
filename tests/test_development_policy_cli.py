@@ -139,6 +139,39 @@ class DevelopmentPolicyCLI(unittest.TestCase):
         self.assertEqual(self.connect.call_count, 2)
         self.assertIn("HTTP 409", self.err.getvalue())
 
+    def test_bad_request_identifies_only_public_policy_reasons(self):
+        errors = [
+            "a pasta não contém um projeto reconhecido. Selecione a raiz de um repositório Git local ou um descritor de engine",
+            "accounts: um nome não identifica uma conta única",
+            "accounts: a conta informada não está cadastrada",
+            "accounts: a conta precisa estar habilitada, autenticada e limitada à assinatura",
+            "accounts: o executável oficial de um agente não foi localizado",
+            "accounts: um executável autorizado está indisponível",
+            "caminho de edição inválido; use arquivos relativos à raiz Git",
+            "o escopo contém caminhos de edição sobrepostos",
+            "nesta política, as operações de engine exigem projeto Unreal",
+        ]
+        for reason in errors:
+            with self.subTest(reason=reason):
+                self.respond((400, {"error": reason, "validation": {"action": TOKEN}}))
+                self.assertEqual(self.cli(), 1)
+                self.assertIn(f"HTTP 400: {reason}", self.err.getvalue())
+        self.confirm.assert_not_called()
+
+    def test_bad_request_ignores_arbitrary_or_invalid_bodies(self):
+        private = "identidade@fixture.invalid"
+        for raw in (b"{", b"[]", b'{"error":{}}', b"[" * 1500, b"x" * 65537,
+                    json.dumps({"error": f"accounts: um nome não identifica uma conta única {self.project}",
+                                "validation": {"reason": private, "action": TOKEN}}).encode()):
+            connection, = self.respond((400, {}))
+            response = connection.getresponse.return_value
+            response.read.return_value = raw
+            self.assertEqual(self.cli(), 1)
+            response.read.assert_called_once_with(64 * 1024 + 1)
+            self.assertIn("HTTP 400", self.err.getvalue())
+            for value in (private, self.project, TOKEN):
+                self.assertNotIn(value, self.err.getvalue() + self.out.getvalue())
+
     def test_rejects_credential_in_displayed_preview(self):
         self.respond((200, {**self.preview, "accounts": [{"name": TOKEN, "agent": "codex"}]}))
         self.assertEqual(self.cli(), 1)

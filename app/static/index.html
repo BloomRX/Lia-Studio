@@ -43,6 +43,14 @@
     </header>
     <div id="np-body" class="v2-general">
       <p id="np-error" role="alert" hidden></p>
+      <details>
+        <summary>Vincular projeto local existente</summary>
+        <label class="v2 v2-field" for="np-source">Caminho absoluto da raiz Git ou do descritor de engine
+          <input id="np-source" class="v2 v2-control" type="text" maxlength="4096" spellcheck="false" autocomplete="off">
+        </label>
+        <p>O Studio identifica o projeto pela origem e guarda seus dados em separado. Para vincular, basta informar o caminho.</p>
+        <button id="np-link" class="v2 v2-button" type="button">Vincular e abrir</button>
+      </details>
       <div class="np-fields">
         <label class="v2 v2-field" for="np-name">Nome do projeto
           <input id="np-name" class="v2 v2-control" type="text" maxlength="120" placeholder="Ex.: Atlas" autofocus required>
@@ -59,7 +67,7 @@
         <label><input type="radio" name="np-route" value="brief" required><span><b>Preparar um brief para executor</b><small>Crie um texto revisável para outra IA e os mesmos documentos da Etapa 0.</small></span></label>
       </fieldset>
       <p id="route-help">As duas rotas exigem sua aprovação. Nenhum agente é acionado aqui.</p>
-      <label class="v2 v2-field" for="np-loc">Pasta local (opcional)
+      <label class="v2 v2-field" for="np-loc">Pasta de armazenamento do novo projeto (opcional)
         <input id="np-loc" class="v2 v2-control" type="text" placeholder="Em branco, usar a pasta padrão do Studio">
       </label>
       <label class="v2 v2-field" for="np-idea">Ideia para o Chat (opcional, sem enviar)

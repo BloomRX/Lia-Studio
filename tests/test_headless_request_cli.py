@@ -1,17 +1,19 @@
 """Exercise the delegation CLI against a disposable loopback coordinator."""
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import inspect
 import json
 import os
 from pathlib import Path
 import signal
+import stat
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from http.server import ThreadingHTTPServer
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run
@@ -21,6 +23,246 @@ from app.lia import agent_accounts, agent_runtime, engine_process, headless, hea
 from app.lia import editor_runs, godot_runs, project_source, resource_admission, unreal_adapter, unreal_worker_inputs, windows_unattended
 from app.lia.storage import Storage, StorageError
 from test_agent_runtime import FakeProcess
+
+
+class GitProjectTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.store = Storage(root / "studio")
+        self.repo = root / "SDK local"
+        self.repo.mkdir()
+        engine_process.run_command(["git", "init", "-q"], cwd=self.repo, timeout=15,
+                                   env=env_for(EnvProfile.GIT, os.environ)).check_returncode()
+        self.body = {"path": str(self.repo)}
+
+    def test_generic_link_creation_and_digest(self):
+        initial = project_source.inspect_link(self.store, str(self.repo))
+        self.assertEqual(initial[:3], (self.repo, "generic", self.repo))
+        (self.repo / "README.md").write_bytes(b"local")
+        self.assertEqual(initial, project_source.inspect_link(self.store, str(self.repo)))
+        with patch.object(self.store, "create_project", return_value={"id": "fixture"}) as create:
+            with self.assertRaisesRegex(StorageError, "mudou"):
+                project_source.link(self.store, self.body, expected_digest="wrong")
+            create.assert_not_called()
+            project_source.link(self.store, self.body, expected_digest=initial[3])
+            create.assert_called_once_with(self.repo.name, project_type="other",
+                                           source={"engine": "generic", "descriptor": str(self.repo)})
+
+    def test_root_identity_context_and_relink(self):
+        doc = self.repo / "README.md"
+        doc.write_bytes(b"referencia")
+        with patch.object(project_source.engine_inspection, "inspect_external") as inspect_engine:
+            linked = project_source.link(self.store, self.body)
+            pid = linked["project_id"]
+            self.assertTrue(linked["created"])
+            entry = self.store.get_entry(pid)
+            self.assertEqual((entry["name"], entry["project_type"]), (self.repo.name, "other"))
+            self.assertEqual(entry["source"], {"engine": "generic", "descriptor": str(self.repo)})
+            self.assertEqual(project_source.project_details(entry)["origin"], str(self.repo))
+            self.assertTrue(self.store.project_path(pid).is_relative_to(self.store.projects_dir))
+            index = self.store.projects_dir / "lia_index.json"
+            before = index.read_bytes()
+            reopened = Storage(self.store.projects_dir)
+            doc.write_bytes(b"atualizada")
+            self.assertEqual(project_source.link(reopened, self.body), {**linked, "created": False})
+            self.assertEqual(headless_request_cli._linked_project(reopened, self.repo), pid)
+            context = project_source.context(reopened, pid, ["README.md"])
+            self.assertEqual(context["engine"]["id"], "generic")
+            self.assertEqual(context["git"]["root"], str(self.repo))
+            self.assertEqual(context["documents"][0]["content"], "atualizada")
+            self.assertEqual(index.read_bytes(), before)
+            self.assertEqual({p.name for p in self.repo.iterdir()}, {".git", "README.md"})
+            inspect_engine.assert_not_called()
+        with self.assertRaises(StorageError):
+            headless.engine_readiness(self.store, pid)
+        (self.repo / "project.godot").write_bytes(b"config_version=5")
+        with self.assertRaises(StorageError):
+            project_source.source_of(self.store, pid)
+
+    def test_existing_engine_index_is_byte_identical(self):
+        index = self.store.projects_dir / "lia_index.json"
+        for name, engine, content in (("A.uproject", "unreal", b'{"FileVersion":3}'),
+                                      ("project.godot", "godot", b"config_version=5"),
+                                      ("ProjectSettings/ProjectVersion.txt", "unity", b"m_EditorVersion: 2022.3.1f1")):
+            file = self.repo / name
+            file.parent.mkdir(exist_ok=True)
+            file.write_bytes(content)
+            selected = project_source.inspect_link(self.store, str(self.repo))
+            self.assertEqual(selected[:3], (file, engine, self.repo))
+            self.assertEqual(project_source.inspect_link(self.store, str(file)), selected)
+            entry = {"id": "abcdef123456", "folder": "old", "source": {"engine": engine, "descriptor": str(file)}}
+            original = json.dumps({"projects": [entry]}, indent=4).encode() + b"\r\n"
+            index.write_bytes(original)
+            self.assertEqual(project_source.link(self.store, self.body),
+                             {"project_id": entry["id"], "created": False, "archived": False})
+            self.assertEqual(headless_request_cli._linked_project(self.store, file), entry["id"])
+            self.assertEqual(index.read_bytes(), original)
+            file.write_bytes(b"")
+            with self.assertRaises(StorageError):
+                project_source.inspect_link(self.store, str(self.repo))
+            file.unlink()
+
+    def test_limits_and_reparse_points_before_git(self):
+        original = Path.lstat
+        with patch.object(project_source, "repository") as git:
+            with patch.object(Path, "iterdir", return_value=iter([self.repo] * 4097)):
+                with self.assertRaisesRegex(StorageError, "muitas entradas"):
+                    project_source.inspect_link(self.store, str(self.repo))
+            for path in ("x" * 4097, "relativo", str(self.repo / ".." / self.repo.name)):
+                with self.assertRaises(StorageError):
+                    project_source.inspect_link(self.store, path)
+            for redirected in (self.repo, self.repo / ".git"):
+                def lstat(path):
+                    info = original(path)
+                    return Mock(st_mode=info.st_mode, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT) \
+                        if path == redirected else info
+                with patch.object(Path, "lstat", lstat), self.assertRaisesRegex(StorageError, "junctions"):
+                    project_source.inspect_link(self.store, str(self.repo))
+            git.assert_not_called()
+
+    def test_git_root_required_and_rechecked(self):
+        folder = self.repo / "docs"
+        folder.mkdir()
+        fake = self.repo.parent / "falso"
+        (fake / ".git").mkdir(parents=True)
+        for path in (folder, self.repo.parent / "sem projeto", fake):
+            path.mkdir(exist_ok=True)
+            with self.assertRaisesRegex(StorageError, "raiz.*Git"):
+                project_source.inspect_link(self.store, str(path))
+        with patch.object(project_source, "repository", return_value=str(self.repo.parent)):
+            with self.assertRaises(StorageError):
+                project_source.inspect_link(self.store, str(self.repo))
+        with patch.object(agent_runtime, "boundary_problem", return_value="perfil"):
+            with self.assertRaises(StorageError):
+                project_source.inspect_link(self.store, str(self.repo))
+        for path in (self.repo, self.repo.parent, folder):
+            with self.assertRaisesRegex(StorageError, "separadas"):
+                project_source.inspect_link(Storage(path), str(self.repo))
+        self.assertEqual(self.store.list_projects(), [])
+
+    def test_generic_index_refuses_engine_routes_and_stale_origins(self):
+        pid = "0123456789ab"
+        entry = {"id": pid, "name": self.repo.name, "folder": "sdk", "project_type": "other",
+                 "location": str(self.store.projects_dir / "sdk"),
+                 "source": {"engine": "generic", "descriptor": str(self.repo)}}
+        index = self.store.projects_dir / "lia_index.json"
+        original = json.dumps({"projects": [entry]}).encode()
+        index.write_bytes(original)
+        self.assertEqual(project_source.link(self.store, self.body),
+                         {"project_id": pid, "created": False, "archived": False})
+        self.assertEqual(headless_request_cli._linked_project(self.store, self.repo), pid)
+        handler = Mock(client_address=("127.0.0.1", 1234))
+        handler.server.server_address = ("127.0.0.1", 8080)
+        with patch.object(server, "storage", self.store):
+            for method, route in (("POST", "engine-inspection/external"), ("POST", "engines"),
+                                  ("PUT", "editor-runs/unity"), ("POST", "godot/runs"), ("POST", "unreal/run"),
+                                  ("POST", "agent-runs/run/editor"), ("POST", "agent-runs/run/unreal"),
+                                  ("GET", "engine-readiness")):
+                with self.subTest(route=route), self.assertRaisesRegex(StorageError, "projeto genérico"):
+                    server.api_projects(handler, pid, route.split("/"), method, {}, {})
+        with (patch.object(windows_unattended, "firewall_states", return_value={}),
+              patch.object(editor_runs, "binding_status") as binding):
+            project, = windows_unattended.preparation(self.store, [str(self.repo)])["projects"]
+            self.assertEqual((project["status"], project["engine"]), ("checked", "generic"))
+            binding.assert_not_called()
+        with patch.object(project_source, "repository", return_value=None), self.assertRaises(StorageError):
+            project_source.source_of(self.store, pid)
+        self.assertEqual(index.read_bytes(), original)
+
+    def test_git_never_supersedes_a_descriptor(self):
+        for name in ("A.uproject", "B.uproject"):
+            (self.repo / name).write_bytes(b'{"FileVersion":3}')
+        with self.assertRaisesRegex(StorageError, "descritor"):
+            project_source.inspect_link(self.store, str(self.repo))
+        self.assertEqual(self.store.list_projects(), [])
+
+    def test_policy_errors_match_the_cli(self):
+        self.enterContext(patch.object(headless, "_owner_generation", return_value=None))
+        self.enterContext(patch.object(agent_runtime, "discover_clis", return_value={}))
+        policy = {**self.body, "accounts": ["Fixture"], "write_roots": ["docs"], "engine_actions": []}
+
+        def rejected(body, reason):
+            with self.assertRaisesRegex(StorageError, reason) as caught:
+                headless.development_policy(self.store, body)
+            error = caught.exception
+            response = Mock()
+            response.read.return_value = json.dumps(getattr(error, "payload", {"error": str(error)})).encode()
+            self.assertEqual(run._policy_bad_request(response, 65536), str(error))
+
+        folder = self.repo / "docs"
+        folder.mkdir()
+        rejected({**policy, "path": str(folder)}, "projeto reconhecido")
+        rejected(policy, "não está cadastrada")
+        agent_accounts.create(self.store, {"agent": "codex", "name": "Fixture"})
+        rejected(policy, "autenticada")
+        with patch.object(agent_accounts, "policy_accounts", return_value=[("a" * 32, {"agent": "codex"})]):
+            rejected(policy, "executável oficial")
+            rejected({**policy, "write_roots": ["../docs"]}, "caminho de edição inválido")
+
+    def test_policy_and_delegate_without_engine(self):
+        exe = self.repo.parent / "codex.exe"
+        exe.touch(mode=0o700)
+        account = {"name": "Fixture", "agent": "codex"}
+        aid = "a" * 32
+        self.enterContext(patch.object(headless, "_owner_generation", return_value=None))
+        self.enterContext(patch.object(agent_accounts, "policy_accounts", return_value=[(aid, account)]))
+        self.enterContext(patch.object(agent_accounts, "get_selection", return_value={"subscription_only": True}))
+        self.enterContext(patch.object(agent_runtime, "discover_clis", return_value={"codex": str(exe)}))
+        policy = {**self.body, "accounts": ["Fixture"], "write_roots": ["docs"], "engine_actions": []}
+        for action in ("build", "test", "mcp_read", "mcp_add_tag"):
+            with self.assertRaisesRegex(StorageError, "Unreal"):
+                headless.development_policy(self.store, {**policy, "engine_actions": [action]})
+        preview = headless.development_policy(self.store, policy)
+        self.assertEqual(preview["workspace"], str(self.repo))
+        self.assertEqual(self.store.list_projects(), [])
+        apply = {**policy, "confirm": True, "revision": preview["revision"]}
+        game = self.repo / "project.godot"
+        game.write_bytes(b"config_version=5")
+        with self.assertRaisesRegex(StorageError, "mudou"):
+            headless.development_policy(self.store, apply)
+        game.unlink()
+        pid = headless.development_policy(self.store, apply)["project_id"]
+        self.assertEqual(headless_request_cli._linked_project(self.store, self.repo), pid)
+        with (patch.object(headless.skills, "list_skills", return_value=[]),
+              patch.object(resource_admission, "status", return_value={}),
+              patch.object(agent_accounts, "list_accounts", return_value={"agents": [], "accounts": []})):
+            capabilities = headless.capabilities(self.store, pid)
+        self.assertEqual(capabilities["engine"], "generic")
+        self.assertEqual((capabilities["engine_operations"], capabilities["engine_tools"]), ([], []))
+        with patch.object(headless, "_start", return_value={"id": "run"}) as start:
+            headless.delegate(self.store, pid, {**headless_request_cli.request_body("Ler documentação", "", []),
+                               "agent": "codex", "account_id": aid, "request_id": "fixture-git"})
+            self.assertEqual(start.call_args.args[3], self.repo)
+
+
+class GitLinkMutants(unittest.TestCase):
+    def test_rejected_mutants(self):
+        from test_development_policy_cli import DevelopmentPolicyCLI
+
+        cases = [
+            (project_source, "_descriptor", "if not matches:", "if len(matches) != 1:",
+             GitProjectTests("test_git_never_supersedes_a_descriptor")),
+            (project_source, "_descriptor", "repository(path) != str(path)", "not repository(path)",
+             GitProjectTests("test_git_root_required_and_rechecked")),
+            (project_source, "_descriptor", "godot._local_path(marker)", "pass",
+             GitProjectTests("test_limits_and_reparse_points_before_git")),
+            (project_source, "link", 'project_type="other"', 'project_type="game"',
+             GitProjectTests("test_generic_link_creation_and_digest")),
+            (run, "_policy_bad_request", "and reason in public", "",
+             DevelopmentPolicyCLI("test_bad_request_ignores_arbitrary_or_invalid_bodies")),
+            (run, "_policy_bad_request", "and reason in public", "and False",
+             DevelopmentPolicyCLI("test_bad_request_identifies_only_public_policy_reasons")),
+        ]
+        for module, name, old, new, case in cases:
+            with self.subTest(function=name, mutation=new):
+                source = inspect.getsource(getattr(module, name))
+                self.assertEqual(source.count(old), 1)
+                namespace = {}
+                exec(compile(source.replace(old, new), "<mutante>", "exec"), vars(module), namespace)
+                with patch.object(module, name, namespace[name]):
+                    result = case.run()
+                self.assertFalse(result.errors, result.errors)
+                self.assertTrue(result.failures, "mutante sobreviveu")
 
 
 class HeadlessRequestBodyTests(unittest.TestCase):

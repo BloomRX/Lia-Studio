@@ -17,6 +17,8 @@ DOCUMENTS = (
     "PROJECT_BRIEF.md", "HANDOFF.md",
 )
 MAX_DOC_BYTES = 24 * 1024
+UNRECOGNIZED = ("a pasta não contém um projeto reconhecido. Selecione a raiz de um repositório Git local "
+                "ou um descritor de engine")
 
 
 def _kind(path):
@@ -29,25 +31,54 @@ def _kind(path):
     raise StorageError("selecione o descritor Unreal, Godot ou Unity")
 
 
-def _descriptor(value):
+def _check_root(storage, root):
+    if agent_runtime.boundary_problem(root):
+        raise StorageError("o projeto precisa estar em uma pasta local de desenvolvimento")
+    if root.is_relative_to(storage.projects_dir) or storage.projects_dir.is_relative_to(root):
+        raise StorageError("o projeto e o armazenamento do Studio devem estar em pastas separadas")
+
+
+def _descriptor(value, storage):
     if type(value) is not str or not 1 <= len(value) <= 4096:
         raise StorageError("informe uma pasta ou descritor de engine local")
     path = godot._local_path(Path(value))
     if path.is_dir():
-        entries = list(islice(path.iterdir(), 4097))
+        try:
+            entries = list(islice(path.iterdir(), 4097))
+        except OSError:
+            raise StorageError("caminho local ausente ou inacessível") from None
         if len(entries) > 4096:
             raise StorageError("a pasta tem muitas entradas; informe o descritor diretamente")
-        matches = [item for item in entries if item.suffix.casefold() == ".uproject" or item.name == "project.godot"]
+        matches = [item for item in entries if item.suffix.casefold() == ".uproject" or item == path / "project.godot"]
         unity = path / "ProjectSettings" / "ProjectVersion.txt"
-        if os.path.lexists(unity):
-            matches.append(unity)
-        if len(matches) != 1:
+        if unity.parent in entries:
+            godot._local_path(unity.parent)
+            try:
+                unity.lstat()
+            except (FileNotFoundError, NotADirectoryError):
+                pass
+            except OSError:
+                raise StorageError("caminho local ausente ou inacessível") from None
+            else:
+                matches.append(unity)
+        if not matches:
+            _check_root(storage, path)
+            marker = path / ".git"
+            if not os.path.lexists(marker):
+                raise StorageError(UNRECOGNIZED)
+            godot._local_path(marker)
+            if repository(path) != str(path):
+                raise StorageError(UNRECOGNIZED)
+            return path, "generic"
+        if len(matches) > 1:
             raise StorageError("informe um descritor diretamente quando a pasta não identificar um jogo único")
         path = godot._local_path(matches[0])
     return path, _kind(path)
 
 
 def _root(descriptor, kind):
+    if kind == "generic":
+        return descriptor
     return descriptor.parent.parent if kind == "unity" else descriptor.parent
 
 
@@ -61,12 +92,18 @@ def project_details(entry):
 
 
 def inspect_link(storage, path):
-    descriptor, kind = _descriptor(path)
+    descriptor, kind = _descriptor(path, storage)
     root = _root(descriptor, kind)
-    if agent_runtime.boundary_problem(root):
-        raise StorageError("o projeto precisa estar em uma pasta local de desenvolvimento")
-    if root == storage.projects_dir or root in storage.projects_dir.parents or storage.projects_dir in root.parents:
-        raise StorageError("o projeto de jogo e o armazenamento do Studio devem estar em pastas separadas")
+    if kind == "generic":
+        # A prévia identifica a raiz física. HEAD e alterações nos arquivos não mudam o vínculo.
+        try:
+            info = root.lstat()
+            marker = (root / ".git").lstat()
+        except OSError:
+            raise StorageError("caminho local ausente ou inacessível") from None
+        identity = ["generic", os.path.normcase(str(root)), info.st_dev, info.st_ino, marker.st_dev, marker.st_ino]
+        return descriptor, kind, root, hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    _check_root(storage, root)
     metadata = engine_inspection.inspect_external(None, "", kind, str(descriptor), True)
     return descriptor, kind, root, metadata["sha256"]
 
@@ -96,7 +133,8 @@ def link(storage, body, *, expected_digest=None):
             if not existing.get("source"):
                 existing = storage.bind_project_source(existing["id"], source)
             return _result(existing, created=False)
-        entry = storage.create_project(root.name if kind != "unreal" else descriptor.stem, source=source)
+        entry = storage.create_project(root.name if kind != "unreal" else descriptor.stem,
+                                       project_type="other" if kind == "generic" else "game", source=source)
         return _result(entry, created=True)
 
 
@@ -113,10 +151,10 @@ def source_of(storage, pid):
     entry = storage.get_entry(pid)
     source = entry.get("source") if entry else None
     if not source:
-        raise StorageError("vincule a pasta ou o descritor do jogo primeiro")
+        raise StorageError("vincule a pasta ou o descritor do projeto primeiro")
     if type(source) is not dict or source.keys() != {"engine", "descriptor"}:
         raise StorageError("vínculo de projeto inválido")
-    descriptor, kind = _descriptor(source["descriptor"])
+    descriptor, kind = _descriptor(source["descriptor"], storage)
     if kind != source["engine"]:
         raise StorageError("a engine do vínculo mudou")
     return entry, descriptor, kind, _root(descriptor, kind)
@@ -212,20 +250,22 @@ def context(storage, pid, selected=()):
     if len(selected) > 3 or len(set(selected)) != len(selected):
         raise StorageError("selecione até três documentos da lista do projeto")
     entry, descriptor, kind, root = source_of(storage, pid)
-    metadata = engine_inspection.inspect_external(None, "", kind, str(descriptor), True)
-    engine = {"id": kind, "descriptor": str(descriptor), "descriptor_sha256": metadata["sha256"]}
+    engine = {"id": kind, "descriptor": str(descriptor), "descriptor_sha256": None}
+    if kind != "generic":
+        metadata = engine_inspection.inspect_external(None, "", kind, str(descriptor), True)
+        engine["descriptor_sha256"] = metadata["sha256"]
     if kind == "unreal":
         observation = unreal_adapter.inspect_project(str(descriptor))
         install = observation["engine"]
         engine.update(installation=install, targets=observation["targets"], disposable=observation["disposable"])
     elif kind == "godot":
         engine.update(candidates=godot.discover(), installation=None)
-    else:
+    elif kind == "unity":
         from . import app_discovery
         candidates = app_discovery.discover(True, [])["candidates"]
         engine.update(declared_version=metadata["declared_editor_version"],
                       candidates=[item for item in candidates if item["app"] == "unity"], installation=None)
-    repo = repository(root)
+    repo = str(root) if kind == "generic" else repository(root)
     git = None
     if repo:
         git = {"root": repo, "head": unreal_adapter._git(Path(repo), "rev-parse", "HEAD")}

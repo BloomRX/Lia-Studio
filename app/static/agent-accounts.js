@@ -560,6 +560,8 @@ async function renderAgentAccounts(container = view) {
     try {
       const response = await api("POST", `${agentAccountsPath}/versions`, {confirm: true});
       if (!current() || data !== inventory) return;
+      data.agents = response.agents;
+      updateRegistration();
       executors.innerHTML = agentExecutors(response.agents, true);
       versionStatus.textContent = "Verificação concluída.";
     } catch {
@@ -574,7 +576,27 @@ async function renderAgentAccounts(container = view) {
   const status = document.getElementById("account-list-status");
   const retry = document.getElementById("account-list-retry");
   const agentSelect = form.elements.namedItem("agent");
+  const addButton = document.getElementById("account-add-submit");
   let busy = false;
+
+  function updateRegistration(message) {
+    const anyCLI = data.agents.some(agent => agent.available);
+    const selected = data.agents.find(agent => agent.id === agentSelect.value);
+    form.querySelector("fieldset").disabled = !anyCLI;
+    addButton.disabled = !selected?.available;
+    retry.hidden = !addButton.disabled;
+    if (!anyCLI) {
+      status.textContent = "Nenhuma CLI de agente encontrada. Instale a CLI oficial do Codex ou do Claude Code. " +
+        "Se já estiver instalada, adicione a pasta de codex.exe ou claude.exe ao PATH e reinicie o Studio.";
+    } else if (addButton.disabled) {
+      status.textContent = "CLI indisponível para este agente. Selecione um agente detectado ou confira o PATH e reinicie o Studio.";
+    } else {
+      status.textContent = message || (data.accounts.length
+        ? `${data.accounts.length} ${data.accounts.length === 1 ? "conta cadastrada" : "contas cadastradas"}`
+        : "Nenhuma conta cadastrada.");
+    }
+  }
+  agentSelect.onchange = () => updateRegistration();
 
   function focusAccountControl(id, initialFocus) {
     const active = document.activeElement;
@@ -601,7 +623,7 @@ async function renderAgentAccounts(container = view) {
 
   function hasEdits(edits) {
     return !!(edits.size || form.elements.namedItem("name").value ||
-      (agentSelect.value && agentSelect.value !== data.agents[0]?.id));
+      (agentSelect.value && agentSelect.value !== (data.agents.find(agent => agent.available) || data.agents[0])?.id));
   }
   const panel = trackSettingsDraft(() => {
     const edits = editedAccounts();
@@ -619,10 +641,11 @@ async function renderAgentAccounts(container = view) {
     if (!current()) return;
     const drafts = accountDraft?.edits ?? editedAccounts(savedId);
     data = response;
-    if (!agentSelect.options.length) {
-      agentSelect.innerHTML = data.agents.map(agent => `<option value="${esc(agent.id)}">${esc(agent.label)}</option>`).join("");
-      form.querySelector("fieldset").disabled = !data.agents.length;
-    }
+    const previous = agentSelect.value;
+    agentSelect.innerHTML = data.agents.map(agent => `<option value="${esc(agent.id)}">${esc(agent.label)}</option>`).join("");
+    const selected = data.agents.find(agent => agent.id === previous && (agent.available || form.elements.namedItem("name").value)) ||
+      data.agents.find(agent => agent.available);
+    if (selected) agentSelect.value = selected.id;
     if (accountDraft) {
       if (data.agents.some(agent => agent.id === accountDraft.agent)) agentSelect.value = accountDraft.agent;
       form.elements.namedItem("name").value = accountDraft.name;
@@ -633,10 +656,7 @@ async function renderAgentAccounts(container = view) {
     verify.disabled = checkingVersions || !data.agents.some(agent => agent.available);
     panel.restored = data.agents.length > 0;
     if (panel.restored) accountDraft = null;
-    status.textContent = message || (data.accounts.length
-      ? `${data.accounts.length} ${data.accounts.length === 1 ? "conta cadastrada" : "contas cadastradas"}`
-      : "Nenhuma conta cadastrada.");
-    retry.hidden = true;
+    updateRegistration(message);
     focusAccountControl(keepFocus, initialFocus);
   }
 
@@ -667,7 +687,7 @@ async function renderAgentAccounts(container = view) {
     } catch (error) {
       if (current()) progress.textContent = error.message;
     } finally {
-      activeFieldset.disabled = false;
+      activeFieldset.disabled = editor === form && !data.agents.some(agent => agent.available);
       if (current()) focusAccountControl(restoreFocus, initialFocus);
       busy = false;
     }
@@ -675,6 +695,7 @@ async function renderAgentAccounts(container = view) {
 
   form.onsubmit = event => {
     event.preventDefault();
+    if (!data.agents.some(agent => agent.id === agentSelect.value && agent.available)) return;
     const name = form.elements.namedItem("name").value.trim();
     if (!name) { status.textContent = "Informe o nome da conta."; return; }
     return change(form, "POST", agentAccountsPath, {agent: agentSelect.value, name},

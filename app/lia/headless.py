@@ -368,6 +368,8 @@ def engine_readiness(storage, pid, *, worktree=None, workspace=None):
 
     context = project_source.context(storage, pid)
     engine = context["engine"]
+    if engine["id"] == "generic":
+        raise StorageError("o projeto genérico não oferece operações de engine")
     source = Path(engine["descriptor"])
     descriptor = source if worktree is None else worktree / source.relative_to(workspace)
     if engine["id"] == "unreal":
@@ -603,7 +605,7 @@ def development_policy(storage, body):
             or len({name.strip().casefold() for name in names}) != len(names)):
         raise StorageError("informe uma lista de nomes distintos de contas existentes")
     descriptor, kind, root, descriptor_hash = project_source.inspect_link(storage, body["path"])
-    workspace = project_source.repository(root)
+    workspace = str(root) if kind == "generic" else project_source.repository(root)
     if not workspace or runtime.boundary_problem(workspace):
         raise StorageError("o projeto precisa estar em um repositório Git local elegível")
     git_root, store_root = Path(workspace), storage.projects_dir

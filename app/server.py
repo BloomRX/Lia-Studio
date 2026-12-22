@@ -239,6 +239,16 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
     if pid is None:
         raise StorageError("requisição inválida")
 
+    # As rotas de editor do proprietário também podem ser chamadas sem uma
+    # política headless. Um vínculo Git genérico não autoriza essas operações.
+    engine_route = sub and sub[0] in ("engine-inspection", "editor-runs", "unreal", "godot")
+    worker_engine = len(sub) == 3 and sub[0] == "agent-runs" and sub[2] in ("editor", "unreal")
+    if (sub == ["engine-inspection"] or (sub == ["engines"] and method == "POST")
+            or ((engine_route or worker_engine) and _local_engine_access(handler))):
+        source = (storage.get_entry(pid) or {}).get("source")
+        if isinstance(source, dict) and source.get("engine") == "generic":
+            raise StorageError("o projeto genérico não oferece operações de engine")
+
     if method == "GET" and not sub:
         entry = storage.get_entry(pid)
         if not entry:

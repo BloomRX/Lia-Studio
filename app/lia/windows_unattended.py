@@ -203,6 +203,9 @@ def preparation(storage, project_paths, *, warm_toolchain=False, is_cancelled=la
         if entry.get("archived"):
             details.update(status="blocked", reason="projeto arquivado")
             continue
+        if kind == "generic":
+            details["status"] = "checked"
+            continue
         if kind != "unreal":
             try:
                 details["engine_installation"] = editor_runs.binding_status(storage, pid, kind, descriptor)

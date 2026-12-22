@@ -1,6 +1,6 @@
 /* Painel de delegação supervisionada a Claude Code / Codex.
    Só DOM por textContent (nunca innerHTML com dados). Mostra estados reais, não promessas. */
-window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, stage = "preparation") {
+window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, stage = "preparation", game = true) {
   const root = document.getElementById("agent-panel");
   if (!root) return;
   const base = `/api/projects/${encodeURIComponent(pid)}`;
@@ -577,7 +577,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       const view = h("button", { type: "button", className: "ghost" }, "Ver diff");
       view.onclick = async () => { try { diffBox.textContent = (await call("GET", `/agent-runs/${r.id}/diff`)).diff; diffBox.hidden = false; } catch (e) { notify(e.message); } };
       card.append(view);
-      if (r.review === "pending" || r.review === "accepted") {
+      if (game && (r.review === "pending" || r.review === "accepted")) {
         card.append(unrealChecks(r, info.unreal_runs || []));
       }
       if (r.review === "pending") {

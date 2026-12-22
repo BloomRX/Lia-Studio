@@ -189,6 +189,54 @@ def _policy_port(root, fallback):
     return port
 
 
+def _policy_bad_request(response, limit):
+    # A porta local pode responder com texto arbitrário. Só reproduzir diagnósticos
+    # fixos da política, nunca os valores devolvidos em campos livres.
+    from app.lia.project_source import UNRECOGNIZED
+
+    fallback = "a instância local recusou os dados da política"
+    raw = response.read(limit + 1)
+    try:
+        payload = json.loads(raw) if len(raw) <= limit else None
+    except (ValueError, RecursionError):
+        return fallback
+    reason = payload.get("error") if isinstance(payload, dict) else None
+    public = {
+        UNRECOGNIZED,
+        "informe um descritor diretamente quando a pasta não identificar um jogo único",
+        "a pasta tem muitas entradas; informe o descritor diretamente",
+        "selecione o descritor Unreal, Godot ou Unity",
+        "descritor externo inválido, vazio ou acima de 256 KiB",
+        "descritor inválido; nenhum projeto ou engine foi executado",
+        "caminho local ausente ou inacessível",
+        "componente de caminho local inválido",
+        "use um caminho absoluto e local, sem UNC ou atalhos de caminho",
+        "links, junctions e pontos de redirecionamento não são permitidos",
+        "o projeto precisa estar em uma pasta local de desenvolvimento",
+        "o projeto precisa estar em um repositório Git local elegível",
+        "o projeto e o armazenamento do Studio devem estar em pastas separadas",
+        "a raiz Git e o armazenamento do Studio devem estar em pastas separadas",
+        "a pasta se sobrepõe a um projeto ou worktree",
+        "mais de um projeto do Studio já usa este editor; resolva o vínculo existente",
+        "o descritor mudou durante a confirmação; gere outra prévia",
+        "reabra o projeto antes de definir a política",
+        "informe uma lista de nomes distintos de contas existentes",
+        "accounts: a conta informada não está cadastrada",
+        "accounts: um nome não identifica uma conta única",
+        "accounts: a conta precisa estar habilitada, autenticada e limitada à assinatura",
+        "accounts: o executável oficial de um agente não foi localizado",
+        "accounts: um executável autorizado está indisponível",
+        "informe de 1 a 24 arquivos para o escopo de edição",
+        "informe caminhos de arquivos relativos à raiz Git",
+        "caminho de edição inválido; use arquivos relativos à raiz Git",
+        "o escopo contém caminhos de edição sobrepostos",
+        "os caminhos de edição excedem o tamanho do escopo",
+        "engine_actions inválido no escopo de desenvolvimento",
+        "nesta política, as operações de engine exigem projeto Unreal",
+    }
+    return reason if isinstance(reason, str) and reason in public else fallback
+
+
 def _submit_development_policy(port, token, body):
     limit = 64 * 1024
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
@@ -199,12 +247,13 @@ def _submit_development_policy(port, token, body):
         response = connection.getresponse()
         if response.status not in (200, 201):
             action = {
-                400: "confira a pasta Git, os nomes exatos das contas e os caminhos do escopo",
                 403: "verifique a credencial local do proprietário",
                 404: "a instância ativa ainda não oferece a configuração por política",
                 409: "a configuração mudou ou entra em conflito com a política atual; revise a prévia",
                 503: "o serviço local está indisponível para configurar a política",
             }.get(response.status, "a instância local recusou a política")
+            if response.status == 400:
+                action = _policy_bad_request(response, limit)
             raise ValueError(f"HTTP {response.status}: {action}")
         raw = response.read(limit + 1)
         if len(raw) <= limit:

@@ -276,6 +276,7 @@ if (creationDialog) {
   }
   close.addEventListener("click", cancelCreation);
   document.getElementById("np-cancel").addEventListener("click", cancelCreation);
+  document.getElementById("np-link").addEventListener("click", linkLocalProject);
   document.getElementById("np-suggest").addEventListener("click", () => {
     suggestStartRoute();
     document.getElementById("np-suggestion").scrollIntoView({block: "nearest"});
@@ -351,6 +352,38 @@ async function suggestStartRoute() {
       : "");
   } catch (e) {
     if (current()) status.textContent = "Não foi possível sugerir a rota: " + e.message;
+  }
+}
+async function linkLocalProject() {
+  if (creating || !creationDialog.open) return;
+  const input = document.getElementById("np-source");
+  const path = input.value;
+  if (!path.trim()) return creationError("Informe o caminho da origem local.", input);
+  const session = creationSession;
+  const hash = location.hash;
+  const version = creationVersion;
+  const current = () => creationSession === session && location.hash === hash &&
+    creationVersion === version && input.value === path;
+  const link = document.getElementById("np-link");
+  creating = true;
+  link.setAttribute("aria-disabled", "true");
+  creationError("");
+  try {
+    const result = await api("POST", "/api/headless/projects", {path});
+    if (!current()) return;
+    if (!result?.project_id || typeof result.project_id !== "string") {
+      return creationError("O Studio não confirmou o vínculo.");
+    }
+    hideNewProject();
+    input.value = "";
+    toast(result.archived ? "Projeto arquivado. Reabra-o para fazer alterações." :
+      result.created ? "Projeto vinculado." : "Vínculo existente recuperado.");
+    location.hash = projectChatLink(result.project_id);
+  } catch (error) {
+    if (current()) creationError(error.message, input);
+  } finally {
+    creating = false;
+    link.setAttribute("aria-disabled", "false");
   }
 }
 async function createProject() {
@@ -868,7 +901,7 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
   if (section === "handoff") wireHandoff(pid, data.modules, data.resume?.handoff, current);
   if (section === "execute") wireExecute(pid, data.modules);
   if (section === "agents" && window.mountAgentPanel) {
-    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(entry.archived), selectedStage);
+    window.mountAgentPanel(pid, [...historyTaskLabels(data.modules || [])], Boolean(entry.archived), selectedStage, game);
   }
   if (section === "conversa" && window.mountConversation) window.mountConversation(pid, Boolean(entry.archived));
   if (section === "godot") wireGodot(pid, selectedStage, current);

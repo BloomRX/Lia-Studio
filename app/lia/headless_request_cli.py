@@ -58,7 +58,7 @@ def _json_request(port, method, route, body=None):
 
 
 def _linked_project(storage, folder):
-    descriptor, kind = project_source._descriptor(str(Path(folder).absolute()))
+    descriptor, kind = project_source._descriptor(str(Path(folder).absolute()), storage)
     source = {"descriptor": str(descriptor), "engine": kind}
     matches = [entry["id"] for entry in storage.list_projects() if entry.get("source") == source]
     if not matches:

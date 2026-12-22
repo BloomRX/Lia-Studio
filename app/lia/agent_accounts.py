@@ -916,6 +916,9 @@ def policy_accounts(storage, names):
         selected = []
         for name in names:
             matches = [(aid, row) for aid, row in accounts.items() if row["name"].casefold() == name.casefold()]
+            if not matches:
+                raise FieldError("accounts", "a conta informada não está cadastrada", "nome de uma conta existente",
+                                 "confira o nome em Contas e agentes")
             if len(matches) != 1:
                 raise FieldError("accounts", "um nome não identifica uma conta única", "nomes cadastrados em Contas e agentes",
                                  "confira os nomes e renomeie contas duplicadas")

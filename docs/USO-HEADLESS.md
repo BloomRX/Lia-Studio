@@ -12,6 +12,27 @@ Esse pedido é de leitura. Para editar, acrescente ao pedido um `--write-path` p
 
 Repita o mesmo comando para recuperar o pedido. Use `--request-label` quando quiser iniciar outro pedido com os mesmos parâmetros e a mesma conta. A consulta informa a conta usada, o estado e a resposta disponível. Após reiniciar, a Task, o estado da entrega e as validações gravadas permanecem consultáveis. O texto de resposta retido apenas na memória do processo pode ficar indisponível.
 
+### Vincular um repositório sem engine
+
+Em **Criar projeto → Vincular projeto local existente**, informe o caminho absoluto da raiz Git e escolha **Vincular e abrir**. Use a mesma raiz em `--development-policy`, `--delegate` e `--result`. Para uma biblioteca com documentação em `docs`, por exemplo, a política pode usar `--write-root docs` e deve omitir `--engine-action`.
+
+Sem descritor de engine, o Studio exige que o próprio Git confirme a pasta como raiz local. Uma subpasta comum não serve. O projeto aparece como **Outro projeto** (`other`), com perfil `generic`, sem operações de engine. Vincular a mesma raiz recupera o projeto mesmo após alterações nos arquivos. O armazenamento do Studio deve ficar fora da árvore Git, e a origem também deve ficar fora do armazenamento. Um descritor Unreal, Godot ou Unity tem precedência. Se houver vários, indique o arquivo desejado. Um descritor inválido precisa ser corrigido.
+
+### Isolar um ensaio local
+
+`LIA_PROJECTS_DIR` escolhe o armazenamento. Na inicialização, `resolve_root` consulta os verificadores locais do proprietário tanto nessa raiz quanto em `Path.home() / "LiaStudioProjects"`. Assim, mudar a pasta de dados mantém a proteção contra expor a credencial do perfil padrão nos argumentos, no ambiente de processos filhos ou na saída. Essa consulta não combina os índices de projetos. Se a validação falhar, o Studio interrompe a inicialização.
+
+Para um ensaio descartável, inicie um novo processo com ambiente limpo e uma pasta temporária exclusiva fora de qualquer checkout. Antes de importar o Studio ou iniciar qualquer comando, configure as seguintes subpastas vazias da área temporária.
+
+| Variável | Subpasta |
+| --- | --- |
+| `USERPROFILE` e `HOME` | `perfil` |
+| `LOCALAPPDATA` e `APPDATA` | `local` e `roaming`, respectivamente |
+| `LIA_PROJECTS_DIR` | `dados` |
+| `TEMP` e `TMP` | `tmp` |
+
+Use uma pasta irmã `origem` para o repositório de teste. Confira se `Path.home()` aponta para `perfil`, mantenha o mesmo ambiente em todos os processos do ensaio e não herde credenciais ou perfis de agentes. O vínculo e a consulta de contexto dispensam login e execução de agentes. Ao terminar, encerre os processos do ensaio antes de remover a área temporária.
+
 ### Acesso direto à API local
 
 O Studio também pode iniciar sob demanda e servir a API em loopback.

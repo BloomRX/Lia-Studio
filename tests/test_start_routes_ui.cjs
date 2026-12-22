@@ -16,7 +16,7 @@ const elements = {
   'np-suggestion': {textContent: ''},
   'np-route-error': {hidden: true, scrollIntoView() {}},
   'np-error': {}, 'np-body': {}, 'np-close': {}, 'np-cancel': {}, 'np-suggest': {},
-  'np-submit': {setAttribute() {}},
+  'np-submit': {setAttribute() {}}, 'np-link': {},
 };
 let focused = null;
 const radios = [{value:'guided', checked:false}, {value:'brief', checked:false}].map(r => ({...r, focus() { focused = r.value; }}));

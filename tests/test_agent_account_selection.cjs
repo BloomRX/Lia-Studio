@@ -42,7 +42,7 @@ const text = root => (root.textContent || "") + root.children.map(child => child
 async function fixture(accounts = rows, runs = [prior], archived = false, startError = null, {
   preferences = new Map(), approvals = [{action: "development_scope", state: "approved"}],
   continueError = null, modules = [], pid = "project", queueDelegation = false, confirmAction = () => true,
-  tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]],
+  tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]], game = true,
 } = {}) {
   const requests = [];
   let available = true;
@@ -112,7 +112,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   };
   vm.runInNewContext(accountSource, context);
   vm.runInNewContext(source, context);
-  await context.window.mountAgentPanel(pid, tasks, archived);
+  await context.window.mountAgentPanel(pid, tasks, archived, "preparation", game);
   const field = label => nodes(root).find(node => node.tagName === "label" && node.children[0] === label);
   const control = label => field(label).children.at(-1);
   const button = label => nodes(root).find(node => node.tagName === "button" && text(node) === label);
@@ -416,6 +416,11 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   assert.equal(archived.button("Confirmar interrupção"), undefined);
   assert.equal(archived.button("Delegar (execução real)").disabled, true);
   assert.equal(archived.button("Retomar sessão"), undefined);
+  const generic = await fixture(rows, [{...prior, status: "completed", mode: "edit", review: "accepted",
+    result: {diff: {files: ["docs/index.md"]}}}], false, null, {game: false});
+  assert.ok(generic.button("Ver diff"));
+  assert.equal(generic.button("Compilar no worktree"), undefined);
+  assert.equal(generic.button("Executar Automation"), undefined);
   const qa = await fixture(rows, [{...prior, status: "completed", mode: "edit", review: "accepted", result: {
     diff: {files: ["Source/Game.cpp"]}, unreal_runs: [
       {action: "build", status: "completed", exit_code: 0, target: "GameEditor", unreal_run_id: "editor-build"},

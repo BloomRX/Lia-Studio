@@ -2662,6 +2662,33 @@ test('P0.4 • + abre o mesmo diálogo sobre cada rota e devolve foco e rolagem 
   }
 });
 
+test('Vínculo local usa a origem sem enviar dados do formulário de criação', async () => {
+  const {context, nodes, fixtures, calls, payloads, location} = studio('');
+  await settle();
+  context.showNewProject('sdk');
+  nodes['np-name'].value = 'Rascunho';
+  nodes['np-loc'].value = 'armazenamento';
+  const path = nodes['np-source'];
+  const link = nodes['np-link'];
+  const route = '/api/headless/projects';
+  path.value = 'D:/projetos/sdk';
+  fixtures[route] = new Response(JSON.stringify({error: 'Pasta ambígua'}), {status: 400});
+  click(link);
+  await settle();
+  assert.match(nodes['np-error'].textContent, /Pasta ambígua/);
+  assert.ok(nodes.newproj.open);
+  fixtures[route] = {project_id: 'abc123', created: false, archived: false};
+  click(link);
+  click(link);
+  await settle();
+  assert.deepEqual(calls.filter(([, url]) => url === route), [['POST', route], ['POST', route]]);
+  assert.deepEqual(payloads.at(-1), {path: 'D:/projetos/sdk'});
+  assert.equal(location.hash, '#/project/abc123');
+  assert.equal(nodes.newproj.open, false);
+  assert.equal(nodes['np-name'].value, 'Rascunho');
+  assert.equal(nodes['np-loc'].value, 'armazenamento');
+});
+
 test('P0.4 • sugestão no diálogo, rota explícita, erro recuperável e duplo clique', async () => {
   const {nodes, fixtures, context, calls, payloads, location} = studio('');
   await settle();
