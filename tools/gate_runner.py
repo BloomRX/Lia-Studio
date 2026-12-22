@@ -76,11 +76,29 @@ def inventory():
 
 def external(value):
     if not value or not Path(value).is_absolute():
-        raise Blocked("informe um diretório externo absoluto")
+        raise Blocked("informe um caminho externo absoluto")
     path = Path(value).resolve()
     if path.is_relative_to(ROOT) or any((p / ".git").exists() for p in (path, *path.parents)):
         raise Blocked("diretório dentro de um repositório")
     return path
+
+
+def base_receipt(path, head):
+    """Anexo informativo da execução separada. Não importa o log bruto nem substitui checks."""
+    try:
+        data = json.loads(external(path).read_bytes().decode("utf-8-sig"), object_pairs_hook=policy._unique)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise Blocked("recibo do Python base ilegível") from exc
+    if type(data) is not dict or data.get("head") != head:
+        raise Blocked("SHA ausente ou divergente no recibo do Python base")
+    if (data.keys() != {"head", "python", "status", "ran", "skipped", "log_sha256"}
+            or type(data["python"]) is not str or not re.fullmatch(r"3\.11\.\d+", data["python"])
+            or data["status"] not in ("OK", "FAILED")
+            or type(data["ran"]) is not int or type(data["skipped"]) is not int
+            or not 0 <= data["skipped"] <= data["ran"] or not data["ran"]
+            or type(data["log_sha256"]) is not str or not re.fullmatch("[0-9a-f]{64}", data["log_sha256"])):
+        raise Blocked("recibo do Python base inválido")
+    return data
 
 
 def grant_user(folder):
@@ -308,21 +326,33 @@ def covered(segment):
             and not re.search(r"\bskipped=\d+", segment) and TRUNCATED not in segment)
 
 
-def classify(job, log, record, cpu_limit):
+def suite_counts(segment):
+    tests = re.findall(r"^Ran (\d+) tests? in ", segment, re.M)
+    tests += re.findall(r"^(?:ℹ|#) tests (\d+)$", segment, re.M)
+    skips = re.findall(r"\bskipped=(\d+)", segment) + re.findall(r"^(?:ℹ|#) skipped (\d+)$", segment, re.M)
+    ran, skipped = sum(map(int, tests)), sum(map(int, skips))
+    return dict(ran=ran, skipped=skipped, fully_skipped=ran > 0 and skipped == ran and TRUNCATED not in segment)
+
+
+def classify(job, log, record, cpu_limit, *, name="direct"):
     checks = re.findall(r"^CHECK_RESULT (\S+) (PASS|FAIL)$", log, re.M)
     failed = [key for key, state in checks if state == "FAIL"]
     tests = re.findall(r"^Ran (\d+) tests? in ", log, re.M)
-    skipped = re.findall(r"\bskipped=(\d+)", log) + re.findall(r"^(?:ℹ|#) skipped (\d+)$", log, re.M)
+    totals = suite_counts(log)
     failures = sum(int(n) for line in re.findall(r"^FAILED \(.*\)$", log, re.M)
                    for n in re.findall(r"\b(?:failures|errors)=(\d+)", line)) if "keys" not in job else 0
-    omitted, start = [], 0
+    omitted, suites, start = [], {}, 0
     for found in re.finditer(r"^CHECK_RESULT (\S+) (PASS|FAIL)$", log, re.M):
+        segment = log[start:found.start()]
+        suites[found.group(1)] = suite_counts(segment)
         if (found.group(1) in ALETHE_REQUIRED and found.group(2) == "PASS"
-                and not covered(log[start:found.start()])):
+                and not covered(segment)):
             omitted.append(found.group(1))
         start = found.end()
+    if "keys" not in job:
+        suites = {name: totals}
     record.update(ran=sum(map(int, tests)), checks=len(checks), FAIL=len(failed) + failures + len(omitted),
-                  skipped=sum(map(int, skipped)), failed=failed, coverage_omitted=omitted)
+                  skipped=totals["skipped"], suites=suites, failed=failed, coverage_omitted=omitted)
     if "keys" in job:
         complete = ([k for k, _ in checks] == job["keys"]
                     and re.search(rf"^OK: parte {job['args'][-1]}/\d+ concluída\.", log, re.M)
@@ -382,7 +412,7 @@ def attempt(name, job, options, tools, number, head):
                                  "NODE_DISABLE_COMPILE_CACHE": "1"}
         log = supervise(argv, env, timeout, record)
         (options.evidence / output).write_text(log, encoding="utf-8")
-        record["classification"] = classify(job, log, record, options.limits.cpu_percent)
+        record["classification"] = classify(job, log, record, options.limits.cpu_percent, name=name)
     return record
 
 
@@ -421,12 +451,18 @@ def preflight(options, tools, report, name, retry):
 def save(folder, report):
     lines = [f"{report['status']} {report.get('reason', '')}".rstrip(), report["root"],
              subprocess.list2cmdline(report["command"])]
+    if base := report.get("base_receipt"):
+        lines.append(f"Python base {base['python']} {base['status']} HEAD={base['head']} "
+                     f"ran={base['ran']} skipped={base['skipped']} log_sha256={base['log_sha256']}")
     for name, row in report["parts"].items():
         lines.append(f"{name} {row['status']} {row.get('classification') or ''}".rstrip())
         for item in row["attempts"]:
             lines.append("  " + " ".join(f"{key}={item.get(key)}" for key in (
                 "output", "rc", "ran", "checks", "FAIL", "skipped", "duration_s", "classification")))
             lines.append(f"  TEMP={item['environment']['TEMP']} timeout_s={item['timeout_s']}")
+            for key, counts in item["suites"].items():
+                flag = " [INTEIRAMENTE PULADA]" if counts["fully_skipped"] else ""
+                lines.append(f"    {key} ran={counts['ran']} skipped={counts['skipped']}{flag}")
     for file, data in (("preflight.json", {k: v for k, v in report.items() if k != "parts"}),
                        ("resumo.json", report)):
         (folder / file).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -489,6 +525,8 @@ def run(options, plan):
         with exclusive():
             try:
                 checkpoint(options, report, tools, "before")
+                if options.base_receipt is not None:
+                    report["base_receipt"] = base_receipt(options.base_receipt, report["before"]["head"])
                 if not options.temp_root:
                     raise EnvironmentFault("raiz de TEMP vazia ou ausente")
                 options.temp_root = external(options.temp_root)
@@ -519,6 +557,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", help="nova pasta absoluta fora de Git")
+    parser.add_argument("--base-receipt", help="recibo JSON externo do Python base no mesmo SHA")
     parser.add_argument("--temp-root", help="raiz absoluta curta fora de Git")
     parser.add_argument("--venv", type=Path, default=Path(sys.prefix))
     parser.add_argument("--node", type=Path, default=Path(shutil.which("node.exe") or "node.exe"))

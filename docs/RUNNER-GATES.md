@@ -135,11 +135,52 @@ Falha de supervisão ou mudança de árvore impede a repetição.
 | --- | --- |
 | `HASH-TESTADO.txt` | HEAD e limpeza antes de lançar testes e ao encerrar, quando o Git está disponível e o worktree foi reservado. |
 | `preflight.json` | Comando, executáveis, versões, limites, processos, volumes, admissão e amostras Git. |
-| `resumo.txt` e `resumo.json` | Estado por parte, tentativas, rc, ran, checks, FAIL, skipped, duração e classificação. O JSON inclui argv, ambiente selecionado, contadores do Job e medições. |
+| `resumo.txt` e `resumo.json` | Estado por parte, tentativas, rc, ran, checks, FAIL, skipped, duração, classificação, contagens por suíte e recibo opcional do Python base. O JSON inclui argv, ambiente selecionado, contadores do Job e medições. |
 | `partN.txt`, `kernel.txt` e equivalentes | Saídas da primeira tentativa em UTF-8. Repetições usam `*.retry.txt`. |
 
-Os skips de unittest e Node são contabilizados separadamente da cobertura
-das partes. Preserve os logs originais para comparação por `tests/p05/skips.py`.
+### Como ler os skips
+
+Em cada tentativa, `suites` associa cada chave de `CHECK_RESULT` aos resumos
+desde o marcador anterior. Nos testes diretos a chave é o nome da etapa.
+`ran` inclui os pulados e `skipped` conta as omissões. Quando ambos são iguais
+e positivos e a saída não foi truncada, o JSON indica `fully_skipped: true`
+e o texto destaca **[INTEIRAMENTE PULADA]**. Sem contagem, zero não comprova
+execução. O total `ran` da tentativa mantém a soma de `Ran` do unittest.
+As contagens por suíte incluem também `tests` do Node. Ambos os níveis
+contabilizam skips de unittest e Node.
+
+`coverage_omitted` continua reservado a `coord_alethe`, `coord_roles` e
+`coord_roles_mutants`. Para cada uma, o marcador PASS exige contagem positiva,
+OK final, nenhum skip e saída sem truncamento. Mesmo com PASS global, confira
+`coord_b`, `coord_review` e `coord_mutants`, que podem ter omissões totais ou
+parciais na bancada. Preserve os logs para comparação por `tests/p05/skips.py`.
+
+### Recibo opcional do Python base
+
+Na [execução isolada da coordenação](ADOCAO-PROCESSOS.md#verificação-e-rollback),
+use `-m unittest -v` com Python base 3.11 e preserve o log externo. Confira
+árvore limpa e o mesmo `git rev-parse HEAD` antes e depois. Em `$reciboBase`,
+use o caminho absoluto de um JSON UTF-8 fora de Git com exatamente estes campos.
+
+| Campo | Origem |
+| --- | --- |
+| `head` | SHA completo da execução base, em minúsculas. |
+| `python` | Versão do interpretador base, por exemplo `3.11.8`. |
+| `status` | Resultado final do unittest, `OK` ou `FAILED`. |
+| `ran`, `skipped` | Inteiros do resumo. Exige `ran > 0` e `0 ≤ skipped ≤ ran`. |
+| `log_sha256` | Hash do log completo, obtido com `(Get-FileHash -LiteralPath $logBase -Algorithm SHA256).Hash.ToLowerInvariant()`. |
+
+```powershell
+& $python -B tools/gate_runner.py --node $node --temp-root $temporarios --evidence $saida --base-receipt $reciboBase
+```
+
+O runner bloqueia antes dos testes se o anexo for inválido ou o SHA interno
+divergir do HEAD conferido. O nome do arquivo não comprova a revisão.
+O campo `base_receipt` e a linha **Python base** mantêm o resultado externo
+separado, inclusive em caso de `FAILED`. O runner valida os campos e compara o
+SHA, sem reler o log ou atestar sua origem. O anexo não altera o veredito do
+plano, não compensa skips nem soma contagens de execuções sobrepostas.
+
 Para reproduzir, use o SHA, a raiz, os executáveis e o vetor `command` do
 recibo, substituindo apenas o destino já ocupado por outra pasta nova.
 Os caminhos locais ficam no recibo externo. Mantenha os arquivos fora do Git.

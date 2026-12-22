@@ -636,7 +636,8 @@ def validate_entries(records) -> None:
         raise StorageError("histórico do Agent Runtime inválido")
     seen = set()
     for r in records:
-        if (type(r) is not dict or r.keys() - (_POLICY_FIELDS | _TECHNICAL_FIELDS) not in (_FIELDS, _FIELDS | _ACCOUNT_FIELDS) or r["agent"] not in AGENTS
+        if (type(r) is not dict or r.keys() - (_POLICY_FIELDS | _TECHNICAL_FIELDS) not in (_FIELDS, _FIELDS | _ACCOUNT_FIELDS)
+                or type(r["agent"]) is not str or r["agent"] not in AGENTS
                 or r["mode"] not in MODES or type(r["id"]) is not str
                 or not validation_sessions.ID.fullmatch(r["id"]) or r["id"] in seen
                 or r["state"] not in STATES or r["review"] not in REVIEWS

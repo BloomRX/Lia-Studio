@@ -1397,7 +1397,30 @@ class Storage:
     def read_structured(self, project_id: str, name: str) -> Any:
         if name not in STRUCTURED_FILES:
             raise StorageError(f"arquivo estruturado inválido: {name}")
-        path = self.project_path(project_id) / name
+        return self._read_structured_file(self.project_path(project_id) / name)
+
+    def iter_optional_structured(self, name: str):
+        """Percorre um índice sob L1, ignorando arquivos indisponíveis por projeto."""
+        if name not in STRUCTURED_FILES:
+            raise StorageError(f"arquivo estruturado inválido: {name}")
+        with self.stage_lock:
+            try:
+                entries = self._read_index()["projects"]
+            except (StorageError, OSError):
+                return
+            seen = set()
+            for entry in entries:
+                if entry["id"] in seen:  # get_entry só considera a primeira ocorrência.
+                    continue
+                seen.add(entry["id"])
+                try:
+                    data = self._read_structured_file(self._project_folder(entry) / name)
+                except (StorageError, OSError):
+                    continue
+                yield data
+
+    def _read_structured_file(self, path: Path) -> Any:
+        name = path.name
         if path.is_symlink():
             raise StorageError(f"link simbólico não permitido em {name}")
         if not path.exists():

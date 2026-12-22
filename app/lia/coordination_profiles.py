@@ -182,14 +182,10 @@ def _claude_observations(store, scopes):
     counters = ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens")
     if not scopes:
         return observed
-    try:
-        projects = store.list_projects()
-    except (StorageError, OSError):
-        return observed
-    for project in projects:
+    for runs in store.iter_optional_structured(agent_runtime.NAME):
         try:
-            runs = agent_runtime._load(store, project["id"])
-        except (StorageError, OSError):
+            agent_runtime.validate_entries(runs)
+        except StorageError:
             continue
         for run in runs:
             owner = run.get("account")

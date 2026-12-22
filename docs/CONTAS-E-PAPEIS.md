@@ -37,6 +37,10 @@ Nas opções de Claude, `aliases` identifica os apelidos e `observed_models` rel
 
 Sem esse recibo, a interface indica **Não verificado nesta conta**. O terminal nativo atual registra a escolha e a confirmação de identidade, sem fornecer `modelUsage`. O Studio não consulta o provedor para descobrir versões, não reabre sessões e não transfere observações entre contas. Esses dados de exibição ficam fora das preferências gravadas, das janelas de franquia e do contrato v1 de exportação.
 
+Quando há uma conta Claude com identidade, cada GET ou PUT bem-sucedido de papéis lê o índice uma vez sob a trava da raiz. A consulta reutiliza as entradas validadas apenas nessa operação. Cada pasta e arquivo passa pelas mesmas verificações da leitura individual. O tempo sob a trava ainda depende do número de projetos e do volume dos históricos.
+
+Se um histórico estiver ilegível ou contiver um registro inválido, o Studio desconsidera o histórico inteiro daquele projeto e mantém as observações dos demais. Se o índice estiver indisponível, a resposta fica sem observações. Essas falhas de leitura opcional preservam o resultado da gravação e a revisão devolvida pelo PUT.
+
 ### HTTP e CLI
 
 `GET /api/preferences/roles` e `PUT /api/preferences/roles` exigem servidor e cliente em `127.0.0.1` e autorização Bearer do proprietário, inclusive no listener headless. O coordenador sozinho não recebe acesso administrativo. O cabeçalho opcional `X-Lia-Probe-Local: 1` confirma a consulta ao Ollama. A resposta contém `version`, `revision`, `configured`, `roles` e `options`. Cada entrada resolvida indica `selection`, `available` e `reason`. O PUT recebe a revisão do GET e apenas os papéis alterados. Respostas possíveis incluem 200, 400 para seleção inválida, 403 para autorização ou origem recusada e 409 para revisão desatualizada.

@@ -1,5 +1,6 @@
 """Cada função nova recebe uma regressão pontual em memória, com asserção observável."""
 import inspect
+from textwrap import dedent
 import unittest
 from unittest.mock import patch
 
@@ -10,10 +11,11 @@ from tests import test_coord_roles as cases
 
 class Mutants(unittest.TestCase):
     def check(self, fixture, module, name, old, new, test):
-        original = inspect.getsource(getattr(module, name))
+        function = getattr(module, name)
+        original = dedent(inspect.getsource(function))
         self.assertEqual(original.count(old), 1, name)
         namespace = {}
-        exec(compile(original.replace(old, new), "<mutante>", "exec"), vars(module), namespace)
+        exec(compile(original.replace(old, new), "<mutante>", "exec"), function.__globals__, namespace)
         with patch.object(module, name, namespace[name]):
             result = fixture("test_" + test).run()
         self.assertFalse(result.errors, result.errors)
@@ -36,6 +38,15 @@ class Mutants(unittest.TestCase):
              "False", "claude_receipts"),
             (profiles, "_claude_observations", 'run["state"] != "completed"', "False", "claude_receipts"),
             (profiles, "_claude_observations", "usage[k] > 0", "usage[k] >= 0", "claude_receipts"),
+            (cases.Storage, "iter_optional_structured", "self._read_structured_file(self._project_folder(entry) / name)",
+             'self.read_structured(entry["id"], name)', "history_index"),
+            (cases.Storage, "iter_optional_structured", 'entry["id"] in seen', "False", "history_index"),
+            (cases.Storage, "iter_optional_structured", "self._project_folder(entry)",
+             '(self.projects_dir / entry["folder"])', "history_index"),
+            (cases.Storage, "iter_optional_structured", "name not in STRUCTURED_FILES", "False", "history_storage"),
+            (cases.Storage, "_read_structured_file", "self._backup_path(path).exists()", "False", "history_storage"),
+            (cases.agent_runtime, "validate_entries", 'type(r["agent"]) is not str or ', "", "malformed_history"),
+            (profiles, "_claude_observations", "agent_runtime.validate_entries(runs)", "pass", "malformed_history"),
             (profiles, "resolve", 'choice["model"] not in row["models"]', "False", "claude_unknown"),
             (profiles, "resolve", 'choice["effort"] not in row["models"][choice["model"]]', "False",
              "capability_and_revision"),

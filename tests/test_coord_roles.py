@@ -127,32 +127,97 @@ class Roles(Fixture):
                 self.put(coordinator=dict(self.lead, **change))
         self.assertFalse((self.root / ROLES_FILE).exists())
 
-    def test_claude_receipts(self):
-        other = self.add("claude")
+    def receipt(self):
         row = registry._load(self.store)["accounts"][self.external]
         owner = dict(id=self.external, profile=row["profile"], identity=row["identity"], name="NOME_PRIVADO")
         model = "claude-sonnet-5-6"
         usage = {model: {"outputTokens": 4}, "PRIVADO": {"inputTokens": 1}, "claude-opus-5-5": None,
                  "claude-opus-5-6": {"outputTokens": 0}, "claude-fable-5-2": {"inputTokens": True}}
-        run = dict(id="1" * 12, agent="claude", mode="read_only", module_id=None, task_id=None,
-                   workspace="", cwd="", branch=None, resume_of=None, prompt_sha256="b" * 64, state="completed",
-                   review=None, started_at=self.now.isoformat(), finished_at=self.now.isoformat(), account=owner,
-                   model="sonnet", effort="", transport="native", result={"modelUsage": usage})
+        return dict(id="1" * 12, agent="claude", mode="read_only", module_id=None, task_id=None,
+                    workspace="", cwd="", branch=None, resume_of=None, prompt_sha256="b" * 64, state="completed",
+                    review=None, started_at=self.now.isoformat(), finished_at=self.now.isoformat(), account=owner,
+                    model="sonnet", effort="", transport="native", result={"modelUsage": usage})
+
+    def history(self, folder, runs, **changes):
+        path = self.root / folder
+        path.mkdir()
+        if runs is not None:
+            (path / agent_runtime.NAME).write_text(json.dumps(runs), encoding="utf-8")
+        with self.store.stage_lock:
+            index = self.store._read_index()
+            entry = dict(id=folder, folder=folder, location=str(path))
+            index["projects"].append({**entry, **changes})
+            self.store._write_index(index)
+
+    def test_claude_receipts(self):
+        other = self.add("claude")
+        run = self.receipt()
+        owner, usage = run["account"], run["result"]["modelUsage"]
+        model = "claude-sonnet-5-6"
         runs = [
             run, dict(run, id="2" * 12, model="opus", result={}),
             dict(run, id="3" * 12, model="haiku", account=dict(owner, identity="b" * 64)),
             dict(run, id="4" * 12, model="opus", account=dict(owner, profile="c" * 32)),
             dict(run, id="5" * 12, model="opus", state="failed"),
             dict(run, id="6" * 12, model="opus", result={"modelUsage": usage, "identity_confirmed": False})]
-        self.enterContext(patch.object(self.store, "list_projects", return_value=[{"id": "fixture"}]))
-        with patch.object(self.store, "read_structured", return_value=runs) as read:
-            view = profiles.preferences(self.store)
-            read.assert_called_once_with("fixture", agent_runtime.NAME)
+        self.history("fixture", runs)
+        view = profiles.preferences(self.store)
         observed = {o["account_id"]: o["observed_models"] for o in view["options"] if o["agent"] == "claude"}
         self.assertEqual(observed, {self.external: {"sonnet": [model], model: [model]}, other: {}})
         self.assertNotIn("PRIVADO", json.dumps(view))
-        with patch.object(agent_runtime, "_load", side_effect=StorageError("histórico indisponível")):
+        with patch.object(self.store, "_read_index", side_effect=StorageError("índice indisponível")):
             self.assertFalse(any(o.get("observed_models") for o in profiles.preferences(self.store)["options"]))
+
+    def test_history_index(self):
+        run = self.receipt()
+        self.history("empty", None)
+        self.history("duplicate", [dict(run, model="opus")], id="empty")
+        self.history("divergent", [dict(run, model="haiku")], location=str(self.root / "empty"))
+        self.history("linked", [dict(run, model="opus")])
+        self.history("valid", [run])
+        link = self.root / "linked" / agent_runtime.NAME
+        original = Path.is_symlink
+        self.enterContext(patch.object(Path, "is_symlink", lambda p: p == link or original(p)))
+        body = self.body(coordinator=self.lead)
+        for method in ("GET", "PUT"):
+            with self.subTest(method=method), patch.object(self.store, "_read_index", wraps=self.store._read_index) as read:
+                view, status = self.request(method, body=body if method == "PUT" else None)
+                self.assertEqual(status, 200)
+                self.assertEqual(read.call_count, 1)
+                observed = next(o["observed_models"] for o in view["options"] if o["agent"] == "claude")
+                self.assertEqual(set(observed), {"sonnet", "claude-sonnet-5-6"})
+
+    def test_malformed_history(self):
+        body = self.body(coordinator=self.lead)
+        run = self.receipt()
+        self.history("bad", [dict(run, model="opus"), dict(run, id="2" * 12, agent=[])])
+        self.history("good", [run])
+        for method in ("GET", "PUT"):
+            with self.subTest(method=method):
+                view, status = self.request(method, body=body if method == "PUT" else None)
+                self.assertEqual(status, 200)
+                observed = next(o["observed_models"] for o in view["options"] if o["agent"] == "claude")
+                self.assertEqual(set(observed), {"sonnet", "claude-sonnet-5-6"})
+                if method == "PUT":
+                    saved = self.store.read_structured_global(ROLES_FILE)
+                    self.assertEqual(saved["roles"], body["roles"])
+                    self.assertEqual(view["revision"], profiles.digest(saved))
+
+    def test_invalid_history_agent(self):
+        run = self.receipt()
+        for agent in ([], {}, None, 1):
+            with self.subTest(agent=agent), self.assertRaises(StorageError):
+                agent_runtime.validate_entries([dict(run, agent=agent)])
+
+    def test_history_storage(self):
+        self.history("missing", None)
+        self.assertEqual(agent_runtime._load(self.store, "missing"), [])
+        (self.root / "missing" / (agent_runtime.NAME + ".bak")).write_text("[]", encoding="utf-8")
+        with self.assertRaises(StorageError):
+            agent_runtime._load(self.store, "missing")
+        self.assertEqual(list(self.store.iter_optional_structured(agent_runtime.NAME)), [])
+        with self.assertRaises(StorageError):
+            list(self.store.iter_optional_structured("../" + ROLES_FILE))
 
     def test_observation(self):
         saved = registry._load(self.store)["accounts"][self.first]["last_verification"]
@@ -298,14 +363,16 @@ class Roles(Fixture):
         with self.assertRaises(KernelError):
             profiles.preferences(self.store)
 
+    def request(self, method, authorized=True, host="127.0.0.1", peer="127.0.0.1", body=None):
+        from app import server
+        handler = SimpleNamespace(path="/api/preferences/roles", command=method, _body=body, headers={},
+                                  server=SimpleNamespace(server_address=(host, 0)), client_address=(peer, 1))
+        with patch.object(server, "storage", self.store), patch.object(local_server, "owner_authorized", return_value=authorized):
+            return server.Handler._dispatch_api(handler)
+
     def test_http(self):
         from app import server
-        path = "/api/preferences/roles"
-        def request(method, authorized=True, host="127.0.0.1", peer="127.0.0.1", body=None):
-            handler = SimpleNamespace(path=path, command=method, _body=body, headers={},
-                                      server=SimpleNamespace(server_address=(host, 0)), client_address=(peer, 1))
-            with patch.object(server, "storage", self.store), patch.object(local_server, "owner_authorized", return_value=authorized):
-                return server.Handler._dispatch_api(handler)
+        request = self.request
         for method in ("GET", "PUT"):
             self.assertTrue(headless.coordinator_route(method, ["api", "preferences", "roles"]))
             self.assertEqual(request(method, authorized=False)[1], 403)
@@ -328,7 +395,7 @@ class Roles(Fixture):
             with self.assertRaises(StorageError):
                 server._read_body(twin)
         raw = b'{"version":1,"roles":{},"roles":{}}'
-        duplicate = SimpleNamespace(path=path, headers={"Content-Length": str(len(raw))}, rfile=BytesIO(raw))
+        duplicate = SimpleNamespace(path="/api/preferences/roles", headers={"Content-Length": str(len(raw))}, rfile=BytesIO(raw))
         with self.assertRaises(StorageError):
             server._read_body(duplicate)
 

@@ -19,6 +19,8 @@ BASE = Path(gate.ROOT.anchor) / "qa"
 TOOLS = (BASE / "env/Scripts/python.exe", BASE / "bin/node.exe", BASE / "git/git.exe")
 HEAD = "a" * 40
 CLEAN = {"head": HEAD, "clean": True}
+BASE_RECEIPT = {"head": HEAD, "python": "3.11.8", "status": "OK", "ran": 115, "skipped": 3,
+                "log_sha256": "b" * 64}
 HOST = dict(ram_mib=16384, commit_mib=16384, disk_mib=4096, cores=4, cpu_percent=32)
 IDLE = dict(verify_alpha=0, kernel=0, engine=0, ambiguous=0)
 JOB = {"args": ["verify_alpha.py", "--part", "1"], "keys": ["locks"]}
@@ -286,6 +288,13 @@ class Rules(unittest.TestCase):
         log = "Ran 8 tests in 1s\nFAILED (failures=2, errors=1, skipped=2)\n"
         self.assertEqual(gate.classify({}, log, record, 95), gate.PRODUCT)
         self.assertEqual((record["FAIL"], record["skipped"]), (3, 2))
+        self.assertEqual(record["suites"], {"direct": dict(ran=8, skipped=2, fully_skipped=False)})
+
+    def test_skip_boundaries(self):
+        node = "ℹ tests 2\nℹ skipped 2\n"
+        self.assertTrue(gate.suite_counts(node)["fully_skipped"])
+        for segment in ("", "Ran 0 tests in 0s\nOK\n", node + gate.TRUNCATED, "# skipped 3\n"):
+            self.assertFalse(gate.suite_counts(segment)["fully_skipped"])
 
     def test_cli_error(self):
         output = io.StringIO()
@@ -362,6 +371,70 @@ class Workflow(unittest.TestCase):
         self.assertEqual(argv[-3:], JOB["args"])
         self.assertEqual(timeout, 1500)
         self.assertEqual(record["head"], HEAD)
+        self.assertNotIn("base_receipt", report)
+
+    def test_suite_skips(self):
+        counts = {"coord_b": (14, 14), "coord_mutants": (5, 3), "coord_review": (36, 36),
+                  "coord_roles": (4, 0)}
+        log = ""
+        for key, (ran, skipped) in counts.items():
+            summary = f"OK (skipped={skipped})" if skipped else "OK"
+            log += f"Ran {ran} tests in 1s\n\n{summary}\nCHECK_RESULT {key} PASS\n"
+        log += "# tests 3\n# skipped 1\nCHECK_RESULT ui PASS\nOK: parte 10/10 concluída.\n"
+        self.plan.clear()
+        self.plan["part10"] = {"args": ["verify_alpha.py", "--part", "10"], "keys": [*counts, "ui"]}
+        self.replies = [(log, result())]
+        report = self.cli()
+        self.assertEqual(report["status"], "PASS")
+        item, = report["parts"]["part10"]["attempts"]
+        self.assertEqual(item["coverage_omitted"], [])
+        self.assertEqual((item["ran"], item["skipped"]), (59, 54))
+        counts["ui"] = (3, 1)
+        expected = {key: dict(ran=n, skipped=s, fully_skipped=n == s) for key, (n, s) in counts.items()}
+        self.assertEqual(item.get("suites"), expected)
+        for key, values in expected.items():
+            line = f"    {key} ran={values['ran']} skipped={values['skipped']}"
+            if values["fully_skipped"]:
+                line += " [INTEIRAMENTE PULADA]"
+            self.assertIn(line, self.files["resumo.txt"].splitlines())
+
+    def test_base_receipt(self):
+        with patch.object(Path, "read_bytes", return_value=json.dumps(BASE_RECEIPT).encode()):
+            report = self.cli("--base-receipt", str(BASE / "base.json"))
+        self.assertEqual(report.get("base_receipt"), BASE_RECEIPT)
+        self.assertEqual(report["status"], "PASS")
+        self.assertIn(f"Python base 3.11.8 OK HEAD={HEAD} ran=115 skipped=3", self.files["resumo.txt"])
+        self.assertIn(BASE_RECEIPT["log_sha256"], self.files["resumo.txt"])
+
+    def test_base_cannot_cover_required(self):
+        self.plan["part1"] = dict(JOB, keys=["coord_roles"])
+        self.replies = [(OK.replace("locks", "coord_roles"), result())]
+        with patch.object(Path, "read_bytes", return_value=json.dumps(BASE_RECEIPT).encode()):
+            report = self.cli("--base-receipt", str(BASE / "base.json"))
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["parts"]["part1"]["attempts"][0]["coverage_omitted"], ["coord_roles"])
+
+    def test_invalid_base_receipt(self):
+        for change in (dict(head="c" * 40), dict(head=HEAD[:8]), dict(head=None),
+                       dict(skipped=True), dict(skipped=116), dict(ran=0, skipped=0),
+                       dict(log_sha256=""), dict(extra="privado")):
+            data = json.dumps(dict(BASE_RECEIPT, **change)).encode()
+            with self.subTest(change=change), patch.object(Path, "read_bytes", return_value=data):
+                self.replies = [(OK, result())]
+                self.started.clear()
+                report = self.cli("--base-receipt", str(BASE / "base.json"))
+                self.assertEqual(report["status"], "BLOCKED")
+                self.assertNotIn("base_receipt", report)
+                self.assertFalse(self.started)
+                if "head" in change:
+                    self.assertIn("SHA", report["reason"])
+
+    def test_ambiguous_base_receipt(self):
+        duplicate = '{"head":"' + "c" * 40 + '",' + json.dumps(BASE_RECEIPT)[1:]
+        for raw in ("{}", "{", duplicate):
+            with self.subTest(raw=raw), patch.object(Path, "read_bytes", return_value=raw.encode()):
+                self.assertEqual(self.cli("--base-receipt", str(BASE / "base.json"))["status"], "BLOCKED")
+                self.assertFalse(self.started)
 
     def test_complete_inventory(self):
         self.plan.update(self.official)
@@ -432,6 +505,7 @@ class Workflow(unittest.TestCase):
         row = report["parts"]["part1"]
         self.assertEqual(row["classification"], gate.ENV)
         self.assertEqual([r["rc"] for r in row["attempts"]], [1, 0])
+        self.assertEqual([r["suites"]["locks"]["skipped"] for r in row["attempts"]], [0, 1])
         self.assertEqual(self.files["part1.txt"], B20)
         self.assertEqual(self.files["part1.retry.txt"], OK)
         self.assertEqual(self.started[0][0], self.started[1][0])
@@ -505,6 +579,9 @@ class Mutants(unittest.TestCase):
             ("literal", "or not values[0]", "", Rules.test_inventory),
             ("inventory", '"tests/p05/" + file', '"tests/p05/recovery.py"', Rules.test_inventory),
             ("external", "or any(", "or False and any(", Rules.test_external),
+            ("base_receipt", 'data.get("head") != head', "False", Workflow.test_invalid_base_receipt),
+            ("base_receipt", "object_pairs_hook=policy._unique", "object_pairs_hook=dict", Workflow.test_ambiguous_base_receipt),
+            ("base_receipt", 'type(data["skipped"]) is not int', "False", Workflow.test_invalid_base_receipt),
             ("scratch", "probe.write_bytes(b\"ok\")", "raise PermissionError", Rules.test_temp_length_and_write),
             ("scratch", "    grant_user(folder)\n", "    pass\n", Rules.test_scratch_grants_owner_rights),
             ("grant_user", "(OI)(CI)F", "(OI)(CI)M", Rules.test_grant_user),
@@ -518,6 +595,10 @@ class Mutants(unittest.TestCase):
             ("covered", 'runs[-1][1].strip() == "OK"', "True", Rules.test_alethe_skip_is_omitted_coverage),
             ("covered", 'and not re.search(r"\\bskipped=\\d+", segment) ', "", Rules.test_alethe_skip_is_omitted_coverage),
             ("covered", "TRUNCATED not in segment", "True", Rules.test_alethe_skip_is_omitted_coverage),
+            ("suite_counts", "skipped == ran", "skipped > 0", Workflow.test_suite_skips),
+            ("suite_counts", "ran > 0 and ", "", Rules.test_skip_boundaries),
+            ("suite_counts", "TRUNCATED not in segment", "True", Rules.test_skip_boundaries),
+            ("classify", "start = found.end()", "start = 0", Workflow.test_suite_skips),
             ("environment", 'if not env.get("SYSTEMROOT"):', 'if False:', Rules.test_missing_systemroot),
             ("classify", "if omitted:", "if False:", Rules.test_alethe_skip_is_omitted_coverage),
             ("classify", 'found.group(1) in ALETHE_REQUIRED and found.group(2)', 'found.group(2)', Rules.test_alethe_skip_is_omitted_coverage),
@@ -539,8 +620,11 @@ class Mutants(unittest.TestCase):
             ("preflight", 'info["git"] != report["before"]', 'False', Workflow.test_retry_needs_same_clean_head),
             ("preflight", 'any(info["active"].values())', 'False', Workflow.test_active),
             ("save", '"resumo.txt"', '"incompleto.txt"', Workflow.test_receipt),
+            ("save", " [INTEIRAMENTE PULADA]", "", Workflow.test_suite_skips),
+            ("save", 'report.get("base_receipt")', "None", Workflow.test_base_receipt),
             ("schedule", "if options.retry and not retry:", "if False:", Workflow.test_retry),
             ("run", 'elif NOT_RUN in states:', 'elif False:', Workflow.test_invalid_and_partial),
+            ("run", "if options.base_receipt is not None:", "if False:", Workflow.test_base_receipt),
             ("main", '"PASS": 0', '"PASS": 1', Workflow.test_receipt),
         ]
         actual = {name for name, fn in inspect.getmembers(gate, inspect.isfunction)
