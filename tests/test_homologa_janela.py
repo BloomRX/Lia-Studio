@@ -176,6 +176,7 @@ class Supervisor(WindowFixture):
             job.wait.return_value = {"exit_code": code}
             job.resource_usage.return_value = {"job_active_processes": 0}
             with patch("app.lia.engine_process.start", return_value=job) as start, \
+                    patch.object(h, "consent_windows", side_effect=[{(1, 10, 3)}, {(1, 10, 3)}]), \
                     patch.object(Path, "is_file", return_value=True):
                 args = h.REPO, {"SYSTEMROOT": "system"}, {"processos": {}}, Path("LiaStudio.exe")
                 if code:
@@ -187,10 +188,50 @@ class Supervisor(WindowFixture):
                 self.assertEqual(command[-1], "LiaStudio.exe")
                 self.assertTrue(command[-2].endswith("homologa_pacote.ps1"))
                 self.assertNotIn("--filho", command)
+                self.assertIs(args[2]["consentimento"]["restou"], False)
         script = h.TOOL.with_name("homologa_pacote.ps1").read_text(encoding="utf-8")
         self.assertNotIn("confirm_in_window", script)
         self.assertNotIn("Invoke()", script.split("$card.GetCurrentPattern")[1].split(".Invoke()", 1)[1])
         self.assertIn("exit 3", script)
+        gate = script.split("Save-StudioFrame 'pacote-gate.png'", 1)[1]
+        self.assertIn("$owner -ne $studio.Id", gate)
+        self.assertLess(gate.index("PostMessageW($handle, 0x0010"), gate.index("$studio.WaitForExit("))
+        self.assertLess(gate.index("$studio.WaitForExit("), gate.index("exit 3"))
+
+    def test_consent_windows(self):
+        processes = {
+            5: dict(image="credentialuibroker.exe", birth=100, foreign=False),
+            7: dict(image="credentialuibroker.exe", birth=105, foreign=True),
+            9: dict(image="outro.exe", birth=110, foreign=False),
+        }
+
+        def owner(hwnd, output):
+            output._obj.value = {1: 5, 2: 5, 3: 7, 4: 9}[hwnd]
+            return 1
+
+        def enumerate_windows(callback, _):
+            return all(callback(hwnd, 0) for hwnd in range(1, 5))
+
+        api = (lambda f: f, enumerate_windows, lambda h: h != 2, None, None, None, owner)
+        with patch("app.lia.coord.windows_processes.Windows") as inventory, \
+                patch("app.lia.engine_process._dialog_api", return_value=api):
+            inventory.return_value.snapshot.return_value = processes
+            self.assertEqual(h.consent_windows(), {(5, 100, 1)})
+            self.assertEqual(h.consent_windows(include_hidden=True), {(5, 100, 1), (5, 100, 2)})
+            inventory.return_value.snapshot.side_effect = OSError()
+            with self.assertRaises(OSError):
+                h.consent_windows()
+
+    def test_remaining_consent(self):
+        before = {(12, 60, 7), (13, 50, 9)}
+        # HWND antigo, outro HWND no mesmo processo e PID reutilizado.
+        after = {(12, 60, 7), (12, 60, 8), (13, 101, 9)}
+        with patch.object(h, "consent_windows", return_value=after), \
+                patch.object(h.time, "monotonic", side_effect=[0, 3]):
+            self.assertEqual(h.remaining_consent(before, 100),
+                             dict(restou=True, processo_novo=1, processo_anterior=1))
+        with patch.object(h, "consent_windows", side_effect=[after, before]), patch.object(h.time, "sleep"):
+            self.assertIs(h.remaining_consent(before, 100)["restou"], False)
 
     def test_ui_actions_are_scoped_to_dom_and_persistence_is_read_only(self):
         window = Mock()
@@ -373,6 +414,9 @@ class Mutants(unittest.TestCase):
             ("external", "and ordinary(path)", "", "paths_without_is_junction"),
             ("cleanup", "and ordinary(root)", "", "paths_without_is_junction"),
             ("failure", "causa=causes[kind]", "causa=str(error)", "safe_failure"),
+            ("remaining_consent", "consent_windows() - before", "consent_windows()", "remaining_consent"),
+            ("remaining_consent", "birth >= started", "True", "remaining_consent"),
+            ("consent_windows", 'row["image"] == "credentialuibroker.exe"', "True", "consent_windows"),
         ]:
             with self.subTest(name=name):
                 source = inspect.getsource(getattr(h, name))

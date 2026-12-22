@@ -14,6 +14,8 @@ Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class Photo {
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
@@ -80,8 +82,21 @@ if ($summary.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePatte
 }
 $card = Wait-StudioElement $doc ([System.Windows.Automation.ControlType]::Button) '^Codex.*Conta do Studio.*Usar conta existente$'
 if (-not $card.Current.IsEnabled) { exit 1 }
-$card.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-# Nenhuma acao depois do cartao. Observar somente o estado publicado pelo Chat.
-[void](Wait-StudioElement $doc ([System.Windows.Automation.ControlType]::Text) 'Aguardando confirma.* do Windows')
-Save-StudioFrame 'pacote-gate.png'
+try {
+    $card.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+    [void](Wait-StudioElement $doc ([System.Windows.Automation.ControlType]::Text) 'Aguardando confirma.* do Windows')
+    Save-StudioFrame 'pacote-gate.png'
+} finally {
+    # WM_CLOSE apenas ao HWND original do Studio, mesmo se estiver desabilitado
+    # pela modal. O produto cancela o pedido antes de sair. Nunca operar o broker.
+    [uint32]$owner = 0
+    if (-not [Photo]::GetWindowThreadProcessId($handle, [ref]$owner) -or
+        $owner -ne $studio.Id -or $studio.HasExited -or
+        -not [Photo]::PostMessageW($handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+        throw 'janela do Studio indisponivel'
+    }
+    if (-not $studio.WaitForExit(20000) -or $studio.ExitCode -ne 0) {
+        throw 'encerramento do Studio nao confirmado'
+    }
+}
 exit 3

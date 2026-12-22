@@ -354,9 +354,11 @@ class PhaseB(unittest.TestCase):
               patch.dict(os.environ, ALETHE_QUEUE_DIR=str(self.directory),
                          DESPACHO_HOMES=str(self.root / "P1"))):
             work = self.root / "work"
-            work.mkdir()
+            # A busca de raiz do cadastrador deve parar dentro do TEMP da fixture.
+            (work / ".git").mkdir(parents=True)
+            (work / "sub").mkdir()
             legacy.add("A", work, "write", "medium", "auto", "fixture")
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(ValueError, "Escrita em conflito com A"):
                 legacy.add("B", work / "sub", "write", "medium", "auto", "fixture")
             self.assertEqual(self.query("status")["tasks"], {"A": "queued"})
             plan = json.loads((self.directory / "A" / "plan.json").read_text(encoding="utf-8"))

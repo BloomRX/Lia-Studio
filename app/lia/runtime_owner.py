@@ -219,6 +219,11 @@ class Runtime(Admissions):
 
     def _drain(self):
         self.close_admissions()
+        # A GUI pode sair sem emitir closed. Revogue antes de aguardar o HTTP
+        # e antes de um possível encerramento forçado por prazo de desligamento.
+        session = getattr(self.httpd, "desktop_session", None)
+        if session is not None:
+            session.close()
         if hasattr(self.kernel, "close_admissions"):
             self.kernel.close_admissions()
         if self._worker is not None:

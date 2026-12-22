@@ -71,6 +71,7 @@ async function fixture({empty, denied, claude, moved, unavailable, profile = "Pe
       return {removed: true};
     }
     if (url === "/api/preferences/roles") return prefs;
+    if (url === "/api/consents" && data.action === "cancel") return {state: "denied"};
     if (url === "/api/consents") return {id: data.action === "inspect_account" ? "inspect" : "native", state: "pending"};
     if (["/api/consents/native", "/api/consents/inspect"].includes(url))
       return {state: denied === true || url === "/api/consents/" + denied ? "denied" : "approved"};
@@ -157,6 +158,20 @@ test("Conta ocupada, consulta e adoção por referência com consentimentos dist
   assert.deepEqual(requests[4][2], {ref: "opaque", name: "Pessoal", consent_id: "native"});
   assert.equal(requests[4][3], undefined);
   assert.equal(requests.length, 5);
+});
+
+test("Fechar o painel revoga somente a prévia pendente", async () => {
+  const {window, calls} = await fixture({empty: true});
+  const panel = window.LiaConversation.homeAccounts();
+  panel.open = true;
+  await panel.ontoggle();
+  const pending = panel.all.find(n => n.textContent === "Codex · Pessoal").parentElement.click();
+  await new Promise(setImmediate);
+  assert.equal(calls.at(-1)[1], "/api/consents");
+  panel.open = false;
+  await pending;
+  assert.deepEqual(calls.at(-1).slice(0, 3), ["POST", "/api/consents", {action: "cancel", subject_digest: "consulta"}]);
+  assert.equal(calls.filter(c => c[1] === "/api/setup/accounts/adopt").length, 1);
 });
 
 test("No Início a adoção vem antes do projeto, com as duas confirmações da janela", async () => {

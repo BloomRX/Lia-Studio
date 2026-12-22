@@ -4,6 +4,7 @@ from __future__ import annotations
 import ctypes as C
 import os
 import struct
+from contextlib import contextmanager
 from ctypes import wintypes as W
 from time import monotonic, sleep
 from uuid import UUID
@@ -95,34 +96,59 @@ def require_current_file_owner(path):
             free(descriptor)
 
 
-def _verification_result(operation, deadline=None):
+def _pending(deadline, cancel):
+    if cancel is not None and cancel.is_set():
+        raise StorageError("a confirmação foi cancelada")
+    if monotonic() >= deadline:
+        raise StorageError("a confirmação expirou")
+
+
+def _verification_result(operation, deadline=None, cancel=None, owner_alive=None):
+    limit = monotonic() + 120
+    deadline = limit if deadline is None else min(limit, deadline)
     info = _PTR()
     query = _method(operation, 0, _HRESULT, C.c_char_p, C.POINTER(_PTR))
     _check(query(operation, _ASYNC_INFO, C.byref(info)))
     status = C.c_int()
-    if deadline is None:
-        deadline = monotonic() + 120
+    get_status = None
     try:
         get_status = _method(info, 7, _HRESULT, C.POINTER(C.c_int))
         while True:
+            _pending(deadline, cancel)
+            if owner_alive is not None and not owner_alive():
+                raise StorageError("a janela de confirmação foi fechada")
             _check(get_status(info, C.byref(status)))
             if status.value != 0:  # Started
                 break
-            if monotonic() >= deadline:
-                raise StorageError("a confirmação pelo Windows Hello expirou")
-            sleep(.05)
+            if cancel is None:
+                sleep(.05)
+            else:
+                cancel.wait(.05)
+        _pending(deadline, cancel)
         if status.value != 1:  # Completed
             raise StorageError("o Windows Hello não confirmou a redefinição")
         result = C.c_int()
         _check(_method(operation, 8, _HRESULT, C.POINTER(C.c_int))(operation, C.byref(result)))
+        _pending(deadline, cancel)
         if result.value in (1, 2, 3):  # DeviceNotPresent, NotConfiguredForUser, DisabledByPolicy
             raise HelloUnavailable("Windows Hello indisponível para esta conta")
         if result.value != 0:  # UserConsentVerificationResult.Verified
             raise StorageError("o Windows Hello não confirmou a operação")
     finally:
-        if status.value == 0:
-            _method(info, 9, _HRESULT)(info)  # Cancel pending operation.
-        _release(info)
+        try:
+            if status.value == 0:
+                # Cancel é assíncrono. Só consulte o estado durante a drenagem,
+                # mesmo se uma resposta chegar depois da revogação.
+                _method(info, 9, _HRESULT)(info)
+                until = monotonic() + 1
+                while get_status is not None and monotonic() < until:
+                    if get_status(info, C.byref(status)) < 0 or status.value != 0:
+                        break
+                    sleep(.025)
+            if status.value != 0:  # IAsyncInfo.Close exige estado terminal.
+                _check(_method(info, 10, _HRESULT)(info))
+        finally:
+            _release(info)
 
 
 def _studio_window(user32, hwnd):
@@ -176,7 +202,7 @@ def _review_template():
     return C.create_string_buffer(bytes(data))
 
 
-def _review_dialog(user32, hwnd, message, deadline):
+def _review_dialog(user32, hwnd, message, deadline, cancel=None):
     proc = C.WINFUNCTYPE(C.c_ssize_t, W.HWND, W.UINT, W.WPARAM, W.LPARAM)
     show = _signature(user32, "DialogBoxIndirectParamW", C.c_ssize_t, W.HINSTANCE, _PTR, W.HWND, proc, W.LPARAM)
     end = _signature(user32, "EndDialog", W.BOOL, W.HWND, C.c_ssize_t)
@@ -195,14 +221,20 @@ def _review_dialog(user32, hwnd, message, deadline):
                 remaining = int((deadline - monotonic()) * 1000)
                 ready = (remaining > 0 and put(dialog, 100, text)
                          and get(dialog, 100, buffer, len(buffer)) and buffer.value == text
-                         and timer(dialog, 1, remaining, None))
+                         and timer(dialog, 1, min(remaining, 100) if cancel is not None else remaining, None))
                 if not ready:
                     end(dialog, 2)
                 return 1
-            if event == 0x111 and command == 6 and ready and monotonic() < deadline:
+            if event in (0x111, 0x113):
+                _pending(deadline, cancel)
+            if event == 0x113:  # WM_TIMER
+                if cancel is None:
+                    end(dialog, 2)
+                return 1
+            if event == 0x111 and command == 6 and ready:
                 end(dialog, 6)  # WM_COMMAND, IDYES
                 return 1
-            if event in (0x10, 0x113) or event == 0x111 and command in (2, 6):  # fechar, timeout, Não
+            if event == 0x10 or event == 0x111 and command in (2, 6):  # fechar, Não
                 end(dialog, 2)
                 return 1
             return 0
@@ -210,18 +242,46 @@ def _review_dialog(user32, hwnd, message, deadline):
             end(dialog, 2)
             return 1
 
-    if show(None, _review_template(), hwnd, handle, 0) != 6 or not ready or monotonic() >= deadline:
+    if show(None, _review_template(), hwnd, handle, 0) != 6 or not ready:
         raise StorageError("operação recusada na janela do Studio")
+    _pending(deadline, cancel)
 
 
-def confirm_in_window(hwnd, message, deadline=None):
+@contextmanager
+def _watch_summary(user32, hwnd, cancel):
+    """O timer roda no loop modal da própria thread LiaConsent, após o Hello."""
+    if cancel is None:
+        yield
+        return
+    active = _signature(user32, "GetActiveWindow", W.HWND)
+    owner = _signature(user32, "GetWindow", W.HWND, W.HWND, W.UINT)
+    end = _signature(user32, "EndDialog", W.BOOL, W.HWND, C.c_ssize_t)
+    timer = _signature(user32, "SetTimer", C.c_size_t, W.HWND, C.c_size_t, W.UINT, _PTR)
+    kill = _signature(user32, "KillTimer", W.BOOL, W.HWND, C.c_size_t)
+
+    @C.WINFUNCTYPE(None, W.HWND, W.UINT, C.c_size_t, W.DWORD)
+    def check(*_):
+        if cancel.is_set():
+            dialog = active()
+            if dialog and owner(dialog, 4) == hwnd:  # GW_OWNER
+                end(dialog, 7)  # IDNO
+
+    key = timer(None, 0, 100, check)
+    if not key:
+        raise StorageError("não foi possível acompanhar a confirmação")
+    try:
+        yield
+    finally:
+        kill(None, key)
+
+
+def confirm_in_window(hwnd, message, deadline=None, cancel=None):
     """Only a visible, foreground window owned by this process can host a prompt."""
     user32 = C.WinDLL("user32", use_last_error=True, winmode=_SYSTEM32)
     _studio_window(user32, hwnd)
-    if deadline is None:
-        deadline = monotonic() + 90
-    if deadline <= monotonic():
-        raise StorageError("a confirmação expirou")
+    limit = monotonic() + 90
+    deadline = limit if deadline is None else min(limit, deadline)
+    _pending(deadline, cancel)
     scrolling = isinstance(message, ScrollableMessage)
     if not scrolling:
         _check_space(user32, hwnd, message)
@@ -229,27 +289,44 @@ def confirm_in_window(hwnd, message, deadline=None):
     # require the complete Studio summary. A refusal never opens the modal.
     try:
         verify_at_desktop("Lia Studio — verificar presença para conferir a operação na janela.",
-                          hwnd=hwnd, deadline=deadline)
+                          hwnd=hwnd, deadline=deadline, cancel=cancel)
     except HelloUnavailable:
         pass
+    _pending(deadline, cancel)
     _studio_window(user32, hwnd)
     if scrolling:
-        return _review_dialog(user32, hwnd, message, deadline)
+        return _review_dialog(user32, hwnd, message, deadline, cancel)
     _check_space(user32, hwnd, message)
     dialog = _signature(user32, "MessageBoxTimeoutW", C.c_int, W.HWND, W.LPCWSTR, W.LPCWSTR,
                         W.UINT, W.WORD, W.DWORD)
-    remaining = int((deadline - monotonic()) * 1000)
-    # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2. A timeout or error denies.
-    if remaining <= 0 or dialog(hwnd, message, "Lia Studio — confirmar operação", 0x134, 0, remaining) != 6:
-        raise StorageError("operação recusada na janela do Studio")
+    with _watch_summary(user32, hwnd, cancel):
+        _pending(deadline, cancel)
+        remaining = int((deadline - monotonic()) * 1000)
+        # MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2. A timeout or error denies.
+        if remaining <= 0 or dialog(hwnd, message, "Lia Studio — confirmar operação", 0x134, 0, remaining) != 6:
+            raise StorageError("operação recusada na janela do Studio")
+    _pending(deadline, cancel)
 
 
-def verify_at_desktop(message, *, hwnd=None, deadline=None):
+def verify_at_desktop(message, *, hwnd=None, deadline=None, cancel=None):
+    limit = monotonic() + 120
+    deadline = limit if deadline is None else min(limit, deadline)
+    _pending(deadline, cancel)
     user32 = C.WinDLL("user32", use_last_error=True, winmode=_SYSTEM32)
     foreground = _signature(user32, "GetForegroundWindow", W.HWND)()
     visible = _signature(user32, "IsWindowVisible", W.BOOL, W.HWND)
     if not foreground or not visible(foreground) or hwnd is not None and hwnd != foreground:
         raise StorageError("abra um terminal visível na área de trabalho do proprietário")
+    # O broker toma o foco. Acompanhe a identidade da janela, sem exigir foco.
+    owner = _signature(user32, "GetWindowThreadProcessId", W.DWORD, W.HWND, C.POINTER(W.DWORD))
+    pid = W.DWORD()
+    thread = owner(foreground, C.byref(pid))
+
+    def owner_alive():
+        current = W.DWORD()
+        return (thread and owner(foreground, C.byref(current)) == thread and current.value == pid.value
+                and (hwnd is None or current.value == os.getpid()))
+
     rt = C.WinDLL("combase", winmode=_SYSTEM32)
     initialize = _signature(rt, "RoInitialize", _HRESULT, C.c_int)
     uninitialize = _signature(rt, "RoUninitialize", None)
@@ -266,8 +343,14 @@ def verify_at_desktop(message, *, hwnd=None, deadline=None):
             raise HelloUnavailable("Windows Hello indisponível neste sistema")
         _check(activation)
         request = _method(factory, 6, _HRESULT, W.HWND, _PTR, C.c_char_p, C.POINTER(_PTR))
+        _pending(deadline, cancel)
+        if not owner_alive():
+            raise StorageError("a janela de confirmação foi fechada")
         _check(request(factory, foreground, prompt, _VERIFICATION, C.byref(operation)))
-        _verification_result(operation, deadline)
+        _verification_result(operation, deadline, cancel, owner_alive)
+        _pending(deadline, cancel)
+        if not owner_alive():
+            raise StorageError("a janela de confirmação foi fechada")
     finally:
         _release(operation)
         _release(factory)

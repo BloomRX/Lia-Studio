@@ -225,7 +225,8 @@ class Journey:
         self.steps = []
         self.commit = None
 
-    def confirm(self, hwnd, text, deadline):
+    def confirm(self, hwnd, text, deadline, cancel=None):
+        require(cancel is None or not cancel.is_set())
         require(self.phase == "fonte" and hwnd == self.window.native.Handle.ToInt64()
                 and time.monotonic() < deadline and len(self.consents) < len(CONFIRMATIONS))
         # Um clique em Vincular abre duas confirmações nativas, nesta ordem.
@@ -504,14 +505,56 @@ def source(root, env, report):
     finish(start("reabrir"), "reabrir", report, 90)
 
 
+def consent_windows(*, include_hidden=False):
+    """Somente metadados. Não leia títulos nem envie mensagens ao broker."""
+    from ctypes import wintypes
+    from app.lia import engine_process
+    from app.lia.coord.windows_processes import Windows
+
+    brokers = {pid: row["birth"] for pid, row in Windows().snapshot().items()
+               if not row["foreign"] and row["image"] == "credentialuibroker.exe"}
+    callback, enumerate_windows, visible, _, _, _, owner = engine_process._dialog_api()
+    found = set()
+
+    @callback
+    def inspect(hwnd, _):
+        pid = wintypes.DWORD()
+        if owner(hwnd, ctypes.byref(pid)) and pid.value in brokers and (include_hidden or visible(hwnd)):
+            found.add((pid.value, brokers[pid.value], hwnd))
+        return True
+
+    if not enumerate_windows(inspect, 0):
+        raise OSError("inventário de janelas indisponível")
+    return found
+
+
+def remaining_consent(before, started):
+    # FILETIME em intervalos de 100 ns desde 1601. O Windows pode reutilizar
+    # um broker anterior. Separe janelas novas desse processo das preexistentes.
+    until = time.monotonic() + 2
+    while True:
+        added = consent_windows() - before
+        if not added or time.monotonic() >= until:
+            break
+        time.sleep(.1)
+    recent = sum(birth >= started for _, birth, _ in added)
+    return dict(restou=bool(added), processo_novo=recent, processo_anterior=len(added) - recent)
+
+
 def package(root, env, report, exe):
     from app.lia import engine_process
 
     require(exe.name.lower() == "liastudio.exe" and exe.is_file())
     shell = Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     args = [str(shell), "-NoProfile", "-NonInteractive", "-File", str(TOOL.with_name("homologa_pacote.ps1")), str(exe)]
-    process = engine_process.start(args, root, env, unattended=False)
-    finish(process, "pacote", report, 100, GATE_HUMANO)
+    report["consentimento"] = {"restou": None}
+    before = consent_windows(include_hidden=True)
+    started = time.time_ns() // 100 + 116444736000000000
+    try:
+        process = engine_process.start(args, root, env, unattended=False)
+        finish(process, "pacote", report, 145, GATE_HUMANO)
+    finally:
+        report["consentimento"] = remaining_consent(before, started)
     require((root.parent / "pacote-abrir.png").is_file() and (root.parent / "pacote-gate.png").is_file())
 
 

@@ -6,7 +6,7 @@ import hmac
 import json
 import re
 import secrets
-from threading import Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from time import monotonic
 import unicodedata
 
@@ -36,7 +36,7 @@ class DesktopSession:
         self.ref_key = secrets.token_bytes(32)
         self._lock = Lock()
         self._tickets = {}
-        self._prompt_active = False
+        self._prompt = None
 
     def issue(self, hwnd):
         """Called only from the native WebView controller, on its UI thread."""
@@ -48,11 +48,37 @@ class DesktopSession:
             self._cookie_hash = local_server._digest_owner_token(token)
             return token
 
-    def close(self):
+    def begin_close(self):
         with self._lock:
+            for ticket in self._tickets.values():
+                self._revoke(ticket)
             self.hwnd = self._cookie_hash = None
             self.credential = None
             self._tickets.clear()
+
+    def close(self):
+        self.begin_close()
+        with self._lock:
+            worker = self._prompt
+        # A thread que criou a operação WinRT deve cancelar e liberar as interfaces.
+        # Nunca espere por ela sob a trava que protege a publicação do resultado.
+        if worker and worker is not current_thread():
+            worker.join(timeout=2)
+
+    @staticmethod
+    def _revoke(ticket, expired=None):
+        if ticket["state"] in ("preview", "pending", "approved"):
+            ticket.update(state="expired" if expired else "denied",
+                          reason=expired or "Confirmação cancelada.")
+            if "cancel" in ticket:
+                ticket["cancel"].set()
+
+    def cancel(self, subject_digest):
+        """Revoga apenas a prévia indicada pelo cartão, inclusive antes do pedido."""
+        with self._lock:
+            ticket = self._tickets.get(subject_digest)
+            if ticket:
+                self._revoke(ticket)
 
     def authenticated(self, headers):
         cookies = headers.get_all("Cookie", [])
@@ -70,7 +96,7 @@ class DesktopSession:
         now = monotonic()
         for ticket in self._tickets.values():
             if ticket["until"] <= now and ticket["state"] in ("preview", "pending", "approved"):
-                ticket.update(state="expired", reason="A confirmação expirou.")
+                self._revoke(ticket, "A confirmação expirou.")
 
     def account_consent(self, scope, message, consent_id):
         """Authorize the CLI probe first, then bind adoption to the observed identity."""
@@ -113,7 +139,7 @@ class DesktopSession:
                     if ticket["state"] == "preview":
                         del self._tickets[digest]
                     elif ticket["state"] in ("approved", "pending"):
-                        ticket.update(state="expired", reason="Há uma prévia mais recente.")
+                        self._revoke(ticket, "Há uma prévia mais recente.")
             if len(self._tickets) >= 64:
                 for digest, ticket in self._tickets.items():
                     if ticket["state"] in ("preview", "expired", "denied"):
@@ -137,20 +163,23 @@ class DesktopSession:
         if (body.keys() != {"action", "subject_digest"} or type(body["subject_digest"]) is not str
                 or not re.fullmatch("[0-9a-f]{64}", body["subject_digest"])):
             raise _denied()
+        if body["action"] == "cancel":
+            self.cancel(body["subject_digest"])
+            return {"state": "denied"}
         with self._lock:
             self._current()
             ticket = self._tickets.get(body["subject_digest"])
             if not ticket or ticket["state"] != "preview" or ticket["action"] != body["action"]:
                 raise _denied()
-            if self._prompt_active:
+            if self._prompt:
                 raise FieldError("consent_id", "há uma confirmação aberta no Windows",
                                  "uma confirmação por vez", "conclua a confirmação aberta e tente novamente", status=409)
-            self._prompt_active = True
-            ticket.update(id=secrets.token_hex(16), state="pending")
+            ticket.update(id=secrets.token_hex(16), state="pending", cancel=Event())
             try:
-                Thread(target=self._confirm, args=(ticket, self.hwnd), daemon=True, name="LiaConsent").start()
+                self._prompt = Thread(target=self._confirm, args=(ticket, self.hwnd), daemon=True, name="LiaConsent")
+                self._prompt.start()
             except Exception:
-                self._prompt_active = False
+                self._prompt = None
                 ticket.update(state="denied", reason="Não foi possível abrir a confirmação.")
                 raise _denied() from None
             return {"id": ticket["id"], "state": "pending"}
@@ -159,18 +188,19 @@ class DesktopSession:
         approved = False
         reason = "O Windows não confirmou a operação."
         try:
-            approved = windows_consent.confirm_in_window(hwnd, ticket["message"], ticket["until"]) is None
+            approved = windows_consent.confirm_in_window(
+                hwnd, ticket["message"], ticket["until"], ticket["cancel"]) is None
         except windows_consent.SummaryTooLarge as exc:
             reason = str(exc)
         except Exception:
             pass  # Do not expose native errors or treat a failed verification as consent.
         finally:
             with self._lock:
-                self._prompt_active = False
+                self._prompt = None
                 if ticket["state"] == "pending" and self.hwnd == hwnd:
                     if monotonic() >= ticket["until"]:
                         ticket.update(state="expired", reason="A confirmação expirou.")
-                    elif approved:
+                    elif approved and not ticket["cancel"].is_set():
                         ticket.update(state="approved")
                     else:
                         ticket.update(state="denied", reason=reason)

@@ -228,6 +228,14 @@ def transition(store, pid, body, window):
                     raise StorageError("Confira a prévia atual.")
             elif body["card"] != _card(pid, turn):
                 return public(pid, turn)
+            if turn.get("pending") and (action == "cancel" or (
+                    action == "adjust" and turn["state"] in ("proposed", "requested"))):
+                window.cancel(turn.pop("pending")["subject_digest"])
+                if action == "cancel":
+                    if turn["state"] in ("requested", "proposed"):
+                        turn["state"] = "cancelled"
+                    runs.save(store, pid, turn)
+                    return public(pid, turn)
             if action == "cancel" and turn["state"] in ("working", "queued") and turn.get("run_id"):
                 _cancel(store, pid, turn)
                 return public(pid, turn)
@@ -236,7 +244,6 @@ def transition(store, pid, body, window):
                     return public(pid, turn)
                 turn = _retry(store, pid, turn)
             if action == "adjust" and turn["state"] in ("proposed", "requested"):
-                turn.pop("pending", None)
                 turn["state"] = "discarded"
             elif turn["state"] == "review" and action in ("accept", "confirm"):
                 _accept(store, pid, turn, body, window)

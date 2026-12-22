@@ -243,6 +243,16 @@ class Flow(unittest.TestCase):
         self.call(route, {**body, "consent_id": cid}, code=403)
         self.assertFalse(accounts._load(self.store)["accounts"])
 
+    def test_cancel_requires_window(self):
+        preview = self.window.gate("owner_review", [], "Teste")
+        path = "/api/consents"
+        data = {"action": "cancel", "subject_digest": preview["subject_digest"]}
+        self.call(path, data, window=False, code=403)
+        self.call(path, dict(data, state="approved"), code=403)
+        self.assertEqual(self.window._tickets[data["subject_digest"]]["state"], "preview")
+        self.assertEqual(self.call(path, data)["state"], "denied")
+        self.call("/api/consents", dict(data, action=preview["action"]), code=403)
+
     def test_changed_identity_and_name(self):
         route = "/api/setup/accounts/adopt"
         body = self.choice()
@@ -647,6 +657,132 @@ class Flow(unittest.TestCase):
 
 
 class Native(unittest.TestCase):
+    def test_runtime_cancels_before_drain(self):
+        store, httpd = Mock(), Mock()
+        owner = server.runtime_owner.Runtime(store, httpd)
+        store.kernel.close_admissions.side_effect = RuntimeError("drenagem interrompida")
+        with self.assertRaisesRegex(RuntimeError, "drenagem interrompida"):
+            owner._drain()
+        httpd.desktop_session.close.assert_called_once_with()
+
+    def test_summary_cancellation_is_local(self):
+        win = windows_consent
+        cancel = threading.Event()
+        api = Mock()
+        api.SetTimer.return_value = 19
+        api.GetActiveWindow.return_value = 17
+        with (patch.object(win, "_signature", side_effect=lambda _, name, *args: getattr(api, name)),
+              patch.object(win.C, "WINFUNCTYPE", create=True, return_value=lambda fn: fn),
+              win._watch_summary(api, 7, cancel)):
+            tick = api.SetTimer.call_args.args[-1]
+            tick()
+            cancel.set()
+            api.GetWindow.return_value = 8
+            tick()
+            api.EndDialog.assert_not_called()
+            api.GetWindow.return_value = 7
+            tick()
+            api.EndDialog.assert_called_once_with(17, 7)
+        api.KillTimer.assert_called_once_with(None, 19)
+
+    def test_cancel_task_pending(self):
+        from app.lia import conversation_tasks as tasks
+
+        for action in ("cancel", "adjust"):
+            turn = dict(id="1" * 32, kind="task", state="requested", message="Teste",
+                        pending=dict(action="development_scope", subject_digest="a" * 64))
+            store, session = Mock(stage_lock=threading.RLock()), Mock()
+            store.get_entry.return_value = {"archived": False}
+            store.read_structured.return_value = {turn["id"]: turn}
+            body = dict(id=turn["id"], action=action, card="stale")
+            tasks.transition(store, "p", body, session)
+            session.cancel.assert_not_called()
+            body["card"] = tasks.public("p", turn)["card"]
+            result = tasks.transition(store, "p", body, session)
+            session.cancel.assert_called_once_with("a" * 64)
+            self.assertNotIn("pending", result)
+            self.assertEqual(result["state"], "cancelled" if action == "cancel" else "discarded")
+
+    def test_cancel_and_close_operation(self):
+        win = windows_consent
+        for cause in ("cancel", "deadline", "error", "late", "closed", "stuck"):
+            with self.subTest(cause=cause):
+                cancel = threading.Event()
+                calls = []
+                now = [0]
+
+                def method(instance, slot, *args):
+                    def invoke(_, *values):
+                        calls.append(slot)
+                        if slot == 7:
+                            if cause == "stuck":
+                                now[0] += 1
+                            elif calls.count(7) > 1:
+                                # Até uma conclusão tardia durante Cancel é descartada.
+                                values[0]._obj.value = 1
+                            elif cause == "error":
+                                return -1
+                            elif cause == "closed":
+                                pass
+                            elif cause == "cancel":
+                                cancel.set()
+                            else:
+                                now[0] = 1
+                                values[0]._obj.value = int(cause == "late")
+                        return 0
+                    return invoke
+
+                with (patch.object(win, "_method", method),
+                      patch.object(win, "_release", side_effect=lambda _: calls.append("release")),
+                      patch.object(win, "monotonic", side_effect=lambda: now[0]),
+                      patch.object(win, "sleep"),
+                      self.assertRaises(StorageError)):
+                    win._verification_result(1, 1, cancel, lambda: cause != "closed" or 7 not in calls)
+                expected = [0, 7] + ([] if cause == "late" else [9, 7])
+                self.assertEqual(calls, expected + ([] if cause == "stuck" else [10]) + ["release"])
+
+    def test_session_cancel(self):
+        for reason in ("close", "cancel", "expired", "new"):
+            with self.subTest(reason=reason):
+                session = desktop_session.DesktopSession(None)
+                session.hwnd = 7
+                started, ended = threading.Event(), threading.Event()
+                signals = []
+
+                def native(hwnd, text, deadline, cancel):
+                    signals.append(cancel)
+                    started.set()
+                    if cancel.wait(1):
+                        ended.set()
+                    raise StorageError("recusado")
+
+                with (patch.object(local_server, "owner_credential", return_value=None),
+                      patch.object(windows_consent, "confirm_in_window", native)):
+                    preview = session.gate("owner_review", [], "Teste")
+                    digest = preview["subject_digest"]
+                    ticket = session._tickets[digest]
+                    cid = session.request(dict(action=preview["action"], subject_digest=digest))["id"]
+                    self.assertTrue(started.wait(1))
+                    worker = session._prompt
+                    session.cancel("0" * 64)
+                    self.assertFalse(signals[0].is_set())
+                    if reason == "close":
+                        session.close()
+                        self.assertFalse(worker.is_alive())
+                    elif reason == "expired":
+                        with patch.object(desktop_session, "monotonic", return_value=ticket["until"]):
+                            self.assertEqual(session.status(cid)["state"], "expired")
+                    elif reason == "new":
+                        session.gate("owner_review", [], "Teste")
+                    else:
+                        result = session.request(dict(action="cancel", subject_digest=digest))
+                        self.assertEqual(result["state"], "denied")
+                    worker.join(2)
+                    self.assertTrue(ended.is_set())
+                    self.assertEqual(ticket["state"], "expired" if reason in ("expired", "new") else "denied")
+                    with self.assertRaises(StorageError):
+                        session.gate("owner_review", [], "Teste", cid, require=True)
+
     def test_cookie_only_native(self):
         session = desktop_session.DesktopSession(Path("unused"))
         session.credential = (b"v", None)
@@ -729,6 +865,33 @@ class MockEvent:
 
 
 class Mutants(unittest.TestCase):
+    def test_cancel_guards(self):
+        from app.lia import conversation_tasks
+
+        for module, name, old, new, test in [
+            (server.runtime_owner.Runtime, "_drain", "session.close()", "pass", "runtime_cancels_before_drain"),
+            (conversation_tasks, "transition", 'window.cancel(turn.pop("pending")["subject_digest"])',
+             'turn.pop("pending")', "cancel_task_pending"),
+            (windows_consent, "_verification_result", "_method(info, 9,", "_method(info, 10,",
+             "cancel_and_close_operation"),
+            (windows_consent, "_verification_result", "if status.value != 0:  # IAsyncInfo.Close",
+             "if False:  # IAsyncInfo.Close", "cancel_and_close_operation"),
+            (windows_consent, "_verification_result", "_pending(deadline, cancel)\n        if status.value != 1:",
+             "if status.value != 1:", "cancel_and_close_operation"),
+            (desktop_session.DesktopSession, "cancel", "self._revoke(ticket)", "pass", "session_cancel"),
+            (desktop_session.DesktopSession, "begin_close", "self._revoke(ticket)", "pass", "session_cancel"),
+        ]:
+            with self.subTest(name=name, old=old):
+                function = getattr(module, name)
+                source = dedent(inspect.getsource(function))
+                self.assertEqual(source.count(old), 1)
+                namespace = {}
+                exec(compile(source.replace(old, new), "<mutante>", "exec"), function.__globals__, namespace)
+                with patch.object(module, name, namespace[name]):
+                    result = Native("test_" + test).run()
+                self.assertFalse(result.errors, result.errors)
+                self.assertTrue(result.failures, "mutante sobrevivente")
+
     def test_guards(self):
         cases = [
             (server.Handler, "_route_admitted", "host not in allowed", "False", "window_only_and_origin"),

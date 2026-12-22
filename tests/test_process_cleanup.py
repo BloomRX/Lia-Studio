@@ -260,14 +260,15 @@ class TestProcessCleanup(unittest.TestCase):
         server.local_server.claim.return_value = nullcontext()
         httpd = Mock(server_address=("127.0.0.1", 12345))
         webview = Mock(settings={})
-        loaded, closed = MagicMock(), MagicMock()
+        loaded, closing, closed = MagicMock(), MagicMock(), MagicMock()
         events = webview.create_window.return_value.events
-        events.loaded, events.closed = loaded, closed
+        events.loaded, events.closing, events.closed = loaded, closing, closed
         webview.start.side_effect = RuntimeError("fixture window failed")
         with patch.object(app, "server", server, create=True), patch.object(engine_process, "_shutting_down", False):
             with self.assertRaisesRegex(RuntimeError, "fixture window failed"):
                 desktop.run_window(webview, server_factory=Mock(return_value=httpd))
         loaded.__iadd__.assert_called_once()
+        closing.__iadd__.assert_called_once_with(httpd.desktop_session.begin_close)
         closed.__iadd__.assert_called_once_with(httpd.desktop_session.close)
         webview.start.assert_called_once_with(gui="edgechromium")
         httpd.server_close.assert_called_once()

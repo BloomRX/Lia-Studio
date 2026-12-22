@@ -36,11 +36,18 @@ window.LiaConversation = (() => {
   async function consent(pending, current, onPending) {
     let result = await api("POST", "/api/consents", pending);
     const id = result.id;
-    if (current() && result.state === "pending") onPending?.();
-    while (current() && result.state === "pending") {
-      await wait();
+    try {
+      if (current() && result.state === "pending") onPending?.();
+      while (current() && result.state === "pending") {
+        await wait();
+        if (!current()) return;
+        result = await api("GET", "/api/consents/" + encodeURIComponent(id));
+      }
       if (!current()) return;
-      result = await api("GET", "/api/consents/" + encodeURIComponent(id));
+    } finally {
+      if (result.state === "pending" || !current()) {
+        await api("POST", "/api/consents", {action: "cancel", subject_digest: pending.subject_digest});
+      }
     }
     if (result.state !== "approved" || !id) throw new Error(result.state === "denied"
       ? result.reason || "Permissão recusada. Nada foi iniciado." : "Confirmação vencida. Confira o cartão e tente novamente.");

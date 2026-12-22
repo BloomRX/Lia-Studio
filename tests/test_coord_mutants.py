@@ -49,6 +49,14 @@ class Mutants(unittest.TestCase):
         if os.environ.get("DESPACHO_ORIGINAL"):
             cases.append((legacy, "add", "tid, cwd, mode, effort, cost, brief, deps)",
                           "tid, cwd, 'read-only', effort, cost, brief, deps)", "registration_conflict_and_budget"))
+            # Corromper só o plano descartável após o cadastro, sem alterar o adaptador fixado.
+            cases.append((legacy, "add", "return module.add(tid, cwd, mode, effort, cost, brief, deps)",
+                          """module.add(tid, cwd, mode, effort, cost, brief, deps)
+    import json
+    path = directory / tid / "plan.json"
+    plan = json.loads(path.read_text(encoding="utf-8"))
+    plan["budget"]["maxCalls"] = 2
+    path.write_text(json.dumps(plan), encoding="utf-8")""", "registration_conflict_and_budget"))
         for module, function, original, replacement, name in cases:
             with self.subTest(function=function):
                 self.check(module, function, original, replacement, phase.PhaseB("test_" + name))

@@ -97,6 +97,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
                                            min_size=(760, 560), zoomable=True)
             if window is not None:
                 _bind_window(window, httpd.desktop_session, url)
+                window.events.closing += httpd.desktop_session.begin_close
                 window.events.closed += httpd.desktop_session.close
             # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
             webview.start(gui="edgechromium")
