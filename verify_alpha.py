@@ -192,18 +192,23 @@ def check(label: str, command: list[str]) -> bool:
                 print(exc, file=sys.stderr)
                 return False
             return True
-        with bench.fresh(alethe=command[-1] in bench.ALETHE_SUITES) as (root, env):
-            if command[-1] in ("tests/test_unreal_adapter.py", "tests/test_unreal_worker_inputs.py"):
+        script = command[1] if command[0] == sys.executable else None
+        with bench.fresh(alethe=script in bench.ALETHE_SUITES, suite=script) as (root, env):
+            if script in ("tests/test_unreal_adapter.py", "tests/test_unreal_worker_inputs.py"):
                 bench.check_workspace_acl(Path(env["TEMP"]))
-            if command[0] == sys.executable:
-                command = [*bench.BOOT, *command[1:]]
+            boot = bench.BOOT
+            if external_supervisor and script in bench.BASE_SUITES:
+                # O mesmo Python nos dois níveis preserva a validação do bootstrap pelo supervisor.
+                boot = [str(Path(sys.base_prefix) / "python.exe"), *boot[1:]]
+            if script is not None:
+                command = [*boot, *command[1:]]
             elif (command[0] != shutil.which("node", path=env["PATH"])
                   or (["node", *command[1:]] not in [cmd for _, cmd in CHECKS.values()]
                       and not bench.node_fixture(command))):
                 raise bench.Violation("comando externo ao verificador")
             if external_supervisor:
                 # O supervisor recebe só o ambiente descartável.
-                status = subprocess.run([*bench.BOOT, "--supervise", *command], env=env, cwd=ROOT,
+                status = subprocess.run([*boot, "--supervise", *command], env=env, cwd=ROOT,
                                         stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8",
                                         errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
                 print(status.stdout, end="", flush=True)
@@ -258,8 +263,12 @@ def run_check(key: str) -> bool:
         return check("Núcleo e jornada HTTP offline", [sys.executable, "tests/test_core.py"])
     if key.startswith("core-"):
         index = int(key.split("-")[1]) - 1
-        return check(PARTS[index][0], [sys.executable, "tests/test_core.py", "-q", *CORE_PARTS[index]])
+        return check(PARTS[index][0], [sys.executable, "tests/test_core.py", "-v", *CORE_PARTS[index]])
     label, command = CHECKS[key]
+    # unittest registra nome e motivo de cada skip em modo detalhado.
+    if (command[0] == sys.executable and Path(command[1]).name.startswith("test_")
+            and key != "c3a_crashes" and "-v" not in command):
+        command = [*command, "-v"]
     if key in ("ui", "v2_ui", "js", "start_routes_ui", "animation_ui", "unreal_ui", "agent_accounts_ui", "agent_account_selection", "conversation_ui", "project_chat", "coord_roles_ui"):
         node = shutil.which("node")
         if not node:

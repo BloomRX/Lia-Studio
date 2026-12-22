@@ -306,6 +306,16 @@ def _main(target, *args):
         copy = ROOT / "alethe/tools/alethe-queue/queue.py"
         if copy.is_file() and target in bench.ALETHE_SUITES:  # criada por bench.fresh() dentro da raiz descartável validada
             os.environ["ALETHE_QUEUE_PY"] = str(copy)
+            if os.name == "nt" and target in bench.BASE_SUITES:
+                # dispatcher.definition confere is_file() ao compor o XML simulado.
+                # Só metadados do irmão do Python base, sem leitura nem lançamento.
+                if Path(sys.executable) != Path(sys.base_prefix) / "python.exe":
+                    deny("coordenação exige Python base")
+                _paths.tools.add(Path(sys.base_prefix) / "pythonw.exe")
+                for key, name in bench.COORD_FIXTURES[target].items():
+                    fixture = ROOT / "alethe" / name
+                    if fixture.is_file():
+                        os.environ[key] = str(fixture)
         sys.argv = [str(bench.REPO / target), *args]
         runpy.run_path(sys.argv[0], run_name="__main__")
     else:

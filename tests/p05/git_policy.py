@@ -1,4 +1,5 @@
 """Gramática das operações locais de Git usadas pelas fixtures."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -157,6 +158,23 @@ def _delivery(args, suite):
             or suite == "test_conversation_tasks" and args[:-2] == ["update-ref", "refs/heads/main"])
 
 
+def _coord_patch(policy, args, target):
+    # Única aplicação local do diff fixado. Nenhuma opção, repositório,
+    # destino redirecionado ou arquivo do Hub fora do TEMP da fixture.
+    patch = REPO / "docs/propostas/higiene-leases.patch"
+    if (policy.suite != "test_coord_copy" or args != ["apply", str(patch)]
+            or target.parent != policy.root / "tmp" or target.resolve() != target
+            or not (policy.root / "alethe/higiene.py").is_file()
+            or any((p / ".git").exists() for p in (target, target.parent, policy.root))):
+        return False
+    folder = target / "src/lia_agenthub/adapters"
+    original, added = folder / "higiene.py", folder / "fila_higiene.py"
+    return (original.resolve() == original and original.is_file() and original.stat().st_nlink == 1
+            and not os.path.lexists(added) and patch.resolve() == patch
+            and hashlib.sha256(patch.read_bytes()).hexdigest()
+            == "06a5e099c7105c8af84e5a78cbd920f554452b892c7456fc691db660c6e33685")
+
+
 def prepare(policy, args, cwd, env):
     root = policy.root
     if cwd == REPO and args == ["ls-files", "-z"]:
@@ -190,6 +208,7 @@ def prepare(policy, args, cwd, env):
                         [*prefix, "status", "--porcelain", "--untracked-files=no"]):
             policy.deny("git checkout")
     elif (not _local(target, root) or not (_allowed(rest, target, root, literal=literal)
+          or _coord_patch(policy, args, target)
           or _chat_fixture(policy.suite, target, root) and _delivery(rest, policy.suite))
           or not _local_repository(target, root)):
         policy.deny("git argumentos")

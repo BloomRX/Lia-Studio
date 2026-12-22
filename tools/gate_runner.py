@@ -38,6 +38,35 @@ NOT_RUN = "NAO-EXECUTADA"
 ENV = "ambiente-comprovado"
 UNKNOWN = "nao-classificada"
 PRODUCT = "produto"
+INCOMPLETE = "INCOMPLETO"
+REQUIRED = "OBRIGATORIA"
+OPTIONAL = "OPCIONAL"
+
+# Apenas integrações com ferramentas reais. Uma suíte mista continua obrigatória.
+OPTIONAL_SUITES = {
+    "unreal_toolchain_containment": "LIA_TEST_UNREAL_CONTAINMENT_ROOT e LIA_TEST_UNREAL_TEMP"
+                                    " (LPAC também requer LIA_TEST_UNREAL_TOOLCHAIN_LPAC=1)",
+    "windows_msvc_containment": "LIA_TEST_MSVC_CONTAINMENT_ROOT, LIA_TEST_UNREAL_WINDOWS_KITS"
+                                " e LIA_TEST_UNREAL_CONTAINMENT_ROOT",
+    "unreal_mcp_live": "LIA_TEST_UNREAL_MCP_ROOT",
+    "unreal_pie": "LIA_TEST_UNREAL_ROOT",
+    "unreal_package": "LIA_TEST_UNREAL_ROOT",
+}
+BUILD_INPUTS = ("LIA_TEST_UNREAL_BUILD_CONTAINMENT=1, LIA_TEST_UNREAL_CONTAINMENT_ROOT"
+                " e LIA_TEST_UNREAL_TEMP")
+OPTIONAL_TESTS = {
+    ("unreal_build_containment", "test_uht_requires_delegate_config_in_appcontainer"): BUILD_INPUTS,
+    ("unreal_build_containment", "test_ubt_builds_project_dll_using_private_toolchain_in_appcontainer"):
+        BUILD_INPUTS + ", LIA_TEST_UNREAL_MSVC_ROOT e LIA_TEST_UNREAL_WINDOWS_KITS",
+    ("unreal_build_containment", "test_unreal_editor_dispatches_a_commandlet_in_appcontainer"):
+        BUILD_INPUTS + " e LIA_TEST_UNREAL_EDITOR_CONTAINMENT=1",
+    ("unreal_plugins", "test_editor_profile_changes_targets_resolved_by_ubt"): "LIA_TEST_UNREAL_PLUGIN_ROOT",
+    ("unreal_development_resources", "test_installed_engine_metadata_without_starting_unreal"):
+        "LIA_TEST_UNREAL_DEVELOPMENT_RESOURCES=1",
+    ("headless", "test_headless_with_real_ubt_and_pie"): "LIA_TEST_UNREAL_ROOT",
+    ("worker_engine", "test_native_unreal_worker_diagnoses_corrects_and_runs_pie"):
+        "LIA_TEST_UNREAL_WORKER_ROOT e LIA_TEST_UNREAL_TEMP",
+}
 
 
 class Blocked(Exception):
@@ -48,8 +77,8 @@ class EnvironmentFault(Blocked):
     """Falha de pré-requisito observada antes de lançar um teste."""
 
 
-# Checagens cujo código novo depende do Alethe: skip aqui é cobertura omitida, nunca PASS.
-ALETHE_REQUIRED = ("coord_alethe", "coord_roles", "coord_roles_mutants")
+# Além da regra geral de skips, estas suítes exigem resumo positivo do unittest.
+ALETHE_REQUIRED = frozenset(Path(path).stem.removeprefix("test_") for path in bench.ALETHE_SUITES)
 TRUNCATED = "A saída desta verificação excedeu o limite de captura."  # aviso de verify_alpha
 
 
@@ -111,15 +140,18 @@ def grant_user(folder):
     # o que exige WRITE_OWNER. O %TEMP% do usuario concede Controle Total a ele; uma raiz
     # fora do perfil so concede Modificar e os testes de AppContainer falham com codigo 5.
     # A pasta e exclusiva desta tentativa: o grant vale so para o usuario que a criou.
-    system = Path(os.environ.get("SYSTEMROOT", "")) / "System32"
+    env = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE") if k in os.environ}
+    if not env.get("SYSTEMROOT"):
+        raise EnvironmentFault("SYSTEMROOT ausente no ambiente do coordenador")
+    system = Path(env["SYSTEMROOT"]) / "System32"
     who = subprocess.run([str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"], capture_output=True,
-                         stdin=subprocess.DEVNULL, timeout=30, check=False,
+                         stdin=subprocess.DEVNULL, timeout=30, check=False, env=env,
                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     sid = re.search(r'"(S-1-[0-9-]+)"', who.stdout.decode("ascii", "replace"))
     if who.returncode or not sid:
         raise EnvironmentFault("SID do usuario indisponivel")
     grant = subprocess.run([str(system / "icacls.exe"), str(folder), "/grant", f"*{sid[1]}:(OI)(CI)F"],
-                           capture_output=True, stdin=subprocess.DEVNULL, timeout=30, check=False,
+                           capture_output=True, stdin=subprocess.DEVNULL, timeout=30, check=False, env=env,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if grant.returncode:
         raise EnvironmentFault(f"TEMP: icacls /grant recusado (rc={grant.returncode}). Verifique WRITE_DAC "
@@ -341,33 +373,71 @@ def covered(segment):
             and not re.search(r"\bskipped=\d+", segment) and TRUNCATED not in segment)
 
 
-def suite_counts(segment):
+def skip_details(segment, key, total):
+    # -v do unittest, TAP e repórter spec do Node. Os resumos continuam sendo
+    # uma fonte independente quando faltam linhas individuais (logs antigos).
+    entries = []
+    description = None
+    for line in segment.splitlines():
+        match = (re.match(r"^\s*(.+?) \.\.\. skipped (.+)$", line)
+                 or re.match(r"^\s*ok \d+ - (.+?) # SKIP\b\s*(.*)$", line, re.I)
+                 or re.match(r"^\s*﹣ (.+?)(?: \([\d.]+ms\))?(?: # (.*))?$", line))
+        if match:
+            test, reason = match.groups()
+            entries.append((description or test, (reason or "").strip("'\"") or "motivo não informado pelo teste"))
+        # unittest pode imprimir a docstring entre a identificação e o resultado.
+        if line.strip():
+            description = line.strip() if re.fullmatch(r"\s*test\S* \([^)]+\)", line) else None
+    missing = ("opt-in externo Unreal/MSVC sem detalhe na saída" if key in OPTIONAL_SUITES
+               else "nome e motivo ausentes na saída")
+    entries.extend((f"#{i}", missing) for i in range(len(entries) + 1, total + 1))
+    details = []
+    for test, reason in entries:
+        method = test.partition(" ")[0].split(".")[-1]
+        inputs = OPTIONAL_SUITES.get(key) or OPTIONAL_TESTS.get((key, method))
+        detail = dict(test=test, reason=reason, requirement=OPTIONAL if inputs else REQUIRED)
+        if inputs:
+            detail["enable"] = (f"No Windows, fora da bancada, defina {inputs} e execute "
+                                f"py -3.11 -B tests/test_{key}.py -v com a raiz e tests no PYTHONPATH")
+        details.append(detail)
+    return details
+
+
+def suite_counts(segment, key="direct"):
     tests = re.findall(r"^Ran (\d+) tests? in ", segment, re.M)
     tests += re.findall(r"^(?:ℹ|#) tests (\d+)$", segment, re.M)
-    skips = re.findall(r"\bskipped=(\d+)", segment) + re.findall(r"^(?:ℹ|#) skipped (\d+)$", segment, re.M)
-    ran, skipped = sum(map(int, tests)), sum(map(int, skips))
-    return dict(ran=ran, skipped=skipped, fully_skipped=ran > 0 and skipped == ran and TRUNCATED not in segment)
+    skips = re.findall(r"^(?:OK|FAILED) \([^\n]*\bskipped=(\d+)", segment, re.M)
+    skips += re.findall(r"^(?:ℹ|#) skipped (\d+)$", segment, re.M)
+    details = skip_details(segment, key, sum(map(int, skips)))
+    ran, skipped = sum(map(int, tests)), len(details)
+    return dict(ran=ran, skipped=skipped, fully_skipped=ran > 0 and skipped == ran and TRUNCATED not in segment,
+                requirement=OPTIONAL if key in OPTIONAL_SUITES else REQUIRED, skips=details)
 
 
 def classify(job, log, record, cpu_limit, *, name="direct"):
     checks = re.findall(r"^CHECK_RESULT (\S+) (PASS|FAIL)$", log, re.M)
     failed = [key for key, state in checks if state == "FAIL"]
     tests = re.findall(r"^Ran (\d+) tests? in ", log, re.M)
-    totals = suite_counts(log)
     failures = sum(int(n) for line in re.findall(r"^FAILED \(.*\)$", log, re.M)
                    for n in re.findall(r"\b(?:failures|errors)=(\d+)", line)) if "keys" not in job else 0
-    omitted, suites, start = [], {}, 0
+    invalid, suites, start = [], {}, 0
     for found in re.finditer(r"^CHECK_RESULT (\S+) (PASS|FAIL)$", log, re.M):
         segment = log[start:found.start()]
-        suites[found.group(1)] = suite_counts(segment)
-        if (found.group(1) in ALETHE_REQUIRED and found.group(2) == "PASS"
-                and not covered(segment)):
-            omitted.append(found.group(1))
+        key = found.group(1)
+        suites[key] = suite_counts(segment, key)
+        if (key in ALETHE_REQUIRED and found.group(2) == "PASS"
+                and not suites[key]["skipped"] and not covered(segment)):
+            invalid.append(key)
         start = found.end()
     if "keys" not in job:
-        suites = {name: totals}
-    record.update(ran=sum(map(int, tests)), checks=len(checks), FAIL=len(failed) + failures + len(omitted),
-                  skipped=totals["skipped"], suites=suites, failed=failed, coverage_omitted=omitted)
+        suites = {name: suite_counts(log, name)}
+    elif (tail := suite_counts(log[start:]))["skipped"]:
+        suites["sem_suite"] = tail
+    omitted = [key for key, counts in suites.items()
+               if key in invalid or any(s["requirement"] == REQUIRED for s in counts["skips"])]
+    record.update(ran=sum(map(int, tests)), checks=len(checks), FAIL=len(failed) + failures + len(invalid),
+                  skipped=sum(s["skipped"] for s in suites.values()), suites=suites, failed=failed,
+                  coverage_omitted=omitted)
     if "keys" in job:
         complete = ([k for k, _ in checks] == job["keys"]
                     and re.search(rf"^OK: parte {job['args'][-1]}/\d+ concluída\.", log, re.M)
@@ -379,10 +449,12 @@ def classify(job, log, record, cpu_limit, *, name="direct"):
     bad = re.findall(r"^(?:FAIL|ERROR|FAILED|AssertionError)\b.*", log, re.M)
     if record.get("error") or (record.get("job") or {}).get("job_active_processes") != 0:
         return UNKNOWN
-    if omitted:
-        return PRODUCT  # cobertura omitida: nunca PASS silencioso
+    if invalid:
+        return PRODUCT
+    if TRUNCATED in log or ("0" in tests and not omitted):
+        return PRODUCT if failed or bad else UNKNOWN
     if record["rc"] == 0 and complete and not record["FAIL"] and not bad and not record.get("timeout"):
-        return None
+        return INCOMPLETE if omitted else None
     # O erro precisa identificar o worker, a duração e a única checagem afetada.
     b20 = (record["rc"] == 1 and failed == ["locks"] and [k for k, _ in checks] == job.get("keys")
            and len(bad) == 2 and bad[0].startswith("ERROR: test_b20_policy_and_accounts ")
@@ -391,7 +463,7 @@ def classify(job, log, record, cpu_limit, *, name="direct"):
                          log, re.M))
     if b20:
         record["timeout"] = "B20"
-    if b20 or (record.get("timeout") == "externo" and not failed and not bad):
+    if not omitted and (b20 or (record.get("timeout") == "externo" and not failed and not bad)):
         end = record.get("locks_end_s", 0) if b20 else record["duration_s"]
         window = [s for s in record["samples"] if 0 <= end - s["s"] <= 10 and (not b20 or s["locks"])]
         if len(window) >= 3 and all((s["cpu_percent"] or 0) >= cpu_limit for s in window[-3:]):
@@ -406,7 +478,9 @@ def decide(row):
     if not attempts:
         return
     first, last = attempts[0]["classification"], attempts[-1]["classification"]
-    if len(attempts) == 2 and last:
+    if last == INCOMPLETE and first in (INCOMPLETE, ENV):
+        row.update(status=INCOMPLETE, classification=last)
+    elif len(attempts) == 2 and last:
         row.update(status="FAIL", classification=PRODUCT)
     elif not last and first in (None, ENV):
         row.update(status="PASS", classification=first)
@@ -417,7 +491,11 @@ def decide(row):
 def attempt(name, job, options, tools, number, head):
     python = tools[0]
     timeout = options.part_timeout if "keys" in job else options.direct_timeout
-    argv = [str(python), "-I", "-B", "-X", "utf8", "-c", BOOT, *alethe_option(job), *job["args"]]
+    queue = alethe_option(job)
+    argv = [str(python), "-I", "-B", "-X", "utf8"]
+    if queue and options.coord_fixtures:
+        argv.extend(["-X", f"lia_coord_fixtures={options.coord_fixtures}"])
+    argv.extend(["-c", BOOT, *queue, *job["args"]])
     output = f"{name}.txt" if number == 1 else f"{name}.retry.txt"
     record = {"head": head, "argv": argv, "timeout_s": timeout, "rc": None,
               "output": output, "utc": datetime.now(timezone.utc).isoformat()}
@@ -466,18 +544,27 @@ def preflight(options, tools, report, name, retry):
 def save(folder, report):
     lines = [f"{report['status']} {report.get('reason', '')}".rstrip(), report["root"],
              subprocess.list2cmdline(report["command"])]
+    totals = {REQUIRED: 0, OPTIONAL: 0}
     if base := report.get("base_receipt"):
         lines.append(f"Python base {base['python']} {base['status']} HEAD={base['head']} "
                      f"ran={base['ran']} skipped={base['skipped']} log_sha256={base['log_sha256']}")
     for name, row in report["parts"].items():
-        lines.append(f"{name} {row['status']} {row.get('classification') or ''}".rstrip())
+        label = row.get("classification")
+        suffix = f" {label}" if label and label != row["status"] else ""
+        lines.append(f"{name} {row['status']}{suffix}")
         for item in row["attempts"]:
             lines.append("  " + " ".join(f"{key}={item.get(key)}" for key in (
                 "output", "rc", "ran", "checks", "FAIL", "skipped", "duration_s", "classification")))
             lines.append(f"  TEMP={item['environment']['TEMP']} timeout_s={item['timeout_s']}")
             for key, counts in item["suites"].items():
                 flag = " [INTEIRAMENTE PULADA]" if counts["fully_skipped"] else ""
-                lines.append(f"    {key} ran={counts['ran']} skipped={counts['skipped']}{flag}")
+                lines.append(f"    {key} ran={counts['ran']} skipped={counts['skipped']}{flag} {counts['requirement']}")
+                for skip in counts["skips"]:
+                    totals[skip["requirement"]] += 1
+                    hint = " | " + skip["enable"] if "enable" in skip else ""
+                    lines.append(f"      {skip['requirement']} {skip['test']} | {skip['reason']}{hint}")
+    report["skip_totals"] = totals
+    lines.insert(1, f"Pulos nas tentativas | {REQUIRED}={totals[REQUIRED]} {OPTIONAL}={totals[OPTIONAL]}")
     for file, data in (("preflight.json", {k: v for k, v in report.items() if k != "parts"}),
                        ("resumo.json", report)):
         (folder / file).write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -542,6 +629,10 @@ def run(options, plan):
                 checkpoint(options, report, tools, "before")
                 if options.base_receipt is not None:
                     report["base_receipt"] = base_receipt(options.base_receipt, report["before"]["head"])
+                if options.coord_fixtures is not None:
+                    options.coord_fixtures = external(options.coord_fixtures)
+                    if not options.coord_fixtures.is_dir():
+                        raise Blocked("diretório de fixtures da coordenação ausente")
                 if not options.temp_root:
                     raise EnvironmentFault("raiz de TEMP vazia ou ausente")
                 options.temp_root = external(options.temp_root)
@@ -553,6 +644,8 @@ def run(options, plan):
             report["status"] = "PASS"
         elif NOT_RUN in states:
             report["reason"] = "cobertura incompleta"
+        elif INCOMPLETE in states and "FAIL" not in states:
+            report["status"] = INCOMPLETE
         else:
             report["status"] = "FAIL"
     except Blocked as exc:
@@ -574,6 +667,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--evidence", help="nova pasta absoluta fora de Git")
     parser.add_argument("--base-receipt", help="recibo JSON externo do Python base no mesmo SHA")
+    parser.add_argument("--coord-fixtures", help="diretório externo de cópias de teste sanitizadas da coordenação")
     parser.add_argument("--temp-root", help="raiz absoluta curta fora de Git")
     parser.add_argument("--venv", type=Path, default=Path(sys.prefix))
     parser.add_argument("--node", type=Path, default=Path(shutil.which("node.exe") or "node.exe"))
@@ -614,7 +708,7 @@ def main(argv=None):
         report = {"status": "BLOCKED", "reason": reason}
         summary = "BLOCKED " + reason
     print(json.dumps(report, ensure_ascii=False) if options.json else summary)
-    return {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[report["status"]]
+    return {"PASS": 0, "FAIL": 1, "BLOCKED": 2, INCOMPLETE: 3}[report["status"]]
 
 
 if __name__ == "__main__":

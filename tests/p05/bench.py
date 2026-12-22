@@ -208,14 +208,38 @@ def _temporary_root():
         shutil.rmtree(root)
 
 
-# Únicas suítes que exercem a distribuição Alethe dentro da bancada. As fases B e a revisão
-# precisam do Python base e de metadados de fila reais: são provadas fora da bancada.
-ALETHE_SUITES = frozenset({"tests/test_coord_alethe.py", "tests/test_coord_roles.py",
-                           "tests/test_coord_roles_mutants.py"})
+# O Agendador simulado da fase B exige o Python base, inclusive nos mutantes.
+COORD_FIXTURES = {
+    "tests/test_coord_b.py": {"DESPACHO_ORIGINAL": "despachar.py"},
+    "tests/test_coord_review.py": {"DESPACHO_ORIGINAL": "despachar.py"},
+    "tests/test_coord_mutants.py": {"DESPACHO_ORIGINAL": "despachar.py", "HUB_HIGIENE": "higiene.py"},
+    "tests/test_coord_copy.py": {"COORD_QUEUE_SNAPSHOT": "snapshot-v1.json", "HUB_HIGIENE": "higiene.py"},
+}
+BASE_SUITES = frozenset(COORD_FIXTURES)
+ALETHE_SUITES = BASE_SUITES | {"tests/test_coord_alethe.py", "tests/test_coord_roles.py",
+                               "tests/test_coord_roles_mutants.py"}
+
+
+def copy_coord_fixtures(suite, target):
+    # Opção privada do verificador. Nunca descobrir a fila, o Hub ou o cadastro
+    # do host pelas variáveis de operação. Cada filho só recebe cópias locais.
+    directory = sys._xoptions.get("lia_coord_fixtures")
+    if not directory or suite not in COORD_FIXTURES:
+        return
+    source = Path(directory)
+    if not source.is_absolute() or source.resolve(strict=True) != source:
+        raise Violation("diretório de fixtures da coordenação inválido")
+    for filename in COORD_FIXTURES[suite].values():
+        path = source / filename
+        if not path.exists():
+            continue
+        if path.resolve(strict=True) != path or not path.is_file() or path.stat().st_nlink != 1:
+            raise Violation("fixture de coordenação redirecionada")
+        shutil.copyfile(path, target / filename)
 
 
 @contextmanager
-def fresh(*, alethe=False):
+def fresh(*, alethe=False, suite=None):
     """Uma raiz por check, inclusive para as provas negativas aninhadas."""
     with _temporary_root() as root, _lease(root) as ticket:
         reject_installed_hub(root)
@@ -251,6 +275,7 @@ def fresh(*, alethe=False):
             for relative in (Path("tools/alethe-queue/queue.py"), runner):
                 (target / relative).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(source.parents[2] / relative, target / relative)
+            copy_coord_fixtures(suite, target)
         paths = [str(tools)]
         for tool in ("git", "node"):
             if executable := shutil.which(tool):

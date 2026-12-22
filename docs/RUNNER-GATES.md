@@ -38,9 +38,10 @@ $resultado = $recibo | ConvertFrom-Json
 
 | Código | Estado | Interpretação |
 | --- | --- | --- |
-| 0 | `PASS` | Plano completo aprovado, SHA estável e árvore limpa. |
+| 0 | `PASS` | Plano completo, sem falhas ou pulos obrigatórios, SHA estável e árvore limpa. Pode haver pulos opcionais identificados. |
 | 1 | `FAIL` | O plano terminou com falha bloqueante. |
 | 2 | `BLOCKED` | Configuração, recursos, integridade, supervisão ou cobertura impedem aprovação. |
+| 3 | `INCOMPLETO` | O plano terminou sem outra falha, com pelo menos um teste obrigatório pulado. |
 
 Para execução, exija código 0 **e** `status == "PASS"`. Ausência de JSON válido
 bloqueia a integração. `--list --json` devolve apenas o inventário. Para investigar
@@ -71,6 +72,43 @@ Job do [supervisor do Studio](SUPERVISAO-PROCESSOS-WINDOWS.md), com entrada
 fechada e captura de stdout e stderr. Os controles internos da [bancada
 P0.5](../tests/p05/README.md) continuam ativos, inclusive as fixtures de diálogo.
 O prazo interno de 180 s do B20 permanece inalterado.
+
+### Coordenação e cópias de teste
+
+Defina `ALETHE_QUEUE_PY` com o caminho absoluto de `tools/alethe-queue/queue.py`
+da distribuição conferida. A parte 10 recebe esse caminho pelo preâmbulo.
+A bancada copia apenas o script e o `orchestrate.py` correspondente para cada
+suíte de `bench.ALETHE_SUITES`. O adaptador confere os hashes. A variável
+do filho aponta à cópia. A lista anterior excluía `coord_b`, `coord_review`,
+`coord_mutants` e `coord_copy` mesmo quando o verificador recebia o caminho.
+
+Essas quatro suítes e seus supervisores usam o `python.exe` base da venv 3.11
+com o mesmo bootstrap `-I -S -B -X utf8`, Job, TEMP e controles P0.5. A raiz
+do checkout entra em `sys.path` após os controles. O Agendador simulado exige
+Python base e consulta a existência do `pythonw.exe` irmão para compor o XML.
+A bancada admite apenas os metadados desse executável.
+
+Para os cinco casos com insumos adicionais, passe `--coord-fixtures $copias`.
+Use uma pasta absoluta exclusiva fora de Git com arquivos regulares independentes,
+previamente autorizados e sem credenciais, sessões, prompts ou dados pessoais.
+Nunca indique a fila em uso. Os nomes abaixo são fixos. A bancada só entrega
+cópias no TEMP das suítes indicadas. As variáveis privadas do host não são herdadas.
+
+| Arquivo em `$copias` | Variável na fixture | Suítes |
+| --- | --- | --- |
+| `despachar.py` | `DESPACHO_ORIGINAL` | `coord_b`, `coord_review` e um mutante em `coord_mutants`. O adaptador verifica o SHA-256. |
+| `higiene.py` | `HUB_HIGIENE` | `coord_copy` e `coord_mutants`. O Git só pode aplicar a proposta fixada de higiene na cópia descartável de `coord_copy`. |
+| `snapshot-v1.json` | `COORD_QUEUE_SNAPSHOT` | `coord_copy`. Cópia sanitizada da fila v1 com pelo menos 814 tarefas compatíveis com a fixture. |
+
+```powershell
+$env:ALETHE_QUEUE_PY = Join-Path $distFila 'tools/alethe-queue/queue.py'
+& $python -B tools/gate_runner.py --node $node --temp-root $temporarios --evidence $saida --coord-fixtures $copias
+```
+
+Consulte as [revisões e hashes dos insumos](COORDENACAO-DETERMINISTICA-EVIDENCIAS.md).
+Sem cópias, os pulos correspondentes continuam obrigatórios. Uma pasta indicada
+mas inexistente bloqueia a partida. A autorização para preparar os insumos cabe
+ao responsável pela rodada.
 
 ## Admissão e isolamento
 
@@ -149,7 +187,7 @@ Falha de supervisão ou mudança de árvore impede a repetição.
 | `resumo.txt` e `resumo.json` | Estado por parte, tentativas, rc, ran, checks, FAIL, skipped, duração, classificação, contagens por suíte e recibo opcional do Python base. O JSON inclui argv, ambiente selecionado, contadores do Job e medições. |
 | `partN.txt`, `kernel.txt` e equivalentes | Saídas da primeira tentativa em UTF-8. Repetições usam `*.retry.txt`. |
 
-### Como ler os skips
+### Como ler os pulos
 
 Em cada tentativa, `suites` associa cada chave de `CHECK_RESULT` aos resumos
 desde o marcador anterior. Nos testes diretos a chave é o nome da etapa.
@@ -160,11 +198,50 @@ execução. O total `ran` da tentativa mantém a soma de `Ran` do unittest.
 As contagens por suíte incluem também `tests` do Node. Ambos os níveis
 contabilizam skips de unittest e Node.
 
-`coverage_omitted` continua reservado a `coord_alethe`, `coord_roles` e
-`coord_roles_mutants`. Para cada uma, o marcador PASS exige contagem positiva,
-OK final, nenhum skip e saída sem truncamento. Mesmo com PASS global, confira
-`coord_b`, `coord_review` e `coord_mutants`, que podem ter omissões totais ou
-parciais na bancada. Preserve os logs para comparação por `tests/p05/skips.py`.
+O padrão é `OBRIGATORIA`, inclusive para suítes novas e testes diretos. Um único
+pulo obrigatório basta para impedir aprovação. O runner termina o plano e marca
+a parte e a rodada como `INCOMPLETO`. Uma falha explícita tem precedência, inclusive
+em suíte opcional. Bloqueios de infraestrutura e planos parciais continuam
+`BLOCKED`. O runner não repete uma parte apenas por pulo. Um recibo do Python
+base e um retry bem-sucedido não apagam uma omissão obrigatória.
+
+Os dois resumos mostram totais por categoria em todas as tentativas
+(`skip_totals` no JSON). Cada suíte tem `requirement` e uma lista `skips` com
+`test`, `reason`, `requirement` e, para cada pulo opcional, `enable`.
+`coverage_omitted` indica as suítes com pulos obrigatórios ou sem comprovação
+exigida do Alethe. As sete suítes do Alethe exigem também contagem positiva,
+OK final e saída íntegra. Saída truncada impede aprovação.
+
+O verificador pede `-v` ao unittest. O runner reconhece também TAP e o formato
+spec do Node. Se só existir a contagem, como nos logs antigos, cada pulo recebe
+um número e a indicação de detalhe ausente. Um pulo sem identificação em uma
+suíte mista permanece obrigatório. Uma contagem depois do último marcador
+aparece em `sem_suite`. Preserve os logs para comparação por `tests/p05/skips.py`.
+
+#### Integrações opcionais
+
+Somente as cinco suítes abaixo são inteiramente `OPCIONAL`. A bancada não herda
+os opt-ins. Para uma verificação externa autorizada, use Windows, Python 3.11,
+a raiz e `tests` no `PYTHONPATH` e temporários exclusivos fora de Git. Defina
+as variáveis para as cópias e ferramentas autorizadas, confira os requisitos
+do teste e execute o comando indicado no campo `enable`. O gate não inicia
+essas integrações ao receber variáveis do host.
+
+| Suíte | Entradas de ativação |
+| --- | --- |
+| `unreal_toolchain_containment` | `LIA_TEST_UNREAL_CONTAINMENT_ROOT`, `LIA_TEST_UNREAL_TEMP` e, para LPAC, `LIA_TEST_UNREAL_TOOLCHAIN_LPAC=1` |
+| `windows_msvc_containment` | `LIA_TEST_MSVC_CONTAINMENT_ROOT`, `LIA_TEST_UNREAL_WINDOWS_KITS` e, para os casos Unreal, `LIA_TEST_UNREAL_CONTAINMENT_ROOT` |
+| `unreal_mcp_live` | `LIA_TEST_UNREAL_MCP_ROOT` |
+| `unreal_pie` | `LIA_TEST_UNREAL_ROOT` |
+| `unreal_package` | `LIA_TEST_UNREAL_ROOT` |
+
+Em `unreal_build_containment`, `unreal_plugins`, `unreal_development_resources`,
+`headless` e `worker_engine`, só os métodos reais de Unreal enumerados em
+`OPTIONAL_TESTS` recebem dispensa. Os demais casos continuam obrigatórios,
+inclusive pulos por symlink, plataforma, Godot e App Server. Assim, no Windows
+o caso exclusivo de Linux em `editor_runs` por si só impede o PASS enquanto
+essa regra estiver em vigor. O runner não concede privilégios nem habilita
+provedores para eliminar pulos.
 
 ### Recibo opcional do Python base
 

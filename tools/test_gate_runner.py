@@ -24,7 +24,8 @@ BASE_RECEIPT = {"head": HEAD, "python": "3.11.8", "status": "OK", "ran": 115, "s
 HOST = dict(ram_mib=16384, commit_mib=16384, disk_mib=4096, cores=4, cpu_percent=32)
 IDLE = dict(verify_alpha=0, kernel=0, engine=0, ambiguous=0)
 JOB = {"args": ["verify_alpha.py", "--part", "1"], "keys": ["locks"]}
-OK = "Ran 21 tests in 5s\nOK (skipped=1)\nCHECK_RESULT locks PASS\nOK: parte 1/10 concluída.\n"
+OK = "Ran 21 tests in 5s\nOK\nCHECK_RESULT locks PASS\nOK: parte 1/10 concluída.\n"
+SKIPPED = OK.replace("OK\n", "OK (skipped=1)\n")
 B20 = """== C2 ==
 ERROR: test_b20_policy_and_accounts (__main__.BarrierTests)
 subprocess.TimeoutExpired: Command 'test_locks.py --worker' timed out after 180 seconds
@@ -112,11 +113,14 @@ class Rules(unittest.TestCase):
         self.assertEqual(order[-1][1], ".acl")
 
     def test_grant_user(self):
+        self.enterContext(patch.object(gate.os, "environ", {"SYSTEMROOT": str(BASE), "PRIVATE": "fake"}))
         sid = "S-1-5-21-1-2-3-1001"
         done = lambda rc, out=b"": SimpleNamespace(returncode=rc, stdout=out)
         with patch.object(gate.subprocess, "run", side_effect=[done(0, f'"pc\\u","{sid}"\r\n'.encode()), done(0)]) as run:
             gate.grant_user(BASE / "g1")
         who, icacls = (call.args[0] for call in run.call_args_list)
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs.get("env"), {"SYSTEMROOT": str(BASE)})
         self.assertEqual(Path(who[0]).name, "whoami.exe")
         self.assertEqual(Path(icacls[0]).name, "icacls.exe")
         self.assertEqual(icacls[1:], [str(BASE / "g1"), "/grant", f"*{sid}:(OI)(CI)F"])
@@ -199,10 +203,73 @@ class Rules(unittest.TestCase):
             self.assertFalse({"ALETHE_QUEUE_DIR", "HOME"} & child.keys())
             return child.get("ALETHE_QUEUE_PY")
         self.assertEqual(delivered(job), queue)
+        for key in ("coord_b", "coord_review", "coord_copy", "coord_mutants"):
+            self.assertEqual(delivered(dict(job, keys=[key])), queue)
         self.assertIsNone(delivered(job, exists=False))
         self.assertIsNone(delivered({"args": ["verify_alpha.py", "--part", "1"], "keys": ["locks"]}))
         parent["ALETHE_QUEUE_PY"] = "queue.py"
         self.assertIsNone(delivered(job))
+
+    def test_phase_b_bootstrap(self):
+        import verify_alpha
+        # Intercepta antes de criar o Job e mantém a seleção real do script.
+        env = {"TEMP": str(BASE)}
+        with (patch.object(verify_alpha, "os", SimpleNamespace(name="nt")),
+              patch.dict(sys.modules), patch.object(sys, "base_prefix", str(BASE / "base")),
+              patch.object(gate.bench, "fresh", return_value=nullcontext((BASE, env))) as fresh,
+              patch.object(Path, "exists", return_value=False),
+              patch.object(subprocess, "CREATE_NO_WINDOW", 0, create=True),
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run,
+              redirect_stdout(io.StringIO())):
+            sys.modules.pop("app", None)
+            for key in ("coord_b", "coord_copy", "coord_mutants", "coord_review", "coord_alethe", "coord"):
+                self.assertTrue(verify_alpha.run_check(key))
+                fresh.assert_called_with(alethe=key != "coord", suite=f"tests/test_{key}.py")
+                boot = gate.bench.BOOT.copy()
+                if key not in ("coord_alethe", "coord"):
+                    boot[0] = str(BASE / "base/python.exe")
+                self.assertEqual(run.call_args.args[0], [*boot, "--supervise", *boot, f"tests/test_{key}.py", "-v"])
+                self.assertIs(run.call_args.kwargs["env"], env)
+
+    def test_coord_copies_are_explicit_and_scoped(self):
+        source, target = BASE / "inputs", BASE / "scratch/alethe"
+        cases = {"coord_copy": ["snapshot-v1.json", "higiene.py"], "coord_b": ["despachar.py"],
+                 "coord_review": ["despachar.py"], "coord_mutants": ["despachar.py", "higiene.py"],
+                 "coord_alethe": [], "core": []}
+        with (patch.object(sys, "_xoptions", {}), patch.object(Path, "resolve", lambda p, **kw: p),
+              patch.object(Path, "exists", return_value=True), patch.object(Path, "is_file", return_value=True),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_nlink=1)),
+              patch.object(gate.shutil, "copyfile") as copy):
+            gate.bench.copy_coord_fixtures("tests/test_coord_copy.py", target)
+            copy.assert_not_called()
+            sys._xoptions["lia_coord_fixtures"] = str(source)
+            for key, files in cases.items():
+                copy.reset_mock()
+                gate.bench.copy_coord_fixtures(f"tests/test_{key}.py", target)
+                self.assertEqual([c.args for c in copy.call_args_list], [(source / f, target / f) for f in files])
+            with patch.object(Path, "stat", return_value=SimpleNamespace(st_nlink=2)), self.assertRaises(gate.bench.Violation):
+                gate.bench.copy_coord_fixtures("tests/test_coord_b.py", target)
+
+    def test_only_pinned_local_coord_patch(self):
+        from p05 import git_policy
+        policy = SimpleNamespace(suite="test_coord_copy", root=BASE)
+        folder = BASE / "tmp/case"
+        argv = ["apply", str(gate.ROOT / "docs/propostas/higiene-leases.patch")]
+        with (patch.object(Path, "resolve", lambda p, **kw: p),
+              patch.object(Path, "exists", return_value=False), patch.object(Path, "is_file", return_value=True),
+              patch.object(Path, "stat", return_value=SimpleNamespace(st_nlink=1)),
+              patch.object(os.path, "lexists", return_value=False)):
+            self.assertTrue(git_policy._coord_patch(policy, argv, folder))
+            self.assertFalse(git_policy._coord_patch(policy, argv, gate.ROOT))
+            self.assertFalse(git_policy._coord_patch(policy, [*argv, "--unsafe-paths"], folder))
+            with patch.object(Path, "read_bytes", return_value=b"outro"):
+                self.assertFalse(git_policy._coord_patch(policy, argv, folder))
+            with patch.object(Path, "exists", return_value=True):
+                self.assertFalse(git_policy._coord_patch(policy, argv, folder))
+            with patch.object(os.path, "lexists", return_value=True):
+                self.assertFalse(git_policy._coord_patch(policy, argv, folder))
+            policy.suite = "test_coord"
+            self.assertFalse(git_policy._coord_patch(policy, argv, folder))
 
     def test_tools(self):
         probe = ["3.11.8", str(BASE / "env"), str(BASE / "base"), *map(str, TOOLS)]
@@ -283,7 +350,9 @@ class Rules(unittest.TestCase):
 
     def test_no_false_green(self):
         record = result()
-        self.assertIsNone(gate.classify(JOB, OK + "# skipped 3\n", record, 95))
+        self.assertIsNone(gate.classify(JOB, "ℹ tests 2\nℹ skipped 0\nCHECK_RESULT locks PASS\n"
+                                        "OK: parte 1/10 concluída.\n", result(), 95))
+        self.assertEqual(gate.classify(JOB, SKIPPED + "# skipped 3\n", record, 95), "INCOMPLETO")
         self.assertEqual((record["ran"], record["skipped"], record["checks"], record["FAIL"]), (21, 4, 1, 0))
         for log in ("", OK.replace("locks", "x"), OK.split("OK: parte")[0], OK + "NÃO EXECUTADO (Node.js"):
             self.assertEqual(gate.classify(JOB, log, result(), 95), gate.UNKNOWN)
@@ -305,7 +374,8 @@ class Rules(unittest.TestCase):
                 self.fail("deveria falhar")
 
     def test_alethe_skip_is_omitted_coverage(self):
-        keys = ["coord_b", "coord_alethe", "coord_roles", "coord_roles_mutants"]
+        keys = ["coord_b", "coord_alethe", "coord_roles", "coord_roles_mutants",
+                "coord_copy", "coord_review", "coord_mutants"]
         job = {"args": ["verify_alpha.py", "--part", "10"], "keys": keys}
         good = "Ran 3 tests in 1s\n\nOK\n"
         def log(key=None, body=good):
@@ -313,15 +383,16 @@ class Rules(unittest.TestCase):
                     + "OK: parte 10/10 concluída.\n")
         self.assertIsNone(gate.classify(job, log(), result(), 95))
         skipped = "Ran 3 tests in 1s\n\nOK (skipped=1)\n"
-        self.assertIsNone(gate.classify(job, log("coord_b", skipped), result(), 95))  # não obrigatória
         cases = {"skip": skipped, "sem resumo": "", "zero": "Ran 0 tests in 0s\n\nOK\n",
                  "sem OK": "Ran 3 tests in 1s\n", "truncada": good + gate.TRUNCATED + "\n",
                  "skip antes": "OK (skipped=2)\n" + good}
-        for key in keys[1:]:
+        for key in keys:
             for name, body in cases.items():
                 with self.subTest(key=key, case=name):
+                    self.assertFalse(gate.covered(body))
                     record = result()
-                    self.assertEqual(gate.classify(job, log(key, body), record, 95), gate.PRODUCT)
+                    expected = "INCOMPLETO" if name.startswith("skip") else gate.PRODUCT
+                    self.assertEqual(gate.classify(job, log(key, body), record, 95), expected)
                     self.assertEqual(record["coverage_omitted"], [key])
 
     def test_direct_failure_and_skips(self):
@@ -329,7 +400,37 @@ class Rules(unittest.TestCase):
         log = "Ran 8 tests in 1s\nFAILED (failures=2, errors=1, skipped=2)\n"
         self.assertEqual(gate.classify({}, log, record, 95), gate.PRODUCT)
         self.assertEqual((record["FAIL"], record["skipped"]), (3, 2))
-        self.assertEqual(record["suites"], {"direct": dict(ran=8, skipped=2, fully_skipped=False)})
+        direct = record["suites"]["direct"]
+        self.assertEqual((direct["ran"], direct["skipped"], direct["fully_skipped"]), (8, 2, False))
+        self.assertEqual(len(direct["skips"]), 2)
+        self.assertEqual(gate.classify({}, "Ran 8 tests in 1s\nOK (skipped=1)\n", result(), 95), "INCOMPLETO")
+
+    def test_individual_skips(self):
+        log = ("test_um (__main__.A.test_um) ... skipped 'symlink indisponível'\n"
+               "Ran 2 tests in 1s\nOK (skipped=1)\n"
+               "ok 1 - componente # SKIP sem GPU\n# tests 2\n# skipped 1\n"
+               "﹣ janela (0.10ms) # ausente\nℹ tests 1\nℹ skipped 1\n")
+        counts = gate.suite_counts(log, "nova")
+        self.assertEqual(counts["skipped"], 3)
+        self.assertEqual([s["reason"] for s in counts["skips"]], ["symlink indisponível", "sem GPU", "ausente"])
+        self.assertEqual([s["test"] for s in counts["skips"]], ["test_um (__main__.A.test_um)", "componente", "janela"])
+        self.assertTrue(all(s["requirement"] == "OBRIGATORIA" for s in counts["skips"]))
+        self.assertEqual(gate.suite_counts(log.splitlines()[0])["skipped"], 1)
+        doc = "test_um (C.test_um)\nDocumentação ... skipped 'motivo'\n"
+        self.assertEqual(gate.suite_counts(doc)["skips"][0]["test"], "test_um (C.test_um)")
+
+    def test_mixed_opt_in(self):
+        test = "test_headless_with_real_ubt_and_pie"
+        log = f"{test} (__main__.HeadlessTests.{test}) ... skipped 'opt-in'\n" + SKIPPED.replace("locks", "headless")
+        record = result()
+        job = dict(JOB, keys=["headless"])
+        self.assertIsNone(gate.classify(job, log, record, 95))
+        counts = record["suites"]["headless"]
+        self.assertEqual(counts["requirement"], "OBRIGATORIA")
+        self.assertIn("LIA_TEST_UNREAL_ROOT", counts["skips"][0]["enable"])
+        for changed in (log.replace(test, "test_novo"), log.replace("skipped=1", "skipped=2")):
+            self.assertEqual(gate.classify(job, changed, result(), 95), "INCOMPLETO")
+        self.assertEqual(gate.classify(JOB, log.replace("headless PASS", "locks PASS"), result(), 95), "INCOMPLETO")
 
     def test_skip_boundaries(self):
         node = "ℹ tests 2\nℹ skipped 2\n"
@@ -389,7 +490,7 @@ class Workflow(unittest.TestCase):
             rc = gate.main(["--evidence", str(BASE / "report"), "--temp-root", temp, "--json",
                             "--venv", str(BASE / "env"), "--node", str(TOOLS[1]), *args])
         report = json.loads(output.getvalue())
-        self.assertEqual(rc, {"PASS": 0, "FAIL": 1, "BLOCKED": 2}[report["status"]])
+        self.assertEqual(rc, {"PASS": 0, "FAIL": 1, "BLOCKED": 2, "INCOMPLETO": 3}[report["status"]])
         self.assertIn("resumo.txt", self.files)
         self.assertIn("preflight.json", self.files)
         self.assertIn("resumo.json", self.files)
@@ -425,19 +526,68 @@ class Workflow(unittest.TestCase):
         self.plan.clear()
         self.plan["part10"] = {"args": ["verify_alpha.py", "--part", "10"], "keys": [*counts, "ui"]}
         self.replies = [(log, result())]
-        report = self.cli()
-        self.assertEqual(report["status"], "PASS")
+        report = self.cli("--retry")
+        self.assertEqual(report["status"], "INCOMPLETO")
+        self.assertEqual(report["skip_totals"], {"OBRIGATORIA": 54, "OPCIONAL": 0})
         item, = report["parts"]["part10"]["attempts"]
-        self.assertEqual(item["coverage_omitted"], [])
+        self.assertEqual(item["coverage_omitted"], ["coord_b", "coord_mutants", "coord_review", "ui"])
         self.assertEqual((item["ran"], item["skipped"]), (59, 54))
         counts["ui"] = (3, 1)
         expected = {key: dict(ran=n, skipped=s, fully_skipped=n == s) for key, (n, s) in counts.items()}
-        self.assertEqual(item.get("suites"), expected)
+        self.assertEqual(item["suites"].keys(), expected.keys())
         for key, values in expected.items():
+            self.assertEqual(len(item["suites"][key]["skips"]), values["skipped"])
+            self.assertTrue(all(s["reason"] for s in item["suites"][key]["skips"]))
             line = f"    {key} ran={values['ran']} skipped={values['skipped']}"
             if values["fully_skipped"]:
                 line += " [INTEIRAMENTE PULADA]"
-            self.assertIn(line, self.files["resumo.txt"].splitlines())
+            self.assertIn(line + " OBRIGATORIA", self.files["resumo.txt"].splitlines())
+
+    def test_optional_receipt(self):
+        variables = {"unreal_toolchain_containment": "LIA_TEST_UNREAL_CONTAINMENT_ROOT",
+                     "windows_msvc_containment": "LIA_TEST_MSVC_CONTAINMENT_ROOT",
+                     "unreal_pie": "LIA_TEST_UNREAL_ROOT", "unreal_package": "LIA_TEST_UNREAL_ROOT",
+                     "unreal_mcp_live": "LIA_TEST_UNREAL_MCP_ROOT"}
+        self.plan["part1"] = dict(JOB, keys=list(variables))
+        body = "test_real (__main__.Motor.test_real) ... skipped 'sem ferramenta'\nRan 1 test in 1s\nOK (skipped=1)\n"
+        log = "".join(f"{body}CHECK_RESULT {key} PASS\n" for key in variables) + "OK: parte 1/10 concluída.\n"
+        self.replies = [(log, result())]
+        report = self.cli()
+        self.assertEqual(report["status"], "PASS")
+        suites = report["parts"]["part1"]["attempts"][0]["suites"]
+        self.assertEqual(report["skip_totals"], {"OBRIGATORIA": 0, "OPCIONAL": 5})
+        for key, var in variables.items():
+            self.assertEqual(suites[key]["requirement"], "OPCIONAL")
+            skip, = suites[key]["skips"]
+            self.assertEqual(skip["reason"], "sem ferramenta")
+            self.assertIn(var, skip["enable"])
+            self.assertIn(f"{key} ran=1 skipped=1 [INTEIRAMENTE PULADA] OPCIONAL", self.files["resumo.txt"])
+            self.assertIn("OPCIONAL test_real (__main__.Motor.test_real) | sem ferramenta | " + skip["enable"],
+                          self.files["resumo.txt"])
+        self.replies = [(log.replace("unreal_pie PASS", "unreal_pie FAIL"), result(1))]
+        self.assertEqual(self.cli()["status"], "FAIL")
+
+    def test_new_suite_is_required(self):
+        self.plan["part1"] = dict(JOB, keys=["unreal_nova"])
+        log = "test_x (C.test_x) ... skipped 'opt-in'\n" + SKIPPED.replace("locks", "unreal_nova")
+        self.replies = [(log, result())]
+        self.assertEqual(self.cli()["status"], "INCOMPLETO")
+        self.assertIn("OBRIGATORIA test_x (C.test_x) | opt-in", self.files["resumo.txt"])
+
+    def test_coord_fixture_option(self):
+        self.plan["part1"] = dict(JOB, keys=["coord_copy"])
+        self.plan["kernel"] = {"args": ["tests/p05/test_kernel.py", "-v"]}
+        self.replies = [(OK.replace("locks", "coord_copy"), result()), ("Ran 1 test in 1s\nOK\n", result())]
+        gate.os.environ.update(ALETHE_QUEUE_PY=str(BASE / "queue.py"), COORD_QUEUE_SNAPSHOT="privado",
+                               HUB_HIGIENE="privado", DESPACHO_ORIGINAL="privado")
+        with patch.object(Path, "is_file", return_value=True), patch.object(Path, "is_dir", return_value=True):
+            report = self.cli("--coord-fixtures", str(BASE / "copies"))
+        self.assertEqual(report["status"], "PASS")
+        opt = f"lia_coord_fixtures={BASE / 'copies'}"
+        self.assertIn(opt, self.started[0][0])
+        self.assertNotIn(opt, self.started[1][0])
+        self.assertNotIn("privado", str(self.started))
+        self.assertNotIn("privado", self.files["resumo.json"])
 
     def test_base_receipt(self):
         with patch.object(Path, "read_bytes", return_value=json.dumps(BASE_RECEIPT).encode()):
@@ -449,10 +599,10 @@ class Workflow(unittest.TestCase):
 
     def test_base_cannot_cover_required(self):
         self.plan["part1"] = dict(JOB, keys=["coord_roles"])
-        self.replies = [(OK.replace("locks", "coord_roles"), result())]
+        self.replies = [(SKIPPED.replace("locks", "coord_roles"), result())]
         with patch.object(Path, "read_bytes", return_value=json.dumps(BASE_RECEIPT).encode()):
             report = self.cli("--base-receipt", str(BASE / "base.json"))
-        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["status"], "INCOMPLETO")
         self.assertEqual(report["parts"]["part1"]["attempts"][0]["coverage_omitted"], ["coord_roles"])
 
     def test_invalid_base_receipt(self):
@@ -546,7 +696,7 @@ class Workflow(unittest.TestCase):
         row = report["parts"]["part1"]
         self.assertEqual(row["classification"], gate.ENV)
         self.assertEqual([r["rc"] for r in row["attempts"]], [1, 0])
-        self.assertEqual([r["suites"]["locks"]["skipped"] for r in row["attempts"]], [0, 1])
+        self.assertEqual([r["suites"]["locks"]["skipped"] for r in row["attempts"]], [0, 0])
         self.assertEqual(self.files["part1.txt"], B20)
         self.assertEqual(self.files["part1.retry.txt"], OK)
         self.assertEqual(self.started[0][0], self.started[1][0])
@@ -562,6 +712,14 @@ class Workflow(unittest.TestCase):
             report = self.cli("--retry")
             self.assertEqual(report["parts"]["part1"]["classification"], expected)
             self.assertEqual(report["status"], "FAIL")
+
+    def test_skips_and_retry(self):
+        self.replies = [(B20, result(1)), (SKIPPED, result())]
+        self.assertEqual(self.cli("--retry")["status"], "INCOMPLETO")
+        self.replies = [(B20.replace("errors=1", "errors=1, skipped=1"), result(1)), (OK, result())]
+        report = self.cli("--retry")
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["skip_totals"]["OBRIGATORIA"], 1)
 
     def test_repeat_is_product(self):
         self.replies = [(B20, result(1)), (B20, result(1))]
@@ -626,6 +784,7 @@ class Mutants(unittest.TestCase):
             ("scratch", "probe.write_bytes(b\"ok\")", "raise PermissionError", Rules.test_temp_length_and_write),
             ("scratch", "    grant_user(folder)\n", "    pass\n", Rules.test_scratch_grants_owner_rights),
             ("grant_user", "(OI)(CI)F", "(OI)(CI)M", Rules.test_grant_user),
+            ("grant_user", '"WINDIR", "SYSTEMDRIVE"', '"WINDIR", "SYSTEMDRIVE", "PRIVATE"', Rules.test_grant_user),
             ("exclusive", "== 183", "== 0", Rules.test_exclusive),
             ("environment", '"TEMP", "TMP"', '"TEMP", "TMP", "GEMINI_API_KEY"', Rules.test_environment),
             ("alethe_option", 'return ["--alethe-queue=" + queue]', 'return []', Rules.test_alethe_reaches_the_delivered_child),
@@ -641,8 +800,14 @@ class Mutants(unittest.TestCase):
             ("suite_counts", "TRUNCATED not in segment", "True", Rules.test_skip_boundaries),
             ("classify", "start = found.end()", "start = 0", Workflow.test_suite_skips),
             ("environment", 'if not env.get("SYSTEMROOT"):', 'if False:', Rules.test_missing_systemroot),
-            ("classify", "if omitted:", "if False:", Rules.test_alethe_skip_is_omitted_coverage),
-            ("classify", 'found.group(1) in ALETHE_REQUIRED and found.group(2)', 'found.group(2)', Rules.test_alethe_skip_is_omitted_coverage),
+            ("skip_details", "OPTIONAL_TESTS.get((key, method))", "None", Rules.test_mixed_opt_in),
+            ("skip_details", "total + 1", "total", Rules.test_mixed_opt_in),
+            ("skip_details", "reason=reason", 'reason="sem motivo"', Rules.test_individual_skips),
+            ("classify", "if invalid:", "if False:", Rules.test_alethe_skip_is_omitted_coverage),
+            ("classify", "key in ALETHE_REQUIRED and ", "", Rules.test_no_false_green),
+            ("classify", "INCOMPLETE if omitted else None", "None", Workflow.test_new_suite_is_required),
+            ("classify", 's["requirement"] == REQUIRED', "True", Workflow.test_optional_receipt),
+            ("classify", 's["requirement"] == REQUIRED', 'counts["fully_skipped"]', Workflow.test_new_suite_is_required),
             ("query", "if result.returncode:", "if False:", Rules.test_git_and_processes),
             ("revision", "--untracked-files=all", "--untracked-files=no", Rules.test_git_and_processes),
             ("processes", "SELECT ProcessId FROM", "SELECT * FROM", Rules.test_git_and_processes),
@@ -653,20 +818,25 @@ class Mutants(unittest.TestCase):
             ("supervise", 'record["locks_end_s"] = round', 'record["locks_end_s"] = 1 + round',
              Rules.test_supervisor),  # stdout
             ("classify", ">= cpu_limit", ">= 90", Rules.test_evidence),
+            ("classify", "if not omitted and (b20", "if (b20", Workflow.test_skips_and_retry),
             ("classify", '== job["keys"]', '!= []', Rules.test_no_false_green),
             ("decide", "in (None, ENV)", "in (None, ENV, UNKNOWN)", Workflow.test_no_retry_or_no_proof),
             ("decide", 'classification=PRODUCT', 'classification=ENV', Workflow.test_repeat_is_product),
             ("attempt", "options.part_timeout", "options.direct_timeout", Workflow.test_receipt),
+            ("attempt", "if queue and options.coord_fixtures:", "if options.coord_fixtures:", Workflow.test_coord_fixture_option),
             ("checkpoint", 'state["head"] != report["before"]["head"]', 'False', Workflow.test_changed),
             ("preflight", 'info["git"] != report["before"]', 'False', Workflow.test_retry_needs_same_clean_head),
             ("preflight", 'any(info["active"].values())', 'False', Workflow.test_active),
             ("save", '"resumo.txt"', '"incompleto.txt"', Workflow.test_receipt),
             ("save", " [INTEIRAMENTE PULADA]", "", Workflow.test_suite_skips),
+            ("save", 'if "enable" in skip', 'if False', Workflow.test_optional_receipt),
             ("save", 'report.get("base_receipt")', "None", Workflow.test_base_receipt),
             ("schedule", "if options.retry and not retry:", "if False:", Workflow.test_retry),
             ("run", 'elif NOT_RUN in states:', 'elif False:', Workflow.test_invalid_and_partial),
+            ("run", 'elif INCOMPLETE in states', 'elif False', Workflow.test_new_suite_is_required),
             ("run", "if options.base_receipt is not None:", "if False:", Workflow.test_base_receipt),
             ("main", '"PASS": 0', '"PASS": 1', Workflow.test_receipt),
+            ("main", 'INCOMPLETE: 3', 'INCOMPLETE: 0', Workflow.test_new_suite_is_required),
         ]
         actual = {name for name, fn in inspect.getmembers(gate, inspect.isfunction)
                   if fn.__module__ == gate.__name__}
