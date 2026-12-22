@@ -1,0 +1,209 @@
+"""Bancada da janela. Não abre o desktop nem consulta um provedor."""
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from tools import homologa_janela as h
+
+
+class Supervisor(unittest.TestCase):
+    def test_reject_git_and_missing_profile(self):
+        with self.assertRaises(RuntimeError):
+            h.external(h.REPO / "tools")
+        env = h.environment(h.REPO, Path("system"), Path("git/bin/git.exe"))
+        self.assertFalse({"CODEX_HOME", "CLAUDE_CONFIG_DIR", "NVM_HOME", "PYTHONPATH",
+                          "HTTP_PROXY", "HTTPS_PROXY"} & env.keys())
+        for key in ("HOME", "USERPROFILE", "TEMP", "APPDATA", "LOCALAPPDATA", "LIA_PROJECTS_DIR"):
+            self.assertTrue(Path(env[key]).is_relative_to(h.REPO))
+        with self.assertRaises(RuntimeError):
+            h.check_paths(h.REPO, dict(env, USERPROFILE="outro"))
+
+    def test_timeout_failure_and_orphan_never_pass(self):
+        for result, active, error in [(TimeoutError(), 0, TimeoutError), (7, 0, RuntimeError),
+                                      (0, 1, RuntimeError), (0, None, RuntimeError)]:
+            job = Mock()
+            if isinstance(result, Exception):
+                job.wait.side_effect = result
+            else:
+                job.wait.return_value = {"exit_code": result}
+            job.resource_usage.return_value = {"job_active_processes": active}
+            report = {"processos": {}}
+            with self.assertRaises(error):
+                h.finish(job, "teste", report, 3)
+            job.close.assert_called_once()
+            self.assertEqual(report["processos"]["teste"]["job_active_processes"], active)
+
+    def test_confirmation_only_for_source_step_and_own_window(self):
+        window = Mock()
+        window.native.Handle.ToInt64.return_value = 17
+        journey = h.Journey(window, h.REPO, "fonte")
+        text = "Aceitar a entrega de Atlas? Arquivos guia.md. Diff SHA-256 " + "a" * 64
+        full = text + "\n\nPrévia SHA-256 " + "b" * 64
+        with self.assertRaises(RuntimeError):
+            journey.confirm(17, full)
+        journey.stage = "aceite"
+        for handle, message in [(16, full), (17, text), (17, full.replace("Atlas", "Outro"))]:
+            with self.assertRaises(RuntimeError):
+                journey.confirm(handle, message)
+        journey.confirm(17, full)
+        with self.assertRaises(RuntimeError):
+            journey.confirm(17, full)
+        for phase in ("reabrir", "pacote"):
+            other = h.Journey(window, h.REPO, phase)
+            other.stage = "aceite"
+            with self.assertRaises(RuntimeError):
+                other.confirm(17, full)
+
+    def test_second_instance_then_restart(self):
+        jobs = [Mock() for _ in range(3)]
+        for job in jobs:
+            job.wait.return_value = {"exit_code": 0}
+            job.resource_usage.return_value = {"job_active_processes": 0}
+        report = {"processos": {}}
+        with patch("app.lia.engine_process.start", side_effect=jobs) as start, \
+                patch.object(Path, "exists", return_value=True), patch.object(Path, "touch") as touch:
+            h.source(h.REPO, {}, report)
+        self.assertEqual([call.args[0][-1] for call in start.call_args_list], ["fonte", "segunda", "reabrir"])
+        self.assertEqual(list(report["processos"]), ["segunda", "fonte", "reabrir"])
+        touch.assert_called_once_with(exist_ok=False)
+
+    def test_package_requires_human_and_never_injects_source(self):
+        for code in [0, h.GATE_HUMANO]:
+            job = Mock()
+            job.wait.return_value = {"exit_code": code}
+            job.resource_usage.return_value = {"job_active_processes": 0}
+            with patch("app.lia.engine_process.start", return_value=job) as start, \
+                    patch.object(Path, "is_file", return_value=True):
+                args = h.REPO, {"SYSTEMROOT": "system"}, {"processos": {}}, Path("LiaStudio.exe")
+                if code:
+                    h.package(*args)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        h.package(*args)
+                command = start.call_args.args[0]
+                self.assertEqual(command[-1], "LiaStudio.exe")
+                self.assertTrue(command[-2].endswith("homologa_pacote.ps1"))
+                self.assertNotIn("--filho", command)
+        script = h.TOOL.with_name("homologa_pacote.ps1").read_text(encoding="utf-8")
+        self.assertNotIn("confirm_in_window", script)
+        self.assertNotIn("Invoke()", script.split("$card.GetCurrentPattern")[1].split(".Invoke()", 1)[1])
+        self.assertIn("exit 3", script)
+
+    def test_ui_actions_are_scoped_to_dom_and_persistence_is_read_only(self):
+        window = Mock()
+        window.evaluate_js.return_value = True
+        replay = h.Journey(window, h.REPO, "reabrir")
+        with patch.object(replay, "record") as record:
+            replay.run()
+        self.assertEqual(record.call_args.args, ("persistencia",))
+        program = "\n".join(c.args[0] for c in window.evaluate_js.call_args_list)
+        self.assertIn("has('Concluída')", program)
+        self.assertIn("has('Guia criado.')", program)
+        for operation in ("fetch(", "/api/", "click(send)", "document.cookie", "localStorage"):
+            self.assertNotIn(operation, program)
+
+    def test_source_requires_all_four_confirmations_and_both_small_window_checks(self):
+        window = Mock()
+        window.native.Handle.ToInt64.return_value = 17
+        prompts = {
+            "adotar": "Vincular Perfil do Studio de Codex como Conta do Studio?",
+            "mensagem": "Atlas (teste). Conta do Studio. Somente leitura do projeto.",
+            "autorizar": "Atlas (teste). Conta do Studio. Leitura e edição apenas de guia.md.",
+            "aceite": "Aceitar a entrega de Atlas? Arquivos guia.md. Diff SHA-256 " + "d" * 64,
+        }
+        for missing in (None, "aceite"):
+            journey = h.Journey(window, h.REPO, "fonte")
+
+            def evaluate(script):
+                self.assertNotIn("/api/", script)
+                phase = journey.stage
+                if phase != missing and phase in prompts and phase not in journey.consents:
+                    journey.confirm(17, prompts[phase] + "\n\nPrévia SHA-256 " + "a" * 64)
+                return True
+
+            window.evaluate_js.side_effect = evaluate
+            with patch.object(journey, "record") as record, patch.object(Path, "touch"), \
+                    patch.object(Path, "exists", side_effect=lambda: journey.stage == "abrir"):
+                if missing:
+                    with self.assertRaises(RuntimeError):
+                        journey.run()
+                else:
+                    journey.run()
+                self.assertEqual([item.args[0] for item in record.call_args_list], [
+                    "abrir", "segunda-recusada", "contas", "adotar", "nome", "criar", "janela-760",
+                    "selecionar", "mensagem", "conversa-760", "plano", "autorizar", "andamento", "diff", "aceite"])
+                window.resize.assert_any_call(760, 700)
+
+    if os.name == "nt":
+        def test_fake_cli_accepts_only_fixture_commands(self):
+            from app.lia import agent_runtime, agent_accounts, engine_process
+            from app.lia.env_contract import Profile, env_for
+
+            root = Path.cwd() / ("tmp-homologa-" + uuid.uuid4().hex)
+            root.mkdir()
+            self.addCleanup(shutil.rmtree, root)
+            git = Path(shutil.which("git.exe")).resolve(strict=True)
+            env = h.prepare(root, git)
+            exe = str(root / "bin/codex.exe")
+            profile = root / "local/LiaStudio/AgentProfiles" / ("a" * 24) / ("b" * 32)
+            scoped = env_for(Profile.AGENT, env, {"CODEX_HOME": str(profile)})
+
+            def call(argv, cwd, stdin=None):
+                return engine_process.run_command(argv, cwd=cwd, env=scoped, timeout=15, input_data=stdin)
+
+            status = [exe, *agent_accounts.codex_config(), "app-server", "--listen", "stdio://"]
+            data = b'{"id":1,"method":"account/read"}\n'
+            result = call(status, profile, data)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(json.loads(result.stdout)["result"]["account"]["type"], "chatgpt")
+            process = engine_process.start(status, profile, scoped, stdin_pipe=True)
+            try:
+                rpc = agent_accounts._Rpc(process, supervised=True)
+                verified = agent_accounts._read_codex_status(rpc)
+                self.assertEqual(verified["state"], "connected")
+                self.assertEqual(verified["models"][0]["id"], "fixture")
+                self.assertEqual(len(verified["limits"]), 2)
+                self.assertFalse(verified["extra_credits_reported"])
+            finally:
+                process.close()
+            self.assertEqual(process.resource_usage()["job_active_processes"], 0)
+            self.assertNotEqual(call(status, profile, b'{"id":2,"method":"unknown"}\n').returncode, 0)
+            self.assertNotEqual(call(status, root, data).returncode, 0)
+            project = root / "home/Documents/Projetos Lia/Atlas"
+            project.mkdir(parents=True)
+            task = root / "store/atlas/agent_worktrees" / ("c" * 12)
+            task.mkdir(parents=True)
+
+            def script(cwd, prompt, mode):
+                return agent_runtime.build_argv("codex", exe, prompt, mode, cwd, budget=0,
+                                                effort="", managed=True)
+
+            aid = "d" * 32
+            question = "Conversa em modo leitura. Vamos preparar um guia"
+            reply = call(script(project, question, "read_only"), project)
+            self.assertEqual(reply.returncode, 0)
+            self.assertEqual(agent_runtime.final_text("codex", reply.stdout.decode(), ""), "Podemos montar o guia.")
+            prompt = 'Como Principal, proponha uma tarefa. "account_id": "' + aid + '" Escreva o guia de teste'
+            plan = call(script(project, prompt, "read_only"), project)
+            self.assertEqual(plan.returncode, 0)
+            answer = json.loads(json.loads(plan.stdout.splitlines()[1])["item"]["text"])
+            self.assertEqual(answer["account_id"], aid)
+            self.assertEqual(answer["paths"], ["guia.md"])
+            bad = script(project, "Criar guia.md", "edit")
+            self.assertNotEqual(call(bad, project).returncode, 0)
+            self.assertFalse((project / "guia.md").exists())
+            cmd = script(task, "Criar guia.md", "edit")
+            self.assertNotEqual(call(cmd + ["outra coisa"], task).returncode, 0)
+            self.assertEqual(call(cmd, task).returncode, 0)
+            self.assertEqual((task / "guia.md").read_bytes(), b"# Atlas\n")
+            self.assertNotEqual(call(cmd, task).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -29,7 +29,7 @@ const principal = {agent: "codex", account_id: "a", effort: "", model: ""};
 const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
-async function fixture({empty, denied, claude, turns = []} = {}) {
+async function fixture({empty, denied, claude, profile = "Pessoal", turns = []} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
   const composer = input.parentElement = new Node("section");
@@ -41,7 +41,7 @@ async function fixture({empty, denied, claude, turns = []} = {}) {
     revision: "rev", configured: ["chat"], options: [{account_id: "a", reason: null}]};
   const setup = {owner: "ready", next: empty ? "account" : "ready", clis: [{agent: "codex", available: true}],
     accounts: empty ? [] : [{agent: "codex", id: "a", name: "Oficina"}],
-    discoverable_accounts: empty ? [{ref: "opaque", label: "Pessoal", agent: "codex", busy: false},
+    discoverable_accounts: empty ? [{ref: "opaque", label: profile, agent: "codex", busy: false},
       {ref: "other", label: "Outra", agent: "codex", busy: true}] : []};
   if (claude) {
     setup.accounts.unshift({agent: "claude", id: "c", name: "Claude"});
@@ -72,9 +72,28 @@ async function fixture({empty, denied, claude, turns = []} = {}) {
       constructor(label, value) { super("option"); this.value = value; this.textContent = label; }
     }, LiaV2: {button: text => Object.assign(new Node("button"), {textContent: text})}});
   await window.LiaConversation.mount("p", {draft: "Organize"});
-  return {root, calls, input, send, mode: composer.all.find(n => n.tag === "select"), composer,
-    find: label => root.all.find(n => n.textContent === label)};
+  return {root, calls, input, send, mode: composer.all.find(n => n.tag === "select"), composer, window,
+    find: label => root.all.find(n => n.tag === "button" && n.children.some(c => c.textContent === label)) ||
+      root.all.find(n => n.textContent === label)};
 }
+
+test("Sem conta, só rascunho, cartões com nome legível antes do login e modelos locais", async () => {
+  const {input, send, mode, root, calls, find} = await fixture({empty: true, profile: "Perfil do Studio abc123"});
+  assert.equal(input.value, "Organize");
+  input.value = "Texto ainda não enviado";
+  input.oninput();
+  input.onkeydown({key: "Enter", ctrlKey: true, preventDefault() {}});
+  assert.ok(!input.disabled && send.disabled && mode.hidden);
+  assert.equal(input.value, "Texto ainda não enviado");
+  assert.ok(calls.every(c => c[0] === "GET"));
+  const card = find("Usar conta existente");
+  assert.equal(card.tag, "button");
+  assert.ok(card.contains(find("Codex · Conta do Studio")));
+  assert.ok(!root.all.some(n => /abc123/.test(n.textContent)));
+  const index = label => root.all.indexOf(find(label));
+  assert.ok(index("Usar conta existente") < index("Entrar com Codex"));
+  assert.ok(index("Entrar com Codex") < index("Buscar modelos locais"));
+});
 
 test("Conta ocupada, adoção por referência e consentimento único", async () => {
   const {find, calls, send} = await fixture({empty: true});
@@ -90,10 +109,33 @@ test("Conta ocupada, adoção por referência e consentimento único", async () 
   assert.equal(requests.length, 3);
 });
 
+test("No Início a adoção vem antes do projeto, com a mesma confirmação da janela", async () => {
+  const {window, calls} = await fixture({empty: true, profile: "Perfil do Studio abc123"});
+  const panel = window.LiaConversation.homeAccounts();
+  panel.open = true;
+  await panel.ontoggle();
+  const choice = panel.all.find(n => n.textContent === "Codex · Conta do Studio").parentElement;
+  assert.equal(choice.tag, "button");
+  const pending = choice.click();
+  await Promise.resolve();
+  assert.ok(choice.disabled);
+  await pending;
+  assert.deepEqual(calls.filter(c => c[0] === "POST").map(c => c[2]), [
+    {ref:"opaque", name:"Conta do Studio"},
+    {action:"adopt_account", subject_digest:"d"},
+    {ref:"opaque", name:"Conta do Studio", consent_id:"native"},
+  ]);
+  assert.ok(panel.all.some(n => n.textContent.includes("Conta vinculada.")));
+  assert.ok(panel.children[0].focused);
+});
+
 test("Claude exige terminal antes do envio e Codex continua elegível mesmo em segundo lugar", async () => {
   for (const claude of ["only", "both"]) {
     const {root, mode, calls} = await fixture({claude});
-    assert.ok(root.all.some(node => node.textContent.includes("Claude por assinatura exige o terminal interativo")));
+    const warning = () => root.all.some(node => node.textContent.includes("Claude por assinatura exige o terminal interativo"));
+    assert.equal(warning(), false);
+    await root.all.find(n => n.textContent === "Como usar Claude").parentElement.click();
+    assert.ok(warning());
     assert.equal(mode.options.some(o => o.value === "task"), claude === "both");
     assert.ok(calls.every(c => c[0] === "GET"));
   }
@@ -102,7 +144,7 @@ test("Claude exige terminal antes do envio e Codex continua elegível mesmo em s
 test("A conta selecionada configura os papéis pela janela, sem trocar o provedor em silêncio", async () => {
   const {find, calls} = await fixture({claude: "both"});
   assert.ok(!calls.some(c => c[0] === "PUT"));
-  await find("Usar para conversa, Principal, tarefas").click();
+  await find("Conversar, planejar e executar tarefas").click();
   const updates = calls.filter(c => c[0] === "PUT");
   assert.equal(updates.length, 1);
   assert.deepEqual(updates[0], ["PUT", "/api/preferences/roles", {
