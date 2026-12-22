@@ -33,17 +33,34 @@ def _digest_owner_token(token):
 def enroll_owner(root):
     token = secrets.token_urlsafe(32)
     with claim(root, ("127.0.0.1", 0)) as check_root:
-        path = root / OWNER_VERIFIER
         check_root()
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            raise StorageError("este armazenamento já tem uma credencial do proprietário; use --reset-owner se a perdeu") from None
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(_digest_owner_token(token))
-            stream.flush()
-            os.fsync(stream.fileno())
+        _create_verifier(root, _digest_owner_token(token))
     return token
+
+
+def _create_verifier(root, data):
+    try:
+        fd = os.open(root / OWNER_VERIFIER, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise StorageError("este armazenamento já tem uma credencial do proprietário; use --reset-owner se a perdeu") from None
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def ensure_desktop_owner(root):
+    """Under the runtime's exclusive claim. Never return or retain a new bearer."""
+    credential = owner_credential(root)
+    if credential is None:
+        # A fresh generation also invalidates grants orphaned by a missing verifier.
+        record = {"version": 3, "generation": secrets.token_hex(16),
+                  "verifier": _digest_owner_token(secrets.token_urlsafe(32)).decode("ascii")}
+        _create_verifier(root, json.dumps(record).encode("ascii"))
+        credential = owner_credential(root)
+    if credential is None:
+        raise StorageError("verificador local do proprietário ausente")
+    return credential
 
 
 def _owner_file(root):
@@ -58,8 +75,8 @@ def _owner_file(root):
     return path, info
 
 
-def owner_credential(root):
-    """Read the legacy digest or the atomically rotated digest and grant generation."""
+def owner_credential(root, *, terminal=False):
+    """V1/V2 have a terminal bearer. V3 is an automatically enrolled desktop."""
     found = _owner_file(root)
     if found is None:
         return None
@@ -75,15 +92,18 @@ def owner_credential(root):
     except (ValueError, RecursionError):
         raise StorageError("verificador local do proprietário inválido") from None
     if (len(value) > MAX_INFO or type(record) is not dict or record.keys() != {"version", "verifier", "generation"}
-            or record["version"] != 2 or not isinstance(record["verifier"], str)
+            or type(record["version"]) is not int or record["version"] not in (2, 3)
+            or not isinstance(record["verifier"], str)
             or not re.fullmatch(r"[0-9a-f]{64}", record["verifier"])
             or not isinstance(record["generation"], str) or not OWNER_GENERATION.fullmatch(record["generation"])):
         raise StorageError("verificador local do proprietário inválido")
+    if terminal and record["version"] == 3:
+        return None
     return record["verifier"].encode("ascii"), record["generation"]
 
 
-def owner_verifier(root):
-    credential = owner_credential(root)
+def owner_verifier(root, *, terminal=False):
+    credential = owner_credential(root, terminal=terminal)
     return credential[0] if credential else None
 
 

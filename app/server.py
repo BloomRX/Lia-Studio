@@ -23,6 +23,7 @@ from .lia import app_discovery, asset_requests, assets, bootstrap, combo_canary,
 from .lia import agent_accounts, agent_budget, animation_authoring, forge_animation, headless, local_server, project_source, resource_catalog, unreal_development_resources, unreal_plugins
 from .lia import coordination_profiles, hygiene_report, preferences
 from .lia.env_contract import owner_guard, redact
+from .lia.desktop_session import DesktopSession
 from .lia.kernel import KernelError
 from .lia.storage import (FieldError, PREFERENCES_FILE, ProjectTransitionError, RECOVERY_ACTION, Storage, StorageError,
                           resolve_root, storage_id)
@@ -102,7 +103,7 @@ def _read_body(handler) -> Dict[str, Any]:
         return {}
     raw = handler.rfile.read(length)
     try:
-        if _is_roles_route(handler):
+        if _is_roles_route(handler) or _desktop(handler):
             from .lia.coord.policy import _unique
             value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
         else:
@@ -153,16 +154,76 @@ def _local_engine_access(handler):
             and handler.client_address[0] == "127.0.0.1")
 
 
+def _desktop(handler):
+    session = getattr(getattr(handler, "server", None), "desktop_session", None)
+    return session if isinstance(session, DesktopSession) else None
+
+
+def _window(handler):
+    session = _desktop(handler)
+    if (session and _local_engine_access(handler) and not getattr(handler.server, "coordinator_only", False)
+            and session.authenticated(handler.headers)):
+        return session
+    return None
+
+
+def _require_window(handler):
+    session = _window(handler)
+    if not session:
+        raise FieldError("Authorization", "operação reservada à janela local", "sessão do Lia Studio",
+                         "abra a janela do Lia Studio", status=403)
+    return session
+
+
+def _bearer(handler):
+    return (_local_engine_access(handler) and local_server.owner_authorized(
+        handler.headers.get("Authorization"), getattr(handler.server, "owner_verifier", None)))
+
+
 def _require_local_owner(handler):
-    if not _local_engine_access(handler) or not local_server.owner_authorized(
-            handler.headers.get("Authorization"), getattr(handler.server, "owner_verifier", None)):
+    if not _window(handler) and not _bearer(handler):
         raise FieldError("Authorization", "operação reservada ao proprietário local", "credencial Bearer do proprietário",
                          "use o terminal privado do proprietário e a credencial configurada neste armazenamento", status=403)
 
 
 def _require_policy_owner(handler, pid):
-    if headless.coordinator_required(storage, pid):
+    if _desktop(handler) or headless.coordinator_required(storage, pid):
         _require_local_owner(handler)
+
+
+def _consent(handler, body):
+    """Terminal keeps its bearer contract. Only the window can present native consent."""
+    if _bearer(handler):
+        return None
+    window = _require_window(handler)
+    if "consent_id" in body and not agent_accounts.valid_id(body["consent_id"]):
+        raise StorageError("identificador de confirmação inválido")
+    consent_id = body.pop("consent_id", None)
+
+    def gate(action, subject, message, *, preview_only=False, require=False):
+        if preview_only and consent_id is not None:
+            raise StorageError("confirme a política com a revisão da prévia")
+        return window.gate(action, subject, message, consent_id, require=require, implicit=not preview_only)
+
+    return gate
+
+
+def _setup(handler):
+    session = _require_window(handler)
+    clis = agent_runtime.discover_clis()
+    accounts = agent_accounts.list_accounts(storage, clis)["accounts"]
+    ready = any(a["enabled"] and a["subscription_only"] and a["agent"] in clis
+                and (a["last_verification"] or {}).get("state") == "connected" for a in accounts)
+    ready_owner = session.credential == local_server.owner_credential(storage.projects_dir)
+    return {"owner": "ready" if ready_owner else "needs_consent",
+            "clis": [{"agent": agent, "available": agent in clis,
+                      "reason": None if agent in clis else
+                      f"{label} não encontrado. Confira o executável local, o PATH e a instalação npm ou nvm."}
+                     for agent, label in agent_runtime.AGENTS.items()],
+            "accounts": accounts,
+            "discoverable_accounts": agent_accounts.discoverable(storage, session.ref_key),
+            "next": "account" if not ready else "ready" if any(
+                not p.get("archived") for p in storage.list_projects()) else "project"}
 
 
 def _inspect_forge_source(handler) -> None:
@@ -452,14 +513,12 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             return {"error": "autorizações exigem o Studio local em loopback"}, 403
         if sub == ["approvals"] and method == "POST":
             if body.get("action") == headless.DEVELOPMENT:
-                _require_local_owner(handler)
-                return headless.grant_development(storage, pid, body)
+                return headless.grant_development(storage, pid, body, consent=_consent(handler, body))
             return headless.request_approval(storage, pid, body)
         if method == "GET" and len(sub) <= 2:
             return headless.approval_status(storage, pid, sub[1] if len(sub) == 2 else None)
         if len(sub) == 2 and method == "PUT":
-            _require_local_owner(handler)
-            return headless.decide_approval(storage, pid, sub[1], body)
+            return headless.decide_approval(storage, pid, sub[1], body, consent=_consent(handler, body))
         raise StorageError("rota de autorizações desconhecida")
 
     if sub == ["context"] and method == "GET":
@@ -494,10 +553,10 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
                 return agent_runtime.get_config(storage, pid)
             if method == "PUT":
                 _require_policy_owner(handler, pid)
-                return agent_runtime.save_config(storage, pid, body)
+                consent = _consent(handler, body) if _desktop(handler) else None
+                return agent_runtime.save_config(storage, pid, body, consent=consent)
         if method == "PUT" and sub == ["agent-runtime", "parallel-edits"]:
-            _require_local_owner(handler)
-            return agent_runtime.set_parallel_edits(storage, pid, body)
+            return agent_runtime.set_parallel_edits(storage, pid, body, consent=_consent(handler, body))
         if sub == ["agent-runs"]:
             if method == "GET":
                 return {"runs": agent_runtime.list_runs(storage, pid)}
@@ -521,8 +580,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "POST" and sub[2:] == ["editor"]:
                 return headless.editor_operation(storage, pid, sub[1], body)
             if method == "PUT" and sub[2:] == ["owner-review"]:
-                _require_local_owner(handler)
-                return headless.accept_as_owner(storage, pid, sub[1], body)
+                return headless.accept_as_owner(storage, pid, sub[1], body, consent=_consent(handler, body))
             if method == "POST" and sub[2:] == ["continue"]:
                 return headless.resume(storage, pid, sub[1], body), 201
             if method == "POST" and sub[2:] == ["unreal"]:
@@ -546,7 +604,21 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "POST" and sub[2:] == ["cancel"]:
                 return agent_runtime.cancel(storage, pid, sub[1], body)
             if method == "POST" and sub[2:] == ["review"]:
-                if getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid):
+                scoped = getattr(handler.server, "coordinator_only", False) or headless.coordinator_required(storage, pid)
+                if not scoped and (_desktop(handler) or body.get("decision") == "accept"):
+                    _require_local_owner(handler)
+                if (_desktop(handler) and not _bearer(handler) and body.get("decision") == "accept"
+                        and (not scoped or "Cookie" in handler.headers)):
+                    consent = _consent(handler, body)
+                    with storage.stage_lock:
+                        run = agent_runtime.get_run(storage, pid, sub[1])
+                        preview = headless.delivery_consent(consent, pid, sub[1], run, body,
+                                                            "technical_review" if scoped else "accept_delivery")
+                        if preview:
+                            return preview
+                        review = headless.review_edit if scoped else agent_runtime.review
+                        return review(storage, pid, sub[1], body)
+                if scoped:
                     return headless.review_edit(storage, pid, sub[1], body)
                 return agent_runtime.review(storage, pid, sub[1], body)
         raise StorageError("rota do Agent Runtime desconhecida")
@@ -775,6 +847,17 @@ def _coordinator_mutation(server, parts):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def end_headers(self):
+        if _desktop(self):
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; "
+                             "frame-ancestors 'none'; base-uri 'none'; "
+                             "form-action 'self'; connect-src 'self'; img-src 'self' data: blob:; "
+                             "object-src 'none'; frame-src 'none'; script-src 'self' 'unsafe-inline'")
+        super().end_headers()
+
     def log_message(self, *args):  # silencia logs verbosos
         pass
 
@@ -815,8 +898,17 @@ class Handler(BaseHTTPRequestHandler):
                 linked = project_source.link(storage, body)
                 return linked, 201 if linked["created"] else 200
             if parts == ["api", "headless", "development-policy"] and method == "POST":
-                _require_local_owner(self)
-                return headless.development_policy(storage, body)
+                return headless.development_policy(storage, body, consent=_consent(self, body))
+            if parts == ["api", "setup"] and method == "GET":
+                return _setup(self), 200
+            if parts == ["api", "setup", "accounts", "adopt"] and method == "POST":
+                window = _require_window(self)
+                return agent_accounts.adopt(storage, body, agent_runtime.discover_clis(), window.ref_key,
+                                            _consent(self, body))
+            if parts == ["api", "consents"] and method == "POST":
+                return _require_window(self).request(body), 200
+            if len(parts) == 3 and parts[:2] == ["api", "consents"] and method == "GET":
+                return _require_window(self).status(parts[2]), 200
             if parts == ["api", "supervision", "hygiene"] and method == "GET":
                 if not _local_engine_access(self):
                     return {"error": "o relatório de higiene exige o Studio local em loopback"}, 403
@@ -1081,23 +1173,37 @@ class Handler(BaseHTTPRequestHandler):
     def _route_admitted(self):
         # No modo local, recusar Host externo evita acesso por DNS rebinding.
         # HOST=0.0.0.0 é opt-in para preview/rede confiável.
-        host = self.headers.get("Host", "").split(":")[0].lower()
-        if self.server.server_address[0] == "127.0.0.1" and host not in ("localhost", "127.0.0.1"):
+        desktop = _desktop(self)
+        address, port = self.server.server_address[:2]
+        hosts = self.headers.get_all("Host", [])
+        host = self.headers.get("Host", "")
+        allowed = {f"127.0.0.1:{port}"} if desktop else {f"localhost:{port}", f"127.0.0.1:{port}", "127.0.0.1", "localhost"}
+        if (len(hosts) != 1 or (address == "127.0.0.1" and host not in allowed)
+                or desktop and (not _local_engine_access(self) or not self.path.startswith("/"))):
             _drain_denied_body(self)
             _err(self, 403, "host não autorizado")
             return
         # Mutations must originate from this app. Plain CLI requests (no Origin)
         # remain supported; cross-site browser forms cannot modify local projects.
-        if self.command in ("POST", "PUT", "DELETE"):
-            origin = self.headers.get("Origin")
-            host = self.headers.get("Host", "")
-            if (origin and origin not in (f"http://{host}", f"https://{host}")) or self.headers.get("Sec-Fetch-Site") == "cross-site":
-                _drain_denied_body(self)
-                _err(self, 403, "origem não autorizada")
-                return
+        origins = self.headers.get_all("Origin", [])
+        sites = self.headers.get_all("Sec-Fetch-Site", [])
+        mutation = self.command != "GET"
+        if (origins and origins != [f"http://{host}"]
+                or sites and sites != ["same-origin"] and (mutation or sites != ["none"])
+                or len(self.headers.get_all("Authorization", [])) > 1
+                or desktop and ("Authorization" in self.headers and (origins or "Cookie" in self.headers)
+                                or mutation and "Cookie" in self.headers and not origins)):
+            _drain_denied_body(self)
+            _err(self, 403, "origem não autorizada")
+            return
         parsed = urlparse(self.path)
         parts = [p for p in parsed.path.split("/") if p]
         coordinator_only = getattr(self.server, "coordinator_only", False)
+        if (desktop and parts[:1] == ["api"] and not _window(self) and not _bearer(self)
+                and (not headless.coordinator_route(self.command, parts) or origins or sites or "Cookie" in self.headers)):
+            _drain_denied_body(self)
+            _err(self, 403, "abra a janela do Lia Studio para esta operação")
+            return
         if coordinator_only and not headless.coordinator_route(self.command, parts):
             _drain_denied_body(self)
             _send_json(self, {"error": "operação indisponível no serviço do coordenador",
@@ -1140,6 +1246,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # arquivos estáticos
+        if desktop and desktop.bootstrapping:
+            page = b"<!doctype html><title>Lia Studio</title>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            return
         if not parts or parts[0] in ("", "index.html"):
             _send_file(self, STATIC_DIR / "index.html", "text/html; charset=utf-8")
             return
@@ -1173,13 +1287,16 @@ def configure_local_runtime(httpd, host):
     if httpd is None:
         return
     try:
-        verifier = local_server.owner_verifier(storage.projects_dir)
+        verifier = local_server.owner_verifier(storage.projects_dir, terminal=True)
     except (OSError, StorageError):
         verifier = None
         httpd.owner_channel = "invalid" if host == "127.0.0.1" else "unconfigured"
     else:
         httpd.owner_channel = "available" if verifier and host == "127.0.0.1" else "unconfigured"
     httpd.owner_verifier = verifier if host == "127.0.0.1" else None
+    session = getattr(httpd, "desktop_session", None)
+    if isinstance(session, DesktopSession):
+        session.credential = local_server.ensure_desktop_owner(storage.projects_dir)
 
 
 def run(host: str = "127.0.0.1", port: int = 8080, *, coordinator_only: bool = False,

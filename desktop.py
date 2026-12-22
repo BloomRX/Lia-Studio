@@ -19,16 +19,69 @@ class StudioAlreadyOpenError(Exception):
     """A pasta de dados já está em uso por outra instância."""
 
 
+def _webview_control(control):
+    if hasattr(control, "CoreWebView2"):
+        return control
+    for child in control.Controls:
+        found = _webview_control(child)
+        if found is not None:
+            return found
+    return None
+
+
+def _bind_window(window, session, url):
+    # CookieManager is available only after WebView2 has initialized. The first
+    # document is inert. No bearer, URL ticket or JavaScript bridge is needed.
+    session.bootstrapping = True
+
+    def loaded():
+        if not session.bootstrapping:
+            return
+        try:
+            from System import Action
+            from Microsoft.Web.WebView2.Core import CoreWebView2CookieSameSiteKind
+
+            def install():
+                form = window.native
+                core = _webview_control(form).CoreWebView2
+                if str(core.Source) != url:
+                    raise RuntimeError("origem inesperada")
+                manager = core.CookieManager
+                token = session.issue(form.Handle.ToInt64())
+                cookie = manager.CreateCookie(session.cookie_name, token, "127.0.0.1", "/api/")
+                cookie.IsHttpOnly = True
+                cookie.SameSite = CoreWebView2CookieSameSiteKind.Strict
+                manager.AddOrUpdateCookie(cookie)
+
+                def restrict_navigation(sender, event):
+                    if not str(event.Uri).startswith(url):
+                        event.Cancel = True
+
+                core.NavigationStarting += restrict_navigation
+                session.bootstrapping = False
+                core.Reload()
+
+            window.native.Invoke(Action(install))
+        except Exception:
+            session.close()
+            _show_error("Não foi possível proteger a sessão local da janela. Abra o Lia Studio novamente.")
+            window.destroy()
+
+    window.events.loaded += loaded
+
+
 def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     """Abre a janela em loopback e fecha o servidor mesmo se a GUI falhar."""
     # Só inicializar Storage depois de validar a plataforma e a dependência GUI.
     from app import server
     from app.lia import runtime_owner
+    from app.lia.desktop_session import DesktopSession
     from app.lia.storage import StorageError
 
     projects_dir = server.storage.projects_dir
     httpd = server_factory(("127.0.0.1", 0), server.Handler)
     httpd.daemon_threads = True
+    httpd.desktop_session = DesktopSession(projects_dir)
     try:
         with runtime_owner.owned_runtime(projects_dir, httpd, "desktop") as owner:
             owner.start_http()
@@ -38,9 +91,12 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
             webview.settings["ALLOW_DOWNLOADS"] = False
             webview.settings["SHOW_DEFAULT_MENUS"] = False
             webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-            webview.create_window("Lia Studio", f"http://127.0.0.1:{port}/",
-                                  width=1280, height=850, min_size=(760, 560),
-                                  zoomable=True)  # pywebview desabilita zoom por padrão
+            url = f"http://127.0.0.1:{port}/"
+            window = webview.create_window("Lia Studio", url, width=1280, height=850,
+                                           min_size=(760, 560), zoomable=True)
+            if window is not None:
+                _bind_window(window, httpd.desktop_session, url)
+                window.events.closed += httpd.desktop_session.close
             # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
             webview.start(gui="edgechromium")
     except StorageError as exc:
@@ -52,6 +108,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
             f"Pasta de dados: {projects_dir}"
         ) from None
     finally:
+        httpd.desktop_session.close()
         httpd.server_close()
 
 
