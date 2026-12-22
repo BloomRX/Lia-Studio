@@ -607,6 +607,11 @@ def _paths_overlap(left: str, right: str) -> bool:
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")
 
 
+RESERVED_DEVICE_NAMES = frozenset({"con", "prn", "aux", "nul"} | {
+    prefix + digit for prefix in ("com", "lpt") for digit in "123456789¹²³"
+})
+
+
 def write_paths(value) -> list:
     if type(value) is not list or not 1 <= len(value) <= 24:
         raise StorageError("informe de 1 a 24 arquivos para o escopo de edição")
@@ -617,7 +622,7 @@ def write_paths(value) -> list:
         key = _path_key(path)
         for part in key.split("/"):
             if (not part or part.endswith((".", " ")) or re.search(r'[\x00-\x1f\x7f\\:<>"|?*]', part)
-                    or part == ".git" or re.fullmatch(r"(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\..*)?", part)):
+                    or part == ".git" or part.partition(".")[0] in RESERVED_DEVICE_NAMES):
                 raise StorageError("caminho de edição inválido; use arquivos relativos à raiz Git")
         if any(_paths_overlap(key, other) for other in keys):
             raise StorageError("o escopo contém caminhos de edição sobrepostos")

@@ -842,6 +842,60 @@ test('P0.2 • Chat passivo nos seis tipos e no legado, mesmo com painéis salvo
   assert.ok(nodes['lia-chat-prompt']);
 });
 
+test('A consulta de conversa preserva o status e a causa do conflito', async () => {
+  const {fixtures, context} = studio('');
+  await settle();
+  const url = '/api/projects/a/conversation';
+  fixtures[url] = new Response('{"blocker":{"code":"submission_in_progress"}}', {status:409});
+  await assert.rejects(context.api('POST', url, {action:'refresh'}), {status:409, code:'submission_in_progress'});
+});
+
+test('Chat local acompanha a resposta apenas se a leitura estava no fim', async () => {
+  for (const [up, height, expected] of [[false, 490, 290], [true, 490, 60], [false, 950, 400], [true, 950, 60]]) {
+    const {nodes, fixtures, context, go} = studio('');
+    await settle();
+    fixtures['/api/projects/a'] = chatFixture('a', 'app');
+    await go('#/project/a');
+    const scroll = nodes['lia-chat-scroll'];
+    const log = nodes['lia-chat-log'];
+    scroll.clientHeight = 200;
+    scroll.scrollTop = 0;
+    scroll.getBoundingClientRect = () => ({top:40});
+    context.window.LiaConversation = {message: text => Object.assign(new Element('div'), {
+      textContent:text, getBoundingClientRect: () => ({top:440 - scroll.scrollTop})
+    })};
+    Object.defineProperty(scroll, 'scrollHeight', {get: () =>
+      visibleText(log).includes('Resposta') ? height : visibleText(log).includes('Pedido') ? 400 : 200});
+    nodes['lia-chat-model'].add(new context.Option('Local', 'Local'));
+    nodes['lia-chat-model'].value = 'Local';
+    editGeneral(nodes['lia-chat-prompt'], 'Pedido');
+    context.confirm = () => true;
+    let finish;
+    fixtures['/api/providers/local-model/chat'] = new Promise(done => { finish = done; });
+    click(nodes['lia-chat-send']);
+    scroll.scrollTop = up ? 60 : 200;
+    finish({answer:'Resposta'});
+    await settle();
+    assert.equal(scroll.scrollTop, expected);
+  }
+});
+
+test('Chat local conta pontos de código sem truncar emojis', async () => {
+  const {nodes, fixtures, go, context} = studio('');
+  await settle();
+  fixtures['/api/projects/a'] = chatFixture('a', 'app');
+  await go('#/project/a');
+  assert.doesNotMatch(nodes.view.innerHTML, /id="lia-chat-prompt"[^>]*maxlength/);
+  nodes['lia-chat-model'].add(new context.Option('Local', 'Local'));
+  nodes['lia-chat-model'].value = 'Local';
+  const text = '😀'.repeat(1001) + 'a'.repeat(999);
+  editGeneral(nodes['lia-chat-prompt'], text);
+  assert.equal(nodes['lia-chat-send'].disabled, false);
+  editGeneral(nodes['lia-chat-prompt'], text + '😀');
+  assert.equal(nodes['lia-chat-send'].disabled, true);
+  assert.match(nodes['lia-chat-status'].textContent, /2\.000/);
+});
+
 test('P0.2 • rascunhos, discussão e respostas tardias ficam no ID de origem, sem efeitos no plano', async () => {
   const {nodes, fixtures, context, calls, payloads, go, canLeave} = studio('');
   await settle();
@@ -2755,7 +2809,7 @@ test('P0.4 • sugestão no diálogo, rota explícita, erro recuperável e duplo
   assert.deepEqual(calls.at(-1), ['GET','/api/projects/atlas']);
 });
 
-test('P0.4 • uma resposta anterior ao cancelamento não afeta a reabertura na mesma rota', async () => {
+test('P0.4 • Cancelar, fechar e Escape aguardam o resultado da criação', async () => {
   for (const result of [{id:'antigo'}, new Response('{"error":"antigo"}', {status:400})]) {
     const {nodes, fixtures, context, location} = studio('');
     await settle();
@@ -2767,13 +2821,21 @@ test('P0.4 • uma resposta anterior ao cancelamento não afeta a reabertura na 
     fixtures['/api/projects'] = new Promise(resolve => { finish = resolve; });
     const pending = context.createProject();
     click(nodes['np-cancel']);
-    click(category);
+    click(nodes['np-close']);
+    nodes.newproj.dispatchEvent(new Event('cancel', {cancelable:true}));
+    assert.ok(nodes.newproj.open);
     finish(result);
     await pending;
-    assert.equal(location.hash, '');
-    assert.ok(nodes.newproj.open && focused === nodes['np-name']);
-    assert.equal(nodes['np-name'].value, 'Atlas');
-    assert.doesNotMatch(nodes['np-error'].textContent || '', /antigo/);
+    if (result.id) {
+      assert.equal(location.hash, '#/project/antigo');
+      assert.ok(!nodes.newproj.open);
+    } else {
+      assert.equal(location.hash, '');
+      assert.equal(nodes['np-name'].value, 'Atlas');
+      assert.match(nodes['np-error'].textContent, /antigo/);
+      click(nodes['np-cancel']);
+      assert.ok(!nodes.newproj.open);
+    }
   }
 });
 
@@ -2972,6 +3034,17 @@ test('Ideia no Início cria uma vez e vira rascunho sem enviar nem sugerir rota'
   assert.equal(input.value, '');
   assert.equal(calls.filter(([m]) => m === 'POST').length, 2);
   assert.deepEqual(payloads.at(-1), {action:'create', name:'Atlas', project_type:'other', start_route:'chat'});
+});
+
+test('A sugestão usa os nomes reservados enviados pelo servidor, inclusive sobrescritos', async () => {
+  const {nodes, fixtures, context} = await desktopHome();
+  fixtures['/api/conversation/projects'] = {folder:'Destino', reserved_names:['com¹','com²','com³','lpt²','nul']};
+  click(context.document.getElementById('v2-app'));
+  await settle();
+  for (const name of ['COM¹','Com²','com³','LPT²','NuL','COM0','LPT0','COM10']) {
+    editGeneral(nodes['np-idea'], name);
+    assert.equal(nodes['np-name'].value, /0$/.test(name) ? name : '');
+  }
 });
 
 test('A sugestão remove caracteres inválidos e respeita o nome editado', async () => {

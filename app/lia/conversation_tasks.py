@@ -204,16 +204,19 @@ def _launch(store, pid, turn, target):
 
 def transition(store, pid, body, window):
     action, key = body.get("action"), body.get("id")
-    if action == "context" and set(body) == {"action", "share"} and type(body["share"]) is bool:
+    if (action == "context" and type(body.get("share")) is bool
+            and not set(body) - {"action", "share", "previous"}
+            and ("previous" not in body or type(body["previous"]) is bool)):
         with store.stage_lock:
             if not window or (store.get_entry(pid) or {}).get("archived", True):
                 raise StorageError("Reabra a conversa na janela do Studio.")
             choice = store.read_structured(pid, runs.CONTEXT)
-            if not choice:
-                choice = {"share": body["share"]}
-                store.write_history(pid, runs.CONTEXT, choice)
-            if choice["share"] != body["share"]:
+            if choice.get("share") is body["share"]:
+                return choice
+            if choice.get("share") is not body.get("previous"):
                 raise StorageError("A escolha de contexto mudou. Reabra a conversa.")
+            choice = {"share": body["share"]}
+            store.write_history(pid, runs.CONTEXT, choice)
             return choice
     if (type(key) is not str or not re.fullmatch("[a-f0-9]{32}", key) or type(action) is not str
             or action not in _FIELDS or set(body) != {"id", "action"} | _FIELDS[action]):

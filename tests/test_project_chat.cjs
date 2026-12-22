@@ -36,7 +36,8 @@ const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
 async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
-  respond, code = source, share, confirm = () => true, replyHeight = 0, initialTop = 250} = {}) {
+  respond, code = source, share, confirm = () => true, replyHeight = 0, initialTop = 250,
+  state = {draft: "Organize"}} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
   const composer = input.parentElement = new Node("section");
@@ -111,7 +112,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     setTimeout: fn => setImmediate(fn), Option: class extends Node {
       constructor(label, value) { super("option"); this.value = value; this.textContent = label; }
     }, LiaV2: {button: text => Object.assign(new Node("button"), {textContent: text})}});
-  await window.LiaConversation.mount("p", {draft: "Organize"});
+  await window.LiaConversation.mount("p", state);
   return {root, calls, copies, input, send, mode: composer.all.find(n => n.tag === "select"), composer, window, document, scroll,
     find: label => root.all.find(n => n.tag === "button" && n.children.some(c => c.textContent === label)) ||
       root.all.find(n => n.textContent === label)};
@@ -406,6 +407,23 @@ async function markdown(answer) {
   return view.root.all.find(n => n.className === "chat-markdown");
 }
 
+test("Separadores Unicode não escondem partes da resposta copiada", async () => {
+  for (const sep of ["\u2028", "\u2029"]) {
+    const v = await fixture({turns: [{id:"a", state:"completed", message:"Oi", answer:"- Marco" + sep + "Abril"}]});
+    assert.ok(v.find("Marco") && v.find("Abril"));
+    await v.root.all.find(n => n["aria-label"] === "Copiar resposta").click();
+    assert.deepEqual(v.copies, ["- Marco\nAbril"]);
+  }
+});
+
+test("Operadores e identificadores ficam literais junto de ênfase e código", async () => {
+  const literal = "2 * 3 * 4 = 24, a_b_c, 5*x*2, * espaço*, *espaço *, ** espaço **";
+  const box = await markdown(literal + " **negrito** *italico* `*codigo*`");
+  const nodes = box.children[0].all;
+  assert.equal(nodes.map(n => n.textContent).join(""), literal + " negrito italico *codigo*");
+  assert.deepEqual(nodes.filter(n => ["strong","em","code"].includes(n.tag)).map(n => n.tag), ["strong","em","code"]);
+});
+
 test("Sublinhados são literais na seleção, inclusive ao lado de ênfase e código", async () => {
   const names = "MAX_RUN_INSTRUCTION conversation_plan_v2.py _a_ __b__";
   const box = await markdown(names + " **forte** *leve* `x_y_z`");
@@ -527,6 +545,97 @@ test("Entrada hostil perto do limite preserva delimitadores incompletos", async 
   const line = "```" + " ".repeat(13000) + "!" + "[".repeat(2000) + " _a_ ";
   const box = await markdown(line);
   assert.ok(box.children[0].all.map(n => n.textContent).join("") === line);
+});
+
+test("A confirmação por ID limpa só o pedido original ao voltar ao projeto", async () => {
+  for (const edit of [null, "Próximo", "Organize"]) {
+    const state = {draft:"Organize"};
+    let resolve;
+    const v = await fixture({state, respond: () => new Promise(done => { resolve = done; })});
+    const pending = v.send.click();
+    const turn = {...v.calls.at(-1)[2], state:"completed", answer:"Pronto", card:"fim"};
+    if (edit) {
+      v.input.value = edit;
+      v.input.oninput();
+    }
+    v.root.isConnected = false;
+    resolve(turn);
+    await pending;
+    const reopened = await fixture({state, turns:[turn]});
+    assert.equal(reopened.input.value, edit || "");
+    assert.equal(reopened.send.disabled, !edit);
+  }
+});
+
+test("Voltar antes de o pedido aparecer no histórico reconcilia o editor atual", async () => {
+  const state = {draft:"Organize"};
+  let resolve;
+  const v = await fixture({state, respond: () => new Promise(done => { resolve = done; })});
+  const pending = v.send.click();
+  v.root.isConnected = false;
+  const reopened = await fixture({state});
+  resolve({...v.calls.at(-1)[2], state:"completed", answer:"Pronto", card:"fim"});
+  await pending;
+  assert.equal(reopened.input.value, "");
+  assert.ok(reopened.send.disabled);
+  assert.ok(reopened.find("Pronto"));
+});
+
+test("Histórico confirma pelo ID se a resposta do POST se perdeu", async () => {
+  const state = {draft:"Organize"};
+  const v = await fixture({state, respond: () => { throw Error("desconectado"); }});
+  await v.send.click();
+  const turn = {...v.calls.at(-1)[2], state:"completed", answer:"Pronto"};
+  assert.equal((await fixture({state, turns:[{...turn, id:"outro"}]})).input.value, "Organize");
+  assert.equal((await fixture({state, turns:[turn]})).input.value, "");
+});
+
+test("Consulta local repete apenas conflitos temporários, com limite e aviso", async () => {
+  const turn = {kind:"local", id:"a", state:"starting", card:"1", message:"Olá"};
+  for (const failures of [2, Infinity]) {
+    let attempts = 0;
+    const v = await fixture({turns:[turn], respond: () => {
+      if (++attempts <= failures) throw Object.assign(Error("Ocupado"), {status:409, code:"submission_in_progress"});
+      return {...turn, state:"completed", card:"2", answer:"Pronto"};
+    }});
+    for (let i = 0; i < 70; i++) await new Promise(setImmediate);
+    if (failures === 2) {
+      assert.ok(v.find("Pronto"));
+      assert.equal(attempts, 3);
+    } else {
+      assert.ok(attempts > 2 && attempts <= 60);
+      assert.ok(v.find("Consulta interrompida") && !v.find("Preparando"));
+      assert.ok(v.composer.all.some(n => /Reabra o Chat/.test(n.textContent)));
+    }
+    assert.ok(v.calls.every(c => c[0] === "GET" || c[2].action === "refresh"));
+  }
+});
+
+test("Histórico compartilhado pode ser separado após cancelar o envio local", async () => {
+  const turns = [{id:"a", state:"completed", kind:"chat", principal, message:"Oi", answer:"Olá"}];
+  const v = await fixture({turns, confirm: text => text.startsWith("Permitir")});
+  v.mode.value = "local:Exemplo";
+  await v.send.click();
+  assert.ok(v.find("Sobre a conversa · Histórico compartilhado"));
+  await v.find("Separar históricos").click();
+  assert.ok(v.find("Sobre a conversa · Históricos separados"));
+  assert.deepEqual(v.calls.filter(c => c[0] === "POST").map(c => c[2]),
+    [{action:"context", share:true}, {action:"context", share:false, previous:true}]);
+  assert.equal(v.input.value, "Organize");
+  const reopened = await fixture({turns, share:false});
+  await reopened.find("Compartilhar histórico").click();
+  assert.ok(reopened.find("Sobre a conversa · Histórico compartilhado"));
+});
+
+test("Chat principal aceita 2.000 pontos de código e bloqueia o excedente", async () => {
+  const v = await fixture();
+  v.input.value = "😀".repeat(2000);
+  v.input.oninput();
+  assert.equal(v.send.disabled, false);
+  v.input.value += "a";
+  v.input.oninput();
+  assert.equal(v.send.disabled, true);
+  assert.equal(v.input.value, "😀".repeat(2000) + "a");
 });
 
 test("A escolha de compartilhar vale só para o projeto e não se repete após recusa", async () => {

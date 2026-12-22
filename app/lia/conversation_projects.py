@@ -95,7 +95,7 @@ def project(storage, body):
         reveal_folder(folder)
         return {"opened": True}
     if body == {"action": "default_folder"}:
-        return {"folder": str(default_parent(storage))}
+        return {"folder": str(default_parent(storage)), "reserved_names": sorted(agent_runtime.RESERVED_DEVICE_NAMES)}
     if body == {"action": "choose_folder"}:
         parent = choose_folder("Onde criar a nova pasta?")
         if not parent:
@@ -104,7 +104,7 @@ def project(storage, body):
         ref = uuid4().hex
         with storage.stage_lock:
             storage.conversation_folder = (ref, parent)
-        return {"folder": str(parent), "folder_ref": ref}
+        return {"folder": str(parent), "folder_ref": ref, "reserved_names": sorted(agent_runtime.RESERVED_DEVICE_NAMES)}
     if body.get("action") == "create":
         if "name" not in body or set(body) - {"action", "name", "project_type", "start_route", "folder_ref"}:
             raise StorageError("Informe os dados do projeto.")

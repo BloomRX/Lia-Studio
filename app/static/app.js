@@ -49,6 +49,8 @@ async function requestJson(method, path, body, headers) {
       lifecycle_stale: "O estado mudou. Confira novamente a Integridade.",
     };
     const error = new Error(lifecycle[data?.code] || data?.error || `HTTP ${res.status}`);
+    error.status = res.status;
+    error.code = data?.blocker?.code || data?.code;
     if (res.status === 409) error.current = data?.current;
     throw error;
   }
@@ -261,7 +263,8 @@ function suggestProjectName() {
   const idea = document.getElementById("np-idea").value.trim().split(/[\r\n.!?]/, 1)[0]
     .replace(/^(?:(?:quero|gostaria de|preciso de)\s+)?(?:criar|fazer|montar|desenvolver|crie|faça)\s+(?:um(?:a)?\s+)?/i, "")
     .replace(/[^\p{L}\p{N} _-]+/gu, " ").trim().split(/\s+/).slice(0, 8).join(" ").slice(0, 70).trim();
-  suggestedName = /^(con|aux|prn|nul|com\d|lpt\d)$/i.test(idea) ? "" : idea.charAt(0).toUpperCase() + idea.slice(1);
+  suggestedName = creationSession?.reservedNames?.includes(idea.toLowerCase())
+    ? "" : idea.charAt(0).toUpperCase() + idea.slice(1);
   field.value = suggestedName;
 }
 function showDestination() {
@@ -289,6 +292,7 @@ if (creationDialog) {
   const close = document.getElementById("np-close");
   const submit = document.getElementById("np-submit");
   function cancelCreation() {
+    if (creationSession?.submitting) return;
     document.getElementById("np-idea").value = homeIdea;
     hideNewProject();
   }
@@ -354,6 +358,8 @@ async function updateFolder(choose) {
     if (!result.folder || (choose && !result.folder_ref)) throw new Error("Confira a pasta escolhida.");
     session.folder = result.folder;
     session.ref = result.folder_ref;
+    session.reservedNames = result.reserved_names;
+    suggestProjectName();
     showDestination();
     const wasReset = document.activeElement === reset;
     reset.hidden = !session.ref;
@@ -491,6 +497,9 @@ async function createProject() {
   creationError("");
   creating = true;
   const submit = document.getElementById("np-submit");
+  const cancel = ["np-close", "np-cancel"].map(id => document.getElementById(id));
+  session.submitting = true;
+  for (const button of cancel) button.disabled = true;
   submit.setAttribute("aria-disabled", "true");
   try {
     const p = window.LiaConversation?.desktop
@@ -518,6 +527,8 @@ async function createProject() {
     if (current()) creationError("Erro ao criar projeto: " + e.message);
   } finally {
     creating = false;
+    session.submitting = false;
+    for (const button of cancel) button.disabled = false;
     submit.setAttribute("aria-disabled", "false");
   }
 }
@@ -1016,7 +1027,7 @@ function projectChat(pid) {
 
 function chatInput() {
   return `<label for="lia-chat-prompt">Mensagem</label>
-    <textarea id="lia-chat-prompt" aria-describedby="lia-chat-status" autocomplete="off" maxlength="2000" placeholder="Escreva uma mensagem sem incluir segredos."></textarea>
+    <textarea id="lia-chat-prompt" aria-describedby="lia-chat-status" autocomplete="off" placeholder="Escreva uma mensagem sem incluir segredos."></textarea>
     <button type="button" id="lia-chat-send" disabled>Enviar após confirmação</button>`;
 }
 
@@ -1047,28 +1058,42 @@ function wireChat(pid) {
   const send = document.getElementById("lia-chat-send");
   const status = document.getElementById("lia-chat-status");
   const log = document.getElementById("lia-chat-log");
+  const scroll = document.getElementById("lia-chat-scroll") || log;
+  const limit = "Escreva uma mensagem de até 2.000 caracteres.";
   let probing = false, shown = 0;
   const offline = "Envio indisponível sem modelo selecionado. Você pode escrever um rascunho.";
   function controls() {
-    send.disabled = state.busy || !select.value || !state.draft.trim();
+    const tooLong = [...state.draft].length > 2000;
+    send.disabled = state.busy || !select.value || !state.draft.trim() || tooLong;
+    if (tooLong) status.textContent = limit;
+    else if (status.textContent === limit) status.textContent = "";
     select.disabled = state.busy;
     probe.disabled = state.busy || probing;
   }
   function refresh() {
+    const follow = scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 1;
+    let reply;
     if (prompt.value !== state.draft) prompt.value = state.draft;
     if (window.LiaConversation?.message) {
       while (shown < state.turns.length) {
         const turn = state.turns[shown++];
         const split = turn.indexOf("\n");
         const author = turn.slice(0, split);
-        log.append(Object.assign(document.createElement("strong"), {textContent: author}),
-          window.LiaConversation.message(turn.slice(split + 1), author === "Você"));
+        const block = window.LiaConversation.message(turn.slice(split + 1), author === "Você");
+        if (author !== "Você") reply = block;
+        log.append(Object.assign(document.createElement("strong"), {textContent: author}), block);
       }
     } else log.textContent = state.turns.join("\n\n");
     status.textContent = state.busy ? "Aguardando resposta…" :
       [state.notice, !select.value && offline].filter(Boolean).join(" ");
-    const scroll = document.getElementById("lia-chat-scroll") || log;
-    if (state.busy && state.turns.length) scroll.scrollTop = scroll.scrollHeight;
+    if (follow && state.turns.length) {
+      let target = scroll.scrollHeight - scroll.clientHeight;
+      if (reply) {
+        const offset = reply.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
+        target = Math.min(target, scroll.scrollTop + Math.max(0, offset));
+      }
+      scroll.scrollTop = Math.max(0, target);
+    }
     controls();
   }
   mountedChat = {state, refresh};
@@ -1098,7 +1123,7 @@ function wireChat(pid) {
   send.addEventListener("click", async () => {
     const model = select.value;
     const message = state.draft;
-    if (state.busy || !model || !message.trim() || mountedChat?.refresh !== refresh) return;
+    if (state.busy || !model || !message.trim() || [...message].length > 2000 || mountedChat?.refresh !== refresh) return;
     if (!confirm(`Enviar apenas esta mensagem ao modelo “${model}”? Pode usar nuvem e gerar custos. Nenhuma tarefa será executada.`)) return;
     state.busy = true;
     state.draft = "";

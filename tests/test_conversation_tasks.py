@@ -13,7 +13,7 @@ import threading
 import time
 import unittest
 import uuid
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app import server
@@ -27,6 +27,30 @@ from app.lia.storage import Storage, StorageError
 
 
 class Context(unittest.TestCase):
+    def test_change_project_sharing(self):
+        store = MagicMock()
+        store.get_entry.return_value = {"archived": False}
+        store.read_structured.return_value = {"share": True}
+        change = dict(action="context", previous=True, share=False)
+        for invalid in (dict(change, previous=False), dict(change, previous=1)):
+            with self.assertRaises(StorageError):
+                tasks.transition(store, "p", invalid, True)
+        store.write_history.assert_not_called()
+        self.assertEqual(tasks.transition(store, "p", change, True), {"share": False})
+        store.write_history.assert_called_once_with("p", runs.CONTEXT, {"share": False})
+
+    def test_suggestion_reserved_names(self):
+        with patch.object(projects, "default_parent", return_value=Path("Destino")):
+            info = projects.project(None, {"action": "default_folder"})
+        names = info["reserved_names"]
+        for name in ["COM¹", "COM²", "COM³", "LPT¹", "LPT9", "NUL", "con"]:
+            self.assertIn(name.casefold(), names)
+            with self.assertRaises(StorageError):
+                runtime.write_paths([name])
+        for name in ["COM0", "LPT0", "COM10"]:
+            self.assertNotIn(name.casefold(), names)
+            runtime.write_paths([name])
+
     def test_budget_and_provider(self):
         turn = dict(kind="chat", principal={"agent": "codex", "account_id": "a"}, message="Agora")
         rows = [dict(turn, state="completed", message=f"Pedido {i}", answer=str(i) * 1150,
@@ -647,6 +671,10 @@ class Flow(unittest.TestCase):
         self.call(self.path, choice, 200, True)
         self.call(self.path, dict(choice, share=True), 400, True)
         self.assertIs(self.send()["share"], False)
+        self.call(self.path, dict(choice, previous=False, share=True))
+        self.assertIs(self.send()["share"], True)
+        self.call(self.path, dict(choice, previous=True))
+        self.assertIs(self.send()["share"], False)
         other = self.store.create_project("Outro", project_type="app")["id"]
         self.assertIsNone(tasks.history(self.store, other)["share"])
 
@@ -662,6 +690,8 @@ class Flow(unittest.TestCase):
         self.assertFalse(headless._development_scope_covers(scope, "codex", None, ["docs"], "req", "edit"))
 
     def test_local(self):
+        with headless._submission((self.store.projects_dir, self.pid, "turn", self.key)):
+            self.assertEqual(self.send("refresh", status=409)["blocker"]["code"], "submission_in_progress")
         with patch.object(tasks.local_model_chat, "chat", return_value={"answer": "Um guia"}) as chat:
             self.send("message", message="Como começar?", selection="local", kind="local", confirm=False, status=400)
             for _ in range(2):
@@ -704,7 +734,7 @@ class Flow(unittest.TestCase):
         with patch.object(projects, "choose_folder", side_effect=AssertionError("seletor")), \
                 patch.object(projects, "initialize") as init, \
                 patch.object(project_source, "inspect_link", side_effect=lambda _, p: (Path(p), "generic", Path(p), "b"*64)):
-            self.assertEqual(projects.project(self.store, {"action": "default_folder"}), {"folder": str(parent)})
+            self.assertEqual(projects.project(self.store, {"action": "default_folder"})["folder"], str(parent))
             self.assertFalse(parent.exists())
             for extra in ({"path": str(self.root)}, {"folder_ref": str(self.temp)}, {"name": "../fora"},
                           {"name": "NUL"}, {"name": "a\\b"}, {"start_route": "desconhecida"}):

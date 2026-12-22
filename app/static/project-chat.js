@@ -55,7 +55,7 @@ window.LiaConversation = (() => {
 
   // Subconjunto sem HTML, imagens, atributos livres ou análise recursiva.
   function inline(parent, text) {
-    const tokens = /`([^`]+)`|\*\*([^*]+)\*\*|\*([^*]+)\*|\[([^\]\[]{1,300})\]\((https?:\/\/[^\s()<>\\"]{1,2048})\)/gi;
+    const tokens = /`([^`]+)`|(?<![\p{L}\p{N}_*])(?:\*\*(?!\s)([^*]+)(?<!\s)\*\*|\*(?!\s)([^*]+)(?<!\s)\*)(?![\p{L}\p{N}_*])|\[([^\]\[]{1,300})\]\((https?:\/\/[^\s()<>\\"]{1,2048})\)/giu;
     let start = 0;
     for (const match of text.matchAll(tokens)) {
       const [raw, code, bold, italic, label, href] = match;
@@ -75,6 +75,7 @@ window.LiaConversation = (() => {
   }
 
   function message(text, question = false) {
+    text = text.replace(/\r\n?|[\u2028\u2029]/g, "\n");
     const box = el("div", "", "chat-markdown" + (question ? " chat-question" : ""));
     const copy = copyButton(text, question ? "Copiar pedido" : "Copiar resposta");
     if (question) {
@@ -89,7 +90,7 @@ window.LiaConversation = (() => {
     const cells = line => line.trim().replace(/^\||\|$/g, "").split("|").map(s => s.trim());
     const lists = [];
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i].replace(/\r$/, "");
+      const line = lines[i];
       const trimmed = line.trim();
       if (!trimmed) continue;
       const item = /^([ \t]*)([-+*]|\d+\.)[ \t]+(\S.*)/.exec(line);
@@ -120,7 +121,7 @@ window.LiaConversation = (() => {
       if (fence) {
         const start = ++i;
         while (i < lines.length && !/^\s*```\s*$/.test(lines[i])) i++;
-        const code = lines.slice(start, i).join("\n").replace(/\r$/, "");
+        const code = lines.slice(start, i).join("\n");
         const pre = el("pre");
         pre.tabIndex = 0;
         pre.setAttribute("aria-label", fence[1] || "Código");
@@ -352,8 +353,15 @@ window.LiaConversation = (() => {
     input.value = state.draft;
     if (input.value && document.activeElement === document.getElementById("view")) input.focus();
     const privacy = el("details");
-    privacy.append(el("summary", "Sobre a conversa"),
-      note("O Studio guarda o histórico no projeto. O agente pode ler o projeto e recebe o objetivo, resultados e trocas recentes, inclusive de outras contas do mesmo provedor. Evite incluir segredos."));
+    const summary = el("summary", "Sobre a conversa");
+    const sharing = button("", async () => {
+      if (!share && !confirm("Permitir que os provedores compartilhem conversas e resultados neste projeto?")) return;
+      await setSharing(!share);
+    });
+    sharing.hidden = true;
+    privacy.append(summary,
+      note("O Studio guarda o histórico no projeto. O agente pode ler o projeto e recebe o objetivo, resultados e trocas recentes, inclusive de outras contas do mesmo provedor. Evite incluir segredos."),
+      sharing);
     const folders = el("details");
     folders.append(el("summary", "Pastas do projeto"),
       note("A pasta do projeto contém seus arquivos. Os dados internos guardam a conversa e as tarefas do Studio."),
@@ -365,6 +373,19 @@ window.LiaConversation = (() => {
     root.append(accounts, folders, log, privacy);
     controls.parentElement.append(status);
     let busy = false, prefs, setup, share;
+    const limit = "Escreva uma mensagem de até 2.000 caracteres.";
+    function showSharing(value) {
+      share = value;
+      summary.textContent = "Sobre a conversa · " + (share ? "Histórico compartilhado" : "Históricos separados");
+      sharing.textContent = share ? "Separar históricos" : "Compartilhar histórico";
+      sharing.hidden = false;
+    }
+    async function setSharing(value) {
+      const body = {action: "context", share: value};
+      if (share != null) body.previous = share;
+      const result = await api("POST", path, body);
+      if (current()) showSharing(result.share);
+    }
     const cards = new Map();
     const accountLink = () => link("Contas e agentes", window.LiaV2Shell.accountsHref);
 
@@ -394,7 +415,10 @@ window.LiaConversation = (() => {
 
     function sync() {
       send.textContent = modes.value === "task" ? "Pedir plano" : "Enviar";
-      send.disabled = busy || !modes.value || !input.value.trim();
+      const tooLong = [...input.value].length > 2000;
+      send.disabled = busy || !modes.value || !input.value.trim() || tooLong;
+      if (tooLong) status.textContent = limit;
+      else if (status.textContent === limit) status.textContent = "";
       modes.disabled = busy || !modes.options.length;
       modes.hidden = !modes.options.length;
     }
@@ -555,31 +579,59 @@ window.LiaConversation = (() => {
 
     async function progress(turn) {
       const latest = () => current() && cards.get(turn.id)?.revision === turn.card;
+      let conflicts = 0;
       while (latest() && active.has(turn.state)) {
         await wait();
         if (!latest()) return;
         try {
           const updated = await api("POST", path, {id: turn.id, action: "refresh"});
           if (!latest()) return;
+          conflicts = 0;
           if (updated.card !== turn.card) {
             if (!busy) status.textContent = outcome(updated);
             render(updated);
           }
           turn = updated;
-        } catch (_) {
+        } catch (error) {
+          if (!latest()) return;
+          if (turn.kind === "local" && error.status === 409 && (!error.code || error.code === "submission_in_progress")) {
+            if (++conflicts < 60) continue;
+            cards.get(turn.id).label.textContent = "Consulta interrompida";
+            status.textContent = "O modelo local ainda não respondeu. Reabra o Chat para consultar o resultado sem reenviar.";
+            return;
+          }
           status.textContent = "Não foi possível acompanhar a tarefa. Reabra o Chat para consultar o histórico.";
           return;
         }
       }
     }
 
+    function confirmDraft(turn) {
+      if (!state.pending || state.pending.id !== turn.id) return;
+      state.pending = null;
+      if (state.draft !== turn.message) return;
+      state.draft = "";
+      if (current() && input.value === turn.message) {
+        input.value = "";
+        sync();
+      }
+    }
+
+    // Uma nova montagem pode consultar o histórico antes de o POST registrar o pedido.
+    if (state.pending?.receive) state.pending.receive = turn => {
+      confirmDraft(turn);
+      if (!current() || cards.has(turn.id)) return;
+      render(turn);
+      progress(turn);
+    };
+
     async function submit(body) {
       status.textContent = ({message: "Enviando pedido…", authorize: "Conferindo a autorização…",
         cancel: "Cancelando tarefa…", accept: "Conferindo a entrega…", apply: "Conferindo a pasta do projeto…",
         retry: "Retomando o pedido…", adjust: "Recuperando o pedido…"})[body.action];
       let turn = await api("POST", path, body);
+      if (body.action === "message" && state.pending?.id === turn.id) (state.pending.receive || confirmDraft)(turn);
       if (!current()) return;
-      if (body.action === "message" && input.value === body.message) input.value = state.draft = "";
       if (body.action === "retry" && turn.id !== body.id) {
         const previous = cards.get(body.id);
         if (previous) render({...previous.turn, retry_id: turn.id}, false, true);
@@ -753,7 +805,7 @@ window.LiaConversation = (() => {
       sync();
       status.textContent = "Seleção atual · " + modes.options[modes.selectedIndex].textContent + ". Escreva seu pedido.";
     };
-    input.oninput = () => { state.draft = input.value; sync(); };
+    input.oninput = () => { state.pending = null; state.draft = input.value; sync(); };
     input.onkeydown = event => {
       if (event.key === "Enter" && !event.isComposing && (event.ctrlKey || event.metaKey)) {
         event.preventDefault();
@@ -771,7 +823,7 @@ window.LiaConversation = (() => {
       if (share == null && other) {
         const allow = confirm("Permitir que os provedores compartilhem conversas e resultados neste projeto? " +
           "A escolha vale para os próximos pedidos. Cancelar mantém os históricos separados.");
-        ({share} = await api("POST", path, {action: "context", share: allow}));
+        await setSharing(allow);
         if (!current()) return;
       }
       if (local && !confirm("Enviar esta mensagem e o contexto do projeto ao modelo " + selection + "? Pode usar nuvem e gerar custos.")) {
@@ -780,15 +832,21 @@ window.LiaConversation = (() => {
       }
       const signature = JSON.stringify(body);
       if (state.pending?.signature !== signature) state.pending = {signature, id: crypto.randomUUID().replaceAll("-", "")};
-      await submit({...body, id: state.pending.id});
-      state.pending = null;
+      const pending = state.pending;
+      pending.receive = confirmDraft;
+      try {
+        await submit({...body, id: pending.id});
+      } finally {
+        delete pending.receive;
+      }
     });
     sync();
     try {
       const data = await api("GET", path);
       if (!current()) return;
-      share = data.share;
+      showSharing(data.share);
       for (const turn of data.turns) {
+        confirmDraft(turn);
         render(turn, false, true);
         progress(turn);
       }
