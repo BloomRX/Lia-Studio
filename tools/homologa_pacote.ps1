@@ -1,5 +1,5 @@
 # Invocado somente pelo Job de homologa_janela.py. UI Automation limitada ao WebView.
-param([Parameter(Mandatory=$true)][string]$Exe)
+param([Parameter(Mandatory=$true)][string]$Exe, [switch]$FecharCedo)
 $ErrorActionPreference = 'Stop'
 $root = (Get-Location).Path
 if ($env:USERPROFILE -ne (Join-Path $root 'home') -or
@@ -53,6 +53,50 @@ function Wait-StudioElement($Parent, $Type, [string]$Pattern) {
     throw 'controle do WebView indisponivel'
 }
 
+function Read-StudioEvents {
+    # O proprio Studio registra mudancas de visibilidade por PID, nascimento
+    # e HWND novo. Nenhuma consulta de texto, imagem ou UIA no broker.
+    $path = Join-Path $root 'consentimento.jsonl'
+    if (-not [IO.File]::Exists($path)) { return }
+    $file = Get-Item -LiteralPath $path
+    if ($file.Length -gt 65536 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'registro invalido'
+    }
+    $raw = Get-Content -LiteralPath $path -Encoding ASCII -Raw
+    if ($raw) {
+        $lines = $raw -split "`n"
+        for ($i = 0; $i -lt $lines.Length - 1; $i++) {
+            $lines[$i] | ConvertFrom-Json
+        }
+    }
+}
+
+function Wait-StudioConsent {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($studio.HasExited) { throw 'janela encerrada' }
+        $created = $null
+        $visible = $false
+        foreach ($row in Read-StudioEvents) {
+            switch ($row.evento) {
+                'criado' { $created = [long]$row.utc_ms }
+                'janela_visivel' { $visible = $true }
+                'janela_ausente' { $visible = $false }
+                'inventario_indisponivel' { $visible = $false }
+                'estado_final' { throw 'operacao ja encerrada' }
+                'thread_fim' { throw 'pedido encerrado' }
+            }
+        }
+        if ($created) {
+            if ($FecharCedo) {
+                if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge ($created + 200)) { return }
+            } elseif ($visible) { return }
+        }
+        Start-Sleep -Milliseconds 10
+    } while ($clock.Elapsed.TotalSeconds -lt 15)
+    throw 'pedido do Windows nao observado'
+}
+
 # A janela herda o Job do PowerShell. O supervisor fecha somente esse Job.
 $info = New-Object System.Diagnostics.ProcessStartInfo
 $info.FileName = $Exe
@@ -85,11 +129,13 @@ $card = Wait-StudioElement $doc ([System.Windows.Automation.ControlType]::Button
 if (-not $card.Current.IsEnabled) { exit 1 }
 try {
     $card.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
-    [void](Wait-StudioElement $doc ([System.Windows.Automation.ControlType]::Text) 'Aguardando confirma.* do Windows')
-    Save-StudioFrame 'pacote-gate.png'
+    if (-not $FecharCedo) {
+        [void](Wait-StudioElement $doc ([System.Windows.Automation.ControlType]::Text) 'Aguardando confirma.* do Windows')
+        Save-StudioFrame 'pacote-gate.png'
+    }
 } finally {
-    # WM_CLOSE apenas ao HWND original do Studio, mesmo se estiver desabilitado
-    # pela modal. O produto cancela o pedido antes de sair. Nunca operar o broker.
+    Wait-StudioConsent
+    # WM_CLOSE apenas ao HWND original do Studio.
     [uint32]$owner = 0
     $sent = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
     if (-not [Photo]::GetWindowThreadProcessId($handle, [ref]$owner) -or
@@ -97,14 +143,31 @@ try {
         -not [Photo]::PostMessageW($handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'janela do Studio indisponivel'
     }
-    $exited = $studio.WaitForExit(20000)
+    # A captura nao deve atrasar o envio na variante de 200 ms.
+    if ($FecharCedo -and -not $studio.HasExited -and
+        [Photo]::GetWindowThreadProcessId($handle, [ref]$owner) -and $owner -eq $studio.Id) {
+        Save-StudioFrame 'pacote-gate.png'
+    }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $warned = $false
+    while (-not $studio.WaitForExit(100) -and $clock.Elapsed.TotalSeconds -lt 20) {
+        if ((Read-StudioEvents).evento -contains 'aviso') {
+            $warned = $true
+            # O evento antecede a MessageBox do Studio. Nao confirme o aviso.
+            # Use apenas o processo iniciado por esta bancada, pelo handle.
+            if (-not $studio.WaitForExit(250)) { $studio.Kill() }
+            [void]$studio.WaitForExit(3000)
+            break
+        }
+    }
+    $exited = $studio.HasExited
     $end = if ($exited) { ([DateTimeOffset]$studio.ExitTime).ToUnixTimeMilliseconds() } else { 0 }
     $file = [IO.File]::Open((Join-Path $root 'tempos-studio'), [IO.FileMode]::CreateNew)
     try {
         $bytes = [Text.Encoding]::ASCII.GetBytes("$sent $end")
         $file.Write($bytes, 0, $bytes.Length)
     } finally { $file.Dispose() }
-    if (-not $exited -or $studio.ExitCode -ne 0) {
+    if ($warned -or -not $exited -or $studio.ExitCode -ne 0) {
         throw 'encerramento do Studio nao confirmado'
     }
 }

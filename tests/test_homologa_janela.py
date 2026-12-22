@@ -172,25 +172,58 @@ class Supervisor(WindowFixture):
         self.assertEqual(list(report["processos"]), ["segunda", "fonte", "reabrir"])
         touch.assert_called_once_with(exist_ok=False)
 
+    def test_package_modes(self):
+        for flags in ([], ["--fechar-cedo"]):
+            with (patch.object(h, "os", SimpleNamespace(name="nt")),
+                  patch.object(h, "external", return_value=h.REPO), patch.object(Path, "mkdir"),
+                  patch.object(h, "run_case", side_effect=["OK", "GATE_HUMANO"]) as run,
+                  patch.object(h, "save"), patch("builtins.print")):
+                self.assertEqual(h.main(["--saida", ".", "--exe", "LiaStudio.exe", *flags]), h.GATE_HUMANO)
+                self.assertEqual(len(run.call_args_list[0].args), 1)
+                self.assertIs(run.call_args.args[-1], bool(flags))
+
     def test_package_requires_human_and_never_injects_source(self):
-        for code, left in [(0, False), (h.GATE_HUMANO, False), (h.GATE_HUMANO, True)]:
+        for case in ("normal", "cedo", "sem_gate", "restou", "aviso", "sem_ausencia", "prematuro",
+                     "cancel_falhou", "cancel_precoce", "cedo_demais", "completed"):
+            code = 0 if case == "sem_gate" else h.GATE_HUMANO
+            early = case in ("cedo", "cancel_precoce", "cedo_demais")
+            left = case == "restou"
             job = Mock()
             job.wait.return_value = {"exit_code": code}
             job.resource_usage.return_value = {"job_active_processes": 0}
             old = {(1, 10, 3)}
-            events = [dict(evento="saida", ms=1000, utc_ms=1234)]
+            sent = 2032 if early or case == "prematuro" else 2200
+            if case == "cedo_demais":
+                sent = 1900
+            cancel = 2032 if case == "cancel_precoce" else 2300
+            events = [dict(evento="criado", utc_ms=1828), dict(evento="janela_ausente", utc_ms=1828),
+                      dict(evento="janela_visivel", utc_ms=2141), dict(evento="cancel", utc_ms=cancel),
+                      dict(evento="cancel_retorno", utc_ms=cancel, hr=int(case == "cancel_falhou")),
+                      dict(evento="estado_final", utc_ms=cancel, status=1 if case == "completed" else 2)]
+            if case != "sem_ausencia":
+                events.append(dict(evento="janela_ausente", utc_ms=2450))
+            if case == "aviso":
+                events.append(dict(evento="aviso", utc_ms=8032))
+            events.sort(key=lambda e: e["utc_ms"])
+            trace = dict(eventos=events, wm_close_utc_ms=sent, saida_utc_ms=8400)
             with patch("app.lia.engine_process.start", return_value=job) as start, \
                     patch.object(h.time, "monotonic", side_effect=[0, 3]), \
-                    patch.object(h, "consent_trace", return_value=dict(eventos=events)), \
+                    patch.object(h, "consent_trace", return_value=trace), \
                     patch.object(h, "consent_windows", side_effect=[old, {(1, 10, 4)} if left else old]), \
                     patch.object(Path, "is_file", return_value=True):
                 args = h.REPO, {"SYSTEMROOT": "system"}, {"processos": {}}, Path("LiaStudio.exe")
-                if code and not left:
-                    h.package(*args)
+                if case in ("normal", "cedo"):
+                    h.package(*args, early=early)
                 else:
-                    with self.assertRaises(RuntimeError):
-                        h.package(*args)
+                    with self.assertRaises(RuntimeError, msg=case):
+                        h.package(*args, early=early)
                 command = start.call_args.args[0]
+                consent = args[2]["consentimento"]
+                self.assertEqual(consent["modo"], "cedo" if early else "visivel")
+                self.assertIs(consent["aviso"], case == "aviso")
+                self.assertEqual(consent["criado_ate_wm_close_ms"], sent - 1828)
+                if early:
+                    self.assertEqual(command.pop(), "-FecharCedo")
                 self.assertEqual(command[-1], "LiaStudio.exe")
                 self.assertTrue(command[-2].endswith("homologa_pacote.ps1"))
                 self.assertNotIn("--filho", command)
@@ -203,6 +236,12 @@ class Supervisor(WindowFixture):
         self.assertIn("exit 3", script)
         gate = script.split("Save-StudioFrame 'pacote-gate.png'", 1)[1]
         self.assertIn("$owner -ne $studio.Id", gate)
+        self.assertLess(gate.index("Wait-StudioConsent"), gate.index("PostMessageW($handle, 0x0010"))
+        self.assertIn("'janela_visivel' { $visible = $true }", script)
+        self.assertIn("elseif ($visible) { return }", script)
+        self.assertIn("($created + 200)", script)
+        self.assertLess(gate.index("-contains 'aviso'"), gate.index("$studio.Kill()"))
+        self.assertEqual(script.count(".Kill()"), 1)
         self.assertLess(gate.index("PostMessageW($handle, 0x0010"), gate.index("$studio.WaitForExit("))
         self.assertLess(gate.index("$studio.WaitForExit("), gate.index("exit 3"))
 
@@ -462,6 +501,13 @@ class Mutants(unittest.TestCase):
             ("remaining_consent", "if time.monotonic() >= until", "if not added or time.monotonic() >= until", "remaining_consent"),
             ("consent_trace", "if not valid_record(row):", "if False:", "consent_trace"),
             ("package", 'require(report["consentimento"]["restou"] is False)', 'pass',
+             "package_requires_human_and_never_injects_source"),
+            ("package", 'require(consent["visivel_antes_de_fechar"] != early)', 'pass',
+             "package_requires_human_and_never_injects_source"),
+            ("package", 'not consent["aviso"] and', '', "package_requires_human_and_never_injects_source"),
+            ("package", 'and consent["ausente_apos_cancel"]', '', "package_requires_human_and_never_injects_source"),
+            ("package", 'require(consent["estado_final"] == 2)', 'pass', "package_requires_human_and_never_injects_source"),
+            ("cancellation_evidence", 'before_cancel = visible', 'before_cancel = True',
              "package_requires_human_and_never_injects_source"),
             ("consent_windows", 'row["image"] == "credentialuibroker.exe"', "True", "consent_windows"),
         ])

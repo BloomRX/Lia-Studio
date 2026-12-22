@@ -114,7 +114,7 @@ class ConsentRequest(Event):
         self.requested = False
         self.terminal_at = None
         self.visible = None
-        self.seen = False
+        self.seen_at = None
         self.absent_since = None
         self.cancelled_at = None
 
@@ -144,6 +144,10 @@ class ConsentRequest(Event):
     def terminal(self):
         return self.terminal_at is not None
 
+    @property
+    def seen(self):
+        return self.seen_at is not None
+
     def observe(self):
         if not self.requested or self._before is None:
             return
@@ -159,10 +163,17 @@ class ConsentRequest(Event):
                 visible = None
             if first or visible != self.visible:
                 self.visible = visible
-                self.absent_since = now if visible is False else None
-                self.seen |= visible is True
+                self.absent_since = monotonic() if visible is False else None
+                if visible and not self.seen:
+                    self.seen_at = monotonic()
                 self.trace.log({True: "janela_visivel", False: "janela_ausente",
                                 None: "inventario_indisponivel"}[visible])
+
+    def cancel_ready(self, start):
+        self.observe()
+        if self.seen:
+            return monotonic() >= self.seen_at + .15
+        return monotonic() >= start + 3
 
     def settled(self, since):
         """Janela tardia e transição entre janelas exigem ausência estável."""
@@ -170,5 +181,6 @@ class ConsentRequest(Event):
             return True
         self.observe()
         # O tempo gasto dentro de Request não conta como ausência depois de Cancel.
-        return (self.terminal and self.visible is False
-                and monotonic() - max(since, self.absent_since, self.terminal_at) >= (.5 if self.seen else 2))
+        with self._sampling:
+            return (self.terminal and self.visible is False
+                    and monotonic() - max(since, self.absent_since, self.terminal_at) >= (.5 if self.seen else 2))

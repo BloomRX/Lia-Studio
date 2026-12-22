@@ -29,6 +29,7 @@ class Probe(ConsentRequest):
     def __init__(self, early):
         super().__init__(Trace(capture=True))
         self.early = early
+        self.reason = None
 
     def prepare(self, foreground):
         # Não vincule a sonda a um aplicativo arbitrário se o foco mudou.
@@ -40,10 +41,16 @@ class Probe(ConsentRequest):
         row = Windows().snapshot().get(pid.value)
         if not row or row["foreign"] or row["image"] not in (
                 "windowsterminal.exe", "windowsterminalpreview.exe", "conhost.exe", "openconsole.exe"):
-            raise OSError("execute no terminal em primeiro plano")
+            self.reason = "O terminal precisa estar em primeiro plano. Traga-o para a frente e repita a sonda."
+            raise OSError(self.reason)
         super().prepare(foreground)
         if self._before is None:
+            self.reason = "Inventário de janelas indisponível."
             raise OSError("inventário indisponível")
+
+    def cancel_ready(self, start):
+        # Só a variante diagnóstica precoce força Cancel antes do desenho.
+        return self.early or super().cancel_ready(start)
 
     def created(self, hr):
         super().created(hr)
@@ -106,7 +113,7 @@ def measure(early):
     return code, dict(modo="cedo" if early else "visivel", vista=request.seen,
                       restou=request.visible, sumiu=gone, cancel_ate_ausencia_ms=elapsed,
                       duracao_ms=int((monotonic() - start) * 1000),
-                      codigo=code, eventos=events)
+                      codigo=code, motivo=request.reason, eventos=events)
 
 
 def main(argv=None):

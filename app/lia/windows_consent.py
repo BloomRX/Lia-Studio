@@ -167,20 +167,28 @@ def _verification_result(operation, deadline=None, cancel=None, owner_alive=None
     finally:
         try:
             if status.value == 0:
-                # A thread MTA conserva as interfaces até o fim da drenagem.
-                # Mesmo Completed após a revogação nunca leva a GetResults.
+                # Negue já. Cancel antes do desenho pode terminar a operação
+                # deixando a janela tardia sem operação que possa retirá-la.
                 if monitor:
                     monitor.set()
+                start = monotonic()
+                until = start + (4 if monitor else 1)
+                if monitor and get_status is not None:
+                    while not monitor.cancel_ready(start):
+                        read_status()
+                        if status.value != 0:  # Inclusive Completed, sem GetResults.
+                            break
+                        sleep(.05)
                 retry_visible = monitor and not monitor.seen
-                until = monotonic() + (4 if monitor else 1)
-                cancel_operation()
-                while get_status is not None and monotonic() < until:
+                if status.value == 0:
+                    cancel_operation()
+                while status.value == 0 and get_status is not None and monotonic() < until:
                     hr = read_status()
                     if status.value != 0:
                         break
                     if monitor:
                         monitor.observe()
-                        if retry_visible and monitor.visible and hr >= 0:
+                        if retry_visible and monitor.visible and hr >= 0 and monitor.cancel_ready(start):
                             retry_visible = False
                             cancel_operation()
                     sleep(.05)
@@ -196,6 +204,11 @@ def _verification_result(operation, deadline=None, cancel=None, owner_alive=None
                 trace.log("close_omitido")
         finally:
             _release(info)
+        # Também acompanhe a ausência quando só a tarefa ou prévia foi
+        # cancelada e não há fechamento da sessão observando o broker.
+        if monitor and monitor.is_set() and monitor.terminal:
+            while not monitor.settled(monitor.cancelled_at) and monotonic() < monitor.cancelled_at + 5.5:
+                sleep(.05)
 
 
 def _studio_window(user32, hwnd):

@@ -687,14 +687,13 @@ class Native(unittest.TestCase):
                     entered.set()
                     resume.wait(2)
                 if slot == 7:
-                    values[0]._obj.value = int(calls.count(9) == 2 or calls.count(7) > 8)
+                    values[0]._obj.value = int(9 in calls)
                 return 0
             return invoke
 
         def windows(**kwargs):
-            # O broker só aparece depois do primeiro Cancel. A resposta
-            # tardia é Completed, mas o pedido já foi negado.
-            return {(1, 2, 3)} if calls.count(9) == 1 and calls.count(7) <= 8 else set()
+            # A janela aparece ao criar a operação e some após Cancel.
+            return {(1, 2, 3)} if 7 in calls and 9 not in calls else set()
 
         with (patch.object(win.C, "WinDLL", create=True), patch.object(win, "_signature", signature),
               patch.object(win, "_method", method), patch.object(win, "_release"),
@@ -721,16 +720,13 @@ class Native(unittest.TestCase):
         trace.finish()
         names = [e["evento"] for e in trace.events]
         self.assertEqual(calls.count(6), 1)
-        self.assertEqual(calls.count(9), 2)
+        self.assertEqual(calls.count(9), 1)
         self.assertNotIn(8, calls)
         self.assertEqual(calls[-1], 10)
         self.assertNotIn("reservado", str(trace.events))
-        order = ["pedido", "fechamento", "revogado", "criado", "cancel", "cancel_retorno",
-                 "janela_visivel", "estado_final", "close", "close_retorno", "thread_fim", "saida"]
-        self.assertEqual([n for n in names if n in order and n not in ("cancel", "cancel_retorno")],
-                         [n for n in order if n not in ("cancel", "cancel_retorno")])
-        self.assertEqual(names.count("cancel"), 2)
-        self.assertLess(names.index("cancel_retorno"), names.index("janela_visivel"))
+        order = ["pedido", "fechamento", "revogado", "criado", "janela_visivel", "cancel", "cancel_retorno",
+                 "estado_final", "close", "close_retorno", "thread_fim", "saida"]
+        self.assertEqual([n for n in names if n in order], order)
         self.assertLess(names.index("janela_ausente", names.index("janela_visivel")), names.index("saida"))
 
     def fake_clock(self):
@@ -745,13 +741,121 @@ class Native(unittest.TestCase):
                 self.enterContext(patch.object(module, "sleep", advance))
         return advance
 
-    def test_terminal_and_window(self):
+    def test_broker_race(self):
         self.fake_clock()
+        for case in ("close", "cancel", "expired", "new", "never", "late", "completed", "retry"):
+            with self.subTest(case=case):
+                self.replay_broker(case)
+
+    def replay_broker(self, case):
+        # Relógio do exe 0cbadf7. Cancel retorna S_OK e termina imediatamente,
+        # mesmo antes do desenho. Nesse caso a janela simulada fica órfã.
+        self.now = 0.
+        trace = consent_monitor.Trace(capture=True)
+        session = desktop_session.DesktopSession(None, trace=trace)
+        session.hwnd = 7
+        calls = []
+        cancellations = []
+        appears = {"never": None, "late": 5300, "retry": 5300}.get(case, 2141)
+
+        def ms():
+            return round(self.now * 1000)
+
+        def advance(seconds):
+            target = ms() + round(seconds * 1000)
+            # A segunda sondagem após o fechamento ocorre 9 ms mais tarde.
+            self.now = (2141 if ms() < 2141 and target >= 2132 else target) / 1000
+
+        def windows(**kwargs):
+            if appears is None or ms() < appears or any(appears <= t <= ms() - 100 for t in cancellations):
+                return set()
+            return {(1, 2, 3)}
+
+        def method(_, slot, *args):
+            def invoke(instance, *values):
+                calls.append(slot)
+                if slot == 9:
+                    cancellations.append(ms())
+                if slot == 7:
+                    if case == "completed" and ms() >= 2141:
+                        values[0]._obj.value = 1
+                    elif len(cancellations) >= (2 if case == "retry" else 1):
+                        values[0]._obj.value = 2
+                return 0
+            return invoke
+
+        def revoke(_):
+            self.now = 2.032
+            if case == "cancel":
+                session.cancel(digest)
+            elif case == "expired":
+                session.status(ticket["id"])
+            elif case == "new":
+                session.gate("inspect_account", [], "Teste")
+            else:
+                session.begin_close()
+            return True
+
+        def native(hwnd, message, deadline, cancel):
+            self.now = 1.828
+            cancel.prepare(hwnd)
+            cancel.requesting()
+            cancel.created(0)
+            cancel.wait = revoke
+            windows_consent._verification_result(1, deadline, cancel)
+
+        with (patch.object(local_server, "owner_credential", return_value=None),
+              patch.object(desktop_session, "Thread") as thread,
+              patch.object(windows_consent, "confirm_in_window", native),
+              patch.object(windows_consent, "_method", method), patch.object(windows_consent, "_release"),
+              patch.object(consent_monitor, "consent_windows", windows),
+              patch.object(windows_consent, "sleep", advance), patch.object(desktop_session, "sleep", advance)):
+            thread.return_value.is_alive.return_value = False
+            digest = session.gate("inspect_account", [], "Teste")["subject_digest"]
+            ticket = session._tickets[digest]
+            if case == "expired":
+                ticket["until"] = 2.032
+            session.request(dict(action="inspect_account", subject_digest=digest))
+            session._confirm(ticket, 7)
+            ended = ms()
+            closed = session.close()
+        events = {e["evento"]: e["ms"] for e in trace.events}
+        self.assertEqual((events["pedido"], events["criado"], events["revogado"]), (1828, 1828, 2032))
+        self.assertEqual(next(e["ms"] for e in trace.events if e.get("status") == 0), 1828)
+        if case == "close":
+            self.assertEqual(events["fechamento"], 2032)
+        self.assertEqual(ticket["state"], "expired" if case in ("expired", "new") else "denied")
+        self.assertNotIn(8, calls)
+        self.assertEqual(calls.count(10), 1)
+        if case == "completed":
+            self.assertEqual(cancellations, [])
+            self.assertEqual([e["status"] for e in trace.events if e["evento"] == "estado_final"], [1])
+            return
+        self.assertEqual([e["status"] for e in trace.events if e["evento"] == "status"], [0, 2])
+        self.assertTrue(all(e.get("hr", 0) == 0 for e in trace.events))
+        if case in ("never", "late", "retry"):
+            self.assertTrue(5032 <= cancellations[0] < 5132, cancellations)
+            if case == "never":
+                self.assertNotIn("janela_visivel", events)
+                self.assertTrue(7032 <= ended < 7332)
+            if case == "retry":
+                self.assertEqual(len(cancellations), 2)
+                self.assertGreaterEqual(cancellations[1], 5300)
+        else:
+            self.assertEqual(events["janela_visivel"], 2141)
+            self.assertTrue(2241 <= cancellations[0] < 2441, events)
+            self.assertEqual(len(cancellations), 1)
+            self.assertGreaterEqual(ended - events["janela_ausente"], 500)
+        self.assertEqual(closed, case != "late")
+
+    def test_terminal_and_window(self):
+        advance = self.fake_clock()
         for cause in ("ignored", "failed", "late", "owner", "window", "unknown"):
             start = self.now
             calls = []
             trace = consent_monitor.Trace(capture=True)
             request = consent_monitor.ConsentRequest(trace)
+            request.wait = advance
             session = desktop_session.DesktopSession(None, trace=trace)
             session._consent = request
             window = SimpleNamespace(events=SimpleNamespace(closing=MockEvent(), closed=MockEvent()), destroy=Mock())
@@ -770,7 +874,7 @@ class Native(unittest.TestCase):
                     if slot == 7:
                         if cause == "late":
                             values[0]._obj.value = int(self.now - start >= 2.5)
-                        elif cause not in ("ignored", "failed"):
+                        elif cause not in ("ignored", "failed") and 9 in calls:
                             values[0]._obj.value = 2
                     return -5 if slot == 9 and cause == "failed" else 0
                 return invoke
@@ -803,12 +907,12 @@ class Native(unittest.TestCase):
                 if cause in ("failed", "ignored"):
                     self.assertTrue(4 <= drained < 4.1)
                 if cause == "late":
-                    self.assertTrue(4 <= self.now - start < 4.5)
+                    self.assertTrue(4 <= drained < 4.5)
                 if cause in ("failed", "ignored", "window", "unknown"):
                     warn.assert_called_once()
                     self.assertIn("prazo", names)
                     self.assertIn("aviso_confirmado", names)
-                    self.assertTrue(6 <= self.now - start - drained < 6.1)
+                    self.assertAlmostEqual(self.now - start - drained, 6)
                 else:
                     warn.assert_not_called()
                 if cause in ("failed", "ignored", "window"):
@@ -875,7 +979,7 @@ class Native(unittest.TestCase):
             def method(_, slot, *args):
                 def invoke(instance, *values):
                     calls.append(slot)
-                    if slot == 7:
+                    if slot == 7 and 9 in calls:
                         values[0]._obj.value = 2
                     return 0
                 return invoke
@@ -894,7 +998,8 @@ class Native(unittest.TestCase):
                   patch.object(windows_consent, "verify_at_desktop", side_effect=verify) as native):
                 code, report = probe.measure(early)
                 native.assert_called_once()
-                self.assertEqual(calls, [0, 9, 7, 10])
+                self.assertEqual([slot for slot in calls if slot != 7], [0, 9, 10])
+                self.assertEqual(calls[-3:], [9, 7, 10])
                 self.assertEqual(code, 4 if left else 0)
                 self.assertIs(report["restou"], left)
                 self.assertIs(report["sumiu"], not left)
@@ -936,6 +1041,12 @@ class Native(unittest.TestCase):
                 windows.return_value.snapshot.return_value = {17: dict(image=image, foreign=foreign)}
                 with self.assertRaises(OSError):
                     probe.Probe(False).prepare(7)
+                with patch.object(windows_consent, "verify_at_desktop",
+                                  side_effect=lambda *a, **kw: kw["cancel"].prepare(7)):
+                    code, report = probe.measure(False)
+                self.assertEqual(code, 1)
+                self.assertIn("terminal precisa estar em primeiro plano", report["motivo"])
+                self.assertNotIn(image, json.dumps(report))
             inventory.assert_not_called()
             windows.return_value.snapshot.return_value = {17: dict(image="windowsterminal.exe", foreign=False)}
             probe.Probe(False).prepare(7)
@@ -1163,7 +1274,13 @@ class Mutants(unittest.TestCase):
             (windows_consent, "_verification_result", "_pending(deadline, cancel)\n        if status.value != 1:",
              "if status.value != 1:", "cancel_and_close_operation"),
             (windows_consent, "_verification_result", "if retry_visible and", "if False and",
-             "close_during_creation"),
+             "broker_race"),
+            (windows_consent, "_verification_result", "while not monitor.cancel_ready(start):",
+             "while False:", "broker_race"),
+            (consent_monitor.ConsentRequest, "cancel_ready", "self.seen_at + .15", "self.seen_at", "broker_race"),
+            (consent_monitor.ConsentRequest, "cancel_ready", "start + 3", "start + 1", "broker_race"),
+            (windows_consent, "_verification_result", "while not monitor.settled(monitor.cancelled_at)",
+             "while False", "broker_race"),
             (desktop, "_guard_close", "return False  # pywebview", "return True  # pywebview",
              "close_during_creation"),
             (windows_consent, "_verification_result", "if owner_alive is not None and not owner_alive():",
