@@ -84,7 +84,7 @@ def _metrics(row, frames, trees):
         if (not a or not b or a["birth"] != row["birth"] or b["birth"] != row["birth"]
                 or end <= start or b["cpu_ticks"] < a["cpu_ticks"]):
             return [], False
-        samples.append(round((b["cpu_ticks"] - a["cpu_ticks"]) * 100 / TICKS / (end - start), 2))
+        samples.append((b["cpu_ticks"] - a["cpu_ticks"]) * 100 / TICKS / (end - start))
         unchanged &= (a["io_bytes"] == b["io_bytes"] and a["ppid"] == b["ppid"]
                       and trees[i][1][pid] == trees[i + 1][1][pid])
     return samples, unchanged and len(samples) >= 2
@@ -181,7 +181,7 @@ def inventory(frames, source, now, *, queue=None, config=None, pid=None):
                    birth=birth, created_at=created.isoformat() if created else None, age_seconds=age,
                    image=image, command=(image + (" -" if stdin else " […]")) if digest else None,
                    command_sha256=digest, stdin=stdin, ram_bytes=raw["ram_bytes"], io_bytes=raw["io_bytes"],
-                   cpu_seconds=raw["cpu_ticks"] / TICKS, cpu_samples=rates,
+                   cpu_seconds=raw["cpu_ticks"] / TICKS, cpu_samples=[round(r, 2) for r in rates],
                    cpu_percent=round(sum(rates) / len(rates), 2) if rates else None,
                    idle_seconds=round(duration, 3) if unchanged and not any(rates) else 0,
                    owner=owner, role=role, pinned=identity in pinned, task=name,
@@ -189,7 +189,7 @@ def inventory(frames, source, now, *, queue=None, config=None, pid=None):
                    agent=agent,
                    leases=sorted(leases), parent_dead=dead, completed=completed,
                    no_progress=unchanged and birth > 0 and age >= 0)
-        row["verdict"] = verdict(row, rules)
+        row["verdict"] = verdict(dict(row, cpu_samples=rates), rules)  # decisão sem arredondar
         # Triagem só na política de processos. Uma pista de atividade sem vínculo
         # jamais confere propriedade nem autoridade de encerramento.
         row["unverified_activity"] = (

@@ -185,6 +185,36 @@ class ProcessTest(unittest.TestCase):
         self.assertEqual(observe([target], [dict(lease, lease_until=NOW.isoformat())])
                          ["rows"][0]["verdict"], "candidato")
 
+    def test_raw_values_decide(self):
+        target = process()
+        def view(rate, **rules):
+            return observe([target], [binding(target)], rates=(rate, rate), **rules)["rows"][0]
+        below = view(79.999)  # exibido como 80.0, mas nunca alcançou o piso
+        self.assertEqual((below["verdict"], below["cpu_samples"]), ("sem_pressao_ou_idade", [80.0, 80.0]))
+        self.assertEqual(view(80)["verdict"], "candidato")
+        tiny = view(0.00001, max_age_seconds=1)  # um tick por intervalo não é ociosidade
+        self.assertEqual(tiny["idle_seconds"], 0)
+
+    def test_final_handle_birth_divergence(self):
+        # Handle e métodos nativos em memória: nenhum processo real é aberto.
+        from app.lia.coord import windows_processes
+        native = object.__new__(windows_processes.Windows)
+        birth = 123456
+        def times(handle, created, *others):
+            created._obj.value = birth + 1
+            return True
+        native._open, native._close, native._end = Mock(return_value=7), Mock(), Mock(return_value=True)
+        native._wait, native._times = Mock(side_effect=[258, 258, 0]), times
+        native._command = Mock(return_value=("a" * 64, False))
+        row = dict(pid=29, birth=birth, command_sha256="a" * 64, owner="coordenacao",
+                   verdict="candidato", pinned=True)
+        receipt = None
+        with self.assertRaisesRegex(PermissionError, "identidade ou comando divergente"):
+            receipt = native.terminate(row) or "encerrado"
+        self.assertIsNone(receipt)
+        native._end.assert_not_called()
+        native._close.assert_called_once_with(7)
+
     def test_never_user_or_system(self):
         target = process()
         for row, links in ((target, []), (target, [binding(target, birth=1)]),

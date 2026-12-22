@@ -175,8 +175,14 @@ def _temporary_root():
         shutil.rmtree(root)
 
 
+# Únicas suítes que exercem a distribuição Alethe dentro da bancada. As fases B e a revisão
+# precisam do Python base e de metadados de fila reais: são provadas fora da bancada.
+ALETHE_SUITES = frozenset({"tests/test_coord_alethe.py", "tests/test_coord_roles.py",
+                           "tests/test_coord_roles_mutants.py"})
+
+
 @contextmanager
-def fresh():
+def fresh(*, alethe=False):
     """Uma raiz por check, inclusive para as provas negativas aninhadas."""
     with _temporary_root() as root, _lease(root) as ticket:
         reject_installed_hub(root)
@@ -203,7 +209,7 @@ def fresh():
         # O índice das fixtures guarda LF independentemente do Git do host.
         config.write_text("[core]\n\tlongpaths = true\n\tautocrlf = input\n", encoding="ascii")
         queue = os.environ.get("ALETHE_QUEUE_PY", "")
-        if queue and Path(queue).is_absolute() and Path(queue).is_file():
+        if alethe and queue and Path(queue).is_absolute() and Path(queue).is_file():
             # Cópia byte a byte dentro da raiz descartável: o filho nunca lê fora dela.
             # A carga confere também o runner a dois níveis acima: preservar o layout da distribuição.
             source, target = Path(queue).resolve(), root / "alethe"

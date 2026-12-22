@@ -264,11 +264,6 @@ sys.meta_path.insert(0, _InstallPolicy)
 READY = True
 
 
-# Só estas suítes exercem a distribuição Alethe dentro da bancada. As demais (fases B e revisão)
-# precisam de metadados de fila reais e continuam omitidas aqui, com cobertura fora da bancada.
-ALETHE_SUITES = {"tests/test_coord_alethe.py", "tests/test_coord_roles.py", "tests/test_coord_roles_mutants.py"}
-
-
 def _main(target, *args):
     if target.startswith("tests/") or target == "--negative":
         # Somente após a instalação dos hooks e a validação da raiz descartável.
@@ -309,7 +304,7 @@ def _main(target, *args):
         runpy.run_module("compileall", run_name="__main__")
     elif target.startswith("tests/") and target.endswith(".py") and bench.inside(bench.REPO / target, bench.TESTS):
         copy = ROOT / "alethe/tools/alethe-queue/queue.py"
-        if copy.is_file() and target in ALETHE_SUITES:  # criada por bench.fresh() dentro da raiz descartável validada
+        if copy.is_file() and target in bench.ALETHE_SUITES:  # criada por bench.fresh() dentro da raiz descartável validada
             os.environ["ALETHE_QUEUE_PY"] = str(copy)
         sys.argv = [str(bench.REPO / target), *args]
         runpy.run_path(sys.argv[0], run_name="__main__")

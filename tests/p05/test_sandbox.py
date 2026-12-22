@@ -655,6 +655,38 @@ class Isolation(unittest.TestCase):
             with self.subTest(suite=suite, argv=argv[:3]):
                 self.assertFalse(launch.sentinel(suite, program, argv))
 
+    @unittest.skipUnless(os.name == "nt", "sentinela Windows")
+    def test_coord_sentinel_through_prepare(self):
+        policy = launch.LaunchPolicy(sandbox.ROOT, "test_coord", refuse, set())
+        base = str(Path(sys.base_prefix) / "python.exe")
+        programs = ("import time; time.sleep(15)",
+                    "import time\nend=time.monotonic()+15\nwhile time.monotonic()<end: pass")
+        for current in (base, str(sandbox.ROOT / "venv/Scripts/python.exe")):
+            with patch.object(launch.sys, "executable", current):
+                for program in programs:
+                    argv = [base, "-I", "-B", "-c", program]
+                    self.assertEqual(policy.prepare(argv, sandbox.ROOT / "tmp", dict(os.environ))[0], argv)
+                for argv in ([base, "-I", "-B", "-c", "import os"], [base, "-I", "-B", "-c", programs[0], "x"],
+                             [base, "-B", "-c", programs[0]]):
+                    with self.subTest(current=current, argv=argv[1:]), self.assertRaises(bench.Violation):
+                        policy.prepare(argv, sandbox.ROOT / "tmp", dict(os.environ))
+
+    def test_alethe_copy_only_for_declared_suites(self):
+        source = sandbox.ROOT / "tmp/dist"
+        script = source / "tools/alethe-queue/queue.py"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("x", encoding="ascii")
+        with patch.dict(os.environ, {"ALETHE_QUEUE_PY": str(script)}):
+            with bench.fresh() as (root, _):  # não consulta nem copia: a distribuição está incompleta
+                self.assertFalse((root / "alethe").exists())
+            with self.assertRaises(OSError), bench.fresh(alethe=True):
+                pass
+            runner = source / ".agents/skills/alethe/scripts/orchestrate.py"
+            runner.parent.mkdir(parents=True, exist_ok=True)
+            runner.write_text("y", encoding="ascii")
+            with bench.fresh(alethe=True) as (root, _):
+                self.assertEqual((root / "alethe/tools/alethe-queue/queue.py").read_bytes(), b"x")
+
     def test_git_rejects_outside_destinations_and_unknown_options_before_spawn(self):
         policy = launch.LaunchPolicy(sandbox.ROOT, "test_sandbox", refuse, set())
         target = sandbox.ROOT / "tmp"

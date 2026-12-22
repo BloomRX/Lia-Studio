@@ -48,6 +48,7 @@ class EnvironmentFault(Blocked):
 
 # Checagens cujo código novo depende do Alethe: skip aqui é cobertura omitida, nunca PASS.
 ALETHE_REQUIRED = ("coord_alethe", "coord_roles", "coord_roles_mutants")
+TRUNCATED = "A saída desta verificação excedeu o limite de captura."  # aviso de verify_alpha
 
 
 def literal(file, name):
@@ -156,11 +157,16 @@ def environment(folder, python, node, git):
                                          system.parent, system / "WindowsPowerShell/v1.0")))
     for key in ("TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"):
         env[key] = str(folder)
-    # Única variável externa repassada: o script da fila Alethe (caminho absoluto de arquivo existente).
-    queue = os.environ.get("ALETHE_QUEUE_PY", "")
-    if queue and Path(queue).is_absolute() and Path(queue).is_file():
-        env["ALETHE_QUEUE_PY"] = queue
     return env
+
+
+def alethe_option(job):
+    """Canal só da verificação: o perfil TOOL não herda a variável e continua assim."""
+    queue = os.environ.get("ALETHE_QUEUE_PY", "")
+    if (set(job.get("keys", ())) & set(ALETHE_REQUIRED) and queue
+            and Path(queue).is_absolute() and Path(queue).is_file()):
+        return ["--alethe-queue=" + queue]
+    return []
 
 
 def query(argv, parent):
@@ -221,6 +227,8 @@ $counts | ConvertTo-Json -Compress
 BOOT = """import os, runpy, sys
 os.environ.update(NODE_DISABLE_COMPILE_CACHE='1', PYTHONDONTWRITEBYTECODE='1',
                   GIT_NO_LAZY_FETCH='1', GIT_TERMINAL_PROMPT='0', GIT_ALLOW_PROTOCOL='file')
+if sys.argv[1].startswith('--alethe-queue='):
+    os.environ['ALETHE_QUEUE_PY'] = sys.argv.pop(1).partition('=')[2]
 sys.argv = sys.argv[1:]
 runpy.run_path(sys.argv[0], run_name='__main__')
 """
@@ -293,6 +301,13 @@ def supervise(argv, parent, timeout, record):
     return (out + b"\n" + err).decode("utf-8", "replace").replace("\r\n", "\n")
 
 
+def covered(segment):
+    """Suíte obrigatória: resumo final completo, N>0, OK sem skip e saída não truncada."""
+    runs = re.findall(r"^Ran (\d+) tests? in [^\n]*\n\s*^(.*)$", segment, re.M)
+    return (bool(runs) and int(runs[-1][0]) > 0 and runs[-1][1].strip() == "OK"
+            and not re.search(r"\bskipped=\d+", segment) and TRUNCATED not in segment)
+
+
 def classify(job, log, record, cpu_limit):
     checks = re.findall(r"^CHECK_RESULT (\S+) (PASS|FAIL)$", log, re.M)
     failed = [key for key, state in checks if state == "FAIL"]
@@ -301,8 +316,9 @@ def classify(job, log, record, cpu_limit):
     failures = sum(int(n) for line in re.findall(r"^FAILED \(.*\)$", log, re.M)
                    for n in re.findall(r"\b(?:failures|errors)=(\d+)", line)) if "keys" not in job else 0
     omitted, start = [], 0
-    for found in re.finditer(r"^CHECK_RESULT (\S+) (?:PASS|FAIL)$", log, re.M):
-        if found.group(1) in ALETHE_REQUIRED and re.search(r"\bskipped=\d+", log[start:found.start()]):
+    for found in re.finditer(r"^CHECK_RESULT (\S+) (PASS|FAIL)$", log, re.M):
+        if (found.group(1) in ALETHE_REQUIRED and found.group(2) == "PASS"
+                and not covered(log[start:found.start()])):
             omitted.append(found.group(1))
         start = found.end()
     record.update(ran=sum(map(int, tests)), checks=len(checks), FAIL=len(failed) + failures + len(omitted),
@@ -356,7 +372,7 @@ def decide(row):
 def attempt(name, job, options, tools, number, head):
     python = tools[0]
     timeout = options.part_timeout if "keys" in job else options.direct_timeout
-    argv = [str(python), "-I", "-B", "-X", "utf8", "-c", BOOT, *job["args"]]
+    argv = [str(python), "-I", "-B", "-X", "utf8", "-c", BOOT, *alethe_option(job), *job["args"]]
     output = f"{name}.txt" if number == 1 else f"{name}.retry.txt"
     record = {"head": head, "argv": argv, "timeout_s": timeout, "rc": None,
               "output": output, "utc": datetime.now(timezone.utc).isoformat()}

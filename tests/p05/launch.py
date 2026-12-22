@@ -187,12 +187,12 @@ class LaunchPolicy:
             system = {k: os.environ[k] for k in ("SYSTEMROOT", "WINDIR", "SYSTEMDRIVE")
                       if k in os.environ}
             return argv, cwd, {**system, **self.env}
+        if os.name == "nt" and sentinel(self.suite, exe, args):
+            return argv, cwd, env  # mesma regra com o Python base ou com venv
         if exe == sys.executable:
             command = self._python(args, cwd, env)
         elif Path(exe) in {self.root / "bin" / (n + SUFFIX) for n in FAKES}:
             command = [*BOOT, "--fake", Path(exe).stem, *args]
-        elif os.name == "nt" and sentinel(self.suite, exe, args):
-            return argv, cwd, env
         elif os.name == "nt" and self._system_fixture(Path(exe), args, cwd, env, contained):
             return argv, cwd, env
         elif (self.suite == "test_hygiene_report" and Path(exe).name == "hub-ausente" + SUFFIX

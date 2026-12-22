@@ -130,18 +130,36 @@ class Rules(unittest.TestCase):
             launch.assert_called_once_with("verify_alpha.py", run_name="__main__")
             self.assertEqual(os.environ["NODE_DISABLE_COMPILE_CACHE"], "1")
 
-    def test_environment_forwards_only_alethe_queue(self):
+    def test_alethe_reaches_the_delivered_child(self):
+        # Fábrica de ambiente e supervise() reais; só a partida do processo é simulada.
         queue = str(BASE / "alethe/queue.py")
         parent = {"SYSTEMROOT": str(BASE), "ALETHE_QUEUE_PY": queue, "ALETHE_QUEUE_DIR": "x", "HOME": "h"}
-        with patch.object(gate.os, "environ", parent), patch.object(Path, "is_file", return_value=True):
-            env = gate.environment(BASE, *TOOLS)
-        self.assertEqual(env.get("ALETHE_QUEUE_PY"), queue)
-        self.assertFalse({"ALETHE_QUEUE_DIR", "HOME"} & env.keys())
-        with patch.object(gate.os, "environ", parent), patch.object(Path, "is_file", return_value=False):
-            self.assertNotIn("ALETHE_QUEUE_PY", gate.environment(BASE, *TOOLS))
+        job = {"args": ["verify_alpha.py", "--part", "10"], "keys": ["coord_roles"]}
+        def delivered(job, exists=True):
+            seen = {}
+            def start(argv, cwd, env, **kwargs):
+                seen.update(argv=argv, env=dict(env))
+                raise gate.Blocked("parar antes da partida")
+            with (patch.object(gate.os, "environ", parent), patch.object(Path, "is_file", return_value=exists),
+                  patch.object(gate.engine_process, "start", start),
+                  patch.object(gate.env_for.__globals__["owner_guard"], "verifiers", return_value=frozenset())):
+                argv = [str(BASE / "python.exe"), "-I", "-B", "-X", "utf8", "-c", gate.BOOT,
+                        *gate.alethe_option(job), *job["args"]]
+                with self.assertRaises(gate.Blocked):
+                    gate.supervise(argv, gate.environment(BASE, *TOOLS), 5, {})
+            child = dict(seen["env"])
+            with (patch.object(os, "environ", child), patch.object(sys, "argv", ["-c", *seen["argv"][7:]]),
+                  patch("runpy.run_path")):
+                exec(gate.BOOT, {})
+                self.assertEqual(sys.argv, job["args"])
+            self.assertNotIn("ALETHE_QUEUE_PY", seen["env"])  # o perfil TOOL não foi ampliado
+            self.assertFalse({"ALETHE_QUEUE_DIR", "HOME"} & child.keys())
+            return child.get("ALETHE_QUEUE_PY")
+        self.assertEqual(delivered(job), queue)
+        self.assertIsNone(delivered(job, exists=False))
+        self.assertIsNone(delivered({"args": ["verify_alpha.py", "--part", "1"], "keys": ["locks"]}))
         parent["ALETHE_QUEUE_PY"] = "queue.py"
-        with patch.object(gate.os, "environ", parent), patch.object(Path, "is_file", return_value=True):
-            self.assertNotIn("ALETHE_QUEUE_PY", gate.environment(BASE, *TOOLS))
+        self.assertIsNone(delivered(job))
 
     def test_tools(self):
         probe = ["3.11.8", str(BASE / "env"), str(BASE / "base"), *map(str, TOOLS)]
@@ -244,17 +262,24 @@ class Rules(unittest.TestCase):
                 self.fail("deveria falhar")
 
     def test_alethe_skip_is_omitted_coverage(self):
-        job = {"args": ["verify_alpha.py", "--part", "10"], "keys": ["coord_b", "coord_roles", "coord_roles_mutants"]}
-        def log(b, r, m):
-            return (f"Ran 3 tests in 1s\nOK{b}\nCHECK_RESULT coord_b PASS\nRan 3 tests in 1s\nOK{r}\n"
-                    f"CHECK_RESULT coord_roles PASS\nRan 2 tests in 1s\nOK{m}\nCHECK_RESULT coord_roles_mutants PASS\n"
-                    "OK: parte 10/10 concluída.\n")
-        skip = " (skipped=1)"
-        self.assertIsNone(gate.classify(job, log(skip, "", ""), result(), 95))  # outro teste pode pular
-        for args in (("", skip, ""), ("", "", skip)):
-            record = result()
-            self.assertEqual(gate.classify(job, log(*args), record, 95), gate.PRODUCT)
-            self.assertTrue(record["coverage_omitted"] and record["FAIL"])
+        keys = ["coord_b", "coord_alethe", "coord_roles", "coord_roles_mutants"]
+        job = {"args": ["verify_alpha.py", "--part", "10"], "keys": keys}
+        good = "Ran 3 tests in 1s\n\nOK\n"
+        def log(key=None, body=good):
+            return ("".join(f"{body if k == key else good}CHECK_RESULT {k} PASS\n" for k in keys)
+                    + "OK: parte 10/10 concluída.\n")
+        self.assertIsNone(gate.classify(job, log(), result(), 95))
+        skipped = "Ran 3 tests in 1s\n\nOK (skipped=1)\n"
+        self.assertIsNone(gate.classify(job, log("coord_b", skipped), result(), 95))  # não obrigatória
+        cases = {"skip": skipped, "sem resumo": "", "zero": "Ran 0 tests in 0s\n\nOK\n",
+                 "sem OK": "Ran 3 tests in 1s\n", "truncada": good + gate.TRUNCATED + "\n",
+                 "skip antes": "OK (skipped=2)\n" + good}
+        for key in keys[1:]:
+            for name, body in cases.items():
+                with self.subTest(key=key, case=name):
+                    record = result()
+                    self.assertEqual(gate.classify(job, log(key, body), record, 95), gate.PRODUCT)
+                    self.assertEqual(record["coverage_omitted"], [key])
 
     def test_direct_failure_and_skips(self):
         record = result(1)
@@ -344,7 +369,8 @@ class Workflow(unittest.TestCase):
         total = sum("keys" in job for job in self.plan.values())
         for job in self.plan.values():
             if "keys" in job:
-                log = "".join(f"CHECK_RESULT {key} PASS\n" for key in job["keys"])
+                log = "".join(("Ran 1 test in 1s\n\nOK\n" if key in gate.ALETHE_REQUIRED else "")
+                              + f"CHECK_RESULT {key} PASS\n" for key in job["keys"])
                 log += f"OK: parte {job['args'][-1]}/{total} concluída.\n"
             elif "red" in job:
                 log = "".join(f"{pair} RED (recorte histórico)\n" for pair in job["red"])
@@ -484,11 +510,17 @@ class Mutants(unittest.TestCase):
             ("grant_user", "(OI)(CI)F", "(OI)(CI)M", Rules.test_grant_user),
             ("exclusive", "== 183", "== 0", Rules.test_exclusive),
             ("environment", '"TEMP", "TMP"', '"TEMP", "TMP", "GEMINI_API_KEY"', Rules.test_environment),
-            ("environment", 'env["ALETHE_QUEUE_PY"] = queue', 'pass', Rules.test_environment_forwards_only_alethe_queue),
-            ("environment", "Path(queue).is_absolute() and ", "", Rules.test_environment_forwards_only_alethe_queue),
+            ("alethe_option", 'return ["--alethe-queue=" + queue]', 'return []', Rules.test_alethe_reaches_the_delivered_child),
+            ("alethe_option", "and Path(queue).is_absolute() ", "", Rules.test_alethe_reaches_the_delivered_child),
+            ("alethe_option", 'set(job.get("keys", ())) & set(ALETHE_REQUIRED) and ', "", Rules.test_alethe_reaches_the_delivered_child),
+            ("covered", "int(runs[-1][0]) > 0", "True", Rules.test_alethe_skip_is_omitted_coverage),
+            ("covered", "bool(runs) and", "not runs or", Rules.test_alethe_skip_is_omitted_coverage),
+            ("covered", 'runs[-1][1].strip() == "OK"', "True", Rules.test_alethe_skip_is_omitted_coverage),
+            ("covered", 'and not re.search(r"\\bskipped=\\d+", segment) ', "", Rules.test_alethe_skip_is_omitted_coverage),
+            ("covered", "TRUNCATED not in segment", "True", Rules.test_alethe_skip_is_omitted_coverage),
             ("environment", 'if not env.get("SYSTEMROOT"):', 'if False:', Rules.test_missing_systemroot),
             ("classify", "if omitted:", "if False:", Rules.test_alethe_skip_is_omitted_coverage),
-            ("classify", 'found.group(1) in ALETHE_REQUIRED and ', '', Rules.test_alethe_skip_is_omitted_coverage),
+            ("classify", 'found.group(1) in ALETHE_REQUIRED and found.group(2)', 'found.group(2)', Rules.test_alethe_skip_is_omitted_coverage),
             ("query", "if result.returncode:", "if False:", Rules.test_git_and_processes),
             ("revision", "--untracked-files=all", "--untracked-files=no", Rules.test_git_and_processes),
             ("processes", "SELECT ProcessId FROM", "SELECT * FROM", Rules.test_git_and_processes),

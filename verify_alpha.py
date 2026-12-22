@@ -184,7 +184,7 @@ def check(label: str, command: list[str]) -> bool:
                 print(exc, file=sys.stderr)
                 return False
             return True
-        with bench.fresh() as (root, env):
+        with bench.fresh(alethe=command[-1] in bench.ALETHE_SUITES) as (root, env):
             if command[0] == sys.executable:
                 command = [*bench.BOOT, *command[1:]]
             elif (command[0] != shutil.which("node", path=env["PATH"])
