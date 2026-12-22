@@ -9,7 +9,7 @@ from ctypes import wintypes as W
 from time import monotonic, sleep
 from uuid import UUID
 
-from .consent_monitor import ConsentRequest, Trace
+from .consent_monitor import ConsentRequest
 from .storage import StorageError
 
 _VERIFIER = "Windows.Security.Credentials.UI.UserConsentVerifier"
@@ -107,47 +107,26 @@ def _pending(deadline, cancel):
 def _verification_result(operation, deadline=None, cancel=None, owner_alive=None):
     limit = monotonic() + 120
     deadline = limit if deadline is None else min(limit, deadline)
-    monitor = cancel if isinstance(cancel, ConsentRequest) else None
-    trace = monitor.trace if monitor else Trace()
     info = _PTR()
     query = _method(operation, 0, _HRESULT, C.c_char_p, C.POINTER(_PTR))
-    hr = query(operation, _ASYNC_INFO, C.byref(info))
-    trace.log("consulta", hr=hr)
-    if hr < 0:
-        trace.log("estado_final")
-        trace.log("close_omitido")
-    _check(hr)
+    _check(query(operation, _ASYNC_INFO, C.byref(info)))
     status = C.c_int()
-    get_status = None
-    last = None
 
     def read_status():
-        nonlocal last
         hr = get_status(info, C.byref(status))
-        valid = hr >= 0 and status.value in (0, 1, 2, 3)
-        if not valid:
+        if hr < 0 or status.value not in (0, 1, 2, 3):
             status.value = 0  # Um parâmetro de saída inválido não autoriza Close.
-        sample = (hr, status.value if valid else None)
-        if last != sample:
-            trace.log("status", status=sample[1], hr=hr)
-            last = sample
-        return hr if valid else -1
+            return -1
+        return hr
 
-    def cancel_operation():
-        trace.log("cancel")
-        hr = _method(info, 9, _HRESULT)(info)
-        trace.log("cancel_retorno", hr=hr)
-
+    get_status = None
     try:
         get_status = _method(info, 7, _HRESULT, C.POINTER(C.c_int))
         while True:
             if owner_alive is not None and not owner_alive():
-                trace.log("dona_ausente")
                 raise StorageError("a janela de confirmação foi fechada")
             _pending(deadline, cancel)
             _check(read_status())
-            if monitor:
-                monitor.observe()
             if status.value != 0:  # Started
                 break
             if cancel is None:
@@ -167,48 +146,16 @@ def _verification_result(operation, deadline=None, cancel=None, owner_alive=None
     finally:
         try:
             if status.value == 0:
-                # Negue já. Cancel antes do desenho pode terminar a operação
-                # deixando a janela tardia sem operação que possa retirá-la.
-                if monitor:
-                    monitor.set()
-                start = monotonic()
-                until = start + (4 if monitor else 1)
-                if monitor and get_status is not None:
-                    while not monitor.cancel_ready(start):
-                        read_status()
-                        if status.value != 0:  # Inclusive Completed, sem GetResults.
-                            break
-                        sleep(.05)
-                retry_visible = monitor and not monitor.seen
-                if status.value == 0:
-                    cancel_operation()
-                while status.value == 0 and get_status is not None and monotonic() < until:
-                    hr = read_status()
-                    if status.value != 0:
-                        break
-                    if monitor:
-                        monitor.observe()
-                        if retry_visible and monitor.visible and hr >= 0 and monitor.cancel_ready(start):
-                            retry_visible = False
-                            cancel_operation()
-                    sleep(.05)
-            trace.log("estado_final", status=last[1] if last else None)
+                # Cancel é uma solicitação única. Nunca consuma um resultado tardio.
+                if isinstance(cancel, ConsentRequest):
+                    cancel.set()
+                _method(info, 9, _HRESULT)(info)
+                if get_status is not None:
+                    read_status()
             if status.value != 0:  # IAsyncInfo.Close exige estado terminal.
-                if monitor:
-                    monitor.terminal_at = monotonic()
-                trace.log("close")
-                hr = _method(info, 10, _HRESULT)(info)
-                trace.log("close_retorno", hr=hr)
-                _check(hr)
-            else:
-                trace.log("close_omitido")
+                _check(_method(info, 10, _HRESULT)(info))
         finally:
             _release(info)
-        # Também acompanhe a ausência quando só a tarefa ou prévia foi
-        # cancelada e não há fechamento da sessão observando o broker.
-        if monitor and monitor.is_set() and monitor.terminal:
-            while not monitor.settled(monitor.cancelled_at) and monotonic() < monitor.cancelled_at + 5.5:
-                sleep(.05)
 
 
 def _studio_window(user32, hwnd):
@@ -403,25 +350,15 @@ def verify_at_desktop(message, *, hwnd=None, deadline=None, cancel=None):
             raise HelloUnavailable("Windows Hello indisponível neste sistema")
         _check(activation)
         request = _method(factory, 6, _HRESULT, W.HWND, _PTR, C.c_char_p, C.POINTER(_PTR))
-        monitor = cancel if isinstance(cancel, ConsentRequest) else None
-        if monitor:
-            monitor.prepare(foreground)
+        if isinstance(cancel, ConsentRequest):
+            cancel.prepare()
         _pending(deadline, cancel)
         if not owner_alive():
-            if monitor:
-                monitor.trace.log("dona_ausente")
             raise StorageError("a janela de confirmação foi fechada")
-        if monitor:
-            monitor.requesting()
-        hr = request(factory, foreground, prompt, _VERIFICATION, C.byref(operation))
-        if monitor:
-            monitor.created(hr)
-        _check(hr)
+        _check(request(factory, foreground, prompt, _VERIFICATION, C.byref(operation)))
         _verification_result(operation, deadline, cancel, owner_alive)
         _pending(deadline, cancel)
         if not owner_alive():
-            if monitor:
-                monitor.trace.log("dona_ausente")
             raise StorageError("a janela de confirmação foi fechada")
     finally:
         _release(operation)

@@ -173,7 +173,7 @@ class Supervisor(WindowFixture):
         touch.assert_called_once_with(exist_ok=False)
 
     def test_package_modes(self):
-        for flags in ([], ["--fechar-cedo"]):
+        for flags in ([], ["--com-pedido-real"]):
             with (patch.object(h, "os", SimpleNamespace(name="nt")),
                   patch.object(h, "external", return_value=h.REPO), patch.object(Path, "mkdir"),
                   patch.object(h, "run_case", side_effect=["OK", "GATE_HUMANO"]) as run,
@@ -182,97 +182,56 @@ class Supervisor(WindowFixture):
                 self.assertEqual(len(run.call_args_list[0].args), 1)
                 self.assertIs(run.call_args.args[-1], bool(flags))
 
-    def test_package_requires_human_and_never_injects_source(self):
-        for case in ("normal", "cedo", "sem_gate", "restou", "aviso", "sem_ausencia", "prematuro",
-                     "cancel_falhou", "cancel_precoce", "cedo_demais", "completed"):
-            code = 0 if case == "sem_gate" else h.GATE_HUMANO
-            early = case in ("cedo", "cancel_precoce", "cedo_demais")
-            left = case == "restou"
-            job = Mock()
-            job.wait.return_value = {"exit_code": code}
-            job.resource_usage.return_value = {"job_active_processes": 0}
-            old = {(1, 10, 3)}
-            sent = 2032 if early or case == "prematuro" else 2200
-            if case == "cedo_demais":
-                sent = 1900
-            cancel = 2032 if case == "cancel_precoce" else 2300
-            events = [dict(evento="criado", utc_ms=1828), dict(evento="janela_ausente", utc_ms=1828),
-                      dict(evento="janela_visivel", utc_ms=2141), dict(evento="cancel", utc_ms=cancel),
-                      dict(evento="cancel_retorno", utc_ms=cancel, hr=int(case == "cancel_falhou")),
-                      dict(evento="estado_final", utc_ms=cancel, status=1 if case == "completed" else 2)]
-            if case != "sem_ausencia":
-                events.append(dict(evento="janela_ausente", utc_ms=2450))
-            if case == "aviso":
-                events.append(dict(evento="aviso", utc_ms=8032))
-            events.sort(key=lambda e: e["utc_ms"])
-            trace = dict(eventos=events, wm_close_utc_ms=sent, saida_utc_ms=8400)
-            with patch("app.lia.engine_process.start", return_value=job) as start, \
-                    patch.object(h.time, "monotonic", side_effect=[0, 3]), \
-                    patch.object(h, "consent_trace", return_value=trace), \
-                    patch.object(h, "consent_windows", side_effect=[old, {(1, 10, 4)} if left else old]), \
-                    patch.object(Path, "is_file", return_value=True):
-                args = h.REPO, {"SYSTEMROOT": "system"}, {"processos": {}}, Path("LiaStudio.exe")
-                if case in ("normal", "cedo"):
-                    h.package(*args, early=early)
-                else:
-                    with self.assertRaises(RuntimeError, msg=case):
-                        h.package(*args, early=early)
-                command = start.call_args.args[0]
-                consent = args[2]["consentimento"]
-                self.assertEqual(consent["modo"], "cedo" if early else "visivel")
-                self.assertIs(consent["aviso"], case == "aviso")
-                self.assertEqual(consent["criado_ate_wm_close_ms"], sent - 1828)
-                if early:
-                    self.assertEqual(command.pop(), "-FecharCedo")
-                self.assertEqual(command[-1], "LiaStudio.exe")
-                self.assertTrue(command[-2].endswith("homologa_pacote.ps1"))
-                self.assertNotIn("--filho", command)
-                self.assertIs(args[2]["consentimento"]["restou"], left)
-                self.assertEqual(args[2]["consentimento"]["eventos"], events)
-        script = h.TOOL.with_name("homologa_pacote.ps1").read_text(encoding="utf-8")
-        self.assertIn("['LIA_CONSENT_TRACE'] = '1'", script)
-        self.assertNotIn("confirm_in_window", script)
-        self.assertNotIn("Invoke()", script.split("$card.GetCurrentPattern")[1].split(".Invoke()", 1)[1])
-        self.assertIn("exit 3", script)
-        gate = script.split("Save-StudioFrame 'pacote-gate.png'", 1)[1]
-        self.assertIn("$owner -ne $studio.Id", gate)
-        self.assertLess(gate.index("Wait-StudioConsent"), gate.index("PostMessageW($handle, 0x0010"))
-        self.assertIn("'janela_visivel' { $visible = $true }", script)
-        self.assertIn("elseif ($visible) { return }", script)
-        self.assertIn("($created + 200)", script)
-        self.assertLess(gate.index("-contains 'aviso'"), gate.index("$studio.Kill()"))
-        self.assertEqual(script.count(".Kill()"), 1)
-        self.assertLess(gate.index("PostMessageW($handle, 0x0010"), gate.index("$studio.WaitForExit("))
-        self.assertLess(gate.index("$studio.WaitForExit("), gate.index("exit 3"))
+        for args in (["--com-pedido-real"], ["--exe", "LiaStudio.exe", "--com-pedido"]):
+            with patch("sys.stderr", io.StringIO()), patch.object(h, "run_case") as run, self.assertRaises(SystemExit):
+                h.main(["--saida", ".", *args])
+            run.assert_not_called()
 
-    def test_consent_trace(self):
-        stream = io.StringIO()
-        root = h.REPO / "perfil"
-        with (patch.object(Path, "cwd", return_value=root),
-              patch.object(Path, "is_file", return_value=True),
-              patch.object(Path, "open", return_value=stream) as opened,
-              patch.object(os, "environ", dict(LIA_CONSENT_TRACE="0", LIA_PROJECTS_DIR=str(root / "store")))):
-            consent_monitor.Trace.package().finish()
-            opened.assert_not_called()
-            os.environ["LIA_CONSENT_TRACE"] = "1"
-            trace = consent_monitor.Trace.package()
-            trace.log("cancel_retorno", hr=-1)
-            trace.log("texto privado")
-            trace.log("status", status="texto privado")
-            data = stream.getvalue()
-            trace.finish()
-        self.assertNotIn("privado", data)
-        self.assertEqual(json.loads(data)["hr"], 0xffffffff)
-        for extra in (dict(texto="privado"), dict(evento="privado"), dict(ms="privado"), dict(hr=True)):
-            raw = (data + json.dumps({**json.loads(data), **extra})).encode()
-            with (patch.object(Path, "resolve", return_value=root / consent_monitor.TRACE_FILE),
-                  patch.object(Path, "stat", return_value=SimpleNamespace(st_nlink=1)),
-                  patch.object(Path, "open", return_value=io.BytesIO(raw))):
-                self.assertEqual(h.consent_trace(root)["eventos"], [json.loads(data)])
-        for end, expected in [(b"1700000000123", 1700000000123), (b"0", None)]:
-            with patch.object(h, "diagnostic_bytes", side_effect=[b"", b"1700000000000 " + end]):
-                self.assertEqual(h.consent_trace(root), dict(eventos=None, wm_close_utc_ms=1700000000000,
-                                                            saida_utc_ms=expected))
+    def test_package_requires_human_and_never_injects_source(self):
+        for real in (False, True):
+            with self.subTest(real=real):
+                job = Mock()
+                job.wait.return_value = {"exit_code": h.GATE_HUMANO}
+                job.resource_usage.return_value = {"job_active_processes": 0}
+                args = h.REPO, {"SYSTEMROOT": "system"}, {"processos": {}}, Path("LiaStudio.exe")
+                with (patch.object(Path, "is_file", return_value=True) as exists,
+                      patch("app.lia.engine_process.start", return_value=job) as start):
+                    h.package(*args, real=real)
+                    command = start.call_args.args[0]
+                    self.assertEqual(command.count("-ComPedidoReal"), int(real))
+                    self.assertNotIn("--filho", command)
+                    self.assertIn("LiaStudio.exe", command)
+                    job.close.assert_called_once()
+                    exists.side_effect = [True, True, False]
+                    with self.assertRaises(RuntimeError):
+                        h.package(*args, real=real)
+                    exists.side_effect = None
+                    job.wait.return_value = {"exit_code": 0}
+                    with self.assertRaises(RuntimeError):
+                        h.package(*args, real=real)
+        script = h.TOOL.with_name("homologa_pacote.ps1").read_text(encoding="utf-8")
+        self.assertIn("[switch]$ComPedidoReal", script)
+        self.assertNotIn("confirm_in_window", script)
+        self.assertNotIn(".Kill()", script)
+        self.assertEqual(script.count("$card.GetCurrentPattern"), 1)
+        before, guarded = script.split("if ($ComPedidoReal) {")
+        self.assertIn("if (-not $card.Current.IsEnabled -or $card.Current.IsOffscreen)", before)
+        self.assertIn("Save-StudioFrame 'pacote-gate.png'", before)
+        self.assertIn("$card.GetCurrentPattern", guarded.split("}", 1)[0])
+        self.assertIn("$owner -ne $studio.Id", guarded)
+        self.assertLess(guarded.index("PostMessageW($handle, 0x0010"), guarded.index("$studio.WaitForExit("))
+        self.assertLess(guarded.index("$studio.WaitForExit("), guarded.index("exit 3"))
+
+    def test_gate_reason(self):
+        for real in (False, True):
+            out = self.folder() / "pacote"
+            with (patch.object(h, "prepare"), patch.object(h, "package") as package,
+                  patch.object(shutil, "which", return_value=str(h.TOOL))):
+                self.assertEqual(h.run_case(out, Path("LiaStudio.exe"), real), "GATE_HUMANO")
+            self.assertIs(package.call_args.args[-1], real)
+            report = json.loads((out / "resultado.json").read_text("utf-8"))
+            self.assertIn("Pedido real" if real else "--com-pedido-real", report["motivo"])
+            self.assertTrue(report["perfil_removido"])
 
     def test_consent_windows(self):
         processes = {
@@ -292,24 +251,11 @@ class Supervisor(WindowFixture):
         with patch("app.lia.coord.windows_processes.Windows") as inventory, \
                 patch("app.lia.engine_process._dialog_api", return_value=api):
             inventory.return_value.snapshot.return_value = processes
-            self.assertEqual(h.consent_windows(), {(5, 100, 1)})
-            self.assertEqual(h.consent_windows(include_hidden=True), {(5, 100, 1), (5, 100, 2)})
+            self.assertEqual(consent_monitor.consent_windows(), {(5, 100, 1)})
+            self.assertEqual(consent_monitor.consent_windows(include_hidden=True), {(5, 100, 1), (5, 100, 2)})
             inventory.return_value.snapshot.side_effect = OSError()
             with self.assertRaises(OSError):
-                h.consent_windows()
-
-    def test_remaining_consent(self):
-        before = {(12, 60, 7), (13, 50, 9)}
-        # HWND antigo, outro HWND no mesmo processo e PID reutilizado.
-        after = {(12, 60, 7), (12, 60, 8), (13, 101, 9)}
-        with patch.object(h, "consent_windows", return_value=after), \
-                patch.object(h.time, "monotonic", side_effect=[0, 3]):
-            self.assertEqual(h.remaining_consent(before, 100),
-                             dict(restou=True, processo_novo=1, processo_anterior=1))
-        for snapshots, left in [([after, before], False), ([before, after], True)]:
-            with patch.object(h, "consent_windows", side_effect=snapshots), patch.object(h.time, "sleep"), \
-                    patch.object(h.time, "monotonic", side_effect=[0, .5, 2]):
-                self.assertIs(h.remaining_consent(before, 100)["restou"], left)
+                consent_monitor.consent_windows()
 
     def test_ui_actions_are_scoped_to_dom_and_persistence_is_read_only(self):
         window = Mock()
@@ -496,19 +442,11 @@ class Mutants(unittest.TestCase):
 
     def test_consent_mutations(self):
         self.check_cases([
-            ("remaining_consent", "consent_windows() - before", "consent_windows()", "remaining_consent"),
-            ("remaining_consent", "birth >= started", "True", "remaining_consent"),
-            ("remaining_consent", "if time.monotonic() >= until", "if not added or time.monotonic() >= until", "remaining_consent"),
-            ("consent_trace", "if not valid_record(row):", "if False:", "consent_trace"),
-            ("package", 'require(report["consentimento"]["restou"] is False)', 'pass',
+            ("package", "if real:", "if True:", "package_requires_human_and_never_injects_source"),
+            ("package", "if real:", "if False:", "package_requires_human_and_never_injects_source"),
+            ("package", 'and (root.parent / "pacote-gate.png").is_file()', '',
              "package_requires_human_and_never_injects_source"),
-            ("package", 'require(consent["visivel_antes_de_fechar"] != early)', 'pass',
-             "package_requires_human_and_never_injects_source"),
-            ("package", 'not consent["aviso"] and', '', "package_requires_human_and_never_injects_source"),
-            ("package", 'and consent["ausente_apos_cancel"]', '', "package_requires_human_and_never_injects_source"),
-            ("package", 'require(consent["estado_final"] == 2)', 'pass', "package_requires_human_and_never_injects_source"),
-            ("cancellation_evidence", 'before_cancel = visible', 'before_cancel = True',
-             "package_requires_human_and_never_injects_source"),
+            ("run_case", 'report, exe, real)', 'report, exe, True)', "gate_reason"),
             ("consent_windows", 'row["image"] == "credentialuibroker.exe"', "True", "consent_windows"),
         ])
 

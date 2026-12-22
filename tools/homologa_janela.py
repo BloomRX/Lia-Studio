@@ -1,6 +1,6 @@
 """Homologação local do desktop Windows, fora do pacote e sem contas reais.
 
-python -B tools/homologa_janela.py --saida <pasta externa> [--exe <LiaStudio.exe> [--fechar-cedo]]
+python -B tools/homologa_janela.py --saida <pasta externa> [--exe <LiaStudio.exe> [--com-pedido-real]]
 Use o Python da shell desktop com pywebview, Git e .NET Framework 4 locais.
 Saída 0 para fonte aprovada, 1 para falha, 2 para uso inválido, 3 para gate humano.
 """
@@ -505,112 +505,16 @@ def source(root, env, report):
     finish(start("reabrir"), "reabrir", report, 90)
 
 
-def consent_windows(*, include_hidden=False):
-    from app.lia import consent_monitor
-
-    return consent_monitor.consent_windows(include_hidden=include_hidden)
-
-
-def diagnostic_bytes(path, limit):
-    try:
-        if path.resolve(strict=True) != path or path.stat().st_nlink != 1:
-            return b""
-        with path.open("rb") as stream:
-            return stream.read(limit)
-    except (OSError, RuntimeError):
-        return b""
-
-
-def consent_trace(root):
-    """Recupere também o prefixo válido se o Job terminou durante uma escrita."""
-    from app.lia.consent_monitor import TRACE_FILE, valid_record
-
-    events = []
-    try:
-        for line in diagnostic_bytes(root / TRACE_FILE, 65536).splitlines():
-            row = json.loads(line)
-            if not valid_record(row):
-                break
-            events.append(row)
-    except (ValueError, RecursionError):
-        pass
-    times = re.fullmatch(rb"([0-9]{13}) ([0-9]{13}|0)", diagnostic_bytes(root / "tempos-studio", 32))
-    return dict(eventos=events or None, wm_close_utc_ms=int(times[1]) if times else None,
-                saida_utc_ms=(int(times[2]) or None) if times else None)
-
-
-def remaining_consent(before, started):
-    # FILETIME em intervalos de 100 ns desde 1601. O Windows pode reutilizar
-    # um broker anterior. Separe janelas novas desse processo das preexistentes.
-    until = time.monotonic() + 2
-    while True:
-        added = consent_windows() - before
-        if time.monotonic() >= until:
-            break
-        time.sleep(.1)
-    recent = sum(birth >= started for _, birth, _ in added)
-    return dict(restou=bool(added), processo_novo=recent, processo_anterior=len(added) - recent)
-
-
-def cancellation_evidence(trace):
-    """Separe a ordem observada do sucesso informado pelo WinRT."""
-    sent = trace["wm_close_utc_ms"]
-    created = None
-    visible = before_close = before_cancel = False
-    warning = cancelled = success = absent = False
-    final_status = None
-    for row in trace["eventos"] or ():
-        event = row["evento"]
-        if event == "criado":
-            created = row["utc_ms"]
-        elif event == "aviso":
-            warning = True
-        elif event in ("janela_visivel", "janela_ausente", "inventario_indisponivel"):
-            visible = event == "janela_visivel"
-            if sent is not None and row["utc_ms"] <= sent and not cancelled:
-                before_close = visible
-            absent = cancelled and event == "janela_ausente"
-        elif event == "cancel":
-            if not cancelled:
-                before_cancel = visible and sent is not None and row["utc_ms"] >= sent
-            cancelled = True
-        elif event == "cancel_retorno" and cancelled:
-            success = row.get("hr") == 0
-        elif event == "estado_final" and cancelled:
-            final_status = row.get("status")
-    delay = sent - created if sent is not None and created is not None else None
-    return dict(aviso=warning, criado_ate_wm_close_ms=delay, visivel_antes_de_fechar=before_close,
-                visivel_antes_de_cancel=before_cancel, cancel_ok=success, estado_final=final_status,
-                ausente_apos_cancel=absent)
-
-
-def package(root, env, report, exe, early=False):
+def package(root, env, report, exe, real=False):
     from app.lia import engine_process
 
     require(exe.name.lower() == "liastudio.exe" and exe.is_file())
     shell = Path(env["SYSTEMROOT"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     args = [str(shell), "-NoProfile", "-NonInteractive", "-File", str(TOOL.with_name("homologa_pacote.ps1")), str(exe)]
-    if early:
-        args.append("-FecharCedo")
-    consent = report["consentimento"] = dict(modo="cedo" if early else "visivel", restou=None)
-    before = consent_windows(include_hidden=True)
-    started = time.time_ns() // 100 + 116444736000000000
-    try:
-        process = engine_process.start(args, root, env, unattended=False)
-        finish(process, "pacote", report, 145, GATE_HUMANO)
-    finally:
-        consent.update(consent_trace(root))
-        consent.update(cancellation_evidence(consent))
-        if consent["aviso"]:
-            report["ultima_acao"] = "Studio avisou para concluir ou cancelar o pedido do Windows"
-        consent.update(remaining_consent(before, started))
-    require(report["consentimento"]["restou"] is False)
-    report["ultima_acao"] = "conferir a ordem do fechamento e a ausência após Cancel"
-    require(not consent["aviso"] and consent["saida_utc_ms"] and consent["criado_ate_wm_close_ms"] is not None)
-    require(consent["criado_ate_wm_close_ms"] >= (200 if early else 0))
-    require(consent["visivel_antes_de_fechar"] != early)
-    require(consent["estado_final"] == 2)
-    require(consent["visivel_antes_de_cancel"] and consent["cancel_ok"] and consent["ausente_apos_cancel"])
+    if real:
+        args.append("-ComPedidoReal")
+    process = engine_process.start(args, root, env, unattended=False)
+    finish(process, "pacote", report, 145, GATE_HUMANO)
     require((root.parent / "pacote-abrir.png").is_file() and (root.parent / "pacote-gate.png").is_file())
 
 
@@ -627,7 +531,7 @@ def cleanup(root, out):
     shutil.rmtree(root, onerror=retry)
 
 
-def run_case(out, exe=None, early=False):
+def run_case(out, exe=None, real=False):
     label = "pacote" if exe else "fonte"
     out.mkdir()
     root = out / "perfil"
@@ -643,7 +547,9 @@ def run_case(out, exe=None, early=False):
         report["etapa"] = label
         report["ultima_acao"] = "iniciar homologação"
         if exe:
-            package(root, env, report, exe, early)
+            package(root, env, report, exe, real)
+            report["motivo"] = ("Pedido real solicitado. Confira manualmente o cancelamento no Windows." if real else
+                                "Cartão de conta disponível. O pedido do Windows exige --com-pedido-real.")
             report["estado"] = "GATE_HUMANO"
             report["passos"] = ["pacote-abrir.png", "pacote-gate.png"]
         else:
@@ -665,15 +571,15 @@ def run_case(out, exe=None, early=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--saida", type=Path, help="pasta exclusiva já existente, fora de Git")
     parser.add_argument("--exe", type=Path, help="executável candidato a testar além do código-fonte")
-    parser.add_argument("--fechar-cedo", action="store_true",
-                        help="com --exe, enviar WM_CLOSE 200 ms após a criação do pedido")
+    parser.add_argument("--com-pedido-real", action="store_true",
+                        help="com --exe, abrir o pedido do Windows para cancelamento manual")
     parser.add_argument("--filho", choices=("fonte", "segunda", "reabrir"), help=argparse.SUPPRESS)
     options = parser.parse_args(argv)
-    if options.fechar_cedo and (not options.exe or options.filho):
-        parser.error("--fechar-cedo exige --exe")
+    if options.com_pedido_real and (not options.exe or options.filho):
+        parser.error("--com-pedido-real exige --exe")
     if os.name != "nt":
         parser.error("é necessário o Windows com WebView2")
     if options.filho:
@@ -691,7 +597,7 @@ def main(argv=None):
     out.mkdir()
     status = {"fonte": run_case(out / "fonte")}
     if options.exe:
-        status["pacote"] = run_case(out / "pacote", options.exe.absolute(), options.fechar_cedo)
+        status["pacote"] = run_case(out / "pacote", options.exe.absolute(), options.com_pedido_real)
     save(out / "resultado.json", status)
     print(out.name, json.dumps(status))
     if "FALHA" in status.values():

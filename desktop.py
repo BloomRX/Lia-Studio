@@ -12,7 +12,7 @@ import sys
 from http.server import ThreadingHTTPServer
 from threading import Event, Lock, Thread
 
-from app.lia.consent_monitor import Trace
+from app.lia.consent_monitor import WINDOW_NOTICE
 from app.lia.env_contract import ContractError, emit_error
 from app.lia.storage import resolve_root
 
@@ -72,40 +72,57 @@ def _bind_window(window, session, url):
     window.events.loaded += loaded
 
 
-def _warn_consent():
-    import ctypes
-    # Aviso do Studio, sem usar o HWND do broker ou a janela desabilitada.
-    return ctypes.windll.user32.MessageBoxW(
-        None, "Conclua ou cancele o pedido do Windows", "Lia Studio", 0x40030) == 1
+def _warn_consent(window, visible):
+    """A janela do Studio continua despachando eventos. Só LiaClose aguarda."""
+    from System import Action
+    from System.Windows.Forms import Button, Form, FormStartPosition, Label
+
+    proceed = Event()
+    notice = None
+
+    def show():
+        nonlocal notice
+        notice = Form()
+        notice.Text = "Lia Studio"
+        notice.StartPosition = FormStartPosition.CenterScreen
+        notice.TopMost = True
+        notice.ControlBox = False
+        notice.FormClosed += lambda *_: proceed.set()
+        notice.Width, notice.Height = 440, 175
+        message = Label()
+        message.Text = WINDOW_NOTICE
+        message.SetBounds(16, 16, 390, 60)
+        button = Button()
+        button.Text = "Fechar assim mesmo"
+        button.SetBounds(230, 82, 175, 34)
+        button.Click += lambda *_: proceed.set()
+        notice.Controls.Add(message)
+        notice.Controls.Add(button)
+        notice.Show()
+        button.Focus()
+
+    window.native.Invoke(Action(show))
+    try:
+        while not proceed.wait(.2):
+            if visible() is False:
+                break
+    finally:
+        window.native.Invoke(Action(lambda: notice.Close()))
 
 
 def _guard_close(window, session):
     """Vete o primeiro fechamento enquanto a thread da janela ainda pode despachar eventos."""
     waiting = Lock()
     allowed = Event()
-    warned = Event()
-
-    def warn():
-        if warned.is_set() and not session.still_pending():
-            return True
-        session.trace.log("aviso")
-        if _warn_consent():
-            session.trace.log("aviso_confirmado")
-            warned.set()
-            return True
-        return False
 
     def finish():
         try:
-            if not session.close() and (not warn() or session.still_pending()):
-                # O pedido continua negado. Outra tentativa de fechar consulta
-                # a janela novamente, sem repetir a espera automática.
-                session.trace.log("fechamento_adiado")
-                return
+            session.close()
+            if session.pending_window():
+                _warn_consent(window, session.pending_window)
+        finally:
             allowed.set()
             window.destroy()
-        finally:
-            waiting.release()
 
     def defer():
         if allowed.is_set():
@@ -114,20 +131,13 @@ def _guard_close(window, session):
             try:
                 Thread(target=finish, name="LiaClose", daemon=True).start()
             except RuntimeError:
-                waiting.release()
-                warn()
+                allowed.set()
+                return True
         return False  # pywebview conserva o formulário e seu HWND.
-
-    def after_loop():
-        # Há saídas do loop nativo sem closing ou closed. Faça a mesma
-        # drenagem antes de iniciar o prazo de desligamento do servidor.
-        if not allowed.is_set() and not session.close() and not warned.is_set():
-            warn()
 
     session.defer_close = defer
     window.events.closing += session.begin_close
     window.events.closed += session.close
-    return after_loop
 
 
 def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
@@ -141,9 +151,7 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     projects_dir = server.storage.projects_dir
     httpd = server_factory(("127.0.0.1", 0), server.Handler)
     httpd.daemon_threads = True
-    trace = Trace.package()
-    trace.log("inicio")
-    httpd.desktop_session = DesktopSession(projects_dir, trace=trace)
+    httpd.desktop_session = DesktopSession(projects_dir)
     try:
         with runtime_owner.owned_runtime(projects_dir, httpd, "desktop") as owner:
             httpd.running_revision = server.local_server.source_revision(server.ROOT_DIR)
@@ -157,16 +165,11 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
             url = f"http://127.0.0.1:{port}/"
             window = webview.create_window("Lia Studio", url, width=1280, height=850,
                                            min_size=(760, 560), zoomable=True)
-            after_loop = None
             if window is not None:
                 _bind_window(window, httpd.desktop_session, url)
-                after_loop = _guard_close(window, httpd.desktop_session)
+                _guard_close(window, httpd.desktop_session)
             # Forçar WebView2/Edge Chromium. Não selecionar MSHTML legado.
-            try:
-                webview.start(gui="edgechromium")
-            finally:
-                if after_loop:
-                    after_loop()
+            webview.start(gui="edgechromium")
     except StorageError as exc:
         if str(exc) != "já existe um Studio ativo para este armazenamento":
             raise
@@ -178,7 +181,6 @@ def run_window(webview, *, server_factory=ThreadingHTTPServer) -> None:
     finally:
         httpd.desktop_session.close()
         httpd.server_close()
-        trace.finish()
 
 
 def _show_error(message: str) -> None:

@@ -33,7 +33,7 @@ window.LiaConversation = (() => {
     return desktop;
   }
 
-  async function consent(pending, current, onPending) {
+  async function consent(pending, current, onPending, onNotice) {
     let result = await api("POST", "/api/consents", pending);
     const id = result.id;
     try {
@@ -49,6 +49,7 @@ window.LiaConversation = (() => {
         await api("POST", "/api/consents", {action: "cancel", subject_digest: pending.subject_digest});
       }
     }
+    if (result.notice) onNotice?.(result.notice);
     if (result.state !== "approved" || !id) throw new Error(result.state === "denied"
       ? result.reason || "Permissão recusada. Nada foi iniciado." : "Confirmação vencida. Confira o cartão e tente novamente.");
     return id;
@@ -411,7 +412,32 @@ window.LiaConversation = (() => {
       render(turn, body.action !== "message");
       if (turn.pending && body.action !== "adjust") {
         status.textContent = "Confirme na janela do Studio.";
-        const id = await consent(turn.pending, current);
+        const article = cards.get(turn.id);
+        let cancelling, notice, cancel, id;
+        function offerCancel() {
+          cancel = LiaV2.button("Cancelar tarefa");
+          cancel.onclick = () => {
+            if (!current() || cancelling) return;
+            cancel.disabled = true;
+            cancelling = api("POST", path, {action: "cancel", id: turn.id, card: turn.card})
+              .then(updated => {
+                if (current()) {
+                  render(updated, true);
+                  status.textContent = states[updated.state];
+                }
+              })
+              .catch(error => { if (current()) status.textContent = error.message; });
+          };
+          article.heading.append(cancel);
+        }
+        try {
+          id = await consent(turn.pending, current, offerCancel, text => { notice = text; });
+        } finally {
+          if (cancel) cancel.hidden = true;
+          if (cancelling) await cancelling;
+          if (notice && current()) article.heading.append(note(notice));
+        }
+        if (cancelling) return;
         if (!current() || !id) return;
         turn = await api("POST", path, {action: "confirm", id: turn.id,
           subject_digest: turn.pending.subject_digest, consent_id: id});
@@ -442,7 +468,7 @@ window.LiaConversation = (() => {
       const card = el("div", "", "v2 v2-card chat-result");
       const {id, plan, executor, principal, card: revision} = turn;
       const action = (label, key, primary) => button(label, () => submit({action: key, id, card: revision}), primary);
-      const heading = el("div", "", "chat-heading");
+      const heading = article.heading = el("div", "", "chat-heading");
       heading.append(title);
       card.append(heading);
       if (turn.state === "proposed" || turn.state === "requested") {

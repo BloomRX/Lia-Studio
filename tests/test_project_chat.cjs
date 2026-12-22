@@ -30,7 +30,7 @@ const principal = {agent: "codex", account_id: "a", effort: "", model: ""};
 const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
-async function fixture({empty, denied, claude, moved, unavailable, profile = "Pessoal", turns = [],
+async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
   respond, code = source} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
@@ -74,7 +74,7 @@ async function fixture({empty, denied, claude, moved, unavailable, profile = "Pe
     if (url === "/api/consents" && data.action === "cancel") return {state: "denied"};
     if (url === "/api/consents") return {id: data.action === "inspect_account" ? "inspect" : "native", state: "pending"};
     if (["/api/consents/native", "/api/consents/inspect"].includes(url))
-      return {state: denied === true || url === "/api/consents/" + denied ? "denied" : "approved"};
+      return consentResult || {state: denied === true || url === "/api/consents/" + denied ? "denied" : "approved"};
     if (url === "/api/setup/accounts/adopt") return data.consent_id === "native" ? {id: "a"} :
       {state: "preview", action: data.consent_id ? "adopt_account" : "inspect_account",
         subject_digest: data.consent_id ? "d" : "consulta"};
@@ -271,6 +271,43 @@ test("Negação não inicia a tarefa e Ajustar devolve o rascunho", async () => 
   await find("Ajustar").click();
   assert.equal(input.value, "Organize");
   assert.ok(input.focused);
+});
+
+async function checkConsentNotice(code, state) {
+  const notice = 'Cancele o pedido "Segurança do Windows" que ficou aberto. A operação já foi negada.';
+  const view = await fixture({code, consentResult: {state, notice: state === "approved" ? null : notice},
+    respond(body, item) {
+      if (body.action === "message") return item;
+      if (body.action === "authorize") return {...item, pending: {action: "development_scope", subject_digest: "d"}};
+      if (body.action === "cancel") return {...item, state: "cancelled", card: "next"};
+      throw Error("ação inesperada");
+    }});
+  view.mode.value = "task";
+  await view.send.click();
+  const pending = view.find("Autorizar e iniciar").click();
+  if (state !== "expired") {
+    await new Promise(setImmediate);
+    const cancel = view.find("Cancelar tarefa");
+    assert.ok(cancel);
+    cancel.click();
+    cancel.click();
+  }
+  await pending;
+  const card = view.root.all.find(n => n.className?.includes("chat-result"));
+  assert.equal(card.all.filter(n => n.textContent === notice).length, state === "approved" ? 0 : 1);
+  assert.equal(view.calls.filter(c => c[2]?.action === "cancel").length, state === "expired" ? 0 : 1);
+  assert.ok(!view.calls.some(c => c[2]?.action === "confirm"));
+  if (state !== "expired") assert.ok(view.find("Cancelada"));
+}
+
+test("Cancelamento e expiração avisam uma vez no cartão e ignoram aprovação tardia", async () => {
+  for (const state of ["denied", "expired", "approved"]) await checkConsentNotice(source, state);
+  for (const [from, to, state] of [
+    ["if (notice && current())", "if (false)", "expired"],
+    ["if (cancelling) return;", "", "approved"],
+  ]) {
+    await assert.rejects(checkConsentNotice(source.replace(from, to), state), {code: "ERR_ASSERTION"});
+  }
 });
 
 test("Reabrir só lê o plano persistido", async () => {
