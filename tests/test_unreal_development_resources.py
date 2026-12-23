@@ -296,6 +296,8 @@ Categories=Ignored
         try:
             redirect.symlink_to(outer, target_is_directory=True)
         except OSError as exc:
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             if os.name != "nt":
                 self.skipTest(f"symlink indisponível na fixture ({exc.errno})")
             powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"

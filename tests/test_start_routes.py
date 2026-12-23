@@ -1,4 +1,5 @@
 """Duas rotas iniciais; nenhuma execução de agente ou promoção de gates."""
+import os
 import json
 import sys
 import tempfile
@@ -181,6 +182,8 @@ class TestStartRoutes(unittest.TestCase):
         try:
             (folder / "EXECUTION_BRIEF.md").symlink_to(outside)
         except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             self.skipTest("symlink não disponível")
         with self.assertRaises(storage.StorageError):
             bootstrap.run_bootstrap(self.store, pid, {"idea": "Ilhas", "delivery": "Protótipo"})

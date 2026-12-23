@@ -1,4 +1,5 @@
 """Rascunho de código real, revisado antes da escrita; sem execução do código gerado."""
+import os
 import json
 import sys
 import tempfile
@@ -131,6 +132,8 @@ class TestCodeDrafts(unittest.TestCase):
         try:
             self.path.symlink_to(outside)
         except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             self.skipTest("symlink não disponível")
         with self.assertRaises(storage.StorageError):
             code_drafts.create_stub(self.store, self.pid, self.mod["id"], self.task["id"], "game/loop.py", True)

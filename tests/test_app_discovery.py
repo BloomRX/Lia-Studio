@@ -64,7 +64,10 @@ class AppDiscoveryTest(unittest.TestCase):
     def test_extra_root_direct_exe_duplicates_and_symlink_are_rejected(self):
         link = self.root / 'linked'
         try: link.symlink_to(self.custom, target_is_directory=True)
-        except (OSError, NotImplementedError): self.skipTest('symlinks indisponíveis')
+        except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
+            self.skipTest('symlinks indisponíveis')
         with patch.object(app_discovery, '_windows', return_value=True), patch.dict(os.environ, {'PATH':''}, clear=True):
             result = app_discovery.discover(True, [str(self.paths['gimp']), str(link)])
             self.assertEqual([x['app'] for x in result['candidates']], ['gimp'])

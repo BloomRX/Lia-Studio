@@ -5,6 +5,8 @@ parte continua em [verify_alpha.py](../verify_alpha.py). O resultado vale para
 o SHA e para os testes automatizados registrados. Aceite de produto, homologação
 Windows e autorização de publicação continuam separados.
 
+O workflow [Studio Windows](../.github/workflows/studio-windows.yml) exige links simbólicos com `LIA_EXIGE_LINKS=1` para validação no GitHub, sem substituir a homologação no Windows do proprietário.
+
 ## Uso
 
 Na raiz do checkout, confira o plano e rode a suíte do orquestrador em Python 3.11.

@@ -86,6 +86,7 @@ STRUCTURED_FILES = [
     "coordinator_requests.json",
     "conversation.json",
     "conversation_context.json",
+    "conversation_metadata.json",
     "run_history.json",  # evidências e revisões de execuções
     "validation_sessions.json",  # processos de análise sintática, separados da simulação
     "code_changes.json",  # alterações assistidas após diff e confirmação
@@ -213,7 +214,7 @@ def _external_accounts(name, data):
 def _decode_json(text: str, name: str) -> Any:
     """Lê v1 sem envelope e v2 com envelope, sem regravar ao ler."""
     try:
-        if name in (ROLES_FILE, CAPABILITIES_FILE, "conversation.json", "conversation_context.json"):
+        if name in (ROLES_FILE, CAPABILITIES_FILE, "conversation.json", "conversation_context.json", "conversation_metadata.json"):
             from .coord.policy import _unique
             raw = json.loads(text, object_pairs_hook=_unique)
         else:
@@ -256,12 +257,11 @@ def _decode_json(text: str, name: str) -> Any:
     if name == "conversation.json":
         from . import conversation_runs
         conversation_runs.validate(raw)
-    if name == "conversation_context.json":
-        if (not raw or raw.keys() - {"share", "selection"} or "share" in raw and type(raw["share"]) is not bool):
-            raise StorageError("Escolha de contexto inválida. Confira os dados do projeto.")
-        if raw.get("selection") is not None:
-            from . import conversation_plan
-            conversation_plan.validate_chat_choice(raw["selection"])
+    if name == "conversation_context.json" and (set(raw) != {"share"} or type(raw["share"]) is not bool):
+        raise StorageError("Escolha de contexto inválida. Confira os dados do projeto.")
+    if name == "conversation_metadata.json":
+        from . import conversation_runs
+        conversation_runs.validate_metadata(raw)
     return raw
 
 

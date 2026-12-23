@@ -56,7 +56,9 @@ class TestAssets(unittest.TestCase):
         outside=Path(self.tmp.name)/"private.png"
         outside.write_bytes(b"private")
         try: (self.folder/"arte"/"link.png").symlink_to(outside)
-        except (OSError, NotImplementedError): pass
+        except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
         else:
             with self.assertRaises(StorageError):
                 assets.register(self.store,self.pid,{**self.input,"path":"arte/link.png"})

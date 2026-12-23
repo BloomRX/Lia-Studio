@@ -1,4 +1,5 @@
 """Editor local de animações; nenhum contrato Forge/rig/runtime foi inventado."""
+import os
 import json
 import sys
 import tempfile
@@ -88,7 +89,8 @@ class TestAnimationAuthoring(unittest.TestCase):
         try:
             path.symlink_to(Path(self.temp) / "outside.json")
         except (OSError, NotImplementedError):
-            pass  # Windows sem Developer Mode; invariantes de corrupção já verificadas
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
         else:
             with self.assertRaises(storage.StorageError):
                 anim.list_all(self.store)

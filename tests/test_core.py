@@ -41,6 +41,8 @@ class Base(unittest.TestCase):
         try:
             link.symlink_to(target, target_is_directory=target_is_directory)
         except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             if os.name == "nt":
                 self.skipTest("symlink indisponível sem privilégio no Windows")
             raise
@@ -301,6 +303,8 @@ class TestStorage(Base):
         try:
             alias.symlink_to(real, target_is_directory=True)
         except (NotImplementedError, OSError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             self.skipTest("links simbólicos não disponíveis neste ambiente")
         index_path = self.store.projects_dir / storage.INDEX_FILE
         original = index_path.read_text(encoding="utf-8")
@@ -597,6 +601,8 @@ class TestPersistence(Base):
         try:
             path.symlink_to(external)
         except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             self.skipTest("symlinks indisponíveis neste sistema")
         with self.assertRaises(storage.StorageError):
             self.store.read_structured(e["id"], "modules.json")

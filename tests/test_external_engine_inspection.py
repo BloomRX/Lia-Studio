@@ -1,4 +1,5 @@
 """Prévia opt-in de projetos externos: três engines, zero processos ou writes."""
+import os
 import json
 import sys
 import tempfile
@@ -63,6 +64,8 @@ class TestExternalEngineInspection(unittest.TestCase):
         try:
             (self.game / 'shortcut' / 'project.godot').symlink_to(path)
         except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             return
         with self.assertRaises(StorageError):
             engine_inspection.inspect_external(self.storage, self.pid, 'godot',

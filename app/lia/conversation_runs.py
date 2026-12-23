@@ -10,29 +10,45 @@ from .storage import StorageError
 
 NAME = "conversation.json"
 CONTEXT = "conversation_context.json"
+METADATA = "conversation_metadata.json"
 ACTIVE = ("starting", "queued", "working", "verifying", "cancelling")
 RETRYABLE = ("blocked", "cancelled")
 STATES = (*ACTIVE, "requested", "proposed", "blocked", "review", "completed", "discarded", "cancelled")
 
 
-def validate(history):
-    """Uma recuperação de backup não pode transformar um registro parcial em tarefa."""
-    fields = {"id", "message", "kind", "state", "principal", "executor", "plan", "pending",
-              "run_id", "principal_run", "model", "answer", "reason", "files", "stat", "branch", "diff_sha256",
-              "target_branch", "application", "retry_id", "context", "created_at"}
+def validate_metadata(data):
+    if data.get("selection") is not None:
+        plans.validate_chat_choice(data["selection"])
     try:
-        for key, turn in history.items():
-            if (not re.fullmatch("[a-f0-9]{32}", key) or turn["id"] != key or turn.keys() - fields
-                    or turn["kind"] not in ("chat", "task", "local") or turn["state"] not in STATES
-                    or type(turn["message"]) is not str or not 1 <= len(turn["message"]) <= 2000):
+        if data.keys() - {"selection", "turns", "suspended"}:
+            raise ValueError
+        if "suspended" in data and (data["suspended"] is not True or not data.get("selection")):
+            raise ValueError
+        for key, turn in data.get("turns", {}).items():
+            if not re.fullmatch("[a-f0-9]{32}", key) or turn.keys() - {"created_at", "context"}:
                 raise ValueError
-            if "created_at" in turn and not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", turn["created_at"]):
+            if not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00", turn["created_at"]):
                 raise ValueError
             if "context" in turn:
                 counts = turn["context"]
                 if (set(counts) != {"used", "total"} or any(type(n) is not int for n in counts.values())
                         or not 0 <= counts["used"] <= counts["total"]):
                     raise ValueError
+    except (KeyError, ValueError, TypeError, AttributeError):
+        raise StorageError("Metadados da conversa inválidos. Confira os dados do projeto.") from None
+
+
+def validate(history):
+    """Uma recuperação de backup não pode transformar um registro parcial em tarefa."""
+    fields = {"id", "message", "kind", "state", "principal", "executor", "plan", "pending",
+              "run_id", "principal_run", "model", "answer", "reason", "files", "stat", "branch", "diff_sha256",
+              "target_branch", "application", "retry_id"}
+    try:
+        for key, turn in history.items():
+            if (not re.fullmatch("[a-f0-9]{32}", key) or turn["id"] != key or turn.keys() - fields
+                    or turn["kind"] not in ("chat", "task", "local") or turn["state"] not in STATES
+                    or type(turn["message"]) is not str or not 1 <= len(turn["message"]) <= 2000):
+                raise ValueError
             if turn["state"] == "completed":
                 if turn["kind"] != "local" and type(turn["principal"]["agent"]) is not str:
                     raise ValueError

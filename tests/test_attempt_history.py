@@ -165,6 +165,8 @@ class TestAttemptHistory(unittest.TestCase):
             try:
                 self.file.symlink_to(other)
             except (OSError, NotImplementedError):
+                if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                    self.fail("Não foi possível criar o link simbólico exigido.")
                 if os.name == "nt":
                     self.skipTest("symlink indisponível sem privilégio no Windows")
                 raise

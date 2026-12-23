@@ -126,6 +126,8 @@ class LocalLFSFixtures(unittest.TestCase):
         try:
             self.object.symlink_to(outside)
         except OSError as exc:
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             if os.name != "nt" or exc.winerror != 1314:
                 raise
             self.skipTest("Windows não autorizou criar o symlink da fixture")

@@ -77,6 +77,8 @@ class TestLocalSyntaxValidation(unittest.TestCase):
         try:
             self.file.symlink_to(Path(self.tmp.name) / "outside.py")
         except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             if os.name != "nt":
                 raise
         else:

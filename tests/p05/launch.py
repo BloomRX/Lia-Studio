@@ -56,7 +56,7 @@ class LaunchPolicy:
         from types import FunctionType
 
         make = module.env_for
-        keys = frozenset(self.env) | {"LIA_TEST_SUITE", "GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT",
+        keys = frozenset(self.env) | {"LIA_EXIGE_LINKS", "LIA_TEST_SUITE", "GIT_NO_LAZY_FETCH", "GIT_TERMINAL_PROMPT",
                                       "PYTHONIOENCODING", "NODEFAULTCURRENTDIRECTORYINEXEPATH", "NO_PROXY"}
         fixtures = {"FIXTURE_LINK", "FIXTURE_TARGET"} if self.suite == "test_worker_engine" else set()
         table = {p: module.Spec(spec.inherit | keys, spec.overrides | fixtures | {"GIT_ALLOW_PROTOCOL"})

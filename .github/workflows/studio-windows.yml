@@ -1,0 +1,33 @@
+name: Studio · Links simbólicos no Windows
+
+on:
+  push:
+    branches: ["studio/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  links:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          # O inventário de eventos da P0.5 exige a versão exata do interpretador.
+          python-version: "3.11.0"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validar links com a bancada isolada
+        env:
+          LIA_EXIGE_LINKS: "1"
+        run: |
+          $venv = Join-Path $env:RUNNER_TEMP 'venv'
+          python -I -B -m venv --without-pip $venv
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$venv\Scripts\python.exe" -I -B -X utf8 tools/windows_links.py (Join-Path $env:RUNNER_TEMP 'links')

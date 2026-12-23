@@ -30,7 +30,7 @@ class Context(unittest.TestCase):
     def test_chat_catalog_is_scoped_to_the_linked_account(self):
         store = MagicMock()
         store.get_entry.return_value = {"archived": False}
-        store.read_structured.return_value = {"share": False}
+        store.read_structured.return_value = {}
         choice = dict(agent="codex", account_id="a"*32, model="beta", effort="high")
         principal = dict(choice, account_id="b"*32, model="alpha", effort="low")
         default = dict(selection=principal, available=True)
@@ -47,10 +47,10 @@ class Context(unittest.TestCase):
                 with self.assertRaises(StorageError):
                     tasks._new(store, dict(message, selection=invalid))
                 with self.assertRaises(StorageError):
-                    tasks.transition(store, "p", dict(action="selection", selection=invalid), True)
+                    tasks.transition(store, "p", dict(action="selection", previous=None, selection=invalid), True)
             store.write_history.assert_not_called()
-            tasks.transition(store, "p", dict(action="selection", selection=choice), True)
-            store.write_history.assert_called_once_with("p", runs.CONTEXT, dict(share=False, selection=choice))
+            tasks.transition(store, "p", dict(action="selection", previous=None, selection=choice), True)
+            store.write_history.assert_called_once_with("p", runs.METADATA, dict(selection=choice))
             turn = tasks._new(store, message)
             request = runs.request(turn)
             self.assertEqual(request["mode"], "read_only")
@@ -66,6 +66,24 @@ class Context(unittest.TestCase):
             with self.assertRaises(StorageError):
                 tasks._new(store, message)
             store.write_structured_global.assert_not_called()
+
+    def test_selection_requires_previous_even_to_clear(self):
+        store = MagicMock()
+        store.get_entry.return_value = {"archived": False}
+        store.read_structured.return_value = {"selection": {"account_id": "a"*32}}
+        for old in ({}, {"previous": None}):
+            with self.assertRaises(StorageError):
+                tasks.transition(store, "p", dict(action="selection", selection=None, **old), True)
+        store.write_history.assert_not_called()
+
+    def test_retry_chat_uses_current_account(self):
+        store = MagicMock()
+        old = dict(agent="codex", account_id="a"*32, model="", effort="")
+        new = dict(old, account_id="b"*32)
+        previous = dict(id="1"*32, kind="chat", principal=old, message="Explique", state="blocked")
+        store.read_structured.side_effect = lambda pid, name: {} if name == runs.NAME else {"selection": new}
+        with patch.object(plans, "roles", side_effect=lambda store, kind, choice: {"principal": choice}):
+            self.assertEqual(tasks._retry(store, "p", previous)["principal"], new)
 
     def test_change_project_sharing(self):
         store = MagicMock()
@@ -693,7 +711,7 @@ class Flow(unittest.TestCase):
         option = dict(agent="codex", account_id=choice["account_id"], reason=None, models={"outro": ["high"]})
         prefs = dict(roles=self.preferences, options=[option], pressure=False)
         with patch.object(plans.profiles, "preferences", return_value=prefs):
-            self.call(self.path, dict(action="selection", selection=choice))
+            self.call(self.path, dict(action="selection", previous=None, selection=choice))
             self.call(self.path, dict(action="context", share=False))
             reopened = tasks.history(Storage(self.store.projects_dir), self.pid)
             self.assertEqual(reopened["selection"], choice)
@@ -715,8 +733,22 @@ class Flow(unittest.TestCase):
             self.assertEqual(tasks._choice(done["principal"]), choice)
             self.assertEqual(self.calls.call_args.args[2]["mode"], "read_only")
             self.assertEqual(self.calls.call_args.args[2]["effort"], "high")
+            # Lista fechada do leitor de 1f61d49, anterior até às contagens de contexto.
+            fields = {"id", "message", "kind", "state", "principal", "executor", "plan", "pending",
+                      "run_id", "principal_run", "model", "answer", "reason", "files", "stat", "branch",
+                      "diff_sha256", "target_branch", "application", "retry_id"}
+            folder = self.store.project_path(self.pid)
+            for turn in json.loads((folder / runs.NAME).read_text(encoding="utf-8"))["data"].values():
+                self.assertFalse(turn.keys() - fields)
+            self.assertEqual(json.loads((folder / runs.CONTEXT).read_text(encoding="utf-8"))["data"], {"share": False})
+            self.assertTrue(done["created_at"])
             self.assertEqual(done["created_at"], self.send()["turns"][0]["created_at"])
-            self.call(self.path, dict(action="selection", selection=None))
+            self.call(self.path, dict(action="suspend_selection", previous=choice))
+            self.assertTrue(tasks.history(Storage(self.store.projects_dir), self.pid)["suspended"])
+            self.call(self.path, dict(action="selection", previous=None, selection=None), 400)
+            self.assertEqual(self.send()["selection"], choice)
+            self.call(self.path, dict(action="selection", previous=choice, selection=None))
+            self.assertFalse(self.send()["suspended"])
             self.assertIsNone(self.send()["selection"])
             self.assertIs(self.send()["share"], False)
 

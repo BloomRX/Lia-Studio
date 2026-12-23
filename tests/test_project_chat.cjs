@@ -38,7 +38,7 @@ const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
 async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
-  respond, code = source, share, selection, confirm = () => true, replyHeight = 0, initialTop = 250,
+  respond, code = source, share, selection, suspended, confirm = () => true, replyHeight = 0, initialTop = 250,
   state = {draft: "Organize"}} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
@@ -101,7 +101,8 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     if (url.endsWith("/probe")) return {models: ["Exemplo"]};
     if (url.endsWith("/diff")) return {diff: "+<script>"};
     if (url !== "/api/projects/p/conversation") throw Error(url);
-    if (method === "GET") return {turns, share, selection};
+    if (method === "GET") return {turns, share, selection, suspended};
+    if (data.action === "suspend_selection") return {suspended: true};
     if (data.action === "selection") return {selection: data.selection};
     if (data.action === "context") return {share: data.share};
     if (respond) return respond(data, item);
@@ -128,7 +129,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
   const find = label => [...root.all, ...options.all, ...composer.all].find(n =>
     n.tag === "button" && n.children.some(c => c.textContent === label)) ||
     [...root.all, ...options.all, ...composer.all].find(n => n.textContent === label);
-  return {root, options, calls, copies, input, send, mode: composer.all.find(n => n.className === "chat-modes"),
+  return {root, options, calls, copies, input, send, setup, prefs, mode: composer.all.find(n => n.className === "chat-modes"),
     composer, window, document, scroll, find};
 }
 
@@ -731,7 +732,7 @@ test("Escolha do projeto usa só o catálogo da conta, persiste e não altera a 
   effort.value = "xhigh";
   await v.find("Usar nesta conversa").click();
   const selection = {...principal, account_id:"b", model:"beta", effort:"xhigh"};
-  assert.deepEqual(v.calls.at(-1).slice(0,3), ["POST", "/api/projects/p/conversation", {action:"selection", selection}]);
+  assert.deepEqual(v.calls.at(-1).slice(0,3), ["POST", "/api/projects/p/conversation", {action:"selection", selection, previous:null}]);
   await v.send.click();
   assert.deepEqual(v.calls.at(-1)[2].selection, selection);
   assert.ok(!v.calls.some(c => c[0] === "PUT" || c[1].includes("/consents")));
@@ -762,4 +763,94 @@ test("Parar usa a revisão atual, Enter nunca cancela, detalhes ocultam o contex
   const details = done.find("Detalhes").parentElement;
   assert.ok(!details.open && details.contains(done.find("Contexto: 1 de 2 trocas")));
   assert.ok(done.root.all.some(n => /Codex · Modelo padrão · \d\d:20/.test(n.textContent)));
+});
+
+test("Parar permite repetir após falha enquanto a confirmação continua pendente", async () => {
+  let attempts = 0, finish;
+  const consentResult = new Promise(resolve => { finish = resolve; });
+  const v = await fixture({consentResult, respond(body, item) {
+    if (body.action === "message") return {...item, pending:{action:"development_scope", subject_digest:"d"}};
+    if (body.action === "cancel" && ++attempts === 1) throw Error("Servidor indisponível");
+    return {...item, state:"cancelled", card:"next"};
+  }});
+  const pending = v.send.click();
+  await new Promise(setImmediate);
+  v.send.click();
+  await new Promise(setImmediate);
+  const warning = v.find("Não foi possível parar. Servidor indisponível");
+  v.send.click();
+  finish({state:"approved"});
+  await pending;
+  assert.equal(attempts, 2);
+  assert.ok(warning);
+  assert.ok(!v.calls.some(c => c[2]?.action === "confirm"));
+});
+
+test("Confirmar Principal mantém a conversa sem conta fixa e o foco começa em Conta", async () => {
+  const v = await fixture();
+  const picker = v.composer.all.find(n => n.className?.includes("chat-picker"));
+  const account = picker.all.find(n => n.tag === "select");
+  picker.onbeforetoggle({newState:"open"});
+  assert.match(v.composer.all.find(n => n.popoverTargetElement === picker).textContent, /^Principal · /);
+  assert.equal(account.value, "");
+  assert.equal(account.options[0].textContent, "Principal");
+  assert.equal(account.autofocus, true);
+  picker.onkeydown({key:"Escape", preventDefault() {}});
+  assert.ok(picker.closed && v.composer.all.find(n => n.popoverTargetElement === picker).focused);
+  picker.onbeforetoggle({newState:"open"});
+  await v.find("Usar nesta conversa").click();
+  assert.deepEqual(v.calls.at(-1)[2], {action:"selection", previous:null, selection:null});
+});
+
+test("A conta removida não volta sozinha e o Principal exige escolha explícita", async () => {
+  const selection = {...principal, account_id:"b"};
+  const v = await fixture({selection});
+  const account = v.setup.accounts.pop();
+  await v.find("Atualizar contas").click();
+  assert.ok(v.find("A conta escolhida foi removida.") && v.send.disabled);
+  assert.deepEqual(v.calls.at(-1)[2], {action:"suspend_selection", previous:selection});
+  v.setup.accounts.push(account);
+  await v.find("Atualizar contas").click();
+  assert.ok(v.send.disabled && v.find("Usar o Principal").parentElement.hidden === false);
+  const reopened = await fixture({selection, suspended:true});
+  assert.ok(reopened.send.disabled);
+  await reopened.find("Usar o Principal").click();
+  assert.deepEqual(reopened.calls.at(-1)[2], {action:"selection", previous:selection, selection:null});
+  assert.equal(reopened.send.disabled, false);
+});
+
+test("Atualizar contas preserva o modelo local de Mais e o novo pedido usa esse modelo", async () => {
+  const turns = [{id:"old", kind:"chat", principal, message:"Repita", state:"blocked", card:"a"}];
+  const v = await fixture({turns, respond: body => ({...body, state:"completed", answer:"Feito"})});
+  await v.find("Buscar modelos locais").click();
+  await v.find("Usar modelo local").click();
+  v.prefs.roles.chat = {selection:{agent:"ollama", model:"Outro"}};
+  await v.find("Atualizar contas").click();
+  assert.ok(v.find("Local · Exemplo (até fechar)"));
+  await v.find("Tentar de novo").click();
+  assert.equal(v.calls.at(-1)[2].selection, "Exemplo");
+  assert.equal(v.calls.at(-1)[2].message, "Repita");
+  assert.equal(v.input.value, "Organize");
+  const status = v.find("Resposta pronta");
+  assert.equal(status.role, "status");
+  assert.equal(status.className, "chat-announcement");
+});
+
+test("A dica e o nome de Parar identificam o pedido que será cancelado", async () => {
+  const turn = {kind:"chat", principal, state:"working", run_id:"r", card:"c"};
+  const turns = [{...turn, id:"a", message:"Primeiro"}, {...turn, id:"b", message:"Segundo"}];
+  const v = await fixture({turns, respond: body => ({...turns.find(t => t.id === body.id), state:"cancelled", card:"d"})});
+  assert.match(v.send.title, /Segundo/);
+  assert.equal(v.send["aria-label"], v.send.title);
+  await v.send.click();
+  assert.equal(v.calls.at(-1)[2].id, "b");
+  assert.match(v.send.title, /Primeiro/);
+});
+
+test("O campo ancora o seletor e mantém o foco em alto contraste", () => {
+  const css = read("v2.css");
+  assert.match(css, /#lia-chat-prompt\s*\{[^}]*anchor-name: --chat-field/);
+  assert.match(css, /\.chat-picker\s*\{[^}]*position-anchor: --chat-field;[^}]*anchor\(top\)/);
+  assert.match(css, /@media \(forced-colors: active\)[^{]*\{[^}]*#lia-chat-prompt:focus\s*\{[^}]*outline: 2px solid Highlight/);
+  assert.match(css, /\.v2-dialog :is\(\.v2-title, \.v2-description\)\s*\{[^}]*flex-basis: 100%/);
 });

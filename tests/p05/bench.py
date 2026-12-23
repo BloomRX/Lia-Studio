@@ -248,6 +248,8 @@ def fresh(*, alethe=False, suite=None):
             "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
             "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "OS",
         ) if os.environ.get(key)}
+        if os.environ.get("LIA_EXIGE_LINKS") == "1":
+            env["LIA_EXIGE_LINKS"] = "1"
         for name, relative in DIRECTORIES.items():
             directory = root / relative
             directory.mkdir(exist_ok=True)

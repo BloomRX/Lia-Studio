@@ -1,4 +1,5 @@
 """Inspeção de descritores locais sem iniciar engine nem promover QA/gate."""
+import os
 import json
 import sys
 import tempfile
@@ -47,7 +48,9 @@ class TestEngineInspection(unittest.TestCase):
         try:
             (self.root/"game/shortcut.uproject").symlink_to(outside)
             symlink_supported=True
-        except (OSError, NotImplementedError):  # Windows sem permissão de symlink
+        except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             symlink_supported=False
         (self.root/"game/too-large.uproject").write_bytes(b"x" * (engine_inspection.MAX_DESCRIPTOR_BYTES+1))
         (self.root/"game/broken.uproject").write_text('{"FileVersion":true}')

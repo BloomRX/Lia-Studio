@@ -22,8 +22,10 @@ def _card(pid, turn):
     return digest([pid, {k: v for k, v in turn.items() if k != "pending"}])
 
 
-def public(pid, turn):
+def public(pid, turn, metadata=None):
     item = {**turn, "card": _card(pid, turn)}
+    if metadata:
+        item.update(metadata.get("turns", {}).get(turn["id"], {}))
     for key in ("principal", "executor"):
         if key in item:
             item[key] = {k: v for k, v in item[key].items() if k != "binding"}
@@ -31,9 +33,22 @@ def public(pid, turn):
 
 
 def history(store, pid):
-    context = store.read_structured(pid, runs.CONTEXT)
-    return {"turns": [public(pid, row) for row in store.read_structured(pid, runs.NAME).values()],
-            "share": context.get("share"), "selection": context.get("selection")}
+    with store.stage_lock:
+        metadata = store.read_structured(pid, runs.METADATA)
+        rows = store.read_structured(pid, runs.NAME).values()
+        return {"turns": [public(pid, row, metadata) for row in rows],
+                "share": store.read_structured(pid, runs.CONTEXT).get("share"),
+                "selection": metadata.get("selection"), "suspended": metadata.get("suspended", False)}
+
+
+def _record(store, pid, key, **details):
+    # Sob stage_lock. O leitor anterior só admite os campos originais em conversation.json.
+    metadata = store.read_structured(pid, runs.METADATA)
+    turns = metadata.setdefault("turns", {})
+    if key not in turns:
+        turns[key] = {"created_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    turns[key].update(details)
+    store.write_history(pid, runs.METADATA, metadata)
 
 
 def _choice(principal):
@@ -49,8 +64,7 @@ def _new(store, body):
         raise StorageError("Escreva uma mensagem de até 2.000 caracteres.")
     if redact(text) != text:
         raise StorageError("Retire os dados privados da mensagem.")
-    turn = dict(id=body["id"], message=text, kind=kind, state="requested",
-                created_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    turn = dict(id=body["id"], message=text, kind=kind, state="requested")
     if kind == "local":
         model = body["selection"]
         if type(model) is not str or not model or len(model) > 200:
@@ -160,11 +174,23 @@ def _cancel(store, pid, turn):
     runs.save(store, pid, turn)
 
 
+def _chat_choice(store, pid):
+    metadata = store.read_structured(pid, runs.METADATA)
+    if metadata.get("suspended"):
+        raise StorageError("Escolha uma conta disponível para conversar.")
+    return metadata.get("selection")
+
+
 def _retry(store, pid, previous):
     # Outra solicitação começa pela leitura. O plano anterior nunca autoriza a nova edição.
-    choice = previous["principal"]
+    choice = _choice(previous["principal"])
+    if previous["kind"] == "chat":
+        choice = _chat_choice(store, pid)
+        if choice is None:
+            choice = _choice(plans.roles(store, "chat")["principal"])
     turn = _new(store, dict(id=uuid4().hex, kind=previous["kind"], message=previous["message"], confirm=True,
-                            selection=_choice(choice)))
+                            selection=choice))
+    _record(store, pid, turn["id"])
     history = store.read_structured(pid, runs.NAME)
     history[previous["id"]] = dict(previous, retry_id=turn["id"])
     history[turn["id"]] = turn
@@ -177,11 +203,12 @@ def _launch(store, pid, turn, target):
     if not turn.get("plan"):
         with store.stage_lock:
             entry = store.get_entry(pid)
-            turn["context"] = {}
+            counts = {}
             prompt = plans.prompt(turn, store.read_structured(pid, runs.NAME).values(),
                                   objective=entry.get("description") or entry["name"],
                                   share=store.read_structured(pid, runs.CONTEXT).get("share"),
-                                  counts=turn["context"])
+                                  counts=counts)
+            _record(store, pid, turn["id"], context=counts)
     turn["state"] = "starting"
     runs.save(store, pid, turn)
     try:
@@ -211,15 +238,22 @@ def _launch(store, pid, turn, target):
 
 def transition(store, pid, body, window):
     action, key = body.get("action"), body.get("id")
-    if action == "selection" and set(body) == {"action", "selection"}:
+    if (action == "selection" and set(body) == {"action", "selection", "previous"} or
+            action == "suspend_selection" and set(body) == {"action", "previous"} and body["previous"]):
         with store.stage_lock:
             if not window or (store.get_entry(pid) or {}).get("archived", True):
                 raise StorageError("Reabra a conversa na janela do Studio.")
+            metadata = store.read_structured(pid, runs.METADATA)
+            if metadata.get("selection") != body["previous"]:
+                raise StorageError("A escolha da conversa mudou. Reabra a conversa.")
+            if action == "suspend_selection":
+                store.write_history(pid, runs.METADATA, dict(metadata, suspended=True))
+                return {"suspended": True}
+            metadata.pop("suspended", None)
             choice = body["selection"]
             if choice is not None:
                 plans.roles(store, "chat", choice)
-            context = store.read_structured(pid, runs.CONTEXT)
-            store.write_history(pid, runs.CONTEXT, dict(context, selection=choice))
+            store.write_history(pid, runs.METADATA, dict(metadata, selection=choice))
             return {"selection": choice}
     if (action == "context" and type(body.get("share")) is bool
             and not set(body) - {"action", "share", "previous"}
@@ -238,6 +272,10 @@ def transition(store, pid, body, window):
     if (type(key) is not str or not re.fullmatch("[a-f0-9]{32}", key) or type(action) is not str
             or action not in _FIELDS or set(body) != {"id", "action"} | _FIELDS[action]):
         raise StorageError("Pedido de conversa inválido.")
+
+    def response(turn):
+        return public(pid, turn, store.read_structured(pid, runs.METADATA))
+
     with headless._submission((store.projects_dir, pid, "turn", key)):
         with store.stage_lock:
             if (store.get_entry(pid) or {}).get("archived", True):
@@ -247,8 +285,13 @@ def transition(store, pid, body, window):
                 if turn:
                     if (turn["message"], turn["kind"]) != (body["message"], body["kind"]):
                         raise StorageError("Esse envio já foi registrado com outra mensagem.")
-                    return public(pid, turn)
+                    return response(turn)
+                if body["kind"] == "chat":
+                    selection = _chat_choice(store, pid)
+                    if selection and selection != body["selection"]:
+                        raise StorageError("A escolha da conversa mudou. Reabra a conversa.")
                 turn = _new(store, body)
+                _record(store, pid, key)
             elif not turn:
                 raise StorageError("Mensagem não encontrada neste projeto.")
             elif action == "refresh":
@@ -259,16 +302,16 @@ def transition(store, pid, body, window):
                         before = digest(turn)
                         runs.refresh(store, pid, turn)
                         if before == digest(turn):
-                            return public(pid, turn)
+                            return response(turn)
                     runs.save(store, pid, turn)
-                return public(pid, turn)
+                return response(turn)
             elif action == "confirm":
                 if not turn.get("pending"):
-                    return public(pid, turn)
+                    return response(turn)
                 if turn["pending"]["subject_digest"] != body["subject_digest"]:
                     raise StorageError("Confira a prévia atual.")
             elif body["card"] != _card(pid, turn):
-                return public(pid, turn)
+                return response(turn)
             if turn.get("pending") and (action == "cancel" or (
                     action == "adjust" and turn["state"] in ("proposed", "requested"))):
                 window.cancel(turn.pop("pending")["subject_digest"])
@@ -276,13 +319,13 @@ def transition(store, pid, body, window):
                     if turn["state"] in ("requested", "proposed"):
                         turn["state"] = "cancelled"
                     runs.save(store, pid, turn)
-                    return public(pid, turn)
+                    return response(turn)
             if action == "cancel" and turn["state"] in ("working", "queued") and turn.get("run_id"):
                 _cancel(store, pid, turn)
-                return public(pid, turn)
+                return response(turn)
             if action == "retry" and turn["state"] in runs.RETRYABLE and turn["kind"] != "local":
                 if turn.get("retry_id"):
-                    return public(pid, turn)
+                    return response(turn)
                 turn = _retry(store, pid, turn)
             if action == "adjust" and turn["state"] in ("proposed", "requested"):
                 turn["state"] = "discarded"
@@ -300,10 +343,10 @@ def transition(store, pid, body, window):
                     target = None
                 if target is None:
                     runs.save(store, pid, turn)
-                    return public(pid, turn)
+                    return response(turn)
             else:
-                return public(pid, turn)
+                return response(turn)
             if turn["state"] in ("discarded", "review", "completed"):
                 runs.save(store, pid, turn)
-                return public(pid, turn)
-        return public(pid, _launch(store, pid, turn, target))
+                return response(turn)
+        return response(_launch(store, pid, turn, target))

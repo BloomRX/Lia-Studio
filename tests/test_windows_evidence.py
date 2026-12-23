@@ -1,4 +1,5 @@
 """Contrato do .bat: publicação revisada e somente do resumo, sem Engine/Agent."""
+import os
 import io
 import hashlib
 import json
@@ -138,8 +139,8 @@ class WindowsEvidenceTests(unittest.TestCase):
             try:
                 outside.symlink_to(we.ROOT, target_is_directory=True)
             except (OSError, NotImplementedError):
-                # Windows sem Developer Mode/permissão: testar o restante do contrato.
-                pass
+                if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                    self.fail("Não foi possível criar o link simbólico exigido.")
             else:
                 with self.assertRaises(RuntimeError):
                     we.save({'revision_tested':'a'*40}, outside)

@@ -1,4 +1,5 @@
 """Unity: inspeção estática de qualquer versão declarada, sem iniciar processo."""
+import os
 import sys
 import tempfile
 import unittest
@@ -55,6 +56,8 @@ class TestUnityInspection(unittest.TestCase):
         try:
             self.descriptor.symlink_to(outside)
         except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             self.skipTest('links simbólicos indisponíveis')
         with self.assertRaises(StorageError):
             engine_inspection.inspect_project(self.store, self.pid, good, True)

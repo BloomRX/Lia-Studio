@@ -1,4 +1,5 @@
 """Job de inferência limitado: aprovar diff em duas fases, cancelar, recuperar sem retry."""
+import os
 import json
 import sys
 import tempfile
@@ -190,6 +191,8 @@ class TestDraftJobs(unittest.TestCase):
         try:
             history.symlink_to(outside)
         except (OSError, NotImplementedError):
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             self.skipTest("symlink indisponível no SO")
         with patch.object(code_drafts.local_model_chat, "chat") as chat:
             with self.assertRaises(storage.StorageError):

@@ -236,6 +236,8 @@ class CodexLocalConfigTest(unittest.TestCase):
         try:
             self.config.symlink_to(target)
         except OSError as exc:
+            if os.environ.get("LIA_EXIGE_LINKS") == "1":
+                self.fail("Não foi possível criar o link simbólico exigido.")
             if getattr(exc, "winerror", None) != 1314:
                 raise
             self.skipTest("Windows exige privilégio para criar symlink de arquivo")
