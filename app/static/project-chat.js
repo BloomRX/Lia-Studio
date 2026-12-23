@@ -1002,17 +1002,18 @@ window.LiaConversation = (() => {
       const action = (text, key, primary) => button(text, async () => {
         if (key === "adjust") return replaceDraft(article.turn, true);
         if (key === "retry") {
-          mode = turn.kind === "task" ? "task" : "chat";
-          sync();
+          const retryMode = turn.kind === "task" ? "task" : "chat";
           if (turn.kind === "chat" && localModel && ["blocked", "cancelled"].includes(turn.state))
             return sendMessage(turn.message);
-          const selection = turn.kind === "task" ? coordinator : principal;
-          if (!selection || (mode === "chat" && localModel) || (mode === "task" && !canTask))
+          const selection = retryMode === "task" ? coordinator : principal;
+          if (!selection || (retryMode === "chat" && localModel) || (retryMode === "task" && !canTask))
             throw Error("Escolha uma conta disponível para tentar de novo.");
           const card = article.revision;
           if (!await LiaV2.confirm("Reenviar o pedido?", "Reenviar",
             "O pedido será enviado por " + summaryFor(selection) + ". Uma autorização anterior pode permitir o início imediato.")) return;
           if (!current() || article.revision !== card) return;
+          mode = retryMode;
+          sync();
           return submit({action: key, id, card, selection});
         }
         return submit({action: key, id, card: article.revision});
@@ -1163,6 +1164,10 @@ window.LiaConversation = (() => {
         return;
       }
       if (!current()) return;
+      if (retryMessage) {
+        mode = "chat";
+        sync();
+      }
       const signature = JSON.stringify(body);
       if (state.pending?.signature !== signature) state.pending = {signature, id: crypto.randomUUID().replaceAll("-", "")};
       const pending = state.pending;

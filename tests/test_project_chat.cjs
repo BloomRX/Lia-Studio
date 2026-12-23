@@ -426,10 +426,37 @@ test("Reenvio de chat em modo tarefa exige a confirmação da conta efetiva", as
     assert.ok(v.find("Oficina · Modelo padrão · Esforço padrão"));
     await v.find("Tentar de novo").click();
     assert.match(questions[0], /Revisão · beta · Alto/);
-    assert.ok(v.find("Revisão · beta · Alto"));
+    assert.ok(v.find(allow ? "Revisão · beta · Alto" : "Oficina · Modelo padrão · Esforço padrão"));
     assert.deepEqual(v.calls.filter(c => c[0] === "POST").map(c => c[2]),
       allow ? [{id:"old", action:"retry", card:"a", selection}] : []);
     assert.equal(v.input.value, "Organize");
+    if (!allow) {
+      await v.send.click();
+      assert.deepEqual(v.calls.at(-1)[2], {action:"message", id:"abc", kind:"task", selection:principal,
+        message:"Organize", confirm:true});
+    }
+  }
+});
+
+test("Recusar o reenvio de tarefa ou de chat local preserva o destino do rascunho", async () => {
+  const selection = {...principal, account_id:"b", model:"beta", effort:"high"};
+  for (const local of [false, true]) {
+    const questions = [];
+    const v = await fixture({selection, confirm: text => { questions.push(text); return false; },
+      turns:[{id:"old", kind:local ? "chat" : "task", principal, message:"Repita", state:"blocked", card:"a"}]});
+    if (local) {
+      await v.find("Buscar modelos locais").click();
+      await v.find("Usar modelo local").click();
+      await v.find("Pedir tarefa").click();
+    }
+    const before = v.calls.length;
+    await v.find("Tentar de novo").click();
+    assert.match(questions.at(-1), local ? /modelo Exemplo/ : /Oficina · Modelo padrão · Esforço padrão/);
+    assert.equal(v.calls.length, before);
+    assert.equal(v.input.value, "Organize");
+    await v.send.click();
+    assert.deepEqual(v.calls.at(-1)[2], {action:"message", id:"abc", kind:local ? "task" : "chat",
+      selection:local ? principal : selection, message:"Organize", confirm:true});
   }
 });
 

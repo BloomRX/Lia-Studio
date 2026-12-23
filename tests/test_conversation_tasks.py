@@ -187,6 +187,41 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(self.backup.read_bytes(), legacy)
         self.assertEqual(json.loads(self.path.read_bytes()), json.loads(self.original))
 
+    def test_interrupted_retry_from_candidate_8_survives_reopen_and_write(self):
+        rows = self.data["data"]
+        previous = rows["3"*32]
+        key = "5"*32
+        rows[key] = dict(previous, id=key, state="blocked", run_id=None,
+                         reason="O início foi interrompido. Confira o histórico antes de reenviar.")
+        previous["retry_id"] = key
+        raw = json.dumps(self.data).encode()
+        self.path.write_bytes(raw)
+        view = self.reopen()
+        self.assertNotIn("warning", view)
+        self.assertEqual(view["turns"], [tasks.public(self.pid, row) for row in rows.values()])
+        self.assertEqual(self.path.read_bytes(), raw)
+        runs.save(self.store, self.pid, rows[key])
+        self.assertEqual(json.loads(self.path.read_bytes()), self.data)
+        self.assertEqual(self.reopen()["turns"], view["turns"])
+        for invalid in (dict(state="working"), dict(kind="local"), dict(run_id=0), dict(principal_run=None)):
+            with self.subTest(invalid=invalid), self.assertRaises(StorageError):
+                runs.validate({key: dict(rows[key], **invalid)})
+
+    def test_restart_after_task_creation_without_run(self):
+        row = dict(self.data["data"]["1"*32], id="5"*32, state="starting")
+        del row["run_id"], row["answer"]
+        runs.save(self.store, self.pid, row)
+        task = {"id": "t", "operational_request": {"id": "chat_" + row["id"]}}
+        with (patch.object(headless.planning, "get_modules", return_value=[{"id": "m", "tasks": [task]}]),
+              patch.object(runtime, "initial_task_run", return_value=None) as lookup,
+              patch.object(runs, "start") as start):
+            result = tasks.transition(self.store, self.pid, dict(action="refresh", id=row["id"]), True)
+            lookup.assert_called_once_with(self.store, self.pid, "m", "t")
+            start.assert_not_called()
+        self.assertEqual(result["state"], "blocked")
+        self.assertNotIn("run_id", result)
+        self.assertEqual(self.reopen()["turns"][-1], result)
+
     def test_future_version_with_extra_fields_cannot_be_restored_over(self):
         for name in (runs.METADATA, runs.NAME):
             path = self.path.with_name(name)

@@ -57,7 +57,11 @@ def validate(history, *, entries=None):
                 _validate_context(turn["context"])
             if any(not isinstance(turn[k], dict) for k in ("principal", "executor", "application", "pending") if k in turn):
                 raise ValueError
-            if any(type(turn[k]) is not str for k in ("answer", "reason", "model", "stat", "branch", "run_id",
+            # O candidato 8 gravava null se a tarefa existia, mas a execução não chegou a iniciar.
+            if "run_id" in turn and type(turn["run_id"]) is not str and not (
+                    turn["run_id"] is None and turn["state"] == "blocked" and turn["kind"] in ("chat", "task")):
+                raise ValueError
+            if any(type(turn[k]) is not str for k in ("answer", "reason", "model", "stat", "branch",
                                                      "principal_run", "diff_sha256") if k in turn):
                 raise ValueError
             if "files" in turn and (not isinstance(turn["files"], list) or any(type(f) is not str for f in turn["files"])):
@@ -258,6 +262,7 @@ def refresh(store, pid, turn):
                 if task.get("operational_request", {}).get("id") == key:
                     turn["run_id"] = runtime.initial_task_run(store, pid, module["id"], task["id"])
         if not turn.get("run_id"):
+            turn.pop("run_id", None)
             block(turn, "O início foi interrompido. Confira o histórico antes de reenviar.")
             return
     run = runtime.get_run(store, pid, turn["run_id"])
