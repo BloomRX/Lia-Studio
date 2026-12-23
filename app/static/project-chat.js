@@ -207,7 +207,22 @@ window.LiaConversation = (() => {
     return id;
   }
 
-  async function adopt(ref, name, current, status, signal) {
+  async function createAccount(agent, name, current, status, signal, onCommit) {
+    const path = "/api/setup/accounts/create";
+    const preview = await api("POST", path, {agent, name});
+    if (!current()) return;
+    if (preview.state !== "preview" || preview.action !== "create_account" || !preview.subject_digest)
+      throw Error("Não foi possível preparar a confirmação.");
+    status.textContent = "Confirme a criação do perfil no Windows.";
+    const id = await consent({action: preview.action, subject_digest: preview.subject_digest}, current, null, null, signal);
+    if (!current() || !id) return;
+    onCommit?.();
+    const account = await api("POST", path, {agent, name, consent_id: id});
+    if (!account.id) throw Error("Confira se o perfil aparece em Contas e agentes.");
+    return account;
+  }
+
+  async function adopt(ref, name, current, status, signal, onCommit) {
     const onPending = step => {
       status.textContent = step === "inspect_account" ? "Confirme a consulta da conta no Windows." :
         "Conta verificada. Confirme o vínculo com o Studio.";
@@ -223,6 +238,7 @@ window.LiaConversation = (() => {
       throw new Error("Não foi possível conferir a conta. Atualize a lista e tente novamente.");
     const id = await consent({action: preview.action, subject_digest: preview.subject_digest}, current, onPending, null, signal);
     if (!current() || !id) return;
+    onCommit?.();
     const account = await api("POST", path, {ref, name, consent_id: id});
     if (!account.id) throw new Error("A conta mudou. Confira a lista e tente novamente.");
     return account;
@@ -711,7 +727,11 @@ window.LiaConversation = (() => {
             }
             if (!current()) return;
             await loadAccounts();
-            status.textContent = "Conta selecionada para conversar · " + account.name + ". Papéis globais atualizados.";
+            if (!current()) return;
+            const active = localModel ? "Modelo local · " + localModel :
+              principal ? summaryFor(principal) : "Escolha uma conta disponível";
+            status.textContent = "Principal global · " + summaryFor(prefs.roles.chat.selection) +
+              ". Nesta conversa · " + active + ".";
             more.hidePopover();
             input.focus();
           }, globalChoices);
@@ -747,9 +767,17 @@ window.LiaConversation = (() => {
         }
         logins.append(button("Entrar com " + names[cli.agent], async () => {
           if (cli.agent === "claude") explainClaude();
-          const account = await api("POST", "/api/agent-accounts", {agent: cli.agent, name: names[cli.agent]});
-          await api("POST", "/api/agent-accounts/" + encodeURIComponent(account.id) + "/login", {confirm: true});
-          status.textContent = "Conclua o login oficial e verifique a conta em Contas e agentes.";
+          let name = names[cli.agent];
+          for (let i = 2; setup.accounts.some(a => a.name.toLowerCase() === name.toLowerCase()); i++)
+            name = names[cli.agent] + " " + i;
+          const account = await createAccount(cli.agent, name, current, status);
+          if (!current() || !account) return;
+          try {
+            await api("POST", "/api/agent-accounts/" + encodeURIComponent(account.id) + "/login", {confirm: true});
+            status.textContent = "Conclua o login oficial e verifique a conta em Contas e agentes.";
+          } catch {
+            status.textContent = "Perfil cadastrado. Para entrar, use Conectar em Contas e agentes.";
+          }
           await loadAccounts();
           input.focus();
         }));
@@ -836,6 +864,21 @@ window.LiaConversation = (() => {
       progress(turn);
     };
 
+    async function replaceDraft(turn, adjust = false) {
+      const draft = input.value;
+      if (draft && draft !== turn.message && !await LiaV2.confirm("Substituir o rascunho?", "Substituir",
+        "O pedido anterior vai substituir o texto que você está escrevendo.")) return;
+      if (!current() || input.value !== draft) return;
+      if (adjust) {
+        const result = await submit({action: "adjust", id: turn.id, card: turn.card});
+        if (!current() || result?.state !== "discarded" || input.value !== draft) return;
+      }
+      state.pending = null;
+      state.draft = input.value = turn.message;
+      mode = turn.kind === "task" ? "task" : "chat";
+      input.focus();
+    }
+
     async function submit(body) {
       announcement.textContent = "";
       status.textContent = ({message: "Enviando pedido…", authorize: "Conferindo a autorização…",
@@ -906,12 +949,8 @@ window.LiaConversation = (() => {
         render(turn, true);
       }
       status.textContent = outcome(turn);
-      if (turn.state === "discarded") {
-        state.draft = input.value = turn.message;
-        mode = turn.kind;
-        input.focus();
-      }
       progress(turn);
+      return turn;
     }
 
     function render(turn, focus = false, history = false) {
@@ -943,9 +982,13 @@ window.LiaConversation = (() => {
         label.hidden = !label.textContent;
       }
       const action = (text, key, primary) => button(text, () => {
-        if (key === "retry" && turn.kind === "chat" && ["blocked", "cancelled"].includes(turn.state)) {
-          if (localModel) return sendMessage(turn.message);
-          if (!principal) throw Error("Escolha uma conta disponível para tentar de novo.");
+        if (key === "adjust") return replaceDraft(article.turn, true);
+        if (key === "retry") {
+          if (turn.kind === "chat" && localModel && ["blocked", "cancelled"].includes(turn.state))
+            return sendMessage(turn.message);
+          const selection = turn.kind === "task" ? coordinator : principal;
+          if (!selection) throw Error("Escolha uma conta disponível para tentar de novo.");
+          return submit({action: key, id, card: article.revision, selection});
         }
         return submit({action: key, id, card: article.revision});
       }, primary);
@@ -967,7 +1010,7 @@ window.LiaConversation = (() => {
         if (["blocked", "cancelled"].includes(turn.state)) {
           const actions = row();
           if (!turn.retry_id && turn.kind !== "local") actions.append(action("Tentar de novo", "retry", true));
-          actions.append(button("Rever pedido", () => { input.value = state.draft = turn.message; input.focus(); }));
+          actions.append(button("Rever pedido", () => replaceDraft(article.turn)));
           buttons.append(actions);
           if (turn.reason) info.append(el("p", turn.reason));
           info.append(row(link("Ver histórico", "#/project/" + pid + "/runs"), accountLink()));
@@ -1020,6 +1063,7 @@ window.LiaConversation = (() => {
           try {
             const data = await api("GET", base + "/agent-runs/" + encodeURIComponent(turn.run_id) + "/diff");
             diff.textContent = data.diff;
+            if (changes.open && current()) diff.scrollIntoView({block: "nearest"});
           } catch (_) { diff.textContent = "Alterações indisponíveis. Confira o histórico."; }
         };
         card.append(changes);
@@ -1106,10 +1150,17 @@ window.LiaConversation = (() => {
       for (const turn of data.turns) {
         confirmDraft(turn);
         render(turn, false, true);
-        progress(turn);
+        if (!data.warning) progress(turn);
       }
-      status.textContent = "";
+      status.textContent = data.warning || "";
       if (cards.size) followReply();
+      if (data.warning) {
+        busy = true;
+        sharing.hidden = true;
+        for (const article of cards.values()) article.buttons.hidden = true;
+        sync();
+        return;
+      }
       await loadAccounts();
       if (current() && cards.size && atEnd()) followReply();
       if (current() && window.ResizeObserver) {
@@ -1127,5 +1178,5 @@ window.LiaConversation = (() => {
       accounts.append(row(button("Tentar novamente", () => renderProject(pid)), accountLink()));
     }
   }
-  return {mount, open, create, homeAccounts, available, consent, adopt, message, get desktop() { return desktop; }};
+  return {mount, open, create, homeAccounts, available, consent, createAccount, adopt, message, get desktop() { return desktop; }};
 })();

@@ -85,6 +85,17 @@ class TestAgentAccounts(unittest.TestCase):
     def action(self, account_id, action):
         return accounts.operate(self.store, account_id, action, {"confirm": True}, {})
 
+    def test_unique_names_and_private_executable_path(self):
+        self.add("codex", "Equipe")
+        with self.assertRaisesRegex(StorageError, "outro nome"):
+            self.add("claude", "  EQUIPE  ")
+        aid = self.add("codex", "Segunda")
+        with self.assertRaisesRegex(StorageError, "outro nome"):
+            accounts.update(self.store, aid, dict(name="equipe", enabled=True, default=False, subscription_only=False))
+        self.assertEqual(self.row(aid)["name"], "Segunda")
+        info = accounts.cli_info("codex", str(self.root / "codex.exe"), inspect_version=False)
+        self.assertEqual(info["path"], "codex.exe")
+
     def test_inventory_is_passive_and_version_checks_require_explicit_local_post(self):
         with patch.dict(os.environ, {"LIA_PROJECTS_DIR": str(self.store.projects_dir)}):
             from app import server
@@ -104,6 +115,8 @@ class TestAgentAccounts(unittest.TestCase):
             return server.Handler._dispatch_api(handler)
 
         self.enterContext(patch.object(server, "storage", self.store))
+        self.assertEqual(request("POST", body={"name": "Outra", "agent": "codex"})[1], 403)
+        self.assertEqual(len(accounts._load(self.store)["accounts"]), 1)
         self.enterContext(patch.object(agent_runtime, "discover_clis", return_value=candidates))
         self.enterContext(patch.object(accounts.shutil, "which", return_value=None))
         version = subprocess.CompletedProcess([], 0, b"codex-cli 0.164.0")
@@ -256,8 +269,8 @@ class TestAgentAccounts(unittest.TestCase):
     def test_catalog_has_independent_ids_without_provider_slots_and_persists(self):
         codex = [self.add("codex", f"Codex {i}") for i in range(12)]
         claude = [self.add("claude", f"Claude {i}") for i in range(4)]
-        for account_id in (codex[0], codex[-1], claude[0]):
-            accounts.update(self.store, account_id, {"name": "Preferida", "enabled": True, "default": True,
+        for i, account_id in enumerate((codex[0], codex[-1], claude[0])):
+            accounts.update(self.store, account_id, {"name": f"Preferida {i}", "enabled": True, "default": True,
                                                      "subscription_only": True})
         restarted = Storage(self.store.projects_dir)
         result = accounts.list_accounts(restarted, {})["accounts"]

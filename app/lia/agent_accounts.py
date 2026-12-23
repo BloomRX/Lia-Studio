@@ -149,45 +149,39 @@ def _declarations(storage):
             return {}
         payload = json.loads(storage._json_text(path))
         if not isinstance(payload, dict):
-            return {}
+            return None
         if type(payload.get("version")) is not int or payload["version"] != 1:
             return None  # Não substituir uma versão desconhecida.
         dates = payload.get("dates")
         if not isinstance(dates, dict) or set(payload) != {"version", "dates"}:
-            return {}
+            return None
         return {aid: stamp for aid, stamp in dates.items() if valid_id(aid) and _auth_date(stamp)}
-    except (StorageError, OSError):
+    except (StorageError, OSError, ValueError, RecursionError):
         return None
-    except (ValueError, RecursionError):
-        return {}
 
 
 def _load(storage):
     # A migração também exige L1 antes de _LOCK, inclusive na primeira leitura.
     with storage.stage_lock, _LOCK:
         data = storage.read_structured_global(NAME) or {"accounts": {}}
-        rows = data.get("accounts") if isinstance(data, dict) else None
-        inline = {}
-        if isinstance(rows, dict):
-            for aid, row in rows.items():
-                if isinstance(row, dict) and "declared_at" in row:
-                    inline[aid] = row.pop("declared_at")
         validate(data)
+        rows = data["accounts"]
+        inline = any("declared_at" in row for row in rows.values())
         dates = _declarations(storage) or {}
         for aid, row in rows.items():
-            stamp = inline.get(aid, dates.get(aid))
+            stamp = row.get("declared_at", dates.get(aid))
             if row["subscription_only"] and _auth_date(stamp):
                 row["declared_at"] = stamp
         if inline:
             try:
-                _save(storage, data)
+                _save(storage, data, migrating=True)
             except (StorageError, OSError):
                 # Em modo somente leitura a próxima abertura tentará novamente.
                 pass
         return data
 
 
-def _save(storage, data):
+def _save(storage, data, *, migrating=False):
     # Writers take stage_lock before _LOCK, as development_policy does.
     # The structured write reenters stage_lock while both are held.
     validate(data)
@@ -198,11 +192,21 @@ def _save(storage, data):
         stamp = saved.pop("declared_at", None)
         if stamp:
             dates[aid] = stamp
+    if migrating:
+        # Uma falha no arquivo auxiliar não pode remover a única cópia da data.
+        previous = _declarations(storage)
+        if previous is None:
+            raise StorageError("Confira as datas das contas antes de atualizar o cadastro.")
+        if previous != dates:
+            storage._atomic_write(storage.projects_dir / DECLARATIONS,
+                                  json.dumps({"version": 1, "dates": dates}))
     try:
         storage.write_structured_global(NAME, registry)
     except OSError:
         if storage.read_structured_global(NAME) != registry:
             raise
+    if migrating:
+        return
     previous = _declarations(storage)
     if dates == previous:
         return
@@ -459,7 +463,7 @@ def cli_info(agent, executable, *, inspect_version=True):
     if not executable:
         return None
     version = _cli_version(valid, _executable_stamp(valid)) if valid and inspect_version else None
-    info = {"path": executable, "version": version, "available": valid is not None}
+    info = {"path": Path(str(executable).replace("\\", "/")).name, "version": version, "available": valid is not None}
     if agent == "codex":
         minimum = CODEX_GPT62_MIN_VERSION
         match = _CLI_VERSION.fullmatch(version) if version else None
@@ -659,6 +663,14 @@ def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=Fa
     return {"accounts": accounts, "agents": _agents(clis, inspect_cli_versions)}
 
 
+def _unique_name(data, value, *, exclude=None):
+    name = _name(value)
+    if any(key != exclude and consent_text.normalized(row["name"]).casefold() == name.casefold()
+           for key, row in data["accounts"].items()):
+        raise StorageError("Já existe uma conta com esse nome. Escolha outro nome.")
+    return name
+
+
 def create(storage, body, *, consent=None, candidates=None):
     if (not isinstance(body, dict) or set(body) != {"agent", "name"}
         or not isinstance(body["agent"], str) or body["agent"] not in AGENTS):
@@ -677,7 +689,7 @@ def create(storage, body, *, consent=None, candidates=None):
     with storage.stage_lock, _LOCK:
         data = _load(storage)
         key = uuid.uuid4().hex
-        row = {"agent": body["agent"], "profile": uuid.uuid4().hex, "identity": None, "name": _name(body["name"]),
+        row = {"agent": body["agent"], "profile": uuid.uuid4().hex, "identity": None, "name": _unique_name(data, body["name"]),
                "enabled": True, "default": False, "subscription_only": False}
         data["accounts"][key] = row
         _save(storage, data)
@@ -725,7 +737,8 @@ def adopt(storage, body, candidates, window, consent_id):
         stamp = status.get("_cli_stamp")
         with storage.stage_lock, _LOCK:
             data = _load(storage)
-            if any(r["name"].casefold() == name.casefold() or r.get("external", {}).get("physical") == physical
+            _unique_name(data, name)
+            if any(r.get("external", {}).get("physical") == physical
                    for r in data["accounts"].values()):
                 raise StorageError("esse perfil ou nome já está em uso no Studio")
             if stamp != before or stamp != _executable_stamp(exe) or _external_path(row) != path:
@@ -765,7 +778,7 @@ def update(storage, account_id, body):
             row["declared_at"] = datetime.now(timezone.utc).isoformat()
         elif not body["subscription_only"]:
             row.pop("declared_at", None)
-        row.update({**body, "name": _name(body["name"])})
+        row.update({**body, "name": _unique_name(data, body["name"], exclude=account_id)})
         _save(storage, data)
         return _public(storage, account_id, row)
 

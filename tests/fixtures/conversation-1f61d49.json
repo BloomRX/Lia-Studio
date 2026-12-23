@@ -1,0 +1,125 @@
+{
+  "schema_version": 2,
+  "data": {
+    "11111111111111111111111111111111": {
+      "id": "11111111111111111111111111111111",
+      "message": "O que falta?",
+      "kind": "chat",
+      "state": "completed",
+      "principal": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "model": "modelo",
+        "effort": "low",
+        "name": "Equipe",
+        "binding": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_id": "111111111111",
+      "answer": "Guia revisado."
+    },
+    "22222222222222222222222222222222": {
+      "id": "22222222222222222222222222222222",
+      "message": "Confira o guia",
+      "kind": "task",
+      "state": "completed",
+      "principal": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "model": "modelo",
+        "effort": "low",
+        "name": "Equipe",
+        "binding": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "executor": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "model": "modelo",
+        "effort": "low",
+        "name": "Equipe",
+        "binding": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_id": "222222222222",
+      "answer": "Guia revisado.",
+      "principal_run": "ffffffffffff",
+      "plan": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "objective": "Confira o guia",
+        "mode": "read_only",
+        "paths": [],
+        "verify": "Conferir o guia"
+      }
+    },
+    "33333333333333333333333333333333": {
+      "id": "33333333333333333333333333333333",
+      "message": "Cancele a leitura",
+      "kind": "task",
+      "state": "cancelled",
+      "principal": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "model": "modelo",
+        "effort": "low",
+        "name": "Equipe",
+        "binding": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "executor": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "model": "modelo",
+        "effort": "low",
+        "name": "Equipe",
+        "binding": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_id": "333333333333"
+    },
+    "44444444444444444444444444444444": {
+      "id": "44444444444444444444444444444444",
+      "message": "Ajuste o guia",
+      "kind": "task",
+      "state": "completed",
+      "principal": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "model": "modelo",
+        "effort": "low",
+        "name": "Equipe",
+        "binding": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "executor": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "model": "modelo",
+        "effort": "low",
+        "name": "Equipe",
+        "binding": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "run_id": "444444444444",
+      "answer": "Guia revisado.",
+      "principal_run": "ffffffffffff",
+      "plan": {
+        "agent": "codex",
+        "account_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "objective": "Ajuste o guia",
+        "mode": "edit",
+        "paths": [
+          "guia.md"
+        ],
+        "verify": "Conferir o guia"
+      },
+      "files": [
+        "guia.md"
+      ],
+      "stat": "guia.md | 1 +",
+      "branch": "tarefa",
+      "diff_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "target_branch": "main",
+      "application": {
+        "branch": "main",
+        "state": "applied",
+        "base": "cccccccccccccccccccccccccccccccccccccccc",
+        "commit": "dddddddddddddddddddddddddddddddddddddddd"
+      }
+    }
+  }
+}

@@ -213,7 +213,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.match(executors.innerHTML, /Versão do CLI<\/dt><dd>Não verificada/);
   assert.match(executors.innerHTML, /Agente futuro.*programa não encontrado/);
   assert.match(executors.innerHTML, /Codex.*programa encontrado/);
-  assert.match(executors.innerHTML, /C:\/CLI &lt;antigo&gt;\/codex\.exe/);
+  assert.match(executors.innerHTML, /<code>codex\.exe<\/code>/);
+  assert.doesNotMatch(executors.innerHTML, /C:|antigo/);
   const verify = f.controls["executor-verify"];
   assert.equal(f.calls.length, 1);
   await Promise.all([verify.onclick(), verify.onclick()]);
@@ -322,8 +323,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   f.addForm.fields.agent.value = "claude";
   f.addForm.fields.name.value = "Conta extra";
   await f.addForm.onsubmit(f.event(f.addForm));
-  assert.deepEqual(JSON.parse(JSON.stringify(f.calls.at(-2))), ["POST", "/api/agent-accounts", {agent: "claude", name: "Conta extra"}]);
-  assert.match(f.status.textContent, /Perfil cadastrado/);
+  assert.ok(!f.calls.some(c => c[0] === "POST" && c[1] === "/api/agent-accounts"));
+  assert.match(f.controls["account-add-status"].textContent, /janela do Studio/);
   f.controls["account-cancel"].onclick();
   assert.equal(f.addForm.fields.name.value, "");
   const third = f.list.editors[2];
@@ -337,7 +338,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.match(f.confirmations.at(-1), /Remover este perfil/);
 
   async function noCLI(agents, script = source) {
-    const missing = fixture(response, agents.length ? profiles : [], agents, undefined, script);
+    const missing = fixture((method, url, ...args) => url === "/api/setup" ? {discoverable_accounts: []} :
+      response(method, url, ...args), agents.length ? profiles : [], agents, undefined, script);
     await missing.context.renderAgentAccounts();
     assert.equal(missing.addForm.fieldset.disabled, true);
     assert.equal(missing.controls["account-open"].disabled, true);
@@ -357,6 +359,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     assert.equal(missing.retry.hidden, agents.length === 1);
     assert.doesNotMatch(missing.status.textContent, /Não encontrei/);
     if (agents.length > 1) {
+      vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../app/static/project-chat.js"), "utf8"), missing.context);
       await missing.controls["account-open"].onclick();
       missing.addForm.fields.agent.value = agents[1].id;
       missing.addForm.fields.agent.onchange();
@@ -459,6 +462,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
 
   for (const existing of [true, false]) {
     let linked = false;
+    let started, finish;
+    const waiting = new Promise(resolve => { started = resolve; });
     const modal = fixture((method, url, body, data) => {
       if (url === "/api/setup") return {discoverable_accounts: existing ?
         [{agent: "codex", label: "Perfil disponível", ref: "perfil"}] : []};
@@ -468,7 +473,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
         const action = existing ? body.consent_id ? "adopt_account" : "inspect_account" : "create_account";
         if (body.consent_id !== action) return {state: "preview", action, subject_digest: "pedido"};
         linked = true;
-        return {id: "new"};
+        started();
+        return new Promise(resolve => { finish = () => resolve({id: "new"}); });
       }
       if (url === "/api/preferences/roles") throw Error("Sem catálogo");
       if (url === "/api/agent-accounts" && linked) return {...data, accounts: [...data.accounts,
@@ -480,7 +486,14 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     vm.runInNewContext(chat, modal.context);
     await modal.controls["account-open"].onclick();
     modal.addForm.fields.name.value = "Vínculo";
-    await modal.addForm.onsubmit(modal.event(modal.addForm));
+    const adding = modal.addForm.onsubmit(modal.event(modal.addForm));
+    await waiting;
+    const dialog = modal.controls["account-dialog"];
+    dialog.oncancel(modal.event(dialog));
+    assert.equal(dialog.open, true);
+    assert.equal(modal.controls["account-cancel"].disabled, true);
+    finish();
+    await adding;
     assert.equal(modal.list.editors[0], preserved);
     assert.deepEqual(modal.calls.filter(c => c[1] === "/api/consents").map(c => c[2].action),
       existing ? ["inspect_account", "adopt_account"] : ["create_account"]);

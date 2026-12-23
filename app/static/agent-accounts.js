@@ -261,7 +261,7 @@ function agentExecutors(agents, checked = false) {
   return agents.map(({label, provider, available, cli}) => {
     const version = cli?.version || (checked ? "Indisponível" : "Não verificada");
     const build = cli ? `<dl class="history-fields"><dt>Versão do CLI</dt><dd>${esc(version)}</dd>
-      <dt>Executável</dt><dd><code>${esc(cli.path)}</code></dd></dl>` : "";
+      <dt>Executável</dt><dd><code>${esc(cli.path?.split(/[\\/]/).pop() || "Indisponível")}</code></dd></dl>` : "";
     const update = cli?.outdated ? `<p class="banner warn">Codex CLI desatualizado. GPT-6.2 Astra e Sol exigem ${esc(cli.minimum_version)} ou superior.</p>` : "";
     return `<div class="card"><h3>${esc(label)}</h3><p>${esc(agentAccountProviders.get(provider) || provider)} · ${available ? "programa encontrado" : "programa não encontrado"}</p>${build}${update}</div>`;
   }).join("");
@@ -795,7 +795,7 @@ async function renderAgentAccounts(container = view) {
   agentSelect.onchange = () => { updateRegistration(); showProfiles(); };
 
   function dismiss() {
-    if (!flow) return;
+    if (!flow || flow.committing) return;
     const done = flow.done;
     flow.controller.abort();
     flow = null;
@@ -822,10 +822,9 @@ async function renderAgentAccounts(container = view) {
       request.profiles = setup.discoverable_accounts;
     } catch (error) {
       if (!current() || flow !== request) return;
-      if (error.status !== 403) {
-        accountFeedback(feedback, "Não foi possível consultar os perfis. Cancele e tente novamente.", "error");
-        return;
-      }
+      accountFeedback(feedback, error.status === 403 ? "Abra a janela do Studio para confirmar o cadastro no Windows." :
+        "Não foi possível consultar os perfis. Cancele e tente novamente.", "error");
+      return;
     }
     if (!current() || flow !== request) return;
     feedback.textContent = "";
@@ -1009,34 +1008,28 @@ async function renderAgentAccounts(container = view) {
     event.preventDefault();
     if (!data.agents.some(agent => agent.id === agentSelect.value && agent.available)) return;
     const request = flow;
-    if (!request || request.busy || request.done || !current()) return;
+    if (!request?.desktop || request.busy || request.done || !current()) return;
     const name = form.elements.namedItem("name").value.trim();
     if (!name) { accountFeedback(feedback, "Informe o nome da conta.", "error"); return; }
     const live = () => current() && flow === request;
     const signal = request.controller.signal;
+    const onCommit = () => {
+      request.committing = cancel.disabled = true;
+      feedback.textContent = "Concluindo o cadastro…";
+    };
     request.busy = signup.disabled = addButton.disabled = true;
     accountFeedback(feedback, "Preparando a solicitação…");
     let kind = "success";
     let account, message;
     try {
-      if (request.desktop && profile.value) {
-        account = await window.LiaConversation.adopt(profile.value, name, live, feedback, signal);
+      if (profile.value) {
+        account = await window.LiaConversation.adopt(profile.value, name, live, feedback, signal, onCommit);
         message = `Conta ${name} vinculada. Confira o plano e os limites abaixo.`;
       } else {
-        const body = {agent: agentSelect.value, name};
-        const path = request.desktop ? "/api/setup/accounts/create" : agentAccountsPath;
-        if (request.desktop) {
-          const preview = await api("POST", path, body);
-          if (preview.action !== "create_account" || !preview.subject_digest) throw Error("Não foi possível preparar a confirmação.");
-          feedback.textContent = "Confirme a criação do perfil no Windows.";
-          body.consent_id = await window.LiaConversation.consent(
-            {action: preview.action, subject_digest: preview.subject_digest}, live, null, null, signal);
-          if (!live() || !body.consent_id) return;
-        }
-        account = await api("POST", path, body);
-        if (!account.id) throw Error("Não foi possível cadastrar o perfil.");
+        account = await window.LiaConversation.createAccount(agentSelect.value, name, live, feedback, signal, onCommit);
+        if (!account) return;
         message = "Perfil cadastrado. Use Conectar em Mais ações para entrar.";
-        if (live() && request.desktop) {
+        if (live()) {
           feedback.textContent = "Perfil cadastrado. Abrindo o login oficial…";
           try {
             await api("POST", `${agentAccountsPath}/${encodeURIComponent(account.id)}/login`, {confirm: true});
@@ -1061,11 +1054,18 @@ async function renderAgentAccounts(container = view) {
         accountFeedback(feedback, message, kind);
         addButton.disabled = signup.disabled = true;
         cancel.textContent = "Concluir";
+        cancel.disabled = false;
         cancel.focus({preventScroll: true});
       }
     } catch (error) {
-      if (live()) accountFeedback(feedback, `${error.message} Confira os dados e tente novamente ou cancele.`, "error");
+      if (live() && request.committing) {
+        request.done = true;
+        try { await load(); } catch { retry.hidden = false; }
+        accountFeedback(feedback, `${error.message} Confira a lista de contas antes de tentar novamente.`, "error");
+        cancel.textContent = "Concluir";
+      } else if (live()) accountFeedback(feedback, `${error.message} Confira os dados e tente novamente ou cancele.`, "error");
     } finally {
+      if (live()) request.committing = cancel.disabled = false;
       if (live() && !request.done) request.busy = signup.disabled = addButton.disabled = false;
     }
   };

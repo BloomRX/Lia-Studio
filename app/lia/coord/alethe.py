@@ -10,7 +10,10 @@ import sys
 
 from . import accounts, dispatcher, history, ledger, planning, policy, processes, resources, telemetry
 
-QUEUE_SHA = "e80cca07208b2b4ca16080e0a955075029fc02363b8b72d9e24d66ece9571b1b"
+QUEUE_HASHES = frozenset({
+    "e80cca07208b2b4ca16080e0a955075029fc02363b8b72d9e24d66ece9571b1b",  # 0141d09e
+    "6a37840d5afc3e1b0b9550f29626306f33f4ac94a7479e80fce0074a1e98bd3b",  # 4814be77
+})
 RUNNER_SHA = "0e9ec62fec92df6f243fd36289a1ac773cf98d80c64c3004432ece3b7a776e05"
 WORKER_ENV = "ALETHE_ORCHESTRATE_WORKER"
 
@@ -18,7 +21,7 @@ WORKER_ENV = "ALETHE_ORCHESTRATE_WORKER"
 def load(script):
     script = script.resolve(strict=True)
     runner = script.parents[2] / ".agents/skills/alethe/scripts/orchestrate.py"
-    if (hashlib.sha256(script.read_bytes()).hexdigest() != QUEUE_SHA
+    if (hashlib.sha256(script.read_bytes()).hexdigest() not in QUEUE_HASHES
             or hashlib.sha256(runner.read_bytes()).hexdigest() != RUNNER_SHA):
         raise ValueError("distribuição Alethe incompatível")
     spec = importlib.util.spec_from_file_location("alethe_queue", script)

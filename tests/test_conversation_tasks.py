@@ -83,7 +83,11 @@ class Context(unittest.TestCase):
         previous = dict(id="1"*32, kind="chat", principal=old, message="Explique", state="blocked")
         store.read_structured.side_effect = lambda pid, name: {} if name == runs.NAME else {"selection": new}
         with patch.object(plans, "roles", side_effect=lambda store, kind, choice: {"principal": choice}):
-            self.assertEqual(tasks._retry(store, "p", previous)["principal"], new)
+            for stale in (old, dict(new, model="outro"), dict(new, effort="low"), None):
+                with self.assertRaisesRegex(StorageError, "conta, o modelo ou o esforço"):
+                    tasks._retry(store, "p", previous, stale)
+            store.write_history.assert_not_called()
+            self.assertEqual(tasks._retry(store, "p", previous, new)["principal"], new)
 
     def test_change_project_sharing(self):
         store = MagicMock()
@@ -142,6 +146,107 @@ class Context(unittest.TestCase):
         self.assertIn("Guia escrito", text)
         self.assertNotIn("Ainda em revisão", text)
         self.assertTrue(text.endswith("Agora"))
+
+
+class Compatibility(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.gettempdir()).resolve() / ("lia-history-" + uuid.uuid4().hex)
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root)
+        self.enterContext(patch.object(Path, "home", return_value=self.root))
+        self.enterContext(patch.object(project_folders, "inside_worktree", return_value=False))
+        self.store = Storage(self.root / "store")
+        self.pid = self.store.create_project("Atlas", project_type="app")["id"]
+        self.path = self.store.project_path(self.pid) / runs.NAME
+        # Criada com _new, save e Storage de git show 1f61d49:app/lia/... em projeto sintético.
+        self.original = (Path(__file__).parent / "fixtures/conversation-1f61d49.json").read_bytes()
+        self.path.write_bytes(self.original)
+        self.data = json.loads(self.original)
+        self.backup = self.path.with_suffix(".json.bak")
+
+    def reopen(self):
+        return tasks.history(Storage(self.store.projects_dir), self.pid)
+
+    def with_context(self):
+        # e3c537c passou a gravar essas contagens dentro de cada mensagem.
+        for i, row in enumerate(self.data["data"].values()):
+            row["context"] = {"used": min(i, 1), "total": int(i > 0)}
+        self.path.write_bytes(json.dumps(self.data, indent=2).replace("\n", "\r\n").encode())
+        return self.path.read_bytes()
+
+    def test_upgrade_and_rollback(self):
+        before = self.reopen()["turns"]
+        self.assertEqual([t["state"] for t in before], ["completed", "completed", "cancelled", "completed"])
+        self.assertEqual(before[-1]["application"]["state"], "applied")
+        self.assertEqual(self.path.read_bytes(), self.original)
+        legacy = self.with_context()
+        migrated = self.reopen()["turns"]
+        self.assertEqual(self.reopen()["turns"], migrated)
+        for old, new in zip(before, migrated, strict=True):
+            self.assertEqual(new, dict(old, context=self.data["data"][old["id"]]["context"]))
+        self.assertEqual(self.backup.read_bytes(), legacy)
+        self.assertEqual(json.loads(self.path.read_bytes()), json.loads(self.original))
+
+    def test_bad_row_does_not_hide_good_rows_or_allow_overwrite(self):
+        self.with_context()
+        for invalid in (None, {"future": True}, dict(self.data["data"]["1"*32], id="9"*32, principal=[])):
+            self.data["data"]["9"*32] = invalid
+            raw = json.dumps(self.data).encode()
+            self.path.write_bytes(raw)
+            view = self.reopen()
+            self.assertEqual(len(view["turns"]), 4)
+            self.assertIn("warning", view)
+            with self.assertRaises(StorageError):
+                self.store.write_history(self.pid, runs.NAME, {})
+            self.assertEqual(self.path.read_bytes(), raw)
+            self.assertFalse(self.backup.exists())
+        self.path.write_bytes(b'{"data":')
+        with self.assertRaises(StorageError):
+            self.reopen()
+        self.assertEqual(self.path.read_bytes(), b'{"data":')
+
+    def test_unreadable_metadata_keeps_messages_and_does_not_migrate(self):
+        legacy = self.with_context()
+        bad = self.path.with_name(runs.METADATA)
+        bad.write_bytes(b'{"turns":{"unknown":{}}}')
+        view = self.reopen()
+        self.assertEqual(len(view["turns"]), 4)
+        self.assertTrue(view["suspended"])
+        self.assertIn("warning", view)
+        self.assertEqual(self.path.read_bytes(), legacy)
+        self.assertFalse(self.backup.exists())
+        self.assertEqual(bad.read_bytes(), b'{"turns":{"unknown":{}}}')
+
+    def test_migration_needs_metadata_and_backup(self):
+        legacy = self.with_context()
+        for name in (runs.METADATA, self.backup.name):
+            def fail(path, committed):
+                if path.name == name and not committed:
+                    raise OSError("indisponível")
+
+            self.store.set_write_hook(fail)
+            view = tasks.history(self.store, self.pid)
+            self.assertIn("warning", view)
+            self.assertEqual(len(view["turns"]), 4)
+            self.assertEqual(self.path.read_bytes(), legacy)
+        self.store.set_write_hook(None)
+        self.assertNotIn("warning", self.reopen())
+        self.assertEqual(self.backup.read_bytes(), legacy)
+
+    def test_retry_rejects_stale_selection_before_any_write(self):
+        row = self.data["data"]["1"*32]
+        row.update(state="blocked")
+        self.path.write_text(json.dumps(self.data), encoding="utf-8")
+        expected = tasks._choice(row["principal"])
+        request = dict(action="retry", id=row["id"], card=tasks.public(self.pid, row)["card"])
+        with self.assertRaises(StorageError):
+            tasks.transition(self.store, self.pid, request, True)
+        for change in (dict(account_id="b"*32), dict(model="outro"), dict(effort="high")):
+            self.store.write_history(self.pid, runs.METADATA, {"selection": dict(expected, **change)})
+            with self.assertRaisesRegex(StorageError, "Reabra a conversa"):
+                tasks.transition(self.store, self.pid, dict(request, selection=expected), True)
+            self.assertEqual(json.loads(self.path.read_bytes()), self.data)
+            self.assertNotIn("turns", self.store.read_structured(self.pid, runs.METADATA))
 
 
 class Flow(unittest.TestCase):
@@ -436,11 +541,11 @@ class Flow(unittest.TestCase):
         blocked = self.confirm(self.message())
         self.assertEqual(blocked["state"], "blocked")
         self.plan = original
-        retry = self.send("retry", card=blocked["card"])
+        retry = self.send("retry", card=blocked["card"], selection=self.choice)
         self.assertNotEqual(retry["id"], self.key)
         self.assertEqual(retry["state"], "proposed")
         self.assertEqual(retry["plan"], original)
-        self.send("retry", card=blocked["card"])
+        self.send("retry", card=blocked["card"], selection=self.choice)
         self.assertEqual(self.calls.call_count, 2)
         old, new = self.send()["turns"]
         self.assertEqual(old["retry_id"], new["id"])
@@ -452,11 +557,11 @@ class Flow(unittest.TestCase):
         turn.update(state="cancelled", run_id=turn.pop("principal_run"))
         runs.save(self.store, self.pid, turn)
         card = self.send()["turns"][0]["card"]
-        retry = self.send("retry", card=card)
+        retry = self.send("retry", card=card, selection=self.choice)
         self.assertEqual(retry["state"], "proposed")
         self.assertEqual(self.calls.call_args.args[2]["mode"], "read_only")
         self.assertEqual(self.native.call_count, 1)
-        self.send("retry", card=card)
+        self.send("retry", card=card, selection=self.choice)
         old, new = self.send()["turns"]
         self.assertEqual((old["state"], old["retry_id"]), ("cancelled", new["id"]))
         self.assertEqual(self.calls.call_count, 2)
@@ -466,7 +571,7 @@ class Flow(unittest.TestCase):
         runs.save(self.store, self.pid, turn)
         grant = headless.approval_status(self.store, self.pid)["requests"][0]
         with patch.object(headless, "approval_status", return_value={"requests": [dict(grant, state="stale")]}):
-            pending = self.send("retry", card=self.send()["turns"][-1]["card"])
+            pending = self.send("retry", card=self.send()["turns"][-1]["card"], selection=self.choice)
         self.assertEqual(pending["pending"]["action"], "development_scope")
         self.assertEqual(self.calls.call_count, 2)
 

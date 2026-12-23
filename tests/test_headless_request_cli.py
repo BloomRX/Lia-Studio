@@ -626,7 +626,13 @@ class HeadlessRequestCLITests(unittest.TestCase):
         code, error = self.cli("--delegate", paths=("Config/Outside.ini",))
         self.assertEqual(code, 1)
         self.assertIn("autoridade", error["erro"])
-        agent_accounts.create(self.store, {"name": "Codex de trabalho", "agent": "claude"})
+        with self.assertRaises(StorageError):
+            agent_accounts.create(self.store, {"name": "Codex de trabalho", "agent": "claude"})
+        # Um cadastro antigo ainda pode conter homônimos. A autorização tem de recusá-los.
+        other = agent_accounts.create(self.store, {"name": "Conta legada", "agent": "claude"})
+        legacy = self.store.read_structured_global(agent_accounts.NAME)
+        legacy["accounts"][other["id"]]["name"] = "Codex de trabalho"
+        self.store.write_structured_global(agent_accounts.NAME, legacy)
         code, error = self.cli("--delegate")
         self.assertEqual(code, 1)
         self.assertIn("mais de uma conta", error["erro"])

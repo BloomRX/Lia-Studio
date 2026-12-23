@@ -137,6 +137,24 @@ class AletheTest(unittest.TestCase):
         source.write_text(json.dumps(self.telemetry), encoding="utf-8")
         return self.query("quota", source=source, apply=True)
 
+    def test_optional_reserve_is_passive(self):
+        if hasattr(self.api, "reserve_account"):
+            self.enterContext(patch.object(self.api, "official_windows", forbidden))
+            self.assertIsNone(self.api.reserve_account(self.directory, {}))
+        self.add("local")
+        with self.api.queue_lock(self.directory, timeout=5):
+            queue = self.api.Queue(self.directory)
+            self.assertEqual(queue.data["version"], 1)
+            queue.tasks["local"]["reserve"] = True
+            queue.save()
+        self.assertEqual(self.query()["available"], ["local"])
+        self.assertTrue(self.api.Queue(self.directory, read_only=True).tasks["local"]["reserve"])
+        invalid = self.root / "tools/alethe-queue/queue.py"
+        invalid.parent.mkdir(parents=True)
+        invalid.write_bytes(Path(SCRIPT).read_bytes() + b"\n")
+        with self.assertRaisesRegex(ValueError, "incompatível"):
+            alethe.load(invalid)
+
     def test_block_three_independent_then_release_and_review(self):
         self.add("H")
         self.add("D", "H", review=True)

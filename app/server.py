@@ -196,9 +196,9 @@ def _require_policy_owner(handler, pid):
         _require_local_owner(handler)
 
 
-def _consent(handler, body):
+def _consent(handler, body, *, window_only=False):
     """Terminal keeps its bearer contract. Only the window can present native consent."""
-    if _bearer(handler):
+    if not window_only and _bearer(handler):
         return None
     window = _require_window(handler)
     if "consent_id" in body and not agent_accounts.valid_id(body["consent_id"]):
@@ -931,7 +931,7 @@ class Handler(BaseHTTPRequestHandler):
                 if type(body) is not dict:
                     raise StorageError("informe o agente e o nome da conta")
                 body = body.copy()
-                consent = _consent(self, body)
+                consent = _consent(self, body, window_only=True)
                 result = agent_accounts.create(storage, body, consent=consent, candidates=agent_runtime.discover_clis())
                 return result, 201 if "id" in result else 200
             if parts == ["api", "setup", "accounts", "adopt"] and method == "POST":
@@ -955,7 +955,7 @@ class Handler(BaseHTTPRequestHandler):
                     return agent_accounts.list_accounts(storage, agent_runtime.discover_clis(),
                                                         include_execution=True), 200
                 if len(parts) == 2 and method == "POST":
-                    return agent_accounts.create(storage, body), 201
+                    return {"error": "Abra Contas e agentes no Studio e confirme a criação no Windows."}, 403
                 if parts[2:] == ["versions"] and method == "POST":
                     return agent_accounts.verify_versions(agent_runtime.discover_clis(), body), 200
                 if len(parts) == 3 and method == "PUT":

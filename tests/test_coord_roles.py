@@ -82,7 +82,8 @@ class Fixture(unittest.TestCase):
         self.now = dt.datetime.now(dt.UTC)
 
     def add(self, agent):
-        aid = registry.create(self.store, {"agent": agent, "name": "NOME_PRIVADO"})["id"]
+        name = "NOME_PRIVADO " + str(len(registry._load(self.store)["accounts"]))
+        aid = registry.create(self.store, {"agent": agent, "name": name})["id"]
         row = registry._load(self.store)["accounts"][aid]
         registry.profile_path(self.store, row["profile"]).mkdir(parents=True)
         self.confirm(aid, agent)
@@ -90,7 +91,7 @@ class Fixture(unittest.TestCase):
         return aid
 
     def allow(self, aid, enabled=True, subscription=True):
-        registry.update(self.store, aid, dict(name="NOME_PRIVADO", enabled=enabled,
+        registry.update(self.store, aid, dict(name=registry._load(self.store)["accounts"][aid]["name"], enabled=enabled,
                                               subscription_only=subscription, default=False))
 
     def confirm(self, aid, agent="codex", **changes):
@@ -163,7 +164,7 @@ class Roles(Fixture):
 
     def receipt(self):
         row = registry._load(self.store)["accounts"][self.external]
-        owner = dict(id=self.external, profile=row["profile"], identity=row["identity"], name="NOME_PRIVADO")
+        owner = dict(id=self.external, profile=row["profile"], identity=row["identity"], name=row["name"])
         model = "claude-sonnet-5-6"
         usage = {model: {"outputTokens": 4}, "PRIVADO": {"inputTokens": 1}, "claude-opus-5-5": None,
                  "claude-opus-5-6": {"outputTokens": 0}, "claude-fable-5-2": {"inputTokens": True}}
@@ -481,7 +482,11 @@ class Roles(Fixture):
 
         path = "/api/setup/accounts/create"
         new = dict(agent="codex", name="Teste")
-        preview = call(new, path=path, method="POST")
+        count = len(registry._load(self.store)["accounts"])
+        call(new, 403, path="/api/agent-accounts", method="POST")
+        with patch.object(server, "_bearer", return_value=True):
+            preview = call(new, path=path, method="POST")
+        self.assertEqual(len(registry._load(self.store)["accounts"]), count)
         self.assertEqual(preview["action"], "create_account")
         approved = dict(new, consent_id=approve(preview))
         self.assertEqual(call(approved, 201, path=path, method="POST")["name"], "Teste")
@@ -525,7 +530,16 @@ class Roles(Fixture):
         self.store.write_structured_global(registry.NAME, data)
         with self.assertRaises(StorageError):
             validate_1f61d49(data)
+        original = (self.root / registry.NAME).read_bytes()
+        def refuse_dates(path, committed):
+            if path.name == registry.DECLARATIONS:
+                raise OSError("indisponível")
+        self.store.set_write_hook(refuse_dates)
         self.assertEqual(registry._load(self.store)["accounts"][self.first]["declared_at"], stamp)
+        self.assertEqual((self.root / registry.NAME).read_bytes(), original)
+        self.store.set_write_hook(None)
+        self.assertEqual(registry._load(self.store)["accounts"][self.first]["declared_at"], stamp)
+        self.assertEqual((self.root / (registry.NAME + ".bak")).read_bytes(), original)
         validate_1f61d49(self.store.read_structured_global(registry.NAME))
         self.assertEqual(self.dates()[self.first], stamp)
         self.assertIn(self.external, self.dates())

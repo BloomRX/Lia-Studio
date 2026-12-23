@@ -14,7 +14,7 @@ from .storage import StorageError
 _FIELDS = {
     "message": {"kind", "message", "selection", "confirm"}, "refresh": set(), "adjust": {"card"},
     "authorize": {"card"}, "accept": {"card"}, "confirm": {"subject_digest", "consent_id"},
-    "retry": {"card"}, "cancel": {"card"}, "apply": {"card"},
+    "retry": {"card", "selection"}, "cancel": {"card"}, "apply": {"card"},
 }
 
 
@@ -34,10 +34,18 @@ def public(pid, turn, metadata=None):
 
 def history(store, pid):
     with store.stage_lock:
-        metadata = store.read_structured(pid, runs.METADATA)
-        rows = store.read_structured(pid, runs.NAME).values()
-        return {"turns": [public(pid, row, metadata) for row in rows],
-                "share": store.read_structured(pid, runs.CONTEXT).get("share"),
+        try:
+            metadata = store.read_structured(pid, runs.METADATA)
+            share = store.read_structured(pid, runs.CONTEXT).get("share")
+        except StorageError:
+            # Sem uma escolha confiável, só exiba as mensagens. Não migre nem selecione outra conta.
+            rows, _ = runs.open_history(store, pid, None)
+            return {"turns": [public(pid, row) for row in rows.values()], "suspended": True,
+                    "warning": "Não foi possível ler as escolhas da conversa. Confira Dados locais."}
+        rows, warning = runs.open_history(store, pid, metadata)
+        return {"turns": [public(pid, row, metadata) for row in rows.values()],
+                **({"warning": warning} if warning else {}),
+                "share": share,
                 "selection": metadata.get("selection"), "suspended": metadata.get("suspended", False)}
 
 
@@ -181,13 +189,19 @@ def _chat_choice(store, pid):
     return metadata.get("selection")
 
 
-def _retry(store, pid, previous):
-    # Outra solicitação começa pela leitura. O plano anterior nunca autoriza a nova edição.
-    choice = _choice(previous["principal"])
+def _check_retry(store, pid, previous, expected):
     if previous["kind"] == "chat":
-        choice = _chat_choice(store, pid)
-        if choice is None:
-            choice = _choice(plans.roles(store, "chat")["principal"])
+        choice = _chat_choice(store, pid) or _choice(plans.roles(store, "chat")["principal"])
+    else:
+        choice = _choice(previous["principal"])
+    if choice != expected:
+        raise StorageError("A conta, o modelo ou o esforço mudou. Reabra a conversa e confira a escolha antes de tentar de novo.")
+    return choice
+
+
+def _retry(store, pid, previous, expected):
+    # Outra solicitação começa pela leitura. O plano anterior nunca autoriza a nova edição.
+    choice = _check_retry(store, pid, previous, expected)
     turn = _new(store, dict(id=uuid4().hex, kind=previous["kind"], message=previous["message"], confirm=True,
                             selection=choice))
     _record(store, pid, turn["id"])
@@ -326,7 +340,12 @@ def transition(store, pid, body, window):
             if action == "retry" and turn["state"] in runs.RETRYABLE and turn["kind"] != "local":
                 if turn.get("retry_id"):
                     return response(turn)
-                turn = _retry(store, pid, turn)
+                turn = _retry(store, pid, turn, body["selection"])
+            elif action == "retry" and turn["state"] == "requested":
+                if turn["kind"] == "local":
+                    raise StorageError("Envie novamente a mensagem ao modelo local.")
+                if _check_retry(store, pid, turn, body["selection"]) != _choice(turn["principal"]):
+                    raise StorageError("A conta deste pedido mudou. Confira a escolha e envie novamente.")
             if action == "adjust" and turn["state"] in ("proposed", "requested"):
                 turn["state"] = "discarded"
             elif turn["state"] == "review" and action in ("accept", "confirm"):

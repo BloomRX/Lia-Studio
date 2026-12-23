@@ -43,7 +43,8 @@ CAPABILITIES_FILE = "agent_capabilities.json"
 PROJECT_TYPES = ("game", "app", "sdk", "research", "art", "other")
 _ROOT_STATES = weakref.WeakValueDictionary()
 _LOCK_GUARD = threading.Lock()
-_EXACT_JSON_FILES = {name + suffix for name in (PREFERENCES_FILE, ROLES_FILE, CAPABILITIES_FILE, INDEX_FILE, "decisions.json")
+_EXACT_JSON_FILES = {name + suffix for name in (PREFERENCES_FILE, ROLES_FILE, CAPABILITIES_FILE, INDEX_FILE, "decisions.json",
+                                              "conversation.json", "conversation_metadata.json")
                      for suffix in ("", ".bak")}
 _EXACT_FILES = _EXACT_JSON_FILES | {
     "PROJECT_BRIEF.md", "EXECUTION_BRIEF.md", "GDD.md", "SCOPE.md", "DECISIONS.md",
@@ -211,7 +212,7 @@ def _external_accounts(name, data):
             and any(isinstance(row, dict) and "external" in row for row in data["accounts"].values()))
 
 
-def _decode_json(text: str, name: str) -> Any:
+def _decode_json(text: str, name: str, *, display_only=False) -> Any:
     """Lê v1 sem envelope e v2 com envelope, sem regravar ao ler."""
     try:
         if name in (ROLES_FILE, CAPABILITIES_FILE, "conversation.json", "conversation_context.json", "conversation_metadata.json"):
@@ -237,6 +238,8 @@ def _decode_json(text: str, name: str) -> Any:
             type(raw) is not dict or set(raw) != {"schema_version", "data"}):
         raise StorageError("estrutura inválida nas preferências de agentes")
     if isinstance(raw, dict) and "schema_version" in raw:
+        if name in ("conversation.json", "conversation_metadata.json") and set(raw) != {"schema_version", "data"}:
+            raise StorageError("Formato de conversa desconhecido. Confira Dados locais.")
         if name == PREFERENCES_FILE and raw["schema_version"] == SCHEMA_VERSION and set(raw) != {"schema_version", "data"}:
             raise StorageError("estrutura inválida nas preferências gerais")
         version = EXTERNAL_ACCOUNTS_VERSION if _external_accounts(name, raw.get("data")) else SCHEMA_VERSION
@@ -254,7 +257,7 @@ def _decode_json(text: str, name: str) -> Any:
     if name in (ROLES_FILE, CAPABILITIES_FILE):
         from . import coordination_profiles
         coordination_profiles.validate(raw, name)
-    if name == "conversation.json":
+    if name == "conversation.json" and not display_only:
         from . import conversation_runs
         conversation_runs.validate(raw)
     if name == "conversation_context.json" and (set(raw) != {"share"} or type(raw["share"]) is not bool):
@@ -1418,6 +1421,20 @@ class Storage:
         if name not in STRUCTURED_FILES:
             raise StorageError(f"arquivo estruturado inválido: {name}")
         return self._read_structured_file(self.project_path(project_id) / name)
+
+    @_under_stage_lock
+    def conversation_snapshot(self, project_id):
+        """Somente exibição. Toda transição, gravação e recuperação continua com validação integral."""
+        path = self.project_path(project_id) / "conversation.json"
+        if not path.exists():
+            return self._read_structured_file(path), None
+        original = self._json_text(path)
+        return _decode_json(original, path.name, display_only=True), original
+
+    @_under_stage_lock
+    def migrate_conversation(self, project_id, history, original):
+        self._authorize_write(project_id)
+        self._write_json(self.project_path(project_id) / "conversation.json", history, expected=original)
 
     def iter_optional_structured(self, name: str):
         """Percorre um índice sob L1, ignorando arquivos indisponíveis por projeto."""

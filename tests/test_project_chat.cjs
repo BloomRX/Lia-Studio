@@ -44,7 +44,7 @@ const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
 async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
-  respond, code = source, share, selection, suspended, confirm = () => true, replyHeight = 0, initialTop = 250,
+  respond, code = source, share, selection, suspended, warning, confirm = () => true, replyHeight = 0, initialTop = 250,
   state = {draft: "Organize"}} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
@@ -92,6 +92,9 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
   const api = async (method, url, data, headers) => {
     calls.push([method, url, data && JSON.parse(JSON.stringify(data)), headers]);
     if (url === "/api/setup") return setup;
+    if (url === "/api/setup/accounts/create") return data.consent_id === "native" ? {id: "new"} :
+      {state: "preview", action: "create_account", subject_digest: "criar"};
+    if (url === "/api/agent-accounts/new/login") return {};
     if (url === "/api/agent-accounts/moved/remove") {
       setup.accounts = setup.accounts.filter(item => item.id !== "moved");
       return {removed: true};
@@ -108,7 +111,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     if (url.endsWith("/probe")) return {models: ["Exemplo"]};
     if (url.endsWith("/diff")) return {diff: "+<script>"};
     if (url !== "/api/projects/p/conversation") throw Error(url);
-    if (method === "GET") return {turns, share, selection, suspended};
+    if (method === "GET") return {turns, share, selection, suspended, warning};
     if (data.action === "suspend_selection") return {suspended: true};
     if (data.action === "selection") return {selection: data.selection};
     if (data.action === "context") return {share: data.share};
@@ -211,6 +214,21 @@ test("A jornada encontra os controles e o resultado no chat montado", async () =
   details.children[1].textContent = "+# Atlas";
   const check = journeyDOM(review);
   assert.ok(check("action('Aceitar entrega') && diff && changes && reply"));
+  const rect = (top, bottom) => () => ({top, bottom, left: 10, right: 700});
+  const pre = check("changes");
+  pre.firstChild = {};
+  review.scroll.getBoundingClientRect = rect(50, 350);
+  let line = rect(240, 260);
+  review.document.createRange = () => ({setStart() {}, setEnd() {}, getClientRects: () => [{}],
+    getBoundingClientRect: line});
+  pre.getBoundingClientRect = rect(230, 351);
+  assert.equal(check("diffVisible()"), false);
+  pre.getBoundingClientRect = rect(230, 350);
+  assert.equal(check("diffVisible()"), true);
+  line = rect(340, 351);
+  assert.equal(check("diffVisible()"), false);
+  assert.match(fs.readFileSync(path.join(__dirname, "../tools/homologa_janela.py"), "utf8"),
+    /self\.step\("diff", "click\(diff\)", "diffVisible\(\)"\)/);
   assert.equal(check("completed('Guia criado.')"), false);
   const done = await fixture({turns: [{...delivery, state: "completed"}]});
   assert.ok(journeyDOM(done)("completed('Guia criado.') && action('Aplicar ao projeto')"));
@@ -351,7 +369,7 @@ test("A conta selecionada configura os papéis pela janela, sem trocar o provedo
   const roles = find("Configurar papéis em todos os projetos").parentElement;
   assert.ok(!roles.open && roles.contains(find("Conversar, planejar e executar tarefas")));
   await find("Conversar, planejar e executar tarefas").click();
-  assert.ok(composer.all.some(n => n.textContent.includes("Conta selecionada para conversar · Oficina")));
+  assert.ok(composer.all.some(n => n.textContent.includes("Principal global · Oficina")));
   const updates = calls.filter(c => c[0] === "PUT");
   assert.equal(updates.length, 2);
   assert.equal(calls.filter(c => c[1] === "/api/consents" && c[2].action === "role_preferences").length, 1);
@@ -359,6 +377,48 @@ test("A conta selecionada configura os papéis pela janela, sem trocar o provedo
   assert.deepEqual(updates[0], ["PUT", "/api/preferences/roles", {
     version: 1, revision: "rev", roles: {chat: principal, coordinator: principal, executors: [principal]}
   }, undefined]);
+});
+
+test("O histórico parcial permanece visível e não inicia operações", async () => {
+  const warning = "Confira Dados locais.";
+  const turns = [{kind: "chat", id: "t", message: "Oi", state: "completed", answer: "Olá"}];
+  const v = await fixture({warning, turns});
+  assert.ok(v.find(warning) && v.find("Olá"));
+  assert.ok(v.send.disabled);
+  assert.equal(v.calls.length, 1);
+});
+
+test("Mais só cria o perfil e inicia o login após a confirmação", async () => {
+  for (const denied of [true, false]) {
+    const v = await fixture({denied});
+    await v.find("Entrar com Codex").click();
+    const posts = v.calls.filter(c => c[0] === "POST");
+    assert.deepEqual(posts.map(c => c[1]), ["/api/setup/accounts/create", "/api/consents",
+      ...denied ? [] : ["/api/setup/accounts/create", "/api/agent-accounts/new/login"]]);
+    assert.equal(posts[1][2].action, "create_account");
+    if (!denied) assert.equal(posts[2][2].consent_id, "native");
+  }
+});
+
+test("O aviso separa a conta fixa da nova Principal e a repetição envia a escolha exibida", async () => {
+  const selection = {...principal, account_id: "b", model: "beta", effort: "high"};
+  const v = await fixture({selection, turns: [{kind: "chat", state: "blocked", id: "id", card: "c", message: "Oi"}]});
+  await v.find("Conversar, planejar e executar tarefas").click();
+  assert.ok(v.composer.all.some(n => /Principal global · Oficina.*Nesta conversa · Revisão/.test(n.textContent)));
+  await v.find("Tentar de novo").click();
+  assert.deepEqual(v.calls.at(-1)[2], {action: "retry", id: "id", card: "c", selection});
+});
+
+test("Recusar a substituição mantém o rascunho e o cartão", async () => {
+  for (const [action, state] of [["Ajustar", "proposed"], ["Rever pedido", "blocked"]]) {
+    let asked = false;
+    const v = await fixture({turns: [{kind: "task", id: "id", message: "Anterior", state, card: "c"}],
+      confirm: () => { asked = true; return false; }});
+    await v.find(action).click();
+    assert.ok(asked);
+    assert.equal(v.input.value, "Organize");
+    assert.ok(!v.calls.some(c => c[2]?.action === "adjust"));
+  }
 });
 
 test("Adoção recusada termina antes da segunda fase", async () => {
@@ -808,11 +868,11 @@ test("Cancelar, repetir e aplicar usam a revisão do cartão, preservam o editor
   assert.deepEqual(view.calls.at(-1)[2], {id: "id", action: "cancel", card: "a"});
   assert.ok(view.find("Cancelada"));
   await view.find("Tentar de novo").click();
-  assert.deepEqual(view.calls.at(-1)[2], {id: "id", action: "retry", card: "b"});
+  assert.deepEqual(view.calls.at(-1)[2], {id: "id", action: "retry", card: "b", selection: principal});
   assert.ok(view.find("Autorizar e iniciar") && !view.find("Tentar de novo"));
   const blocked = await fixture({turns: [{...turn, state: "blocked"}], respond: (_, item) => ({...item, id: "new"})});
   await blocked.find("Tentar de novo").click();
-  assert.deepEqual(blocked.calls.at(-1)[2], {id: "id", action: "retry", card: "a"});
+  assert.deepEqual(blocked.calls.at(-1)[2], {id: "id", action: "retry", card: "a", selection: principal});
   assert.ok(blocked.find("Autorizar e iniciar") && !blocked.find("Tentar de novo"));
   const done = {...turn, state: "completed", target_branch: "main", files: ["guia.md"], executor, plan};
   const apply = await fixture({turns: [done], respond: body => body.action === "apply"

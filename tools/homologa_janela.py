@@ -246,8 +246,17 @@ const actionsVisible = () => inChat(title) && heading.querySelectorAll('button')
     [...heading.querySelectorAll('button')].every(inChat);
 // Na largura original conferir também as cópias de pedido, plano e resposta.
 const decisionVisible = () => actionsVisible() && [...last.querySelectorAll('button')].every(inChat);
-const diff = find('.chat-result summary','Ver alterações (diff)');
-const changes = find('.chat-result details[open] pre','+# Atlas');
+const diff = [...(last?.querySelectorAll('.chat-result summary') || [])]
+    .find(e => visible(e) && e.textContent.includes('Ver alterações (diff)'));
+const changes = [...(last?.querySelectorAll('.chat-result details[open] pre') || [])]
+    .find(e => visible(e) && e.textContent.includes('+# Atlas'));
+const diffVisible = () => {
+    if (!inChat(changes) || !changes.firstChild) return false;
+    const start = changes.textContent.indexOf('+# Atlas'), range = document.createRange();
+    range.setStart(changes.firstChild, start);
+    range.setEnd(changes.firstChild, start + '+# Atlas'.length);
+    return inside(range, changes) && inside(range, scroll);
+};
 """
 
 
@@ -411,7 +420,7 @@ class Journey:
         self.window.resize(1280, 850)
         self.step("entrega-ampla", None, "innerWidth>760 && has('Aguardando aceite') && action('Aceitar entrega') && "
                   "decisionVisible()")
-        self.step("diff", "click(diff)", "changes")
+        self.step("diff", "click(diff)", "diffVisible()")
         self.step("aceite", "click(action('Aceitar entrega'))",
                   "completed('Guia criado.') && !find('button','Aceitar entrega') && action('Aplicar ao projeto')")
         project = self.root / "home/Documents/Projetos Lia/Atlas"
