@@ -22,8 +22,10 @@ from .storage import FieldError, StorageError
 
 NAME = "agent_accounts.json"
 AGENTS = {
-    "codex": {"provider": "openai", "label": "Codex", "profile_env": "CODEX_HOME"},
-    "claude": {"provider": "anthropic", "label": "Claude Code", "profile_env": "CLAUDE_CONFIG_DIR"},
+    "codex": {"provider": "openai", "label": "Codex", "profile_env": "CODEX_HOME",
+              "icon": "⌘", "native": False, "quota": True, "folder": ".codex"},
+    "claude": {"provider": "anthropic", "label": "Claude Code", "profile_env": "CLAUDE_CONFIG_DIR",
+               "icon": "✳", "native": True, "quota": False, "folder": ".claude"},
 }
 ID = re.compile(r"[0-9a-f]{32}\Z")
 FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
@@ -112,7 +114,8 @@ def validate(data):
     external = set()
     for account_id, row in data["accounts"].items():
         if (not valid_id(account_id) or not isinstance(row, dict)
-            or set(row) - {"last_verification", "external"} != _ACCOUNT_FIELDS
+            or set(row) - {"last_verification", "external", "declared_at"} != _ACCOUNT_FIELDS
+            or "declared_at" in row and (not row.get("subscription_only") or not _auth_date(row["declared_at"]))
             or "last_verification" in row and not _valid_verification(row["last_verification"])
             or not isinstance(row["agent"], str) or row["agent"] not in AGENTS
             or not valid_id(row["profile"]) or row["profile"] in profiles or _name(row["name"], stored=True) != row["name"]
@@ -177,7 +180,7 @@ def _local_profile_base():
 
 
 def _default_profile(agent):
-    return Path.home() / (".codex" if agent == "codex" else ".claude")
+    return Path.home() / AGENTS[agent]["folder"]
 
 
 def _allowed_profile(agent, path):
@@ -527,10 +530,11 @@ def _public(storage, account_id, row):
     # Only the accounts screen uses the saved verification for display.
     verification = row.get("last_verification")
     quota = (_quota_windows(auth, verification or {}, None, datetime.now(timezone.utc))
-             if row["agent"] == "codex" else None)
+             if AGENTS[row["agent"]]["quota"] else None)
     issue = external_issue(row)
     busy = key in _IN_USE or (not issue and not activity and profile_busy(storage, row))
     return {"id": account_id, "agent": row["agent"], **{k: row[k] for k in _OPTIONS},
+            **({"declared_at": row["declared_at"]} if "declared_at" in row else {}),
             **({"external": True} if "external" in row else {}),
             "state": "unchecked", "plan": None, "models": None, "limits": None,
             "login_expires_at": None, "last_verification": verification, **status,
@@ -546,7 +550,7 @@ def _agents(clis, inspect_versions):
     return [
         {"id": agent, "provider": info["provider"], "label": info["label"],
          "available": clis[agent] is not None, "cli": cli_info(agent, clis[agent], inspect_version=inspect_versions),
-         "native": agent == "claude"}
+         "native": info["native"], "icon": info["icon"], "quota": info["quota"]}
         for agent, info in AGENTS.items()]
 
 
@@ -593,10 +597,21 @@ def list_accounts(storage, candidates, sessions=None, *, inspect_cli_versions=Fa
     return {"accounts": accounts, "agents": _agents(clis, inspect_cli_versions)}
 
 
-def create(storage, body):
+def create(storage, body, *, consent=None, candidates=None):
     if (not isinstance(body, dict) or set(body) != {"agent", "name"}
         or not isinstance(body["agent"], str) or body["agent"] not in AGENTS):
         raise StorageError("escolha o agente e informe o nome da conta")
+    if consent:
+        agent = body["agent"]
+        stamp = _executable_stamp(find_executable(agent, candidates))
+        if not stamp:
+            raise StorageError("cliente oficial indisponível. Procure novamente")
+        preview = consent("create_account", [body, stamp], "\n".join([
+            "Criar um perfil no Studio para entrar pelo cliente oficial?",
+            consent_text.field("Agente", AGENTS[agent]["label"]),
+            consent_text.field("Conta", _name(body["name"]), exact=True)]))
+        if preview:
+            return preview
     with storage.stage_lock, _LOCK:
         data = _load(storage)
         key = uuid.uuid4().hex
@@ -662,6 +677,7 @@ def adopt(storage, body, candidates, window, consent_id):
             if preview:
                 return {**preview, "agent": agent, "label": public["label"], "name": name, "plan": plan,
                         "subscription_only": True}
+            row["declared_at"] = datetime.now(timezone.utc).isoformat()
             _remember_identity(storage, aid, status, adopted=row)
     with storage.stage_lock, _LOCK:
         return _public(storage, aid, _row(_load(storage), aid)), 201
@@ -683,6 +699,10 @@ def update(storage, account_id, body):
             for other in data["accounts"].values():
                 if other["agent"] == row["agent"]:
                     other["default"] = False
+        if body["subscription_only"] and not row["subscription_only"]:
+            row["declared_at"] = datetime.now(timezone.utc).isoformat()
+        elif not body["subscription_only"]:
+            row.pop("declared_at", None)
         row.update({**body, "name": _name(body["name"])})
         _save(storage, data)
         return _public(storage, account_id, row)
@@ -1014,7 +1034,7 @@ def operate(storage, account_id, action, body, candidates):
                 _save(storage, data)
                 _AUTH.pop(key, None)
                 return {"removed": True}
-        if action == "inspect" and agent != "claude":
+        if action == "inspect" and not AGENTS[agent]["native"]:
             raise StorageError("consulte o catálogo e a franquia do Codex pelo botão Verificar")
         if action == "login" and agent in _SIGN_INS:
             raise StorageError("conclua a autenticação já aberta para este agente")
@@ -1047,6 +1067,7 @@ def operate(storage, account_id, action, body, candidates):
                     row["profile"] = uuid.uuid4().hex
                 row["identity"] = None
                 row["subscription_only"] = False
+                row.pop("declared_at", None)
                 row.pop("last_verification", None)
                 _save(storage, data)
                 _AUTH.pop(key, None)
@@ -1080,6 +1101,7 @@ def operate(storage, account_id, action, body, candidates):
                 data = _load(storage)
                 row = _row(data, account_id)
                 row.update(profile=uuid.uuid4().hex, identity=None, subscription_only=False)
+                row.pop("declared_at", None)
                 row.pop("last_verification", None)
                 _save(storage, data)
                 _AUTH[key] = {"state": "disconnected"}
@@ -1229,6 +1251,8 @@ def _remember_identity(storage, account_id, status, *, enroll=True, adopted=None
             row["subscription_only"] = False
         elif enroll and not remembered and observed:
             row.update(identity=observed, subscription_only=False)
+        if not row["subscription_only"]:
+            row.pop("declared_at", None)
         # The full probe stays in memory. Only the display summary belongs in the registry.
         expiry = _auth_date(status.get("login_expires_at"))
         models = status.get("models")

@@ -90,7 +90,8 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
       setup.accounts = setup.accounts.filter(item => item.id !== "moved");
       return {removed: true};
     }
-    if (url === "/api/preferences/roles") return prefs;
+    if (url === "/api/preferences/roles") return method === "PUT" && !data.consent_id
+      ? {state: "preview", action: "role_preferences", subject_digest: "roles"} : prefs;
     if (url === "/api/consents" && data.action === "cancel") return {state: "denied"};
     if (url === "/api/consents") return {id: data.action === "inspect_account" ? "inspect" : "native", state: "pending"};
     if (["/api/consents/native", "/api/consents/inspect"].includes(url))
@@ -254,7 +255,9 @@ test("A conta selecionada configura os papéis pela janela, sem trocar o provedo
   await find("Conversar, planejar e executar tarefas").click();
   assert.ok(composer.all.some(n => n.textContent.includes("Conta selecionada para conversar · Oficina")));
   const updates = calls.filter(c => c[0] === "PUT");
-  assert.equal(updates.length, 1);
+  assert.equal(updates.length, 2);
+  assert.equal(calls.filter(c => c[1] === "/api/consents" && c[2].action === "role_preferences").length, 1);
+  assert.deepEqual(updates[1][2], {...updates[0][2], consent_id: "native"});
   assert.deepEqual(updates[0], ["PUT", "/api/preferences/roles", {
     version: 1, revision: "rev", roles: {chat: principal, coordinator: principal, executors: [principal]}
   }, undefined]);

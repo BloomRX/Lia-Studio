@@ -8,6 +8,7 @@ const path = require("node:path");
 class Element {
   constructor(tag) { this.tag = tag; this.children = []; this.value = ""; }
   append(...nodes) { this.children.push(...nodes); }
+  prepend(...nodes) { this.children.unshift(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   remove() { this.removed = true; }
   focus() { this.focused = true; }
@@ -15,7 +16,7 @@ class Element {
 class Option extends Element {
   constructor(text, value) { super("option"); this.textContent = text; this.value = value; }
 }
-const controls = Object.fromEntries(["owner", "local", "fields", "form", "status"].map(key => [key, new Element(key)]));
+const controls = Object.fromEntries(["local", "fields", "form", "status", "save"].map(key => [key, new Element(key)]));
 const document = {createElement: tag => new Element(tag), getElementById: id => controls[id.slice(5)]};
 const choice = {agent: "codex", account_id: "one", model: "fixture", effort: "high"};
 const ready = {available: true, selection: choice};
@@ -32,6 +33,7 @@ const calls = [];
 let active = true;
 const context = {document, Option, api: async (method, url, body, headers) => {
   assert.equal(url, "/api/preferences/roles");
+  if (!controls.owner) throw Object.assign(Error("Acesso restrito"), {status: 403});
   assert.equal(controls.owner.value, "");
   assert.equal(headers.Authorization, "Bearer fixture");
   assert.equal(headers["X-Lia-Probe-Local"], "1");
@@ -45,8 +47,11 @@ const submit = () => controls.form.onsubmit({preventDefault() {}});
 const group = i => controls.fields.children[i];
 const row = (i, n = 0) => group(i).children[1].children[n];
 const select = (i, index, n) => row(i, n).children[index].children[1];
-const save = () => controls.fields.children[3].onclick();
+const save = () => controls.save.onclick();
 (async () => {
+  await submit();
+  controls.owner = controls.form.children[0].children[1];
+  assert.equal(controls.owner.type, "password");
   await submit();
   assert.equal(calls.length, 0);
   assert.ok(controls.owner.focused);
@@ -105,5 +110,41 @@ const save = () => controls.fields.children[3].onclick();
   assert.deepEqual(calls[3], ["PUT", {version: 1, revision: "current", roles: {
     chat: version, coordinator: {...version, model: "sonnet"}, executors: [version]}}]);
   assert.equal(calls.length, 4);
+  delete controls.owner;
+  const native = [];
+  let denied = true;
+  context.window = {LiaConversation: {consent: async preview => {
+    native.push(preview.action);
+    if (denied) throw Error("Confirmação recusada.");
+    return "approved";
+  }}};
+  context.api = async (method, url, body, headers) => {
+    assert.equal(headers.Authorization, undefined);
+    if (method === "GET") return data;
+    if (!body.consent_id) return {state: "preview", action: "role_preferences", subject_digest: "digest"};
+    assert.equal(body.consent_id, "approved");
+    assert.deepEqual(Object.keys(body.roles), ["chat", "coordinator"]);
+    return data;
+  };
+  const binding = context.bindRolePreferences(() => true, () => []);
+  await binding.refresh();
+  assert.ok(controls.save.hidden);
+  change(select(0, 2), "low");
+  assert.ok(!controls.save.hidden);
+  change(select(0, 2), "high");
+  assert.ok(controls.save.hidden);
+  await save();
+  assert.equal(native.length, 0);
+  change(select(0, 2), "low");
+  change(select(1, 0), "three");
+  await save();
+  assert.match(controls.status.textContent, /recusada/);
+  assert.equal(select(0, 2).value, "low");
+  assert.equal(select(1, 0).value, "three");
+  denied = false;
+  await save();
+  assert.deepEqual(native, ["role_preferences", "role_preferences"]);
+  assert.equal(controls.status.textContent, "Papéis salvos.");
+  assert.ok(controls.save.hidden);
   console.log("Papéis nas configurações · OK");
 })().catch(error => { console.error(error); process.exitCode = 1; });

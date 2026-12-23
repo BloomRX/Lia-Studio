@@ -168,7 +168,8 @@ class DesktopSession:
             message = f"{description}\n\nPrévia SHA-256 {digest}"
             if any(c != "\n" and unicodedata.category(c) in ("Cf", "Cc", "Cs", "Zl", "Zp") for c in message):
                 raise StorageError("a confirmação contém caracteres inválidos")
-            if action in ("development_policy", "development_scope", "owner_review", "apply_delivery"):
+            if action in ("development_policy", "development_scope", "owner_review", "apply_delivery",
+                          "role_preferences"):
                 message = windows_consent.ScrollableMessage(message)
             elif len(message.encode("utf-16-le")) > 3200 or message.count("\n") >= 32:
                 raise StorageError("simplifique os nomes ou o escopo para conferir a operação no Windows")

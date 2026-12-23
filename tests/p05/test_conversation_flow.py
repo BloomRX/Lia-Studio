@@ -158,7 +158,9 @@ class WindowFlow(unittest.TestCase):
         preferences = dict(version=1, revision=self.call(ROLES)["revision"],
                            roles=dict(chat=pick, coordinator=pick, executors=[pick]))
         self.call(ROLES, preferences, method="PUT", window=False, status=403)
-        saved = self.call(ROLES, preferences, method="PUT")
+        preview = self.call(ROLES, preferences, method="PUT")
+        self.assertEqual(preview["action"], "role_preferences")
+        saved = self.call(ROLES, dict(preferences, consent_id=self.approve(preview)), method="PUT")
         self.assertTrue(saved["roles"]["coordinator"]["available"], saved["roles"]["coordinator"]["reason"])
 
         # Entrada do serviço após a escolha da pasta. Nenhum seletor ou caminho de teste na API.
@@ -211,7 +213,7 @@ class WindowFlow(unittest.TestCase):
         self.assertEqual(self.call(route)["review"], "accepted")
         self.assertEqual(snapshot_git.output(REPO, "rev-parse", "HEAD"), base)
         self.assertFalse((REPO / "guia.md").exists())
-        self.assertEqual(self.native.call_count, 6)
+        self.assertEqual(self.native.call_count, 7)
         (ROOT / "expected.json").write_text(json.dumps([pid, done["card"], base]), "ascii")
 
     def restarted(self):

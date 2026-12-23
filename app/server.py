@@ -926,6 +926,14 @@ class Handler(BaseHTTPRequestHandler):
                 return headless.development_policy(storage, body, consent=_consent(self, body))
             if parts == ["api", "setup"] and method == "GET":
                 return _setup(self), 200
+            if parts == ["api", "setup", "accounts", "create"] and method == "POST":
+                _require_window(self)
+                if type(body) is not dict:
+                    raise StorageError("informe o agente e o nome da conta")
+                body = body.copy()
+                consent = _consent(self, body)
+                result = agent_accounts.create(storage, body, consent=consent, candidates=agent_runtime.discover_clis())
+                return result, 201 if "id" in result else 200
             if parts == ["api", "setup", "accounts", "adopt"] and method == "POST":
                 window = _require_window(self)
                 if "consent_id" in body and not agent_accounts.valid_id(body["consent_id"]):
@@ -1130,8 +1138,10 @@ class Handler(BaseHTTPRequestHandler):
                 _require_local_owner(self)
                 if method == "PUT" and type(body) is not dict:
                     raise StorageError("informe as preferências de papéis")
+                update = body.copy() if method == "PUT" else None
+                consent = _consent(self, update) if update is not None else None
                 return coordination_profiles.preferences(
-                    storage, body if method == "PUT" else None,
+                    storage, update, consent=consent, confirming=bool(consent and "consent_id" in body),
                     probe_local=self.headers.get("X-Lia-Probe-Local") == "1"), 200
             if ((parts == ["api", "preferences"] and method == "PUT") or
                     (parts == ["api", "preferences", "recover"] and method == "POST")):

@@ -2,13 +2,14 @@
 
 ## Autoridade e limites
 
-O Studio mantém a identidade, o estado da conta, a confirmação de assinatura e as leituras de franquia em `agent_accounts.json`. O formato de `78de37e` permanece intacto. Selecionar uma conta para um papel não altera a conta padrão nem concede acesso a um projeto.
+O Studio registra em `agent_accounts.json` a declaração de uso exclusivo da franquia. **Mais ações** mostra a data (`declared_at`), quando disponível. A declaração não comprova a cobrança do provedor. Selecionar uma conta para um papel não altera a conta padrão nem concede acesso a um projeto.
 
 O Conductor lê o registro pelo contrato local v1. A fila durável continua no AletheFila `68ab9d7`. O passe faz propostas, sem chamar modelos. Somente gates locais já autorizados seguem o fluxo de [coordenação determinística](COORDENACAO-DETERMINISTICA.md). A adoção abaixo não instala nada, não muda agendamentos e não libera despacho de planos.
 
 ## Papéis e configuração
 
-Em **Configurações → Contas e agentes → Contas e modelos por papel**, carregue os papéis com a autorização do proprietário. Confira o motivo de cada indisponibilidade. Escolha conta, modelo e esforço de raciocínio e salve. A autorização vale para uma operação e o campo é limpo antes do envio.
+Em **Configurações → Contas e agentes**, use **Adicionar conta** para vincular um perfil ou entrar pelo cliente oficial. **Verificar** atualiza a leitura. Versões e higiene ficam em **Detalhes avançados**.
+Na janela do Studio, **Quem faz o quê** carrega automaticamente. Escolha conta, modelo e esforço e salve. Confira o antes e o depois de todos os papéis alterados em uma única confirmação do Windows. Se recusar, as escolhas continuam na tela.
 
 | Papel | Campo | Sem preferência salva |
 | --- | --- | --- |
@@ -43,7 +44,7 @@ Se um histórico estiver ilegível ou contiver um registro inválido, o Studio d
 
 ### HTTP e CLI
 
-`GET /api/preferences/roles` e `PUT /api/preferences/roles` exigem servidor e cliente em `127.0.0.1` e autorização Bearer do proprietário, inclusive no listener headless. O coordenador sozinho não recebe acesso administrativo. O cabeçalho opcional `X-Lia-Probe-Local: 1` confirma a consulta ao Ollama. A resposta contém `version`, `revision`, `configured`, `roles` e `options`. Cada entrada resolvida indica `selection`, `available` e `reason`. O PUT recebe a revisão do GET e apenas os papéis alterados. Respostas possíveis incluem 200, 400 para seleção inválida, 403 para autorização ou origem recusada e 409 para revisão desatualizada.
+`GET /api/preferences/roles` e `PUT /api/preferences/roles` exigem servidor e cliente em `127.0.0.1`. Fora da janela autenticada, ambos exigem Bearer do proprietário. Na janela, o GET é direto e o PUT com mudanças retorna uma prévia `role_preferences`. Reenvie o mesmo corpo com o `consent_id` aprovado, de uso único. Em caso de 409, recarregue e confira uma nova prévia. O coordenador sozinho não recebe acesso administrativo. O cabeçalho opcional `X-Lia-Probe-Local: 1` confirma a consulta ao Ollama. A resposta contém `version`, `revision`, `configured`, `roles` e `options`. Cada entrada resolvida indica `selection`, `available` e `reason`. O PUT recebe a revisão do GET e apenas os papéis alterados. Respostas possíveis incluem 200, 400 para seleção inválida, 403 para autorização ou origem recusada e 409 para revisão desatualizada.
 
 Exemplo de corpo com valores ilustrativos. Use o ID e o catálogo devolvidos pelo Studio.
 

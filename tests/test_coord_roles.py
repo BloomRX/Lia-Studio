@@ -370,6 +370,105 @@ class Roles(Fixture):
         with patch.object(server, "storage", self.store), patch.object(local_server, "owner_authorized", return_value=authorized):
             return server.Handler._dispatch_api(handler)
 
+    def test_window_roles(self):
+        from email.message import Message
+        from app import server
+        from app.lia import windows_consent
+
+        window = server.DesktopSession(self.root)
+        window.credential = object()
+        self.enterContext(patch.object(local_server, "owner_credential", return_value=window.credential))
+        self.enterContext(patch.object(server, "storage", self.store))
+        native = self.enterContext(patch.object(windows_consent, "confirm_in_window", return_value=None))
+        self.addCleanup(window.close)
+        headers = Message()
+        headers["Cookie"] = window.cookie_name + "=" + window.issue(1)
+        host = SimpleNamespace(server_address=("127.0.0.1", 0), desktop_session=window)
+
+        def call(body=None, code=200, *, path="/api/preferences/roles", method=None):
+            handler = SimpleNamespace(path=path, command=method or ("PUT" if body is not None else "GET"),
+                                      _body=body, headers=headers, server=host, client_address=("127.0.0.1", 1))
+            result, status = server.Handler._dispatch_api(handler)
+            self.assertEqual(status, code, result)
+            return result
+
+        def approve(preview):
+            self.assertEqual(preview["state"], "preview")
+            ticket = window.request({k: preview[k] for k in ("action", "subject_digest")})
+            thread = window._prompt
+            if thread:
+                thread.join(3)
+            self.assertEqual(window.status(ticket["id"])["state"], "approved")
+            return ticket["id"]
+
+        revision = call()["revision"]
+        body = dict(version=1, revision=revision, roles=dict(chat=self.chat, coordinator=self.lead,
+                                                            executors=[self.chat, self.lead]))
+        call(dict(body, roles=dict(chat=dict(self.chat, model="inexistente"))), 400)
+        call(dict(body, roles=dict(executors=[self.chat, self.chat])), 400)
+        self.assertEqual(call(dict(body, roles={}))["revision"], revision)
+        self.assertFalse(window._tickets)
+        preview = call(body)
+        self.assertEqual(preview["action"], "role_preferences")
+        self.assertEqual(call()["revision"], revision)
+        cid = approve(preview)
+        message = native.call_args.args[1]
+        self.assertIsInstance(message, windows_consent.ScrollableMessage)
+        for fragment in ("Principal / chat", "Coordenador", "Executores", "Antes", "Depois",
+                         "NOME_PRIVADO", "fixture", "sonnet", "alto", "médio"):
+            self.assertIn(fragment, message)
+        approved = dict(body, consent_id=cid)
+        call(dict(approved, roles=dict(chat=self.chat)), 403)
+        call(dict(approved, roles={}), 403)
+        saved = call(approved)
+        self.assertEqual(window.status(cid)["state"], "expired")
+        self.assertEqual(saved["roles"]["chat"]["selection"], self.chat)
+        self.assertEqual(len(saved["roles"]["executors"]), 2)
+        call(approved, 409)
+        same = dict(body, revision=saved["revision"])
+        self.assertEqual(call(same)["revision"], saved["revision"])
+        self.assertEqual(len(window._tickets), 1)
+        native.assert_called_once()
+        update = dict(same, roles=dict(chat=None))
+        call(dict(update, consent_id=cid), 403)
+        other = approve(call(update))
+        self.put(coordinator=None)
+        call(dict(update, consent_id=other), 409)
+        self.assertEqual(call()["roles"]["chat"]["selection"], self.chat)
+        expanded = [dict(self.chat, account_id=self.add("codex")) for _ in range(9)]
+        long_update = self.body(executors=expanded)
+        long_id = approve(call(long_update))
+        summary = native.call_args.args[1]
+        self.assertIsInstance(summary, windows_consent.ScrollableMessage)
+        self.assertGreater(summary.count("\n"), 32)
+        for choice in expanded:
+            self.assertIn(choice["account_id"][:8], summary)
+        self.assertEqual(len(call(dict(long_update, consent_id=long_id))["roles"]["executors"]), 9)
+
+        path = "/api/setup/accounts/create"
+        new = dict(agent="codex", name="Teste")
+        preview = call(new, path=path, method="POST")
+        self.assertEqual(preview["action"], "create_account")
+        approved = dict(new, consent_id=approve(preview))
+        self.assertEqual(call(approved, 201, path=path, method="POST")["name"], "Teste")
+        call(approved, 403, path=path, method="POST")
+
+    def test_declaration_date(self):
+        def read():
+            return registry._load(self.store)["accounts"][self.first]
+        stamp = read()["declared_at"]
+        self.assertIsNotNone(registry._auth_date(stamp))
+        public = registry.list_accounts(self.store, self.clis)["accounts"]
+        self.assertEqual(next(a for a in public if a["id"] == self.first)["declared_at"], stamp)
+        self.allow(self.first)
+        self.assertEqual(read()["declared_at"], stamp)
+        self.allow(self.first, subscription=False)
+        self.assertNotIn("declared_at", read())
+        self.allow(self.first)
+        self.confirm(self.first, _identity="b" * 64)
+        self.assertFalse(read()["subscription_only"])
+        self.assertNotIn("declared_at", read())
+
     def test_http(self):
         from app import server
         request = self.request

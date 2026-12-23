@@ -175,10 +175,17 @@ window.LiaConversation = (() => {
     return desktop;
   }
 
-  async function consent(pending, current, onPending, onNotice) {
-    let result = await api("POST", "/api/consents", pending);
-    const id = result.id;
+  async function consent(pending, current, onPending, onNotice, signal) {
+    let cancellation, result, id;
+    const cancel = () => {
+      cancellation ??= api("POST", "/api/consents", {action: "cancel", subject_digest: pending.subject_digest});
+      cancellation.catch(() => {});
+    };
+    signal?.addEventListener("abort", cancel, {once: true});
     try {
+      if (!current() || signal?.aborted) return;
+      result = await api("POST", "/api/consents", pending);
+      id = result.id;
       if (current() && result.state === "pending") onPending?.(pending.action);
       while (current() && result.state === "pending") {
         await wait();
@@ -187,8 +194,10 @@ window.LiaConversation = (() => {
       }
       if (!current()) return;
     } finally {
-      if (result.state === "pending" || !current()) {
-        await api("POST", "/api/consents", {action: "cancel", subject_digest: pending.subject_digest});
+      signal?.removeEventListener("abort", cancel);
+      if (!result || result.state === "pending" || !current() || signal?.aborted) {
+        cancel();
+        await cancellation;
       }
     }
     if (result.notice) onNotice?.(result.notice);
@@ -198,26 +207,25 @@ window.LiaConversation = (() => {
     return id;
   }
 
-  async function adopt(ref, name, current, status) {
+  async function adopt(ref, name, current, status, signal) {
     const onPending = step => {
       status.textContent = step === "inspect_account" ? "Confirme a consulta da conta no Windows." :
         "Conta verificada. Confirme o vínculo com o Studio.";
     };
     const path = "/api/setup/accounts/adopt";
     const check = await api("POST", path, {ref, name});
-    if (!current()) return;
     if (check.state !== "preview" || check.action !== "inspect_account" || !check.subject_digest)
       throw new Error("Não foi possível preparar a consulta da conta.");
-    const permission = await consent({action: check.action, subject_digest: check.subject_digest}, current, onPending);
+    const permission = await consent({action: check.action, subject_digest: check.subject_digest}, current, onPending, null, signal);
     if (!current() || !permission) return;
     const preview = await api("POST", path, {ref, name, consent_id: permission});
-    if (!current()) return;
     if (preview.state !== "preview" || preview.action !== "adopt_account" || !preview.subject_digest)
       throw new Error("Não foi possível conferir a conta. Atualize a lista e tente novamente.");
-    const id = await consent({action: preview.action, subject_digest: preview.subject_digest}, current, onPending);
+    const id = await consent({action: preview.action, subject_digest: preview.subject_digest}, current, onPending, null, signal);
     if (!current() || !id) return;
     const account = await api("POST", path, {ref, name, consent_id: id});
     if (!account.id) throw new Error("A conta mudou. Confira a lista e tente novamente.");
+    return account;
   }
 
   async function open(button) {
@@ -683,7 +691,18 @@ window.LiaConversation = (() => {
               "Conversar e executar tarefas" : "Definir como Principal";
           cardFor(action, async () => {
             status.textContent = "Selecionando " + account.name + "…";
-            await api("PUT", "/api/preferences/roles", {version: 1, revision: prefs.revision, roles});
+            const body = {version: 1, revision: prefs.revision, roles};
+            const url = "/api/preferences/roles";
+            const preview = await api("PUT", url, body);
+            if (preview.state === "preview") {
+              if (preview.action !== "role_preferences" || !preview.subject_digest) throw Error("Prévia inválida.");
+              const id = await consent({action: preview.action, subject_digest: preview.subject_digest}, current,
+                () => { status.textContent = "Confira os papéis no Windows."; });
+              if (!current() || !id) return;
+              const saved = await api("PUT", url, {...body, consent_id: id});
+              if (saved.state === "preview") throw Error("Confira os papéis e tente novamente.");
+            }
+            if (!current()) return;
             await loadAccounts();
             status.textContent = "Conta selecionada para conversar · " + account.name + ". Papéis globais atualizados.";
             more.hidePopover();
@@ -1101,5 +1120,5 @@ window.LiaConversation = (() => {
       accounts.append(row(button("Tentar novamente", () => renderProject(pid)), accountLink()));
     }
   }
-  return {mount, open, create, homeAccounts, available, consent, message, get desktop() { return desktop; }};
+  return {mount, open, create, homeAccounts, available, consent, adopt, message, get desktop() { return desktop; }};
 })();

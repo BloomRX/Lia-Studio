@@ -48,37 +48,56 @@ function accountControls(html) {
       querySelector: selector => selector === "fieldset" ? fieldset : progress});
   }
   const add = form(nodes["account-add"], html.match(/<form id="account-add"[^>]*>([\s\S]*?)<\/form>/)[1]);
-  const create = html.match(/<details class="account-create"([^>]*)>/);
-  if (create) {
-    const details = {open: /\bopen\b/.test(create[1])};
-    for (const field of [add, ...Object.values(add.fields), nodes["account-add-submit"]]) {
-      field.closest = selector => selector === "details" ? details : null;
-    }
-  }
+  const dialog = nodes["account-dialog"];
+  dialog.open = false;
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  nodes["account-profile"].options = [];
+  Object.defineProperties(nodes["account-profile"], {
+    innerHTML: Object.getOwnPropertyDescriptor(select, "innerHTML"), value: Object.getOwnPropertyDescriptor(select, "value"),
+  });
   add.reset = () => { add.fields.name.value = ""; select.selectedIndex = 0; };
   const list = nodes["account-list"];
   list.editors = [];
   list.querySelectorAll = selector => selector === "form[data-account-id]" ? list.editors : [];
-  const permanent = new Set(Object.keys(nodes));
+  function parse(markup) {
+    register(markup);
+    return [...markup.matchAll(/<form[^>]*data-account-id="([^"]+)"[^>]*>([\s\S]*?)<\/form>/g)]
+      .map(([, accountId, contents]) => {
+        const editor = form(control(), contents);
+        editor.dataset = {accountId};
+        const summary = nodes["account-more-" + accountId];
+        const details = {open: /class="account-more" open/.test(contents),
+          querySelector: key => key === "summary" ? summary : editor.fields.name};
+        summary.closest = editor.fields.name.closest = selector => selector === ".account-more" ? details : null;
+        editor.contains = node => node?.form === editor;
+        editor.querySelectorAll = () => [details];
+        editor.remove = () => {
+          for (const [, id] of contents.matchAll(/ id="([^"]+)"/g)) delete nodes[id];
+          list.editors.splice(list.editors.indexOf(editor), 1);
+        };
+        Object.defineProperty(editor, "outerHTML", {set(html) {
+          const index = list.editors.indexOf(editor);
+          editor.remove();
+          list.editors.splice(index, 0, ...parse(html));
+        }});
+        for (const [, id, attrs] of contents.matchAll(/<button[^>]*id="([^"]+)"([^>]*)>/g)) {
+          const action = attrs.match(/data-account-action="([^"]+)"/)?.[1];
+          const button = nodes[id];
+          button.dataset = action ? {accountAction: action} : {};
+          button.closest = selector => action && selector === "[data-account-action]" ? button :
+            selector === "details" ? details : selector === "form[data-account-id]" ? editor : null;
+        }
+        return editor;
+      });
+
+  }
+  list.insertAdjacentHTML = (_, html) => list.editors.push(...parse(html));
   Object.defineProperty(list, "innerHTML", {
     set(markup) {
       this.html = markup;
-      for (const id of Object.keys(nodes)) if (!permanent.has(id)) delete nodes[id];
-      register(markup);
-      this.editors = [...markup.matchAll(/<form[^>]*data-account-id="([^"]+)"[^>]*>([\s\S]*?)<\/form>/g)]
-        .map(([, accountId, contents]) => {
-          const editor = form(control(), contents);
-          editor.dataset = {accountId};
-          const details = contents.includes("Gerenciar conta") ? {open: /<details open>/.test(contents)} : null;
-          for (const [, id, attrs] of contents.matchAll(/<button[^>]*id="([^"]+)"([^>]*)>/g)) {
-            const action = attrs.match(/data-account-action="([^"]+)"/)?.[1];
-            const button = nodes[id];
-            button.dataset = action ? {accountAction: action} : {};
-            button.closest = selector => action && selector === "[data-account-action]" ? button :
-              selector === "details" ? details : selector === "form[data-account-id]" ? editor : null;
-          }
-          return editor;
-        });
+      for (const editor of [...this.editors]) editor.remove();
+      this.editors = parse(markup);
     },
     get() { return this.html; },
   });

@@ -15,7 +15,7 @@ const providers = [
   {id: "future", provider: "Futuro", label: "Agente futuro", available: false},
 ];
 const sampleAt = "2026-12-10T12:05:06+00:00";
-const renewal = 1_800_000_000;
+const renewal = Math.floor(Date.now() / 1000) + 86400;
 const unavailable = kind => ({kind, source: "unavailable", sample_at: null, age_seconds: null, renews_at: null});
 const fiveHour = {kind: "five_hour", label: "codex", source: "current", sample_at: sampleAt,
   age_seconds: 720, used_percent: 0, renews_at: renewal, renewed_since_sample: false};
@@ -30,7 +30,7 @@ const profiles = [
     state: "disconnected", plan: null, models: null, limits: null, sessions: null, catalog_stale: true,
     quota_windows: [unavailable("five_hour"), unavailable("weekly")], tokens: null},
   {id: "three", agent: "claude", name: "Claude Design", enabled: true, default: true, subscription_only: true,
-    state: "expired", plan: "Max", models: [], limits: [], sessions: 3},
+    state: "expired", plan: "Max", models: [], limits: [], sessions: 3, declared_at: sampleAt},
 ];
 
 function fixture(serve, accounts = profiles, agents = providers, serveHygiene = () => ({status: "unavailable"}), script = source) {
@@ -51,6 +51,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     return controls[`account-${action}-${editor.dataset.accountId}`];
   }
   const context = {
+    AbortController, setTimeout: callback => setImmediate(callback),
     document: {getElementById: id => id === "view" ? view : controls[id]},
     window: {addEventListener() {}, LiaV2Settings: {render() { context.beginRender(); view.innerHTML = ""; }}},
     location: {hash: "#/config/accounts"},
@@ -83,6 +84,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
 
 (async () => {
   const response = (method, url, body, data) => {
+    if (url === "/api/setup") throw Object.assign(Error(), {status: 403});
     if (url.endsWith("/versions")) return data;
     if (method === "GET") return data;
     if (method === "PUT") throw Error("Conta alterada em outra janela.");
@@ -145,9 +147,18 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   await f.context.renderAgentAccounts();
   assert.match(f.controls.view.innerHTML, /href="#\/config\/accounts" aria-current="page"/);
   assert.equal(f.addForm.fieldset.disabled, false);
-  assert.match(f.addForm.fields.agent.innerHTML, /<option value="future">Agente futuro<\/option>/);
+  assert.match(f.addForm.fields.agent.innerHTML, /<option value="future" disabled>Agente futuro<\/option>/);
   assert.equal((f.list.html.match(/data-account-id=/g) || []).length, 3);
-  assert.match(f.list.html, /<h2>OpenAI<\/h2>[\s\S]*Principal &lt;dev&gt;[\s\S]*Codex QA[\s\S]*<h2>Anthropic<\/h2>[\s\S]*Claude Design/);
+  assert.match(f.list.html, /Codex · Principal &lt;dev&gt;[\s\S]*Codex · Codex QA[\s\S]*Claude Code · Claude Design/);
+  assert.match(f.list.html, /5 horas · 100% restante[\s\S]*Renova .*<\/span>[\s\S]*Semana<strong>sem leitura/);
+  assert.match(f.list.html, /aria-live="polite"/);
+  assert.match(f.controls.view.innerHTML, /<details class="account-advanced">\s*<summary>Detalhes avançados/);
+  const summary = f.controls["account-more-one"];
+  const menu = summary.closest(".account-more");
+  f.list.onkeydown({...f.event(summary), key: "ArrowDown"});
+  assert.ok(menu.open && f.list.editors[0].fields.name.focused);
+  f.list.onkeydown({...f.event(f.list.editors[0].fields.name), key: "Escape", stopPropagation() {}});
+  assert.ok(!menu.open && summary.focused);
   assert.match(f.list.html, /Modelo &lt;controlado&gt;/);
   const executors = f.controls["executor-list"];
   assert.doesNotMatch(f.list.html, /Versão do CLI|Executável/);
@@ -181,6 +192,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.match(f.list.html, /Sessão ativa<\/dt><dd>Indisponível/);
   assert.match(f.list.html, /Desabilitada no Studio/);
   assert.match(f.list.html, /Autenticação expirada/);
+  assert.ok(f.list.html.includes("Declarado por você em " + new Date(sampleAt).toLocaleString("pt-BR")));
+  assert.doesNotMatch(f.list.html, /sem créditos/i);
   assert.match(f.list.html, /Sessões associadas<\/dt><dd>3/);
   assert.match(f.list.html, /Atividade<\/dt><dd>Em uso pelo Studio/);
   assert.match(f.list.html, /Atividade<\/dt><dd>Indisponível/);
@@ -213,7 +226,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.match(reopened.list.html, /semanal · HISTÓRICA · 85% restante · há 3 h · Renovação indisponível/);
   assert.match(reopened.list.html, /modelo-extra · HISTÓRICA/);
   assert.doesNotMatch(reopened.list.html, /Autenticação ainda não verificada|test-model|<details>/);
-  assert.match(reopened.list.html, /data-account-action="status">Verificar e atualizar catálogo/);
+  assert.match(reopened.list.html, /data-account-action="status"\s+title="Verificar e atualizar catálogo">Verificar/);
   await reopened.list.onclick(reopened.event(reopened.button("status", reopened.list.editors[0])));
   assert.equal(reopened.calls.at(-2)[1], "/api/agent-accounts/one/status");
 
@@ -241,8 +254,9 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   const second = f.list.editors[1];
   await f.list.onclick(f.event(f.button("login", second)));
   assert.equal(f.calls.at(-2)[1], "/api/agent-accounts/two/login");
-  assert.match(f.status.textContent, /Conclua.+terminal oficial.+Verificar autenticação/);
-  assert.match(f.list.html, /value="Novo nome em rascunho"/);
+  assert.match(second.progress.textContent, /Conclua.+terminal oficial.+Verificar autenticação/);
+  assert.equal(f.list.editors[0], first);
+  assert.equal(first.fields.name.value, "Novo nome em rascunho");
   assert.equal(second.fieldset.disabled, false);
   const twoReloaded = f.list.editors[1];
   const logout = f.button("logout", twoReloaded);
@@ -254,16 +268,18 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.equal(f.calls.at(-2)[1], "/api/agent-accounts/two/status");
   assert.match(f.status.textContent, /Consulta de autenticação concluída/);
 
+  await f.controls["account-open"].onclick();
   f.addForm.fields.agent.value = "claude";
   f.addForm.fields.name.value = "Conta extra";
   await f.addForm.onsubmit(f.event(f.addForm));
   assert.deepEqual(JSON.parse(JSON.stringify(f.calls.at(-2))), ["POST", "/api/agent-accounts", {agent: "claude", name: "Conta extra"}]);
   assert.match(f.status.textContent, /Perfil cadastrado/);
+  f.controls["account-cancel"].onclick();
   assert.equal(f.addForm.fields.name.value, "");
   const third = f.list.editors[2];
   await f.list.onclick(f.event(f.button("remove", third)));
   assert.equal(f.calls.at(-2)[1], "/api/agent-accounts/three/remove");
-  assert.equal(f.controls["account-add-name"].focused, true);
+  assert.equal(f.controls["account-open"].focused, true);
   f.decline();
   const before = f.calls.length;
   await f.list.onclick(f.event(f.button("remove", f.list.editors[1])));
@@ -274,6 +290,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     const missing = fixture(response, agents.length ? profiles : [], agents, undefined, script);
     await missing.context.renderAgentAccounts();
     assert.equal(missing.addForm.fieldset.disabled, true);
+    assert.equal(missing.controls["account-open"].disabled, true);
     assert.equal(missing.controls["account-add-submit"].disabled, true);
     assert.equal(missing.controls["executor-verify"].disabled, true);
     assert.match(missing.status.textContent, /Nenhuma CLI.*[Ii]nstale.*PATH.*reinicie/i);
@@ -288,6 +305,14 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     assert.equal(missing.addForm.fieldset.disabled, false);
     assert.equal(missing.retry.hidden, true);
     assert.doesNotMatch(missing.status.textContent, /Nenhuma CLI/);
+    if (agents.length > 1) {
+      await missing.controls["account-open"].onclick();
+      missing.addForm.fields.agent.value = agents[1].id;
+      missing.addForm.fields.agent.onchange();
+      const count = missing.calls.length;
+      await missing.addForm.onsubmit(missing.event(missing.addForm));
+      assert.equal(missing.calls.length, count);
+    }
   }
   const unavailableAgents = () => providers.map(agent => ({...agent, available: false}));
   await noCLI([]);
@@ -343,6 +368,78 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   await pendingVersions;
   assert.equal(checkVersions.disabled, false);
   assert.doesNotMatch(stale.controls["executor-list"].innerHTML, /0\.164\.0/);
+
+  const chat = fs.readFileSync(path.join(__dirname, "../app/static/project-chat.js"), "utf8");
+  for (const escape of [false, true]) {
+    let started;
+    const waiting = new Promise(resolve => { started = resolve; });
+    const modal = fixture((method, url, body, data) => {
+      if (url === "/api/setup") return {discoverable_accounts: escape ?
+        [{agent: "codex", label: "Perfil disponível", ref: "perfil"}] : []};
+      if (url.startsWith("/api/setup/accounts/")) return {state: "preview", subject_digest: "pedido",
+        action: escape ? "inspect_account" : "create_account"};
+      if (url === "/api/consents") {
+        if (body.action === "cancel") return {state: "denied"};
+        started();
+        return {id: "pendente", state: "pending"};
+      }
+      return response(method, url, body, data);
+    });
+    await modal.enter();
+    vm.runInNewContext(chat, modal.context);
+    const dialog = modal.controls["account-dialog"];
+    const open = modal.controls["account-open"];
+    await open.onclick();
+    assert.equal(dialog.open, true);
+    modal.addForm.fields.name.value = "Vínculo";
+    const adding = modal.addForm.onsubmit(modal.event(modal.addForm));
+    await waiting;
+    if (escape) dialog.oncancel(modal.event(dialog));
+    else modal.controls["account-cancel"].onclick();
+    await adding;
+    assert.equal(dialog.open, false);
+    assert.ok(open.focused);
+    assert.match(modal.status.textContent, /cancelada/);
+    assert.deepEqual(modal.calls.filter(c => c[1] === "/api/consents").map(c => c[2].action),
+      [escape ? "inspect_account" : "create_account", "cancel"]);
+    assert.equal(modal.calls.at(-1)[2].subject_digest, "pedido");
+    assert.ok(!modal.calls.some(c => c[2]?.consent_id));
+  }
+
+  for (const existing of [true, false]) {
+    let linked = false;
+    const modal = fixture((method, url, body, data) => {
+      if (url === "/api/setup") return {discoverable_accounts: existing ?
+        [{agent: "codex", label: "Perfil disponível", ref: "perfil"}] : []};
+      if (url === "/api/consents") return {id: body.action, state: "pending"};
+      if (url.startsWith("/api/consents/")) return {state: "approved"};
+      if (url.startsWith("/api/setup/accounts/")) {
+        const action = existing ? body.consent_id ? "adopt_account" : "inspect_account" : "create_account";
+        if (body.consent_id !== action) return {state: "preview", action, subject_digest: "pedido"};
+        linked = true;
+        return {id: "new"};
+      }
+      if (url === "/api/preferences/roles") throw Error("Sem catálogo");
+      if (url === "/api/agent-accounts" && linked) return {...data, accounts: [...data.accounts,
+        {...profiles[0], id: "new", name: "Vínculo", external: existing}]};
+      return response(method, url, body, data);
+    });
+    await modal.enter();
+    const preserved = modal.list.editors[0];
+    vm.runInNewContext(chat, modal.context);
+    await modal.controls["account-open"].onclick();
+    modal.addForm.fields.name.value = "Vínculo";
+    await modal.addForm.onsubmit(modal.event(modal.addForm));
+    assert.equal(modal.list.editors[0], preserved);
+    assert.deepEqual(modal.calls.filter(c => c[1] === "/api/consents").map(c => c[2].action),
+      existing ? ["inspect_account", "adopt_account"] : ["create_account"]);
+    assert.equal(modal.calls.some(c => c[1] === "/api/agent-accounts/new/login"), !existing);
+    const message = modal.controls["account-add-status"].textContent;
+    assert.match(message, existing ? /vinculada/ : /Perfil cadastrado.*Verificar/);
+    assert.equal(modal.list.editors.at(-1).progress.textContent, message);
+    modal.controls["account-cancel"].onclick();
+    assert.ok(modal.controls["account-open"].focused);
+  }
 
   const hygieneResponses = [
     {status: "ok", generated_at: sampleAt, host_ok: true, contagens: {processos: 30, candidatos_limpeza: 0},

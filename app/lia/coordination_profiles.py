@@ -6,7 +6,7 @@ import hashlib
 import json
 import re
 
-from . import agent_accounts as registry, agent_brief, agent_runtime, local_model_discovery
+from . import agent_accounts as registry, agent_brief, agent_runtime, consent_text, local_model_discovery
 from .coord import policy, resources
 from .storage import CAPABILITIES_FILE, ROLES_FILE, FieldError, StorageError
 
@@ -239,7 +239,31 @@ def roles(contract, local_models=(), *, pressure=False):
             for role, value in choices.items()}
 
 
-def preferences(store, update=None, *, probe_local=False):
+def _role_message(before, changes, rows):
+    titles = {"chat": "Principal / chat", "coordinator": "Coordenador", "executors": "Executores"}
+    levels = {"minimal": "mínimo", "low": "baixo", "medium": "médio", "high": "alto",
+              "xhigh": "muito alto", "max": "máximo", "": "padrão"}
+    lines = ["Salvar as alterações em Quem faz o quê?"]
+    for role, title in titles.items():
+        if role not in changes:
+            continue
+        lines.append("\n" + title)
+        for label, value in (("Antes", before[role]), ("Depois", changes[role])):
+            lines.append(label)
+            if not value:
+                lines.append("Sem seleção")
+                continue
+            for choice in (value if role == "executors" else [value]):
+                agent, aid = choice["agent"], choice["account_id"]
+                client = registry.AGENTS.get(agent, {}).get("label", agent)
+                name = rows.get(aid, {}).get("name", "local" if agent == "ollama" else "indisponível")
+                lines.extend((consent_text.field("Conta", f"{client} · {name} · {aid[:8]}", limit=160, exact=True),
+                              consent_text.field("Modelo", choice["model"] or "padrão", limit=200, exact=True),
+                              consent_text.field("Esforço", levels.get(choice["effort"], choice["effort"]), exact=True)))
+    return "\n".join(lines)
+
+
+def preferences(store, update=None, *, probe_local=False, consent=None, confirming=False):
     """PUT parcial por papel, com revisão otimista. O estado dinâmico nunca é persistido."""
     local = {}
     if probe_local:
@@ -255,17 +279,32 @@ def preferences(store, update=None, *, probe_local=False):
             if type(update) is not dict or set(update) != {"version", "roles", "revision"}:
                 raise StorageError("informe versão, revisão e papéis")
             validate({"version": update["version"], "roles": update["roles"]})
-            if not update["roles"] or update["revision"] != digest(saved):
+            if (not consent and not update["roles"]) or update["revision"] != digest(saved):
                 raise FieldError("revision", "recarregue as preferências", "revisão atual", "consulte novamente", status=409)
-            for role, value in update["roles"].items():
+            changes = update["roles"]
+            if consent:
+                before = {**defaults(accounts), **saved["roles"]}
+                changes = {k: v for k, v in changes.items() if v != before[k]}
+            for role, value in changes.items():
                 for choice in (value if role == "executors" else [value]):
                     if choice and choice["agent"] not in PENDING:
                         status = resolve(choice, accounts, local)
                         if not status["available"]:
                             raise StorageError(status["reason"])
-            saved = {"version": 1, "roles": {**saved["roles"], **update["roles"]}}
-            store.write_structured_global(ROLES_FILE, saved)
-            contract["preferences"] = saved
+            if consent:
+                if changes:
+                    with registry._LOCK:
+                        message = _role_message(before, changes, registry._load(store)["accounts"])
+                    preview = consent("role_preferences", update, message)
+                    if preview:
+                        return preview
+                elif confirming:
+                    raise FieldError("consent_id", "pedido diferente da prévia", "alteração aprovada",
+                                     "confira os papéis novamente", status=403)
+            if changes:
+                saved = {"version": 1, "roles": {**saved["roles"], **changes}}
+                store.write_structured_global(ROLES_FILE, saved)
+                contract["preferences"] = saved
         options = [{"agent": a["agent"], "account_id": aid, "models": a["models"], "reason": a["reason"]}
                    for aid, a in accounts.items()]
         observed = _claude_observations(store, scopes)

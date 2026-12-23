@@ -433,7 +433,7 @@ function studio(hash, compact = false, search = '', preferences = {theme:'dark',
   const context = vm.createContext({
     Option: function(textContent, value) { return Object.assign(new Element('option'), {textContent, value}); },
     window, location, localStorage: window.localStorage, sessionStorage: window.sessionStorage,
-    clearTimeout, setTimeout: () => 1, confirm: () => false,
+    AbortController, clearTimeout, setTimeout: () => 1, confirm: () => false,
     document: {...document, body, documentElement:{clientWidth:800}, getElementById: id => nodes[id] || find(nodes['v2-home'], id) ||
       find(nodes['v2-settings'], id) || find(nodes['v2-settings'], 'v2-accounts')?.accountNodes?.[id],
       addEventListener: (type, callback) => body.addEventListener(type, callback),
@@ -2213,27 +2213,28 @@ test('Contas preserva os dois formulários entre abas, lateral, erro e resposta 
       enabled: false, default: false, subscription_only: false}],
   };
   fixtures[path] = data;
+  fixtures['/api/setup'] = {discoverable_accounts: []};
   const get = id => context.document.getElementById(id);
   const fields = () => get('account-list').editors[0].fields;
   click(button);
   click(checkSettings(nodes, 0).tabs[1]);
   await go(location.hash);
   const add = get('account-add');
-  assert.equal(add.closest('details').open, false);
+  assert.equal(get('account-dialog').open, false);
   assert.equal(canLeave(), true);
-  add.closest('details').open = true;
+  await get('account-open').onclick();
   add.fields.agent.value = 'claude';
   add.fields.name.value = ' Nova ';
   assert.equal(canLeave(), false);
   fields().name.value = unsafe;
   fields().enabled.checked = fields().default.checked = fields().subscription_only.checked = true;
   const check = () => {
-    assert.ok(get('account-add').closest('details').open);
+    assert.ok(get('account-dialog').open);
     assert.equal(get('account-agent').value, 'claude');
     assert.equal(get('account-add-name').value, ' Nova ');
     assert.equal(fields().name.value, unsafe);
     for (const key of ['enabled', 'default', 'subscription_only']) assert.equal(fields()[key].checked, true);
-    assert.match(get('account-list').innerHTML, /<details open><summary>Gerenciar conta/);
+    assert.match(get('account-list').innerHTML, /<details class="account-more" open>\s*<summary[^>]*>Mais ações/);
     assert.doesNotMatch(get('account-list').innerHTML, /<img/);
   };
   click(button);
