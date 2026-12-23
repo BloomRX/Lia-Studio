@@ -515,6 +515,41 @@ class Flow(unittest.TestCase):
         self.assertNotEqual(retry["id"], denied["id"])
         self.assertEqual(retry["state"], "proposed")
 
+    def _reviewing(self):
+        plan = self.confirm(self.message())
+        self.confirm(self.send("authorize", card=plan["card"]))
+        return self.send("refresh")
+
+    def test_rejection_is_bound_to_the_decision(self):
+        review = self._reviewing()
+        with patch.object(tasks, "window_consent", wraps=tasks.window_consent) as consent:
+            self.send("reject", card=review["card"])
+        self.assertEqual(consent.call_args.args[2][1][0], "reject")
+
+    def test_card_left_in_review_follows_the_recorded_decision(self):
+        # Queda antes de salvar o cartão, ou decisão tomada em Execuções. Cada caminho
+        # parte do mesmo cartão salvo em revisão, com a prévia de recusa pendente.
+        review = self._reviewing()
+        pending = self.send("reject", card=review["card"])
+        rid = review["run_id"]
+        saved = self.store.read_structured(self.pid, runs.NAME)
+        for decision, state in (("rejected", "cancelled"), ("accepted", "completed")):
+            runtime._update(self.store, self.pid, rid, review=decision)
+            for path in ("open", "refresh", "reject", "accept"):
+                with self.subTest(decision=decision, path=path):
+                    self.store.write_history(self.pid, runs.NAME, saved)
+                    if path == "open":
+                        card = self.send()["turns"][0]
+                    elif path == "refresh":
+                        card = self.send("refresh")
+                    else:
+                        card = self.send(path, card=pending["card"])
+                    self.assertEqual(card["state"], state)
+                    self.assertNotIn("pending", card)
+                    stored = self.store.read_structured(self.pid, runs.NAME)[review["id"]]
+                    self.assertEqual(stored["state"], state)
+                    self.assertNotIn("pending", stored)
+
     def test_policy_and_reopen(self):
         read = self.message()
         self.assertEqual(read["state"], "requested")

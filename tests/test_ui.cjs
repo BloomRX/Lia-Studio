@@ -359,7 +359,7 @@ test('Navegação da SPA e regressão da UI', { timeout: 5000 }, async () => {
     [id, {disabled:false, addEventListener: (_, fn) => {handlers[id] = fn;}}]));
   chatElements['lia-chat-model'] = {value:'', options:[], replaceChildren() {this.options=[];},
     add(item) {this.options.push(item);}, addEventListener() {}};
-  chatElements['lia-chat-prompt'] = new EventTarget();
+  chatElements['lia-chat-prompt'] = Object.assign(new EventTarget(), {focus() {}});
   chatElements['lia-chat-status'] = {textContent:''};
   chatElements['lia-chat-log'] = {textContent:'', innerHTML:''};
   context.Option = function(text,value) {return {text,value,dataset:{}};};

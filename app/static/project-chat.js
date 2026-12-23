@@ -10,9 +10,33 @@ window.LiaConversation = (() => {
     cancelling: "Cancelando", cancelled: "Cancelada"
   };
   const active = new Set(["starting", "queued", "working", "verifying", "cancelling"]);
+  // Invisíveis que mudam o que se lê: controles, direção, largura zero. Só a tela os troca
+  // por código. Ficam como estão os de emoji composto, os seletores de variação e o fim de linha.
+  const invisible = /(?!\t|\n|\r\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
+  const reveal = text => String(text).replace(invisible, (char, at, whole) => {
+    if (/[\u180B-\u180F\uFE00-\uFE0F\u{E0100}-\u{E01EF}]/u.test(char)) return char;
+    const before = whole.slice(Math.max(0, at - 32), at);
+    if (char === "\u200D" && /\p{Extended_Pictographic}[\uFE0F\p{Emoji_Modifier}]*$/u.test(before) &&
+        /^\p{Extended_Pictographic}/u.test(whole.slice(at + 1, at + 3))) return char;
+    if (/[\u{E0020}-\u{E007F}]/u.test(char) && /\u{1F3F4}[\u{E0020}-\u{E007E}]*$/u.test(before)) return char;
+    return "⟨U+" + char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "⟩";
+  });
+  const hides = text => reveal(text) !== String(text);
+  const hiddenNote = () => note("Atenção: há caracteres invisíveis, mostrados como ⟨U+…⟩. " +
+    "Eles podem fazer o texto parecer outra coisa. O arquivo e o botão Copiar mantêm o original.");
+
+  const changedLines = turn => [...(turn.stat?.trim().split("\n").at(-1) || "")
+    .matchAll(/(\d+) (?:insertions?|deletions?)\(/g)].reduce((total, [, value]) => total + Number(value), 0);
+  const binaries = turn => (turn.stat?.match(/\|\s+Bin\b/g) || []).length;
+  const bigChange = 2000; // Acima disso as alterações só abrem a pedido.
+
   function changeSummary(turn) {
     const count = turn.files.length;
+    const binary = binaries(turn);
+    if (binary && binary === count)
+      return count === 1 ? "1 arquivo binário alterado." : count + " arquivos binários alterados.";
     const parts = [count === 1 ? "1 arquivo alterado" : count + " arquivos alterados"];
+    if (binary) parts.push(binary === 1 ? "1 binário" : binary + " binários");
     const summary = turn.stat?.trim().split("\n").at(-1) || "";
     if (/^\s*\d+ files? changed\b/.test(summary)) {
       for (const [pattern, one, many] of [
@@ -20,7 +44,7 @@ window.LiaConversation = (() => {
         [/(\d+) deletions?\(-\)/, "linha removida", "linhas removidas"]
       ]) {
         const value = summary.match(pattern)?.[1];
-        if (value) parts.push(value + " " + (value === "1" ? one : many));
+        if (value && !(binary && value === "0")) parts.push(value + " " + (value === "1" ? one : many));
       }
     }
     return parts.join(", ") + ".";
@@ -106,21 +130,22 @@ window.LiaConversation = (() => {
   function inline(parent, text) {
     const tokens = /`([^`]+)`|(?<![\p{L}\p{N}_*])(?:\*\*(?!\s)([^*]+)(?<!\s)\*\*|\*(?!\s)([^*]+)(?<!\s)\*)(?![\p{L}\p{N}_*])|\[([^\]\[]{1,300})\]\((https?:\/\/[^\s()<>\\"]{1,2048})\)/giu;
     let start = 0;
+    const shown = (tag, value) => el(tag, reveal(value));
     for (const match of text.matchAll(tokens)) {
       const [raw, code, bold, italic, label, href] = match;
-      if (match.index > start) parent.append(el("span", text.slice(start, match.index)));
+      if (match.index > start) parent.append(shown("span", text.slice(start, match.index)));
       if (href) {
         try {
           const url = new URL(href);
           if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw Error();
-          parent.append(Object.assign(link(label, url.href), {title: url.href, target: "_blank", rel: "noopener noreferrer"}));
-        } catch (_) { parent.append(el("span", raw)); }
+          parent.append(Object.assign(link(reveal(label), url.href), {title: url.href, target: "_blank", rel: "noopener noreferrer"}));
+        } catch (_) { parent.append(shown("span", raw)); }
       } else {
-        parent.append(el(code ? "code" : bold ? "strong" : "em", code || bold || italic));
+        parent.append(shown(code ? "code" : bold ? "strong" : "em", code || bold || italic));
       }
       start = match.index + raw.length;
     }
-    if (start < text.length) parent.append(el("span", text.slice(start)));
+    if (start < text.length) parent.append(shown("span", text.slice(start)));
   }
 
   function message(text, question = false, first = false) {
@@ -128,12 +153,13 @@ window.LiaConversation = (() => {
     const box = el("div", "", "chat-markdown" + (question ? " chat-question" : ""));
     const copy = copyButton(text, question ? "Copiar pedido" : "Copiar resposta");
     if (first) copy.tabIndex = 0;
+    if (hides(text)) box.append(hiddenNote());
     if (question) {
-      box.append(el("p", text), copy);
+      box.append(el("p", reveal(text)), copy);
       return box;
     }
     if (text.length > 16000 || text.split("\n", 501).length > 500) {
-      box.append(el("pre", text.slice(0, 8000)), note("Prévia limitada. Copiar inclui a mensagem inteira."), copy);
+      box.append(el("pre", reveal(text.slice(0, 8000))), note("Prévia limitada. Copiar inclui a mensagem inteira."), copy);
       return box;
     }
     const lines = text.split("\n");
@@ -175,7 +201,7 @@ window.LiaConversation = (() => {
         const pre = el("pre");
         pre.tabIndex = 0;
         pre.setAttribute("aria-label", fence[1] || "Código");
-        pre.append(el("code", code));
+        pre.append(el("code", reveal(code)));
         const header = row(el("strong", fence[1] || "Código"), copyButton(code, "Copiar código"));
         header.className += " chat-code-header";
         box.append(header, pre);
@@ -519,7 +545,38 @@ window.LiaConversation = (() => {
     const warning = row(issue, resetChoice);
     warning.hidden = true;
     controls.parentElement.append(warning, status, tip, announcement);
-    let busy = false, prefs, setup, share;
+    let busy = false, prefs, setup, share, delay = 5000, waiting = false;
+    const isReady = () => !!(choice || principal || localModel || canTask || catalog.length || pendingCancel || running());
+    // Motivo que o servidor já devolve para uma conta vinculada que não pode responder agora.
+    function blockedReason() {
+      const linked = setup?.accounts.filter(account => account.agent === "codex") || [];
+      if (!prefs || !linked.length || isReady()) return null;
+      if (prefs.pressure) return prefs.roles.chat.reason || "Recursos insuficientes ou sem medição.";
+      for (const account of linked) {
+        const reason = unavailableReason(setup, account) ||
+          prefs.options.find(option => option.account_id === account.id)?.reason ||
+          (account.busy || account.activity === "session_in_use" ? "Conta em uso." : "");
+        if (reason) return reason;
+      }
+      return "A conta vinculada não está disponível agora.";
+    }
+    // Relê sozinha, com intervalo que dobra até um minuto. Para quando a conta volta ou a tela sai.
+    function recheck() {
+      if (waiting || !current()) return;
+      if (!blockedReason()) { delay = 5000; return; }
+      waiting = true;
+      setTimeout(async () => {
+        waiting = false;
+        if (!current()) return;
+        if (!busy && !isReady() && !more.matches?.(":popover-open")) {
+          try {
+            await loadAccounts();
+          } catch (_) { /* A próxima leitura tenta de novo. */ }
+        }
+        recheck();
+      }, delay);
+      delay = Math.min(delay * 2, 60000);
+    }
     const limit = "Escreva uma mensagem de até 2.000 caracteres.";
     const confirmSharing = () => LiaV2.confirm("Compartilhar histórico?", "Compartilhar",
       "Permitir que os provedores compartilhem conversas e resultados neste projeto? " +
@@ -576,12 +633,14 @@ window.LiaConversation = (() => {
     function sync() {
       const stop = pendingCancel || running();
       const isTask = mode === "task";
-      const ready = !!(choice || principal || localModel || canTask || catalog.length || stop);
+      const ready = isReady();
+      const reason = blockedReason();
       start.hidden = !prefs || cards.size > 0;
       guide.hidden = start.hidden;
       examples.hidden = start.hidden || !ready || !!input.value || !!state.pending || busy;
       if (!start.hidden) {
-        if (!ready) start.textContent = "Para começar, escolha Vincular conta abaixo.";
+        if (reason) start.textContent = "Sua conta está vinculada, mas não pode responder agora. Veja o motivo abaixo.";
+        else if (!ready) start.textContent = "Para começar, escolha Vincular conta abaixo.";
         else if (isTask) start.textContent = "Descreva a tarefa e escolha Enviar. Você poderá conferir o plano antes de autorizar.";
         else if (!principal && !localModel) start.textContent = canTask && !catalog.length
           ? "Escolha Pedir tarefa para solicitar um plano." : "Escolha uma conta abaixo para conversar.";
@@ -604,6 +663,8 @@ window.LiaConversation = (() => {
       taskAccount.hidden = !ready || !isTask;
       if (isTask) taskAccount.textContent = "Coordenador · " + summaryFor(coordinator) + " · Mudar em Contas e agentes";
       empty.hidden = connect.hidden = ready || !prefs;
+      empty.textContent = reason ? reason + " O Studio confere de novo sozinho." : "Vincule uma conta para conversar.";
+      connect.textContent = reason ? "Ver contas" : "Vincular conta";
       chat.disabled = busy;
       task.disabled = busy || !canTask;
       task.title = canTask ? "Pedir um plano antes de autorizar a tarefa" : "Configure o coordenador e um executor em Contas e agentes";
@@ -1057,6 +1118,10 @@ window.LiaConversation = (() => {
       if (body.action === "accept" && turn.state === "completed" && turn.files)
         cards.get(turn.id).heading.scrollIntoView({block: "nearest"});
       status.textContent = outcome(turn);
+      if (body.action === "accept" && turn.state === "cancelled" && turn.files)
+        status.textContent = "Esta entrega já tinha sido recusada. Nada foi aplicado ao projeto.";
+      if (body.action === "reject" && turn.state === "completed")
+        status.textContent = "Esta entrega já tinha sido aceita. Nada foi recusado.";
       progress(turn);
       return turn;
     }
@@ -1132,7 +1197,7 @@ window.LiaConversation = (() => {
           if (!turn.retry_id && turn.kind !== "local") actions.append(action("Tentar de novo", "retry", true));
           actions.append(button("Rever pedido", () => replaceDraft(article.turn)));
           buttons.append(actions);
-          if (turn.reason) info.append(el("p", turn.reason));
+          if (turn.reason) info.append(el("p", reveal(turn.reason)));
           info.append(row(link("Ver histórico", "#/project/" + pid + "/runs"), accountLink()));
         }
         if (turn.state === "completed" && turn.files) {
@@ -1158,8 +1223,9 @@ window.LiaConversation = (() => {
           ...(plan.paths.length ? [["Arquivos", plan.paths.join("\n")]] : []),
           ["Execução", [names[executor.agent], executor.name, executor.model, executor.effort && "Esforço " + effortName(executor.effort)].filter(Boolean).join(" · ")],
           ["Como verificar", plan.verify]
-        ]) fields.append(el("dt", label), el("dd", text));
-        card.append(fields, copyButton(JSON.stringify(plan, null, 2), "Copiar plano"));
+        ]) fields.append(el("dt", label), el("dd", reveal(text)));
+        if ([...fields.children].some((field, i) => i % 2 && field.textContent.includes("⟨U+"))) card.append(hiddenNote());
+        card.append(fields, row(copyButton(JSON.stringify(plan, null, 2), "Copiar plano")));
       }
       if (turn.answer && turn.answer !== before.answer) {
         const reply = message(turn.answer);
@@ -1172,27 +1238,50 @@ window.LiaConversation = (() => {
         if (!history && turn.state === "completed") announcement.textContent = "Resposta pronta";
       }
       if (turn.files && !before.files) {
-        card.append(el("strong", "Arquivos alterados"), el("p", turn.files.join("\n"), "chat-copy"),
+        const names = turn.files.join("\n");
+        card.append(el("strong", "Arquivos alterados"), el("p", reveal(names), "chat-copy"),
           el("strong", "Resumo das alterações"), el("p", changeSummary(turn)));
+        if (hides(names)) card.append(hiddenNote());
+        const size = changedLines(turn);
+        if (size > bigChange) card.append(note("Alteração grande: " + size.toLocaleString("pt-BR") +
+          " linhas. Ela não abre sozinha. Escolha Ver alterações para abrir."));
         const changes = el("details");
         const diff = el("pre");
         diff.tabIndex = 0;
         changes.append(el("summary", "Ver alterações"), diff);
-        changes.open = turn.state === "review" && turn.files.length <= 3;
+        changes.open = turn.state === "review" && turn.files.length <= 3 && size <= bigChange && !binaries(turn);
         changes.ontoggle = async () => {
           if (!changes.open || diff.textContent) return;
           diff.textContent = "Carregando…";
           try {
             const data = await api("GET", base + "/agent-runs/" + encodeURIComponent(turn.run_id) + "/diff");
             diff.replaceChildren();
-            let inHunk = false;
+            let inHunk = false, binary = false, block = "", blockStyle = "", warned = false;
+            const flush = () => { if (block) diff.append(el("span", block, blockStyle)); block = ""; };
+            const add = (text, style) => {
+              if (style !== blockStyle) flush();
+              blockStyle = style;
+              block += text;
+            };
             for (const line of data.diff.split(/(?<=\n)/)) {
-              if (line.startsWith("diff --git ")) inHunk = false;
+              if (line.startsWith("diff --git ")) inHunk = binary = false;
+              if (binary) continue;
+              if (line.startsWith("GIT binary patch")) {
+                binary = true;
+                add("Arquivo binário alterado. O conteúdo não aparece como texto.\n", "");
+                continue;
+              }
               if (line.startsWith("@@ ")) inHunk = true;
               const header = !inHunk && /^(?:\+\+\+|---) /.test(line);
               const style = header ? "" : line.startsWith("+") ? "diff-added" : line.startsWith("-") ? "diff-removed" : "";
-              diff.append(el("span", line, style));
+              const visible = reveal(line);
+              if (!warned && visible !== line) {
+                warned = true;
+                changes.before(hiddenNote()); // Fora do bloco: continua à vista se as alterações forem fechadas.
+              }
+              add(visible, style);
             }
+            flush();
           } catch (_) { diff.textContent = "Alterações indisponíveis. Confira o histórico."; }
         };
         card.append(changes);
@@ -1222,7 +1311,7 @@ window.LiaConversation = (() => {
       if (turn.run_id && turn.run_id !== before.run_id) article.details.append(note("Execução " + turn.run_id));
       if (turn.principal_run && !before.principal_run && turn.principal_run !== before.run_id)
         article.details.append(note("Planejamento " + turn.principal_run));
-      if (turn.stat && !before.stat) article.details.append(el("pre", turn.stat));
+      if (turn.stat && !before.stat) article.details.append(el("pre", reveal(turn.stat)));
       if (executor?.effort && !before.executor) article.details.append(note("Esforço do executor · " + executor.effort));
       if (turn.branch && !before.branch)
         article.details.append(note("Branch " + turn.branch), note("SHA-256 das alterações " + turn.diff_sha256));
@@ -1328,6 +1417,7 @@ window.LiaConversation = (() => {
         return;
       }
       await loadAccounts();
+      recheck();
       if (current() && cards.size && atEnd()) followReply();
       if (current() && window.ResizeObserver) {
         const observer = new window.ResizeObserver(entries => {

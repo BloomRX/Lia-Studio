@@ -1937,6 +1937,26 @@ test('Troca rápida preserva escala, serializa cliques e mantém a última escol
   assert.equal(app.canLeave(), true);
 });
 
+test('Falha ao gravar o tema pela lateral avisa na tela', async () => {
+  const app = studio('#/home', false, '', {theme:'dark', scale:100});
+  await settle();
+  const quick = app.sidebar.children.find(n => n.attrs['aria-label'] === 'Usar tema claro');
+  app.fixtures['/api/preferences'] = null;
+  click(quick);
+  await settle();
+  assert.match(app.nodes.toast.textContent, /Não foi possível salvar/);
+  assert.equal(app.nodes.toast.hidden, false);
+});
+
+test('Chat fora da janela do aplicativo diz como voltar a conversar', async () => {
+  const {nodes, fixtures, go} = studio('');
+  await settle();
+  fixtures['/api/projects/a'] = chatFixture('a', 'app');
+  await go('#/project/a');
+  assert.equal(nodes['lia-chat-status'].textContent,
+    'Conversa com contas indisponível aqui. Abra o Studio pela janela do aplicativo ou escolha um modelo local em Mais.');
+});
+
 test('P0.1 • A escolha persiste o tema no início, links diretos, diálogo e troca de sistema', async () => {
   for (const theme of ['dark', 'light', 'auto']) {
     const previous = {theme:theme === 'dark' ? 'light' : 'dark', scale:100};

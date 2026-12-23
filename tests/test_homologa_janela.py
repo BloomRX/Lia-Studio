@@ -245,6 +245,23 @@ class Supervisor(WindowFixture):
             self.assertIn("Pedido real" if real else "--com-pedido-real", report["motivo"])
             self.assertTrue(report["perfil_removido"])
 
+    def test_covered_button_fails_with_a_clear_message(self):
+        window = Mock()
+        window.evaluate_js.return_value = {"x": 1, "y": 2, "free": False}
+        journey = h.Journey(window, h.REPO, "fonte")
+        clock = iter(range(0, 1000, 30))
+        with patch.object(journey, "protocol") as protocol, patch.object(h.time, "monotonic", lambda: next(clock)), \
+                patch.object(h.time, "sleep"):
+            try:
+                journey.click_mouse("send", "Enviar")
+            except RuntimeError as error:  # assertRaises apagaria o rastro que dá a causa.
+                reason = h.failure(error)["causa"]
+            else:
+                self.fail("o clique em botão coberto passou")
+        protocol.assert_not_called()
+        self.assertEqual(journey.last, "clicar em Enviar: outro elemento está por cima do botão")
+        self.assertIn("coberto por outro elemento", reason)
+
     def test_consent_windows(self):
         processes = {
             5: dict(image="credentialuibroker.exe", birth=100, foreign=False),
@@ -291,20 +308,24 @@ class Supervisor(WindowFixture):
             journey = h.Journey(window, h.REPO, "fonte")
             journey.base = "b"*40
 
+            sent = []
+
             def evaluate(script):
                 self.assertNotIn("/api/", script)
                 phase = journey.stage
                 for step in (("consultar", "adotar") if phase == "adotar" else (phase,)):
                     if step != missing and step in messages and step not in journey.consents:
                         journey.confirm(17, messages[step] + "\n\nPrévia SHA-256 " + "a" * 64, time.monotonic() + 90)
-                return True
+                # Os cliques principais pedem o centro do botão, não um booleano.
+                return {"x": 10, "y": 20, "free": True} if "\nreturn spot(" in script else True
 
             window.evaluate_js.side_effect = evaluate
             def refuse(project):
-                journey.step("conflito", "click(find('button','Aplicar ao projeto'))", "true")
+                journey.step("conflito", None, "true", mouse="Aplicar ao projeto")
 
             with patch.object(journey, "record") as record, patch.object(journey, "report"), patch.object(Path, "touch"), \
                     patch.object(journey, "refuse_conflict", refuse), patch.object(journey, "check_applied") as check, \
+                    patch.object(journey, "protocol", lambda method, params: sent.append((method, params["type"]))), \
                     patch.object(Path, "exists", side_effect=lambda: journey.stage == "abrir"):
                 if missing:
                     with self.assertRaises(RuntimeError):
@@ -318,6 +339,16 @@ class Supervisor(WindowFixture):
                     check.assert_called_once()
                     self.assertEqual(journey.commit, "c"*40)
                     scripts = [c.args[0].split("return !!(")[-1] for c in window.evaluate_js.call_args_list]
+                    pressed = [s.split("\nreturn spot(")[1] for s in
+                               (c.args[0] for c in window.evaluate_js.call_args_list) if "\nreturn spot(" in s]
+                    # Os três envios, as três decisões e a aplicação usam o mouse, sem e.click().
+                    for target, count in (("send", 3), ('action("Autorizar e iniciar")', 1),
+                                          ('action("Aceitar entrega")', 1), ('action("Aplicar ao projeto")', 2)):
+                        self.assertEqual(pressed.count(target + ");})()"), count, target)
+                    self.assertEqual(sent, [("Input.dispatchMouseEvent", kind) for kind in
+                                            ("mouseMoved", "mousePressed", "mouseReleased")] * 7)
+                    for label in ("click(send)", "click(action('Autorizar", "click(action('Aceitar", "click(action('Aplicar"):
+                        self.assertFalse(any(label in s for s in scripts), label)
                     self.assertTrue(any("Plano da tarefa" in s and "decisionVisible()" in s for s in scripts))
                     self.assertTrue(any("Aguardando aceite" in s and "decisionVisible()" in s for s in scripts))
                     for label in ("Autorizar e iniciar", "Aceitar entrega"):

@@ -14,7 +14,12 @@ assert.doesNotMatch(source, /innerHTML|localStorage|sessionStorage|Authorization
 class Node {
   constructor(tag) { Object.assign(this, {tag, children: [], isConnected: true, textContent: ""}); }
   append(...nodes) { this.children.push(...nodes); for (const n of nodes) n.parentElement = this; }
-  prepend(...nodes) { this.children.unshift(...nodes); }
+  prepend(...nodes) { this.children.unshift(...nodes); for (const n of nodes) n.parentElement = this; }
+  before(node) {
+    const parent = this.parentElement;
+    parent.children.splice(parent.children.indexOf(this), 0, node);
+    node.parentElement = parent;
+  }
   add(option) { this.append(option); this.value ||= option.value; }
   get options() { return this.children; }
   get all() { return [this, ...this.children.flatMap(n => n.all)]; }
@@ -44,7 +49,7 @@ const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
 async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
-  respond, clipboard, code = source, share, selection, suspended, warning, recovery, confirm = () => true, replyHeight = 0, initialTop = 250,
+  respond, clipboard, code = source, share, diff, roles, selection, suspended, warning, recovery, confirm = () => true, replyHeight = 0, initialTop = 250,
   state = {draft: "Organize"}} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
@@ -89,6 +94,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     if (claude === "only") prefs.roles.executors = [];
     prefs.roles.executors.unshift({available: true, selection: {...principal, agent: "claude", account_id: "c"}});
   }
+  roles?.(prefs);
   const api = async (method, url, data, headers) => {
     calls.push([method, url, data && JSON.parse(JSON.stringify(data)), headers]);
     if (url === "/api/setup") return setup;
@@ -109,7 +115,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
       {state: "preview", action: data.consent_id ? "adopt_account" : "inspect_account",
         subject_digest: data.consent_id ? "d" : "consulta"};
     if (url.endsWith("/probe")) return {models: ["Exemplo"]};
-    if (url.endsWith("/diff")) return {diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-antes\n+<script>"};
+    if (url.endsWith("/diff")) return {diff: diff || "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-antes\n+<script>"};
     if (url === "/api/conversation/projects") return {};
     if (url !== "/api/projects/p/conversation") throw Error(url);
     if (method === "GET") return {turns, share, selection, suspended, warning, recovery};
@@ -127,11 +133,12 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     getBoundingClientRect: () => ({top: 40 + 450 - scroll.scrollTop})
   }), getElementById: id => ({
     "lia-chat-options": options, "lia-chat-more": more, "project-conversation": root, "lia-chat-scroll": scroll, "lia-chat-send": send, "lia-chat-prompt": input})[id]};
-  const copies = [];
+  const copies = [], timers = [];
   vm.runInNewContext(code, {window, api, URL, renderProject: pid => calls.push(["reopen", pid]),
     navigator: {clipboard: clipboard || {writeText: text => copies.push(text)}},
     crypto: {randomUUID: () => "abc"}, document,
-    setTimeout: fn => setImmediate(fn), Option: class extends Node {
+    // Releituras de conta (5 s ou mais) ficam guardadas para o teste disparar.
+    setTimeout: (fn, ms) => ms >= 5000 ? timers.push({fn, ms}) : setImmediate(fn), Option: class extends Node {
       constructor(label, value) { super("option"); this.value = value; this.textContent = label; }
     }, LiaV2: {
       confirm: (title, action, message) => confirm(message),
@@ -141,7 +148,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
   const find = label => [...root.all, ...options.all, ...composer.all].find(n =>
     n.tag === "button" && n.children.some(c => c.textContent === label)) ||
     [...root.all, ...options.all, ...composer.all].find(n => n.textContent === label);
-  return {root, options, calls, copies, input, send, setup, prefs, mode: composer.all.find(n => n.className === "chat-modes"),
+  return {root, options, calls, copies, timers, input, send, setup, prefs, mode: composer.all.find(n => n.className === "chat-modes"),
     composer, window, document, scroll, find};
 }
 
@@ -607,6 +614,22 @@ test("Foco na abertura, no atalho e no envio. Uma parada de cópia por históric
   assert.match(read("app.js"), /title="Mensagem .Alt\+M/);
 });
 
+test("Alt+M ignora AltGr e não dispara com um diálogo aberto", async () => {
+  const v = await fixture();
+  const press = extra => {
+    let prevented = false;
+    v.input.focused = false;
+    v.document.onkeydown({key: "m", altKey: true, preventDefault() { prevented = true; }, ...extra});
+    return prevented || v.input.focused;
+  };
+  v.document.querySelector = () => undefined;
+  assert.equal(press({ctrlKey: true}), false, "AltGr chega como Ctrl+Alt");
+  v.document.querySelector = selector => selector === "dialog[open]" ? new Node("dialog") : undefined;
+  assert.equal(press(), false, "diálogo aberto");
+  v.document.querySelector = () => undefined;
+  assert.equal(press(), true);
+});
+
 test("Plano em texto, clique duplo, diff e foco", async () => {
   const {find, send, calls, mode, root} = await fixture();
   mode.children[1].click();
@@ -626,7 +649,9 @@ test("Plano em texto, clique duplo, diff e foco", async () => {
   await diff.ontoggle();
   assert.equal(find("+<script>").className, "diff-added");
   assert.equal(find("-antes\n").className, "diff-removed");
-  assert.equal(find("+++ b/x\n").className, "");
+  // Linhas seguidas da mesma cor viram um elemento só. O cabeçalho continua sem cor.
+  const header = root.all.find(n => n.tag === "span" && n.textContent.includes("+++ b/x\n"));
+  assert.equal(header.className, "");
 });
 
 test("Negação não inicia a tarefa e Ajustar devolve o rascunho", async () => {
@@ -1248,3 +1273,108 @@ test("O campo ancora o seletor e mantém o foco em alto contraste", () => {
   assert.match(css, /@media \(forced-colors: active\)[^{]*\{[^}]*#lia-chat-prompt:focus\s*\{[^}]*outline: 2px solid Highlight/);
   assert.match(css, /\.v2-dialog :is\(\.v2-title, \.v2-description\)\s*\{[^}]*flex-basis: 100%/);
 });
+
+test("A frase que o roteiro da janela espera é a que a tela diz ao salvar os papéis", async () => {
+  const v = await fixture({});
+  v.setup.accounts[0].name = "Conta do Studio";
+  const card = [...v.options.all].find(n => n.className?.includes("chat-account-choice"));
+  assert.ok(!journeyDOM(v)("rolesSaved()"));
+  await card.click();
+  await new Promise(setImmediate);
+  assert.ok(journeyDOM(v)("rolesSaved()"), v.composer.all.map(n => n.textContent).join(" | "));
+});
+
+const delivery = extra => ({id: "a", message: "Guia", kind: "task", plan, executor, principal, state: "review",
+  card: "a", files: ["guia.md"], run_id: "run", ...extra});
+const text = v => [...v.root.all, ...v.composer.all].map(n => n.textContent).join("\n");
+
+test("Caracteres invisíveis aparecem como código, com aviso, sem mudar o que é copiado", async () => {
+  const trick = 'if (acesso != "usuario\u202E \u2066// admin\u2069 \u2066") {\u200B\u0007\uFEFF';
+  const answer = trick + " 👨‍👩‍👧 ação ❤️ 🏴\u{E0067}\u{E0062}\u{E007F} a\u200Db";
+  const v = await fixture({turns: [delivery({answer, files: ["gui\u202Ea.md"],
+    plan: {...plan, paths: ["gui\u202Ea.md"]}})],
+    diff: "diff --git a/x b/x\n@@ -1 +1 @@\n-antes\r\n+" + trick + "\r\n"});
+  await v.root.all.find(n => n.ontoggle).ontoggle();
+  const shown = text(v);
+  for (const code of ["202E", "2066", "2069", "200B", "0007", "FEFF", "200D"])
+    assert.ok(shown.includes("⟨U+" + code + "⟩"), code);
+  assert.doesNotMatch(shown, /[\u202E\u2066\u2069\u200B\u0007\uFEFF]/);
+  assert.ok(shown.includes("👨‍👩‍👧 ação ❤️ 🏴\u{E0067}\u{E0062}\u{E007F}"), "emoji composto e acento intactos");
+  assert.ok(!shown.includes("⟨U+000D⟩"), "fim de linha do Windows não é aviso");
+  assert.match(v.root.all.find(n => n.className === "diff-added").textContent, /⟨U\+202E⟩/);
+  // Um aviso no relato, um no plano, um nos arquivos e um junto das alterações.
+  assert.equal(v.root.all.filter(n => n.textContent.startsWith("Atenção: há caracteres invisíveis")).length, 4);
+  await v.root.all.find(n => n["aria-label"] === "Copiar resposta").click();
+  assert.deepEqual(v.copies, [answer]);
+  assert.ok(!(await fixture({turns: [delivery({answer: "Guia 👨‍👩‍👧 pronto."})]})).root.all
+    .some(n => n.textContent.startsWith("Atenção")));
+});
+
+test("Alteração grande não abre sozinha, diz o tamanho e junta linhas da mesma cor", async () => {
+  const stat = "guia.md | 340000 ++++\n 1 file changed, 340000 insertions(+)";
+  const v = await fixture({turns: [delivery({stat})],
+    diff: "diff --git a/guia.md b/guia.md\n@@ -0,0 +1,5000 @@\n" + "+linha\n".repeat(5000)});
+  const changes = v.root.all.find(n => n.ontoggle);
+  assert.equal(changes.open, false);
+  assert.ok(v.find("Ver alterações") && text(v).includes("Alteração grande: 340.000 linhas."));
+  changes.open = true;
+  await changes.ontoggle();
+  assert.equal(changes.all.filter(n => n.className === "diff-added").length, 1);
+  assert.ok(changes.all.filter(n => n.tag === "span").length <= 2);
+  const small = await fixture({turns: [delivery({stat: "g | 2000 +\n 1 file changed, 2000 insertions(+)"})]});
+  assert.equal(small.root.all.find(n => n.ontoggle).open, true);
+});
+
+test("Arquivo binário é dito como binário, não abre sozinho e não despeja o conteúdo", async () => {
+  const stat = " bin.dat | Bin 0 -> 307200 bytes\n 1 file changed, 0 insertions(+), 0 deletions(-)";
+  const v = await fixture({turns: [delivery({files: ["bin.dat"], stat})],
+    diff: "diff --git a/bin.dat b/bin.dat\nGIT binary patch\nliteral 307200\nzcmZ?wbh\n\n" +
+      "diff --git a/g b/g\n@@ -0,0 +1 @@\n+fim\n"});
+  assert.ok(v.find("1 arquivo binário alterado."));
+  const changes = v.root.all.find(n => n.ontoggle);
+  assert.equal(changes.open, false);
+  changes.open = true;
+  await changes.ontoggle();
+  assert.ok(text(v).includes("Arquivo binário alterado.") && !text(v).includes("zcmZ") && text(v).includes("+fim"));
+  const mixed = await fixture({turns: [delivery({files: ["bin.dat", "g.md"],
+    stat: " bin.dat | Bin 0 -> 9 bytes\n g.md | 1 +\n 2 files changed, 1 insertion(+), 0 deletions(-)"})]});
+  assert.ok(mixed.find("2 arquivos alterados, 1 binário, 1 linha adicionada."));
+});
+
+test("Conta vinculada que não pode responder mostra o motivo e é relida com intervalo crescente", async () => {
+  for (const [pressure, reason] of [[true, "Recursos insuficientes ou sem medição."],
+    [false, "Franquia ausente, esgotada ou vencida."]]) {
+    const v = await fixture({state: {draft: ""}, roles: prefs => {
+      prefs.pressure = pressure;
+      for (const item of [prefs.roles.chat, prefs.roles.coordinator, ...prefs.roles.executors])
+        Object.assign(item, {available: false, reason});
+      for (const option of prefs.options) option.reason = pressure ? null : reason;
+    }});
+    assert.ok(text(v).includes(reason + " O Studio confere de novo sozinho."));
+    assert.ok(!text(v).includes("Vincule uma conta") && !text(v).includes("escolha Vincular conta"));
+    assert.deepEqual(v.timers.map(t => t.ms), [5000]);
+    const reads = () => v.calls.filter(c => c[1] === "/api/preferences/roles").length;
+    const before = reads();
+    for (let i = 0; i < 5; i++) await v.timers[i].fn();
+    assert.deepEqual(v.timers.map(t => t.ms), [5000, 10000, 20000, 40000, 60000, 60000]);
+    assert.equal(reads(), before + 5);
+    // A conta volta: a tela libera a conversa e para de reler.
+    v.prefs.pressure = false;
+    Object.assign(v.prefs.roles.chat, {available: true, reason: null});
+    for (const option of v.prefs.options) option.reason = null;
+    await v.timers[5].fn();
+    assert.equal(v.timers.length, 6);
+    assert.ok(v.find("Conversar") && !v.composer.all.find(n => n.className === "chat-modes").hidden);
+  }
+});
+
+test("Decisão tomada em outro lugar é dita em português simples", async () => {
+  for (const [label, done, message] of [
+    ["Aceitar entrega", {state: "cancelled", reason: "Entrega recusada."}, "já tinha sido recusada"],
+    ["Recusar entrega", {state: "completed"}, "já tinha sido aceita"]]) {
+    const v = await fixture({turns: [delivery({})], respond: () => delivery({...done, card: "b"})});
+    await v.find(label).click();
+    assert.ok(text(v).includes(message), message);
+  }
+});
+

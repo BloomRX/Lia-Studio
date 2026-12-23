@@ -553,10 +553,10 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .chat-copy-button.v2-icon-button:is(:hover, :focus-visible) { color: var(--v2-ink); }
 .chat-result > .chat-copy-button:is(:focus-visible)::after,
 .chat-result > .chat-copy-button .chat-feedback { right: auto; left: 0; }
-.chat-tip { pointer-events: none; }
+/* A dica ocupa sempre uma linha: a caixa não muda de altura entre apertar e soltar o mouse. */
+.chat-tip { pointer-events: none; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-tip:empty { min-height: 1lh; }
 .chat-tip.chat-status:empty { display: block; }
-.chat-status:not(:empty) + .chat-tip:empty { display: none; }
 .chat-result .v2-title { margin: 0; font-size: max(14px, .9375rem); color: var(--v2-muted); }
 .chat-result dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .5rem 1.25rem; }
 .chat-result dt { color: var(--v2-muted); font-weight: 600; }
@@ -718,6 +718,7 @@ pre.diff { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
 .chat-controls .v2-button { padding-inline: .625rem; }
 .chat-controls .v2-button:not(.v2-primary), .v2-icon-button.v2-button {
   position: relative;
+  isolation: isolate;
   background: transparent;
   border: none;
   min-height: 44px;
@@ -730,6 +731,7 @@ pre.diff { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100%; }
 .v2-icon-button::before, .chat-controls .v2-button:not(.v2-primary)::before {
   content: "";
   position: absolute;
+  z-index: -1;
   inset: 6px 0;
   border-radius: .5rem;
   pointer-events: none;

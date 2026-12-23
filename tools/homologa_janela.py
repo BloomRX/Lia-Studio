@@ -53,7 +53,8 @@ def failure(error):
               "photo": "o Windows não confirmou a captura da janela",
               "finish": "código de saída inesperado ou descendente ativo",
               "refuse_conflict": "a recusa não preservou a base de teste",
-              "check_applied": "o HEAD ou o arquivo diverge da entrega confirmada"}
+              "check_applied": "o HEAD ou o arquivo diverge da entrega confirmada",
+              "click_mouse": "botão ausente, desativado ou coberto por outro elemento"}
     while trace:
         code = trace.tb_frame.f_code
         if code.co_filename == __file__ and code.co_name != "require":
@@ -223,6 +224,21 @@ const task = modes.find(e => e.textContent === 'Pedir tarefa');
 const selected = button => visible(button) && button.getAttribute('aria-pressed') === 'true';
 const configured = () => visible(chat) && visible(task) && selected(chat) &&
     visible(choice) && choice.textContent.startsWith('Conta padrão · Conta do Studio · ');
+// A frase que a tela diz depois de salvar os papéis. tests/test_project_chat.cjs a prende à tela.
+const rolesSaved = () => q('#lia-chat-status').innerText.startsWith('Conta padrão · Conta do Studio · ');
+// Centro visível de um botão, para o mouse de verdade. Só rola se o centro não estiver livre:
+// rolar à toa esconderia um botão que foge entre apertar e soltar.
+const spot = e => {
+    if (!visible(e)) return null;
+    const at = () => {
+        const r = e.getBoundingClientRect(), x = r.left+r.width/2, y = r.top+r.height/2;
+        const top = document.elementFromPoint(x, y);
+        return {x, y, free: !!top && (top===e || e.contains(top))};
+    };
+    let point = at();
+    if (!point.free) { e.scrollIntoView({block:'nearest'}); point = at(); }
+    return point;
+};
 const history = q('.chat-turns'), turns = document.querySelectorAll('.chat-turn');
 const last = q('.chat-turn:last-child');
 const has = text => last?.innerText.includes(text);
@@ -296,6 +312,38 @@ class Journey:
     def js(self, expression):
         return self.window.evaluate_js("(() => {" + DOM + "\nreturn !!(" + expression + ");})()") is True
 
+    def protocol(self, method, params):
+        """Comando do protocolo do navegador, na linha de execução da janela."""
+        from System import Func, Type
+
+        view, task = self.window.native.browser.webview, []
+        view.Invoke(Func[Type](lambda: task.append(
+            view.CoreWebView2.CallDevToolsProtocolMethodAsync(method, json.dumps(params)))))
+        wait_for(lambda: task[0].IsCompleted, 10)
+        require(not task[0].IsFaulted)
+
+    def click_mouse(self, target, label):
+        """Mouse de verdade: mover, apertar, esperar 60 ms e soltar no centro visível."""
+        script = "(() => {" + DOM + "\nreturn spot(" + target + ");})()"
+        deadline = time.monotonic() + 45
+        while True:
+            point = self.window.evaluate_js(script)
+            if isinstance(point, dict) and point.get("free"):
+                break
+            if time.monotonic() >= deadline:
+                self.last = f"clicar em {label}: " + ("outro elemento está por cima do botão"
+                                                     if isinstance(point, dict) else "botão ausente ou desativado")
+                require(False)
+            time.sleep(.12)
+        self.last = "clicar com o mouse em " + label
+        self.report("EM_ANDAMENTO")
+        event = dict(x=point["x"], y=point["y"])
+        self.protocol("Input.dispatchMouseEvent", dict(event, type="mouseMoved"))
+        event.update(button="left", clickCount=1)
+        self.protocol("Input.dispatchMouseEvent", dict(event, type="mousePressed"))
+        time.sleep(.06)
+        self.protocol("Input.dispatchMouseEvent", dict(event, type="mouseReleased"))
+
     def record(self, name):
         if name != "falha":
             self.last = "capturar janela"
@@ -310,8 +358,10 @@ class Journey:
              ultima_acao=self.last, passos=self.steps, confirmacoes_simuladas=self.consents,
              **(failure(error) if error else {})))
 
-    def step(self, name, action, expected):
+    def step(self, name, action, expected, mouse=None):
         self.stage = name
+        if mouse:
+            self.click_mouse(f"action({json.dumps(mouse, ensure_ascii=False)})", mouse)
         if action:
             self.last = "acionar controle"
             self.report("EM_ANDAMENTO")
@@ -327,7 +377,8 @@ class Journey:
         button = {"chat": "chat", "task": "task"}[mode]
         wait_for(lambda: self.js(f"visible({button}) && send.textContent==='Enviar'"))
         require(self.js(f"click({button}) && selected({button}) && fill(input,{json.dumps(message, ensure_ascii=False)}) "
-                        "&& send.textContent==='Enviar' && click(send)"))
+                        "&& send.textContent==='Enviar'"))
+        self.click_mouse("send", "Enviar")
 
     def refuse_conflict(self, project):
         from app.lia.snapshot_git import output as git
@@ -345,8 +396,8 @@ class Journey:
                     "-c", "user.email=fixture@example.invalid", "commit-tree", git(project, "write-tree"),
                     "-p", self.base, "-m", "Base concorrente")
         git(project, "update-ref", "refs/heads/main", other, self.base)
-        self.step("conflito", "click(action('Aplicar ao projeto'))",
-                  "q('#lia-chat-status').innerText.includes('Conflito com a base')")
+        self.step("conflito", None,
+                  "q('#lia-chat-status').innerText.includes('Conflito com a base')", mouse="Aplicar ao projeto")
         self.last = "conferir recusa sem alterações"
         require(git(project, "rev-parse", "HEAD") == other and not git(project, "status", "--porcelain")
                 and not (project / "guia.md").exists() and tuple(self.consents) == CONFIRMATIONS[:-1])
@@ -403,7 +454,7 @@ class Journey:
                   "account.textContent.includes('Codex · Conta do Studio')")
         self.step("selecionar", "click(account)",
                   "!visible(more) && configured() && compact() && inside(chat) && inside(task) && "
-                  "q('#lia-chat-status').innerText.includes('Papéis globais atualizados')")
+                  "rolesSaved()")
         self.stage = "mensagem"
         self.message("chat", "Vamos preparar um guia")
         # Só completed oculta o título de estado. A resposta pode chegar antes do aceite.
@@ -422,21 +473,23 @@ class Journey:
                   "action('Autorizar e iniciar') && action('Ajustar') && decisionVisible()")
         self.window.resize(760, 700)
         self.step("plano-760", None, "compact() && action('Autorizar e iniciar') && action('Ajustar') && actionsVisible()")
-        self.step("autorizar", "click(action('Autorizar e iniciar'))",
-                  "has('Trabalhando') || has('Na fila') || has('Verificando alterações')")
+        self.step("autorizar", None,
+                  "has('Trabalhando') || has('Na fila') || has('Verificando alterações')", mouse="Autorizar e iniciar")
         self.step("andamento", None, "compact() && has('Aguardando aceite') && has('guia.md') && "
                   "action('Aceitar entrega') && action('Recusar entrega') && actionsVisible()")
         self.window.resize(1280, 850)
         self.step("entrega-ampla", None, "innerWidth>760 && has('Aguardando aceite') && action('Aceitar entrega') && "
                   "decisionVisible()")
         self.step("diff", "checkDiffToggle()", "diffVisible() && actionsVisible()")
-        self.step("aceite", "click(action('Aceitar entrega'))",
-                  "completed('Guia criado.') && !find('button','Aceitar entrega') && action('Aplicar ao projeto')")
+        self.step("aceite", None,
+                  "completed('Guia criado.') && !find('button','Aceitar entrega') && action('Aplicar ao projeto')",
+                  mouse="Aceitar entrega")
         project = self.root / "home/Documents/Projetos Lia/Atlas"
         require(tuple(self.consents) == CONFIRMATIONS[:-1] and not (project / "guia.md").exists())
         self.refuse_conflict(project)
-        self.step("aplicar", "click(action('Aplicar ao projeto'))",
-                  "completed('Guia criado.') && has('Alterações aplicadas ao projeto.') && action('Abrir pasta do projeto') && !find('button','Aplicar ao projeto')")
+        self.step("aplicar", None,
+                  "completed('Guia criado.') && has('Alterações aplicadas ao projeto.') && action('Abrir pasta do projeto') && !find('button','Aplicar ao projeto')",
+                  mouse="Aplicar ao projeto")
         require(tuple(self.consents) == CONFIRMATIONS)
         self.check_applied(project)
 
@@ -501,7 +554,7 @@ def prepare(root, git):
     system = Path(os.environ["SYSTEMROOT"])
     for name in ("home", "local", "roaming", "temp", "store", "bin"):
         (root / name).mkdir()
-    (root / "home/AppData/Local").mkdir(parents=True)  # Mesmo motivo do gate_runner.scratch.
+    (root / "home" / "AppData" / "Local").mkdir(parents=True)  # Mesmo motivo do gate_runner.scratch.
     (root / "bancada").touch(exist_ok=False)
     profile = root / "local/LiaStudio/AgentProfiles" / ("a" * 24) / ("b" * 32)
     profile.mkdir(parents=True)

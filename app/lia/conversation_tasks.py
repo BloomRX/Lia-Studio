@@ -33,6 +33,19 @@ def public(pid, turn, metadata=None):
     return item
 
 
+def _decided(store, pid, turn):
+    """Aplica ao cartão em revisão a decisão que o núcleo já registrou (queda ou tela Execuções)."""
+    review = runtime.get_run(store, pid, turn["run_id"]).get("review")
+    if review == "accepted":
+        turn.pop("pending", None)
+        turn["state"] = "completed"
+    elif review == "rejected" and turn.get("files"):
+        runs.rejected(turn)
+    else:
+        return False
+    return True
+
+
 def history(store, pid):
     with store.stage_lock:
         try:
@@ -44,6 +57,14 @@ def history(store, pid):
             return {"turns": [public(pid, row) for row in rows.values()], "suspended": True,
                     "warning": "Não foi possível ler as escolhas da conversa. Confira Dados locais."}
         rows, warning, recovery = runs.open_history(store, pid, metadata)
+        if not warning and not (store.get_entry(pid) or {}).get("archived", True):
+            for turn in rows.values():
+                if turn["state"] == "review":
+                    try:
+                        if _decided(store, pid, turn):
+                            runs.save(store, pid, turn)
+                    except (StorageError, OSError):
+                        pass  # O cartão fica como está. A conversa abre mesmo assim.
         return {"turns": [public(pid, row, metadata) for row in rows.values()],
                 **({"recovery": recovery} if recovery else {}),
                 **({"warning": warning} if warning else {}),
@@ -138,6 +159,8 @@ def _policy(store, pid, turn, body, window):
 
 
 def _reject(store, pid, turn, body, window):
+    if _decided(store, pid, turn):
+        return
     rid = turn["run_id"]
     run = runtime.get_run(store, pid, rid)
     task = runtime.task_of(store, pid, run["module_id"], run["task_id"])
@@ -147,11 +170,8 @@ def _reject(store, pid, turn, body, window):
             or run["state"] != "completed" or run.get("integration") or diff.get("diff_truncated")
             or diff.get("files") != turn["files"] or sha != turn["diff_sha256"] or run["branch"] != turn["branch"]):
         raise StorageError("A entrega mudou desde a revisão. Confira o histórico.")
-    if run["review"] == "rejected":  # Queda depois do registro no núcleo e antes de salvar o cartão.
-        runs.rejected(turn)
-        return
     if run["review"] != "pending":
-        raise StorageError("Esta entrega já foi avaliada. Reabra a conversa.")
+        raise StorageError("Esta entrega já foi avaliada em outro lugar. Confira o histórico.")
     runtime.read_diff(store, pid, rid)
     text = consent_text.delivery("Recusar a entrega? A cópia da tarefa será mantida, sem aplicar ao projeto.",
                                  store.get_entry(pid)["name"], rid, run, sha, files=turn["files"])
@@ -166,11 +186,12 @@ def _reject(store, pid, turn, body, window):
 
 def _accept(store, pid, turn, body, window):
     rid = turn["run_id"]
-    if runtime.get_run(store, pid, rid).get("review") == "accepted":
-        turn.pop("pending", None)
-        turn["state"] = "completed"
+    if _decided(store, pid, turn):
         return
-    run, sha = headless._technical_scope(store, pid, rid)
+    try:
+        run, sha = headless._technical_scope(store, pid, rid)
+    except StorageError:
+        raise StorageError("A entrega não confere mais com o registro da tarefa. Confira o histórico.") from None
     if sha != turn["diff_sha256"] or run["branch"] != turn["branch"]:
         raise StorageError("A entrega mudou desde a revisão. Confira o histórico.")
     text = consent_text.delivery("Aceitar a entrega na branch da tarefa? A branch do projeto ficará intacta.",
@@ -405,7 +426,7 @@ def transition(store, pid, body, window):
                     return response(turn)
             else:
                 return response(turn)
-            if turn["state"] in ("discarded", "review", "completed"):
+            if turn["state"] in ("discarded", "review", "completed", "cancelled"):  # Nada a lançar.
                 runs.save(store, pid, turn)
                 return response(turn)
         return response(_launch(store, pid, turn, target))
