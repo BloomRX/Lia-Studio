@@ -171,6 +171,9 @@ def scratch(root):
     try:
         if folder.resolve(strict=True) != folder:
             raise Blocked("TEMP redirecionado")
+        # Sem AppData/Local no perfil isolado, o Windows PowerShell não acha a pasta local do
+        # usuário, grava o cache de módulos na pasta atual e suja o worktree no meio do gate.
+        (folder / "AppData/Local").mkdir(parents=True)
         grant_user(folder)
         probe = folder / ".write"
         probe.write_bytes(b"ok")

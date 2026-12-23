@@ -113,6 +113,13 @@ class Rules(unittest.TestCase):
         self.assertEqual(order[-3][1], folder.name)
         self.assertEqual(order[-1][1], ".acl")
 
+    def test_scratch_has_the_windows_local_folder(self):
+        # Sem ela, o Windows PowerShell grava Microsoft/ na pasta atual e suja o worktree.
+        with gate.scratch(BASE) as folder:
+            profile = Path(gate.environment(folder, *TOOLS)["USERPROFILE"])
+            self.assertTrue((profile / "AppData/Local").is_dir())
+        self.assertFalse(folder.exists())
+
     def test_grant_user(self):
         self.enterContext(patch.object(gate.os, "environ", {"SYSTEMROOT": str(BASE), "PRIVATE": "fake"}))
         sid = "S-1-5-21-1-2-3-1001"

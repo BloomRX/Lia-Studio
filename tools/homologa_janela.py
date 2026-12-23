@@ -501,6 +501,7 @@ def prepare(root, git):
     system = Path(os.environ["SYSTEMROOT"])
     for name in ("home", "local", "roaming", "temp", "store", "bin"):
         (root / name).mkdir()
+    (root / "home/AppData/Local").mkdir(parents=True)  # Mesmo motivo do gate_runner.scratch.
     (root / "bancada").touch(exist_ok=False)
     profile = root / "local/LiaStudio/AgentProfiles" / ("a" * 24) / ("b" * 32)
     profile.mkdir(parents=True)
