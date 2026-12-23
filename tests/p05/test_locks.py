@@ -252,12 +252,18 @@ class AccountUnitTests(unittest.TestCase):
                     self.assertFalse(accounts.profile_lock.busy(previous))
 
     def test_m12_rejects_unrelated_failures(self):
-        reader = b"\nThread 0x1\n  File a in policy_accounts\n  File h in development_policy"
-        writer = b"\nThread 0x2\n  File s in read_structured_global\n  File a in _load\n  File a in create"
+        reader = (b"\nThread 0x1\n  File l in acquire\n  File l in __enter__"
+                  b"\n  File a in policy_accounts\n  File h in development_policy")
+        writer = (b"\nThread 0x2\n  File l in acquire\n  File s in acquire\n  File t in stage_attempt"
+                  b"\n  File s in __enter__\n  File a in _load\n  File a in create")
         trace = TIMEOUT + reader + writer
         self.assertTrue(create_deadlock(Mock(returncode=1, stdout=BARRIER, stderr=trace)))
         for status, output, error in ((1, b"", b"setup failed"), (1, BARRIER, b"failure after rendezvous"),
                                       (1, BARRIER, TIMEOUT + reader), (1, BARRIER, TIMEOUT + writer),
+                                      (1, BARRIER, trace.replace(b"in create", b"in update")),
+                                      (1, BARRIER, trace.replace(b"in _load", b"in read_structured_global\n  File a in _load")),
+                                      (1, BARRIER, trace.replace(b"in acquire", b"in sleep")),
+                                      (1, BARRIER, TIMEOUT),
                                       (1, BARRIER, reader + writer), (1, b"", trace), (2, BARRIER, trace)):
             with self.subTest(status=status, output=output, error=error):
                 self.assertFalse(create_deadlock(Mock(returncode=status, stdout=output, stderr=error)))
@@ -608,12 +614,11 @@ def create_deadlock(result):
         return False
     stacks = [[line.rsplit(b" in ", 1)[1] for line in block.splitlines() if b" in " in line]
               for block in result.stderr.split(b"Thread ")[1:]]
-    # A C0 e a barreira interceptam acquire antes da primitiva da RLock.
-    stacks = [[name for name in stack if name not in (b"acquire", b"__enter__", b"stage_attempt")]
-              for stack in stacks]
-    return (any(stack[:2] == [b"policy_accounts", b"development_policy"] for stack in stacks)
-            and any(stack[:3] == [b"read_structured_global", b"_load", b"create"]
-                    for stack in stacks))
+    # A C0 observa as duas esperas. Desde e7f7332, _load pede L1 antes
+    # de chegar a read_structured_global. Só o mutante já detém _LOCK aqui.
+    reader = [b"acquire", b"__enter__", b"policy_accounts", b"development_policy"]
+    writer = [b"acquire", b"acquire", b"stage_attempt", b"__enter__", b"_load", b"create"]
+    return all(any(stack[:len(prefix)] == prefix for stack in stacks) for prefix in (reader, writer))
 
 
 def run_b20(*args):

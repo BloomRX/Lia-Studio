@@ -1183,8 +1183,10 @@ class ServerTransitions(ProjectHTTP, unittest.TestCase):
         window = {"Cookie": session.cookie_name + "=" + session.issue(123),
                   "Origin": f"http://127.0.0.1:{self.http.server_port}"}
         chat = f"/api/projects/{self.pid}/conversation"
+        create = "/api/setup/accounts/create"
         routes = (
             ("GET", "/api/setup", server.agent_accounts, "discoverable"),
+            ("POST", create, server.agent_accounts, "create"),
             ("POST", "/api/setup/accounts/adopt", server.agent_accounts, "adopt"),
             ("POST", "/api/consents", session, "request"),
             ("GET", "/api/consents/" + "a" * 32, session, "status"),
@@ -1198,6 +1200,8 @@ class ServerTransitions(ProjectHTTP, unittest.TestCase):
             with self.subTest(method=method, path=path), patch.object(target, operation, return_value={}) as handler:
                 self.assertFalse(server.headless.coordinator_route(method, path.strip("/").split("/")))
                 self.assertEqual(self.api_request(method, path, None)[0], 403)
+                browser = {"Origin": window["Origin"], "Sec-Fetch-Site": "same-origin"}
+                self.assertEqual(self.api_request(method, path, None, headers=browser)[0], 403)
                 status, denied = self.api_request(method, path, None, headers={"Authorization": "Bearer " + owner})
                 self.assertEqual(status, 403)
                 self.assertEqual(denied["validation"]["field"], "Authorization")
@@ -1208,6 +1212,39 @@ class ServerTransitions(ProjectHTTP, unittest.TestCase):
                 handler.assert_not_called()
                 self.assertEqual(self.api_request(method, path, None, headers=window)[0], 200)
                 handler.assert_called_once()
+
+        # Exercitar a criação real na bancada. Só o diálogo nativo é simulado.
+        from app.lia import windows_consent
+
+        def post(body, path=create):
+            return self.api_request("POST", path, body, headers=window)
+
+        account = {"agent": "codex", "name": "Teste"}
+        exe = sandbox.ROOT / "bin" / "codex.exe"
+        exe.touch(exist_ok=True)
+        with (patch.object(server.agent_runtime, "discover_clis", return_value={"codex": str(exe)}),
+              patch.object(windows_consent, "confirm_in_window", return_value=None) as native):
+            for invalid in ([account], {"agent": "codex"}, dict(account, confirm=True), dict(account, consent_id="?")):
+                self.assertEqual(post(invalid)[0], 400)
+            self.assertEqual(post(dict(account, consent_id="a" * 32))[0], 403)
+            status, preview = post(account)
+            self.assertEqual(status, 200, "criação sem confirmação")
+            self.assertEqual((preview["state"], preview["action"]), ("preview", "create_account"))
+            self.assertFalse(server.agent_accounts._load(self.store)["accounts"])
+            native.assert_not_called()
+            status, ticket = post({k: preview[k] for k in ("action", "subject_digest")}, "/api/consents")
+            self.assertEqual(status, 200)
+            prompt = session._prompt
+            if prompt:
+                prompt.join(LIMIT)
+            native.assert_called_once()
+            self.assertEqual(session.status(ticket["id"])["state"], "approved")
+            approved = dict(account, consent_id=ticket["id"])
+            self.assertEqual(post(dict(approved, name="Outra"))[0], 403)
+            status, created = post(approved)
+            self.assertEqual(status, 201)
+            self.assertEqual(post(approved)[0], 403)
+            self.assertEqual(set(server.agent_accounts._load(self.store)["accounts"]), {created["id"]})
 
     def test_delegation(self):
         with patch.object(self.store, "transition", wraps=self.store.transition) as transition:
@@ -1375,9 +1412,10 @@ class ServerContract(unittest.TestCase):
         expected = {
             # 143 + recusa de engine em projeto genérico + conversation (ramo, GET e POST).
             "api_projects": (147, "efc3d12a50cc392ffec6da505e8d3da8d892bea804fc2d8683a5eb092985a6f1"),
-            # 61 (inclui GET/PUT de papéis) + 5 rotas globais. Os 7 pares método/rota
-            # exigem janela em test_window_routes_require_authenticated_window.
-            "_dispatch_api": (66, "01a7868858a781537585a0000580901223675ad631cfa43f0581cbb361147486"),
+            # 61 + 5 rotas globais + POST /api/setup/accounts/create (6568d79).
+            # test_window_routes_require_authenticated_window cobre os 8 pares
+            # método/rota e exige confirmação de uso único para criar a conta.
+            "_dispatch_api": (67, "b65db743d54e93129e94d0235d14da429981a73f7f825f25140ccb66111eb8ee"),
             # Origem agora é conferida também em GET. A API desktop ganhou a guarda de sessão.
             "_route_admitted": (7, "8b5b47221429dcccadd4ffc2d10eeac4f95b024a43faf6d34b90cb1782d7ce58"),
         }

@@ -20,6 +20,12 @@ class Node {
   get all() { return [this, ...this.children.flatMap(n => n.all)]; }
   replaceChildren(...nodes) { this.children = []; this.value = ""; this.append(...nodes); }
   get lastElementChild() { return this.children.at(-1); }
+  remove() {
+    const parent = this.parentElement;
+    parent.children.splice(parent.children.indexOf(this), 1);
+    this.parentElement = null;
+    this.isConnected = false;
+  }
   hidePopover() { this.closed = true; }
   replaceWith(node) {
     const parent = this.parentElement;
@@ -47,7 +53,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
   const composer = input.parentElement = new Node("section");
   const scroll = Object.assign(new Node("div"), {scrollTop: initialTop, clientHeight: 250,
     getBoundingClientRect: () => ({top: 40})});
-  Object.defineProperty(scroll, "scrollHeight", {get: () =>
+  Object.defineProperty(scroll, "scrollHeight", {configurable: true, get: () =>
     500 + (root.all.some(n => n.className === "chat-markdown") ? replyHeight : 0)});
   const item = {id: "id", message: "Organize", principal: {...principal, name: "Oficina"}, executor, plan,
     state: "proposed", card: "c"};
@@ -133,6 +139,98 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
   return {root, options, calls, copies, input, send, setup, prefs, mode: composer.all.find(n => n.className === "chat-modes"),
     composer, window, document, scroll, find};
 }
+
+// Executa o trecho de JavaScript da jornada sobre os nós criados por mount.
+// A geometria real continua sendo responsabilidade da homologação no Windows.
+const journey = fs.readFileSync(path.join(__dirname, "../tools/homologa_janela.py"), "utf8")
+  .match(/^DOM = """([\s\S]*?)"""/m)[1];
+
+function journeyDOM(view, script = journey) {
+  const {document, root, composer, input, scroll, options} = view;
+  const more = options.parentElement;
+  const menu = new Node("div");
+  menu.append(new Node("button"));
+  const shell = read("app.js");
+  assert.match(shell, /LiaV2\.iconButton\("more", "Mais"\)[\s\S]*getElementById\("lia-chat-menu"\)\.append\(more\)/);
+  const byId = id => shell.includes('id="' + id + '"') &&
+    (id === "lia-chat-menu" ? menu : document.getElementById(id));
+  if (!scroll.contains(root)) scroll.append(root);
+  const nodes = [menu, more, composer, input, scroll].flatMap(n => n.all);
+  function query(all, selector) {
+    const [part, ...rest] = selector.split(" ");
+    const hits = all.filter(n => {
+      if (part.startsWith("#")) return n === byId(part.slice(1)) || n.id === part.slice(1);
+      if (part === "details[open]") return n.tag === "details" && n.open;
+      if (!part.startsWith(".")) return n.tag === part;
+      const [name, pseudo] = part.slice(1).split(":");
+      return n.className?.split(" ").includes(name) &&
+        (!pseudo || pseudo === "last-child" && n === n.parentElement.lastElementChild);
+    });
+    return rest.length ? query(hits.flatMap(n => n.all.slice(1)), rest.join(" ")) : hits;
+  }
+  for (const node of nodes) {
+    node.querySelectorAll = selector => query(node.all.slice(1), selector);
+    node.querySelector = selector => node.querySelectorAll(selector)[0];
+    node.getAttribute = key => node[key];
+    node.getClientRects = () => node.hidden ? [] : [{}];
+    const card = node.className?.includes("chat-account-choice");
+    node.innerText = (card ? node.all.slice(1) : node.all).map(n => n.textContent).join("");
+    if (card) node.textContent = node.innerText;
+  }
+  document.querySelectorAll = selector => query(nodes, selector);
+  document.querySelector = selector => document.querySelectorAll(selector)[0];
+  return expression => vm.runInNewContext("(() => {" + script + "\nreturn (" + expression + ");})()",
+    {document, innerWidth: 760, innerHeight: 700});
+}
+
+test("A jornada encontra os controles e o resultado no chat montado", async () => {
+  const turn = {id: "t", message: "Guia", executor, plan, state: "proposed", card: "a"};
+  const v = await fixture({turns: [turn]});
+  v.setup.accounts[0].name = "Conta do Studio";
+  const defaults = v.prefs.roles;
+  v.prefs.roles = {chat: {}, coordinator: {}, executors: defaults.executors};
+  await v.find("Atualizar contas").click();
+  const initial = journeyDOM(v);
+  assert.ok(initial("selected(chat) && task.disabled && send.disabled && !configured()"));
+  assert.equal(initial("roles").parentElement.parentElement, initial("manage").parentElement);
+  assert.equal(initial("account"), v.find("Conversar, planejar e executar tarefas"));
+  v.prefs.roles = defaults;
+  await initial("account").click();
+  const dom = journeyDOM(v);
+  for (const name of ["menu", "more", "manage", "roles", "account", "choice", "send", "input", "scroll",
+    "history", "turns.length===1", "last", "heading", "title", "chat", "task", "q('#lia-chat-status')", "configured()",
+    "action('Autorizar e iniciar')", "action('Ajustar')"]) assert.ok(dom(name), name);
+  dom("task").click();
+  assert.ok(dom("selected(task) && !selected(chat)"));
+  assert.equal(journeyDOM(v, journey.replace(".chat-modes button", ".v2-composer select"))("task"), undefined);
+
+  const delivery = {...turn, state: "review", files: ["guia.md"], answer: "Guia criado.", run_id: "run"};
+  const review = await fixture({turns: [delivery]});
+  const details = review.root.all.find(n => n.ontoggle);
+  details.open = true;
+  details.children[1].textContent = "+# Atlas";
+  const check = journeyDOM(review);
+  assert.ok(check("action('Aceitar entrega') && diff && changes && reply"));
+  assert.equal(check("completed('Guia criado.')"), false);
+  const done = await fixture({turns: [{...delivery, state: "completed"}]});
+  assert.ok(journeyDOM(done)("completed('Guia criado.') && action('Aplicar ao projeto')"));
+});
+
+test("A jornada recusa conversa abaixo de 42% e decisão cortada por um pixel", async () => {
+  const v = await fixture({turns: [{id: "t", message: "Guia", executor, plan, state: "proposed"}]});
+  const dom = journeyDOM(v);
+  const rect = (top, height) => () => ({top, height, bottom: top + height, left: 10, right: 700});
+  for (const n of v.root.all) n.getBoundingClientRect = rect(60, 44);
+  v.input.getBoundingClientRect = rect(400, 44);
+  v.send.getBoundingClientRect = rect(500, 44);
+  v.scroll.getBoundingClientRect = rect(50, 294);
+  assert.ok(dom("compact() && decisionVisible()"));
+  v.scroll.getBoundingClientRect = rect(50, 293);
+  assert.equal(dom("compact()"), false);
+  dom("action('Ajustar')").getBoundingClientRect = rect(300, 44);
+  assert.equal(dom("actionsVisible()"), false);
+  assert.equal(dom("decisionVisible()"), false);
+});
 
 test("Vínculo indisponível permite remover e repetir a descoberta sem consultar o CLI", async () => {
   const {find, calls, options: root} = await fixture({empty: true, moved: true});
@@ -296,6 +394,7 @@ test("Plano em texto, clique duplo, diff e foco", async () => {
   assert.deepEqual(calls.at(-1)[2], {id: "id", action: "confirm", subject_digest: "d", consent_id: "native"});
   assert.ok(find("Aguardando aceite").focused);
   assert.ok(find("Aceitar entrega"));
+  assert.equal(find("Cancelar tarefa"), undefined, "a confirmação encerrada deixou um botão no cartão");
   const diff = root.all.find(n => n.ontoggle);
   diff.open = true;
   await diff.ontoggle();
@@ -497,6 +596,25 @@ test("Título do link revela o endereço normalizado mesmo com rótulo enganoso"
   assert.equal(links.length, 1);
   assert.equal(links[0].title, "https://outro.example/b_c");
   assert.equal(links[0].title, links[0].href);
+});
+
+test("Plano e entrega longos mantêm a decisão à vista sem deslocar quem lê acima", async () => {
+  for (const state of ["proposed", "review"]) {
+    for (const manual of [true, false]) {
+      const turn = {id: "id", message: "Pedido", state: "working", card: "1", run_id: "run"};
+      const v = await fixture({turns: [turn], respond: (_, item) => ({...item, state, card: "2",
+        ...(state === "review" && {files: ["guia.md"], answer: "Guia criado."})})});
+      const heading = v.root.all.find(n => n.className === "chat-heading");
+      // Nem o pedido acima da decisão nem os detalhes abaixo cabem em uma tela.
+      v.root.all.find(n => n.tag === "article").getBoundingClientRect = () => ({top: 40 - v.scroll.scrollTop});
+      heading.getBoundingClientRect = () => ({top: 40 + 350 - v.scroll.scrollTop, bottom: 40 + 394 - v.scroll.scrollTop});
+      if (manual) v.scroll.scrollTop = 20;
+      Object.defineProperty(v.scroll, "scrollHeight", {value: 1200});
+      await new Promise(setImmediate);
+      assert.ok(heading.contains(v.find(state === "review" ? "Aceitar entrega" : "Autorizar e iniciar")));
+      assert.equal(v.scroll.scrollTop, manual ? 20 : 350);
+    }
+  }
 });
 
 test("Histórico abre no fim e a chegada de resposta longa preserva o começo", async () => {
@@ -755,6 +873,7 @@ test("Parar usa a revisão atual, Enter nunca cancela, detalhes ocultam o contex
   const turn = {kind:"chat", message:"Pedido", run_id:"r", card:"1", id:"t", state:"working", principal};
   const v = await fixture({turns:[turn], respond: () => ({...turn, state:"cancelled", card:"2"})});
   assert.equal(v.send.textContent, "Parar");
+  assert.ok(journeyDOM(v)("has('Trabalhando') && action('Cancelar tarefa') && send.title.includes('Pedido')"));
   v.input.onkeydown({key:"Enter", preventDefault() {}});
   assert.ok(v.calls.every(c => c[0] === "GET"));
   await v.send.click();

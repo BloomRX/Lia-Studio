@@ -21,7 +21,7 @@ import uuid
 TOOL = Path(__file__).resolve()
 REPO = TOOL.parents[1]
 GATE_HUMANO = 3
-CONFIRMATIONS = ("consultar", "adotar", "mensagem", "autorizar", "aceite", "aplicar")
+CONFIRMATIONS = ("consultar", "adotar", "selecionar", "mensagem", "autorizar", "aceite", "aplicar")
 
 
 def require(condition):
@@ -142,6 +142,14 @@ def validate_consent(stage, description):
             require(lines[0] == "Vincular a conta com uso exclusivo da assinatura?"
                     and "Identidade  «te…@example.invalid»" in lines and "Plano  «plus»" in lines)
         return
+    if stage == "selecionar":
+        # O único executor já é a conta vinculada. Só mudam Principal e Coordenador.
+        require(re.fullmatch(
+            r"Salvar as alterações em Quem faz o quê\?\n\nPrincipal / chat\nAntes\n"
+            r"Conta  «ollama · local · local»\nModelo  «padrão»\nEsforço  «padrão»\nDepois\n"
+            r"(Conta  «Codex · Conta do Studio · [a-f0-9]{8}»\nModelo  «padrão»\nEsforço  «padrão»)"
+            r"\n\nCoordenador\nAntes\nSem seleção\nDepois\n\1", description.rsplit("\n\n", 1)[0]))
+        return
     require("Projeto  «Atlas»" in lines)
     if stage in ("mensagem", "autorizar"):
         require(lines[0] == "Autorizar a política de desenvolvimento?"
@@ -199,19 +207,47 @@ const visible = e => e && e.getClientRects().length && !e.disabled;
 const find = (s, text) => [...document.querySelectorAll(s)]
     .find(e => visible(e) && e.textContent.includes(text));
 const click = e => { if (!visible(e)) return false;
-    e.scrollIntoView({block:'center'}); e.focus(); e.click(); return true; };
+    if (!inChat(e)) e.scrollIntoView({block:'nearest'});
+    e.focus({preventScroll:true}); e.click(); return true; };
 const fill = (el, text, type='input') => { if (!visible(el)) return false;
     el.focus(); el.value = text; el.dispatchEvent(new Event(type, {bubbles:true})); return el.value === text; };
-const send = q('#lia-chat-send'), input = q('#lia-chat-prompt'), mode = q('.v2-composer select');
+const send = q('#lia-chat-send'), input = q('#lia-chat-prompt'), scroll = q('#lia-chat-scroll');
+const menu = q('#lia-chat-menu button'), more = q('#lia-chat-more');
+const manage = find('#lia-chat-options summary','Mais opções');
+const roles = find('#lia-chat-options summary','Configurar papéis em todos os projetos');
+const account = find('#lia-chat-options .chat-account-choice','Conversar, planejar e executar tarefas');
+const choice = q('.chat-controls .chat-choice');
+const modes = [...document.querySelectorAll('.chat-modes button')];
+const chat = modes.find(e => e.textContent === 'Conversar');
+const task = modes.find(e => e.textContent === 'Pedir tarefa');
+const selected = button => visible(button) && button.getAttribute('aria-pressed') === 'true';
+const configured = () => visible(chat) && visible(task) && selected(chat) &&
+    visible(choice) && choice.textContent.startsWith('Principal · Conta do Studio · ');
+const history = q('.chat-turns'), turns = document.querySelectorAll('.chat-turn');
 const last = q('.chat-turn:last-child');
 const has = text => last?.innerText.includes(text);
-const inChat = e => {
-    if (!visible(e)) return false;
-    const r=e.getBoundingClientRect(), s=q('#lia-chat-scroll').getBoundingClientRect();
-    return r.top>=s.top && r.bottom<=Math.min(s.bottom, innerHeight) && r.left>=s.left && r.right<=s.right;
+const heading = last?.querySelector('.chat-heading');
+const title = heading?.querySelector('h3');
+const reply = last?.querySelector('.chat-result .chat-markdown');
+const action = text => [...(heading?.querySelectorAll('button') || [])]
+    .find(e => visible(e) && e.textContent === text);
+const completed = text => title?.hidden && !title.textContent && visible(reply) && reply.innerText.includes(text);
+const inside = (e, area) => {
+    if (!e?.getClientRects().length) return false;
+    const r=e.getBoundingClientRect(), s=area?.getBoundingClientRect();
+    return r.top>=Math.max(0,s?.top??0) && r.bottom<=Math.min(s?.bottom??innerHeight,innerHeight) &&
+        r.left>=Math.max(0,s?.left??0) && r.right<=Math.min(s?.right??innerWidth,innerWidth);
 };
-const decisionVisible = () => inChat(last.querySelector('h3')) &&
-    last.querySelectorAll('button').length>0 && [...last.querySelectorAll('button')].every(inChat);
+const compact = () => innerWidth<=760 && innerHeight<=700 && inside(input) && inside(send) &&
+    scroll.getBoundingClientRect().height>=innerHeight*.42 &&
+    scroll.getBoundingClientRect().bottom<=input.getBoundingClientRect().top;
+const inChat = e => visible(e) && scroll?.contains(e) && inside(e, scroll);
+const actionsVisible = () => inChat(title) && heading.querySelectorAll('button').length>0 &&
+    [...heading.querySelectorAll('button')].every(inChat);
+// Na largura original conferir também as cópias de pedido, plano e resposta.
+const decisionVisible = () => actionsVisible() && [...last.querySelectorAll('button')].every(inChat);
+const diff = find('.chat-result summary','Ver alterações (diff)');
+const changes = find('.chat-result details[open] pre','+# Atlas');
 """
 
 
@@ -270,8 +306,10 @@ class Journey:
     def message(self, mode, message):
         self.last = "selecionar modo e enviar"
         self.report("EM_ANDAMENTO")
-        wait_for(lambda: self.js("visible(mode) && [...mode.options].some(o=>o.value==='" + mode + "')"))
-        require(self.js("fill(mode,'" + mode + "','change') && fill(input,'" + message + "') && click(send)"))
+        button = {"chat": "chat", "task": "task"}[mode]
+        wait_for(lambda: self.js(f"visible({button}) && send.textContent==='Enviar'"))
+        require(self.js(f"click({button}) && selected({button}) && fill(input,{json.dumps(message, ensure_ascii=False)}) "
+                        "&& send.textContent==='Enviar' && click(send)"))
 
     def refuse_conflict(self, project):
         from app.lia.snapshot_git import output as git
@@ -289,7 +327,7 @@ class Journey:
                     "-c", "user.email=fixture@example.invalid", "commit-tree", git(project, "write-tree"),
                     "-p", self.base, "-m", "Base concorrente")
         git(project, "update-ref", "refs/heads/main", other, self.base)
-        self.step("conflito", "click(find('button','Aplicar ao projeto'))",
+        self.step("conflito", "click(action('Aplicar ao projeto'))",
                   "q('#lia-chat-status').innerText.includes('Conflito com a base')")
         self.last = "conferir recusa sem alterações"
         require(git(project, "rev-parse", "HEAD") == other and not git(project, "status", "--porcelain")
@@ -316,13 +354,11 @@ class Journey:
         self.record("abrir")
         if self.phase == "reabrir":
             self.step("persistencia", "click(find('.v2-project-tile a','Atlas'))",
-                      "document.querySelectorAll('.chat-turn').length===3 && "
-                      "q('.chat-turns').innerText.includes('Cancelada') && "
-                      "q('.chat-turns').innerText.includes('Podemos montar o guia.') && "
+                      "turns.length===3 && history.innerText.includes('Cancelada') && "
+                      "history.innerText.includes('Podemos montar o guia.') && "
                       "has('Escreva o guia de teste') && has('Criar guia.md') && has('Guia criado.') && "
-                      "has('Concluída') && !find('button','Aceitar entrega') && "
-                      "has('Aplicada ao projeto') && !find('button','Aplicar ao projeto') && "
-                      "mode?.querySelector('option[value=task]')")
+                      "completed('Guia criado.') && !find('button','Aceitar entrega') && "
+                      "has('Aplicada ao projeto · main') && !find('button','Aplicar ao projeto') && configured()")
             return
         (self.root / "aberta").touch(exist_ok=False)
         self.last = "aguardar recusa da segunda instância"
@@ -336,46 +372,53 @@ class Journey:
                   "visible(q('#np-submit')) && !q('#np-options').open && "
                   "q('#np-parent').textContent.includes('Projetos Lia') && fill(q('#np-name'),'Atlas')")
         self.step("criar", "click(q('#np-submit'))",
-                  "visible(input) && mode.hidden && !mode.getClientRects().length && "
-                  "find('.chat-account-choice','Conversar, planejar e executar tarefas')")
+                  "visible(input) && visible(menu) && visible(choice) && selected(chat) && "
+                  "task?.disabled && task.getClientRects().length && task.getAttribute('aria-pressed')==='false' && "
+                  "!visible(more) && fill(input,'Rascunho') && send.disabled && fill(input,'')")
         self.window.resize(760, 700)
-        self.step("janela-760", None,
-                  "innerWidth<=760 && innerHeight<=700 && (()=>{"
-                  "const r=q('.chat-account-choice').getBoundingClientRect(), "
-                  "s=q('#lia-chat-scroll').getBoundingClientRect();"
-                  "return r.top>=s.top && r.bottom<=s.bottom && s.bottom<=input.getBoundingClientRect().top "
-                  "&& s.height>=innerHeight*.42 && input.getBoundingClientRect().bottom<=innerHeight;})()")
-        self.step("selecionar", "click(find('.chat-account-choice','Conversar, planejar e executar tarefas'))",
-                  "visible(mode) && mode.querySelector('option[value=chat]') && mode.querySelector('option[value=task]')")
+        # O seletor junto à mensagem só vale para leitura. Configurar também
+        # coordenador e executor exige o menu Mais e a confirmação dos papéis.
+        self.step("mais", "compact() && inside(menu) && click(menu)", "visible(more) && visible(manage)")
+        self.step("opcoes", "click(manage)", "visible(roles)")
+        self.step("janela-760", "click(roles)",
+                  "compact() && visible(account) && inside(account,more) && "
+                  "account.textContent.includes('Codex · Conta do Studio')")
+        self.step("selecionar", "click(account)",
+                  "!visible(more) && configured() && compact() && inside(chat) && inside(task) && "
+                  "q('#lia-chat-status').innerText.includes('Papéis globais atualizados')")
         self.stage = "mensagem"
         self.message("chat", "Vamos preparar um guia")
-        self.step("mensagem", None, "has('Podemos montar o guia.') && has('Concluída')")
-        self.step("conversa-760", None,
-                  "innerWidth<=760 && innerHeight<=700 && (()=>{"
-                  "const r=last.querySelector('.chat-copy').getBoundingClientRect(), "
-                  "s=q('#lia-chat-scroll').getBoundingClientRect();"
-                  "return r.top>=s.top && r.bottom<=s.bottom && s.height>=innerHeight*.42 && "
-                  "s.bottom<=input.getBoundingClientRect().top && send.getBoundingClientRect().bottom<=innerHeight;})()")
-        self.window.resize(1280, 850)
+        # Só completed oculta o título de estado. A resposta pode chegar antes do aceite.
+        self.step("mensagem", None, "completed('Podemos montar o guia.') && send.textContent==='Enviar'")
+        self.step("conversa-760", None, "compact() && inChat(reply)")
         self.stage = "tarefa-longa"
         self.message("task", "Aguarde o cancelamento de teste")
-        self.step("tarefa-longa", None, "has('Trabalhando') && find('button','Cancelar tarefa')")
-        self.step("cancelar", "click(find('button','Cancelar tarefa'))", "has('Cancelada') && !find('button','Cancelar tarefa')")
+        self.step("tarefa-longa", None, "compact() && has('Trabalhando') && inChat(action('Cancelar tarefa')) && "
+                  "visible(send) && send.textContent==='Parar' && send.title.includes('Aguarde o cancelamento de teste')")
+        self.step("cancelar", "click(action('Cancelar tarefa'))",
+                  "has('Cancelada') && !find('button','Cancelar tarefa') && send.textContent==='Enviar'")
+        self.window.resize(1280, 850)
         self.stage = "pedido"
         self.message("task", "Escreva o guia de teste")
-        self.step("plano", None, "has('Criar guia.md') && has('Plano do Principal') && "
-                  "find('button','Autorizar e iniciar') && decisionVisible()")
-        self.step("autorizar", "click(find('button','Autorizar e iniciar'))",
+        self.step("plano", None, "innerWidth>760 && has('Criar guia.md') && has('Plano do Principal') && "
+                  "action('Autorizar e iniciar') && action('Ajustar') && decisionVisible()")
+        self.window.resize(760, 700)
+        self.step("plano-760", None, "compact() && action('Autorizar e iniciar') && action('Ajustar') && actionsVisible()")
+        self.step("autorizar", "click(action('Autorizar e iniciar'))",
                   "has('Trabalhando') || has('Na fila') || has('Verificando alterações')")
-        self.step("andamento", None, "has('Aguardando aceite') && has('guia.md') && decisionVisible()")
-        self.step("diff", "click(find('.chat-result summary','Ver alterações'))",
-                  "find('.chat-result details[open] pre','+# Atlas')")
-        self.step("aceite", "click(find('button','Aceitar entrega'))", "has('Concluída') && has('Guia criado.')")
+        self.step("andamento", None, "compact() && has('Aguardando aceite') && has('guia.md') && "
+                  "action('Aceitar entrega') && actionsVisible()")
+        self.window.resize(1280, 850)
+        self.step("entrega-ampla", None, "innerWidth>760 && has('Aguardando aceite') && action('Aceitar entrega') && "
+                  "decisionVisible()")
+        self.step("diff", "click(diff)", "changes")
+        self.step("aceite", "click(action('Aceitar entrega'))",
+                  "completed('Guia criado.') && !find('button','Aceitar entrega') && action('Aplicar ao projeto')")
         project = self.root / "home/Documents/Projetos Lia/Atlas"
         require(tuple(self.consents) == CONFIRMATIONS[:-1] and not (project / "guia.md").exists())
         self.refuse_conflict(project)
-        self.step("aplicar", "click(find('button','Aplicar ao projeto'))",
-                  "has('Aplicada ao projeto') && has('main') && !find('button','Aplicar ao projeto')")
+        self.step("aplicar", "click(action('Aplicar ao projeto'))",
+                  "completed('Guia criado.') && has('Aplicada ao projeto · main') && !find('button','Aplicar ao projeto')")
         require(tuple(self.consents) == CONFIRMATIONS)
         self.check_applied(project)
 

@@ -20,7 +20,7 @@ from app.lia import consent_monitor
 
 
 def prompts():
-    from app.lia import consent_text
+    from app.lia import consent_text, coordination_profiles
 
     profile = "\nPerfil  «Perfil do Studio abc123»\nAgente  «Codex»\nConta  «Conta do Studio»"
     agent = dict(billing="subscription", max_budget_usd=0, timeout_s=60, model="", executable="codex.exe")
@@ -31,10 +31,14 @@ def prompts():
                                      scope=dict(agents=["codex"], engine_actions=[], write_roots=paths),
                                      accounts=[dict(agent="codex", name="Conta do Studio")])
 
+    rows = {"a" * 32: dict(name="Conta do Studio", agent="codex", enabled=True)}
+    before = coordination_profiles.defaults(rows)
+    choice, = before["executors"]
     return {
         "consultar": "Consultar a identidade e a assinatura no cliente oficial?" + profile,
         "adotar": "Vincular a conta com uso exclusivo da assinatura?" + profile +
                   "\nIdentidade  «te…@example.invalid»\nPlano  «plus»",
+        "selecionar": coordination_profiles._role_message(before, dict(chat=choice, coordinator=choice), rows),
         "mensagem": contract([]),
         "autorizar": contract(["guia.md"]),
         "aceite": consent_text.delivery("Aceitar a entrega na branch da tarefa? A branch do projeto ficará intacta.",
@@ -139,7 +143,7 @@ class Supervisor(WindowFixture):
         text = prompts()["aceite"]
         full = text + "\n\nPrévia SHA-256 " + "b" * 64
         deadline = time.monotonic() + 90
-        journey.consents.extend(["consultar", "adotar", "mensagem", "autorizar"])
+        journey.consents.extend(["consultar", "adotar", "selecionar", "mensagem", "autorizar"])
         with self.assertRaises(RuntimeError):
             journey.confirm(17, full, deadline)
         journey.stage = "aceite"
@@ -158,6 +162,14 @@ class Supervisor(WindowFixture):
             other.stage = "aceite"
             with self.assertRaises(RuntimeError):
                 other.confirm(17, full, deadline)
+
+    def test_role_confirmation_binds_both_roles_to_the_adopted_account(self):
+        full = prompts()["selecionar"] + "\n\nPrévia SHA-256 " + "a" * 64
+        h.validate_consent("selecionar", full)
+        for wrong in (full.replace("aaaaaaaa»", "bbbbbbbb»", 1), full.replace("Conta do Studio", "Outra"),
+                      full.replace("Coordenador", "Executores"), full.replace("padrão", "alto")):
+            with self.assertRaises(RuntimeError):
+                h.validate_consent("selecionar", wrong)
 
     def test_second_instance_then_restart(self):
         jobs = [Mock() for _ in range(3)]
@@ -265,7 +277,8 @@ class Supervisor(WindowFixture):
             replay.run()
         self.assertEqual(record.call_args.args, ("persistencia",))
         program = "\n".join(c.args[0] for c in window.evaluate_js.call_args_list)
-        self.assertIn("has('Concluída')", program)
+        self.assertIn("completed('Guia criado.')", program)
+        self.assertIn("has('Aplicada ao projeto · main')", program)
         self.assertIn("has('Guia criado.')", program)
         for operation in ("fetch(", "/api/", "click(send)", "document.cookie", "localStorage"):
             self.assertNotIn(operation, program)
@@ -307,11 +320,13 @@ class Supervisor(WindowFixture):
                     scripts = [c.args[0].split("return !!(")[-1] for c in window.evaluate_js.call_args_list]
                     self.assertTrue(any("Plano do Principal" in s and "decisionVisible()" in s for s in scripts))
                     self.assertTrue(any("Aguardando aceite" in s and "decisionVisible()" in s for s in scripts))
+                    for label in ("Autorizar e iniciar", "Aceitar entrega"):
+                        self.assertTrue(any(label in s and "compact()" in s and "actionsVisible()" in s for s in scripts))
                     self.assertTrue(any("click(" in s and "Cancelar tarefa" in s for s in scripts))
                 expected = [
-                    "abrir", "segunda-recusada", "contas", "adotar", "nome", "criar", "janela-760",
+                    "abrir", "segunda-recusada", "contas", "adotar", "nome", "criar", "mais", "opcoes", "janela-760",
                     "selecionar", "mensagem", "conversa-760", "tarefa-longa", "cancelar", "plano",
-                    "autorizar", "andamento", "diff", "aceite"]
+                    "plano-760", "autorizar", "andamento", "entrega-ampla", "diff", "aceite"]
                 self.assertEqual([item.args[0] for item in record.call_args_list],
                                  expected if missing == "aceite" else expected + ["conflito", "aplicar"])
                 window.resize.assert_any_call(760, 700)

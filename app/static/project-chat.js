@@ -454,9 +454,16 @@ window.LiaConversation = (() => {
       lastEnd = end();
       jump.hidden = !cards.size || atEnd();
     }
-    function followReply(reply) {
+    function followReply(reply, article) {
       let target = end();
-      if (reply) {
+      if (article && ["proposed", "review"].includes(article.turn.state)) {
+        // Mantenha o pedido junto da decisão quando couber. Se o pedido
+        // for longo, priorize o título e as ações, mesmo após redimensionar.
+        const start = article.getBoundingClientRect().top;
+        const heading = article.heading.getBoundingClientRect();
+        const top = heading.bottom - start <= scroll.clientHeight ? start : heading.top;
+        target = Math.min(target, Math.floor(scroll.scrollTop + top - scroll.getBoundingClientRect().top));
+      } else if (reply) {
         // Uma resposta maior que a área visível deve parar na primeira linha.
         const offset = reply.getBoundingClientRect().top - scroll.getBoundingClientRect().top;
         target = Math.min(target, scroll.scrollTop + Math.max(0, offset));
@@ -885,7 +892,7 @@ window.LiaConversation = (() => {
         } catch (error) {
           if (!cancelling) throw error;
         } finally {
-          if (cancel) cancel.hidden = true;
+          if (cancel) cancel.remove();
           pendingCancel = null;
           if (cancelling) await cancelling;
           if (notice && current()) article.heading.append(note(notice));
@@ -1042,7 +1049,7 @@ window.LiaConversation = (() => {
         article.details.append(note("Commit " + turn.application.commit));
       if (card.lastElementChild !== article.footer) card.append(article.footer);
       if (!history) sync();
-      if (follow) followReply(turn.answer !== before.answer ? article.reply : null);
+      if (follow) followReply(turn.answer !== before.answer ? article.reply : null, article);
       else if (!history) syncJump();
     }
 
@@ -1108,7 +1115,7 @@ window.LiaConversation = (() => {
       if (current() && window.ResizeObserver) {
         const observer = new window.ResizeObserver(entries => {
           if (!current()) return observer.disconnect();
-          if (cards.size && atEnd() && entries.some(entry => entry.target === scroll)) followReply();
+          if (cards.size && atEnd() && entries.some(entry => entry.target === scroll)) followReply(null, log.lastElementChild);
           else syncJump();
         });
         observer.observe(scroll);
