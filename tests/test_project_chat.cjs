@@ -44,7 +44,7 @@ const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
 async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
-  respond, code = source, share, selection, suspended, warning, confirm = () => true, replyHeight = 0, initialTop = 250,
+  respond, code = source, share, selection, suspended, warning, recovery, confirm = () => true, replyHeight = 0, initialTop = 250,
   state = {draft: "Organize"}} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
@@ -111,7 +111,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     if (url.endsWith("/probe")) return {models: ["Exemplo"]};
     if (url.endsWith("/diff")) return {diff: "+<script>"};
     if (url !== "/api/projects/p/conversation") throw Error(url);
-    if (method === "GET") return {turns, share, selection, suspended, warning};
+    if (method === "GET") return {turns, share, selection, suspended, warning, recovery};
     if (data.action === "suspend_selection") return {suspended: true};
     if (data.action === "selection") return {selection: data.selection};
     if (data.action === "context") return {share: data.share};
@@ -127,7 +127,8 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
   }), getElementById: id => ({
     "lia-chat-options": options, "lia-chat-more": more, "project-conversation": root, "lia-chat-scroll": scroll, "lia-chat-send": send, "lia-chat-prompt": input})[id]};
   const copies = [];
-  vm.runInNewContext(code, {window, api, URL, navigator: {clipboard: {writeText: text => copies.push(text)}},
+  vm.runInNewContext(code, {window, api, URL, renderProject: pid => calls.push(["reopen", pid]),
+    navigator: {clipboard: {writeText: text => copies.push(text)}},
     crypto: {randomUUID: () => "abc"}, document,
     setTimeout: fn => setImmediate(fn), Option: class extends Node {
       constructor(label, value) { super("option"); this.value = value; this.textContent = label; }
@@ -377,6 +378,38 @@ test("A conta selecionada configura os papéis pela janela, sem trocar o provedo
   assert.deepEqual(updates[0], ["PUT", "/api/preferences/roles", {
     version: 1, revision: "rev", roles: {chat: principal, coordinator: principal, executors: [principal]}
   }, undefined]);
+});
+
+test("Reenvio de chat em modo tarefa exige a confirmação da conta efetiva", async () => {
+  const selection = {...principal, account_id: "b", model: "beta", effort: "high"};
+  for (const allow of [false, true]) {
+    const questions = [];
+    const v = await fixture({selection, confirm: text => { questions.push(text); return allow; },
+      turns: [{id:"old", kind:"chat", principal, message:"Repita", state:"blocked", card:"a"}],
+      respond: (_, item) => ({...item, id:"new"})});
+    await v.find("Pedir tarefa").click();
+    assert.ok(v.find("Oficina · Modelo padrão · Esforço padrão"));
+    await v.find("Tentar de novo").click();
+    assert.match(questions[0], /Revisão · beta · Alto/);
+    assert.ok(v.find("Revisão · beta · Alto"));
+    assert.deepEqual(v.calls.filter(c => c[0] === "POST").map(c => c[2]),
+      allow ? [{id:"old", action:"retry", card:"a", selection}] : []);
+    assert.equal(v.input.value, "Organize");
+  }
+});
+
+test("Recuperar mensagens exige confirmação e reabre o projeto sem reenviar", async () => {
+  for (const allow of [false, true]) {
+    const v = await fixture({warning:"Mensagem inválida.", recovery:{revision:"rev", invalid:1},
+      turns:[{id:"ok", kind:"chat", message:"Pergunta", state:"working", run_id:"run", card:"a"}],
+      confirm: text => allow && /original/.test(text), respond: () => ({recovered:true})});
+    assert.ok(v.send.disabled);
+    await v.find("Recuperar mensagens válidas").click();
+    assert.deepEqual(v.calls.slice(1), allow ? [
+      ["POST", "/api/projects/p/conversation", {action:"recover", revision:"rev", confirm:true}, undefined],
+      ["reopen", "p"]] : []);
+    assert.ok(v.send.disabled);
+  }
 });
 
 test("O histórico parcial permanece visível e não inicia operações", async () => {

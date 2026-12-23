@@ -39,11 +39,12 @@ def history(store, pid):
             share = store.read_structured(pid, runs.CONTEXT).get("share")
         except StorageError:
             # Sem uma escolha confiável, só exiba as mensagens. Não migre nem selecione outra conta.
-            rows, _ = runs.open_history(store, pid, None)
+            rows, _, _ = runs.open_history(store, pid, None)
             return {"turns": [public(pid, row) for row in rows.values()], "suspended": True,
                     "warning": "Não foi possível ler as escolhas da conversa. Confira Dados locais."}
-        rows, warning = runs.open_history(store, pid, metadata)
+        rows, warning, recovery = runs.open_history(store, pid, metadata)
         return {"turns": [public(pid, row, metadata) for row in rows.values()],
+                **({"recovery": recovery} if recovery else {}),
                 **({"warning": warning} if warning else {}),
                 "share": share,
                 "selection": metadata.get("selection"), "suspended": metadata.get("suspended", False)}
@@ -252,6 +253,13 @@ def _launch(store, pid, turn, target):
 
 def transition(store, pid, body, window):
     action, key = body.get("action"), body.get("id")
+    if action == "recover" and set(body) == {"action", "revision", "confirm"}:
+        with store.stage_lock:
+            if not window or body["confirm"] is not True or (store.get_entry(pid) or {}).get("archived", True):
+                raise StorageError("Confirme a recuperação na conversa de um projeto ativo.")
+            store.read_structured(pid, runs.METADATA)
+            store.read_structured(pid, runs.CONTEXT)
+            return store.recover_conversation(pid, body["revision"])
     if (action == "selection" and set(body) == {"action", "selection", "previous"} or
             action == "suspend_selection" and set(body) == {"action", "previous"} and body["previous"]):
         with store.stage_lock:

@@ -981,14 +981,21 @@ window.LiaConversation = (() => {
         label.textContent = states[turn.state];
         label.hidden = !label.textContent;
       }
-      const action = (text, key, primary) => button(text, () => {
+      const action = (text, key, primary) => button(text, async () => {
         if (key === "adjust") return replaceDraft(article.turn, true);
         if (key === "retry") {
+          mode = turn.kind === "task" ? "task" : "chat";
+          sync();
           if (turn.kind === "chat" && localModel && ["blocked", "cancelled"].includes(turn.state))
             return sendMessage(turn.message);
           const selection = turn.kind === "task" ? coordinator : principal;
-          if (!selection) throw Error("Escolha uma conta disponível para tentar de novo.");
-          return submit({action: key, id, card: article.revision, selection});
+          if (!selection || (mode === "chat" && localModel) || (mode === "task" && !canTask))
+            throw Error("Escolha uma conta disponível para tentar de novo.");
+          const card = article.revision;
+          if (!await LiaV2.confirm("Reenviar o pedido?", "Reenviar",
+            "O pedido será enviado por " + summaryFor(selection) + ". Uma autorização anterior pode permitir o início imediato.")) return;
+          if (!current() || article.revision !== card) return;
+          return submit({action: key, id, card, selection});
         }
         return submit({action: key, id, card: article.revision});
       }, primary);
@@ -1158,6 +1165,26 @@ window.LiaConversation = (() => {
         busy = true;
         sharing.hidden = true;
         for (const article of cards.values()) article.buttons.hidden = true;
+        if (data.recovery) {
+          const recover = LiaV2.button("Recuperar mensagens válidas");
+          recover.onclick = async () => {
+            if (recover.disabled || !current()) return;
+            recover.disabled = true;
+            try {
+              const accepted = await LiaV2.confirm("Recuperar a conversa?", "Recuperar",
+                "O Studio guardará uma cópia do histórico original nos dados internos do projeto. " +
+                "A conversa será reaberta apenas com as mensagens válidas. Mensagens ilegíveis: " + data.recovery.invalid + ".");
+              if (!accepted || !current()) return;
+              await api("POST", path, {action: "recover", revision: data.recovery.revision, confirm: true});
+              if (current()) await renderProject(pid);
+            } catch (error) {
+              if (current()) status.textContent = "Não foi possível recuperar a conversa. " + error.message;
+            } finally {
+              recover.disabled = false;
+            }
+          };
+          controls.parentElement.append(recover);
+        }
         sync();
         return;
       }

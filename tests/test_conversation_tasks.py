@@ -187,6 +187,92 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(self.backup.read_bytes(), legacy)
         self.assertEqual(json.loads(self.path.read_bytes()), json.loads(self.original))
 
+    def test_future_version_with_extra_fields_cannot_be_restored_over(self):
+        for name in (runs.METADATA, runs.NAME):
+            path = self.path.with_name(name)
+            raw = b'{"schema_version":3,"data":{},"future":true}'
+            path.write_bytes(raw)
+            path.with_suffix(".json.bak").write_bytes(b'{"schema_version":2,"data":{}}')
+            issue = next(i for i in self.store.inspect_json_issues() if i["name"] == name)
+            self.assertFalse(issue["backup_available"])
+            with self.assertRaisesRegex(StorageError, "versão futura"):
+                self.store.recover_json(name, self.pid, confirm=True)
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_invalid_card_does_not_hide_other_messages(self):
+        row = dict(self.data["data"]["1"*32], id="9"*32, state="blocked")
+        for bad in (dict(row, reason="OVERFLOW"), dict(row, reason=1),
+                    dict(row, principal=dict(row["principal"], model="OVERFLOW")), dict(row, reason="\ud800")):
+            self.data["data"][row["id"]] = bad
+            raw = json.dumps(self.data).replace('"OVERFLOW"', '1e999').encode()
+            self.path.write_bytes(raw)
+            view = self.reopen()
+            self.assertEqual(len(view["turns"]), 4)
+            self.assertIn("warning", view)
+            self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_confirmed_recovery_preserves_original_and_active_requests(self):
+        row = self.data["data"]["1"*32]
+        row.update(state="working")
+        self.data["data"]["9"*32] = {}
+        original = self.with_context()
+        self.backup.write_bytes(self.original)
+        view = self.reopen()
+        self.assertEqual(view["recovery"]["invalid"], 1)
+        request = dict(action="recover", revision=view["recovery"]["revision"], confirm=True)
+        for body, window in ((dict(request, confirm=False), True), (request, None), (dict(request, revision="old"), True)):
+            with self.assertRaises(StorageError):
+                tasks.transition(self.store, self.pid, body, window)
+            self.assertEqual(self.path.read_bytes(), original)
+        with patch.object(self.store, "_atomic_write", side_effect=OSError("disco cheio")):
+            with self.assertRaises((StorageError, OSError)):
+                tasks.transition(self.store, self.pid, request, True)
+        self.assertEqual(self.path.read_bytes(), original)
+        result = tasks.transition(self.store, self.pid, request, True)
+        self.assertEqual(self.path.with_name(result["preserved"]).read_bytes(), original)
+        self.assertEqual(self.backup.read_bytes(), self.original)
+        with self.assertRaises(StorageError):
+            tasks.transition(self.store, self.pid, request, True)
+        clean = self.reopen()
+        self.assertNotIn("warning", clean)
+        # A retirada de context muda a revisão do cartão, como na migração normal.
+        expected = []
+        for key, item in self.data["data"].items():
+            if "id" in item:
+                migrated = {k: v for k, v in item.items() if k != "context"}
+                expected.append(dict(tasks.public(self.pid, migrated), context=item["context"]))
+        self.assertEqual(clean["turns"], expected)
+        with patch.object(runs, "refresh", side_effect=lambda s, p, t: t.update(state="queued")):
+            updated = tasks.transition(self.store, self.pid, dict(action="refresh", id=row["id"]), True)
+        self.assertEqual(updated["state"], "queued")
+        with patch.object(tasks, "_cancel") as cancel:
+            tasks.transition(self.store, self.pid, dict(action="cancel", id=row["id"], card=updated["card"]), True)
+            cancel.assert_called_once()
+        with patch.object(tasks.local_model_chat, "chat", return_value={"answer": "Resposta de teste"}) as chat:
+            sent = tasks.transition(self.store, self.pid, dict(action="message", id="5"*32, message="Teste",
+                                    selection="fixture", kind="local", confirm=True), True)
+            self.assertEqual(sent["state"], "completed")
+            chat.assert_called_once()
+        self.assertEqual(self.reopen()["turns"][-1], sent)
+        self.assertEqual(self.path.with_name(result["preserved"]).read_bytes(), original)
+
+    def test_recovery_cannot_replace_a_concurrent_edit(self):
+        self.data["data"]["9"*32] = None
+        original = json.dumps(self.data).encode()
+        self.path.write_bytes(original)
+        revision = self.reopen()["recovery"]["revision"]
+
+        def replace_on_write(path, committed):
+            if path == self.path and not committed:
+                self.path.write_bytes(self.original)
+
+        self.store.set_write_hook(replace_on_write)
+        with self.assertRaises(StorageError):
+            tasks.transition(self.store, self.pid, dict(action="recover", confirm=True, revision=revision), True)
+        self.assertEqual(self.path.read_bytes(), self.original)
+        saved, = self.path.parent.glob("conversation.json.corrupt-*")
+        self.assertEqual(saved.read_bytes(), original)
+
     def test_bad_row_does_not_hide_good_rows_or_allow_overwrite(self):
         self.with_context()
         for invalid in (None, {"future": True}, dict(self.data["data"]["1"*32], id="9"*32, principal=[])):

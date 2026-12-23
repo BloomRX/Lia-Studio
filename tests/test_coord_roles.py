@@ -523,6 +523,51 @@ class Roles(Fixture):
     def dates(self):
         return json.loads((self.store.projects_dir / registry.DECLARATIONS).read_text(encoding="utf-8"))["dates"]
 
+    def test_edit_cannot_erase_inline_date_after_failed_migration(self):
+        data = self.store.read_structured_global(registry.NAME)
+        stamp = "2026-10-01T11:50:00+00:00"
+        data["accounts"][self.first]["declared_at"] = stamp
+        self.store.write_structured_global(registry.NAME, data)
+        original = (self.root / registry.NAME).read_bytes()
+        with patch.object(registry, "_declarations", return_value=None):
+            self.assertEqual(registry._load(self.store)["accounts"][self.first]["declared_at"], stamp)
+            with self.assertRaisesRegex(StorageError, "datas"):
+                self.allow(self.external, enabled=False)
+            self.assertEqual((self.root / registry.NAME).read_bytes(), original)
+        self.allow(self.external, enabled=False)
+        self.assertEqual(self.dates()[self.first], stamp)
+
+    def test_cli_references_hide_paths_and_resolve_only_current_candidates(self):
+        from app import server
+        with patch("app.lia.project_folders.inside_worktree", return_value=False):
+            pid = self.store.create_project("Atlas", project_type="app")["id"]
+        handler = SimpleNamespace(server=SimpleNamespace(server_address=("127.0.0.1", 0)),
+                                  client_address=("127.0.0.1", 0))
+        self.enterContext(patch.object(server, "storage", self.store))
+        Path(self.clis["codex"]).chmod(0o700)
+        other = self.temp / "other" / "codex.exe"
+        other.parent.mkdir()
+        other.touch(mode=0o700)
+        agent = dict(executable=str(other), billing="subscription", max_budget_usd=1, timeout_s=120, model="")
+        config = dict(enabled=False, agents={"codex":agent}, edit_roots=[], read_roots=[])
+        self.store.write_history(pid, agent_runtime.CONFIG, config)
+        with (patch.object(registry, "_cli_version", return_value=None),
+              patch.object(agent_runtime, "_npm_executables", return_value=[])):
+            public = server.api_projects(handler, pid, ["agent-runtime"], "GET", {}, {})
+        self.assertNotIn(self.temp.name, json.dumps(public))
+        cli = public["codex_cli"]
+        self.assertNotEqual(cli["configured"]["ref"], cli["detected"]["ref"])
+        self.assertEqual(public["agents"]["codex"]["executable"], cli["configured"]["ref"])
+        ref = public["candidates"]["codex"]
+        self.assertEqual(ref, cli["detected"]["ref"])
+        body = dict(config, confirm=True, agents={"codex":dict(agent, executable=ref)})
+        with patch.object(agent_runtime, "discover_clis", return_value={}), self.assertRaises(StorageError):
+            agent_runtime.save_config(self.store, pid, body)
+        saved = server.api_projects(handler, pid, ["agent-runtime"], "PUT", body, {})
+        self.assertEqual(saved["agents"]["codex"]["executable"], ref)
+        self.assertNotIn(self.temp.name, json.dumps(saved))
+        self.assertEqual(agent_runtime.get_contract(self.store, pid)["agents"]["codex"]["executable"], self.clis["codex"])
+
     def test_development_registry_migration(self):
         data = self.store.read_structured_global(registry.NAME)
         stamp = "2026-10-01T11:50:00+00:00"

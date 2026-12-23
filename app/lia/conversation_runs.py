@@ -57,10 +57,16 @@ def validate(history, *, entries=None):
                 _validate_context(turn["context"])
             if any(not isinstance(turn[k], dict) for k in ("principal", "executor", "application", "pending") if k in turn):
                 raise ValueError
-            if "answer" in turn and type(turn["answer"]) is not str:
+            if any(type(turn[k]) is not str for k in ("answer", "reason", "model", "stat", "branch", "run_id",
+                                                     "principal_run", "diff_sha256") if k in turn):
                 raise ValueError
-            if "files" in turn and not isinstance(turn["files"], list):
+            if "files" in turn and (not isinstance(turn["files"], list) or any(type(f) is not str for f in turn["files"])):
                 raise ValueError
+            for role in ("principal", "executor"):
+                if role in turn and any(type(value) is not str for value in turn[role].values()):
+                    raise ValueError
+            # O cartão e a resposta HTTP precisam ser serializáveis mesmo com dados aninhados.
+            json.dumps(turn, ensure_ascii=False, allow_nan=False).encode("utf-8")
             if turn["state"] == "completed":
                 if turn["kind"] != "local" and type(turn["principal"]["agent"]) is not str:
                     raise ValueError
@@ -104,9 +110,7 @@ def validate(history, *, entries=None):
         raise StorageError("Histórico da conversa inválido. Confira a integridade em Dados locais.") from None
 
 
-def open_history(store, pid, metadata):
-    """Uma linha ilegível impede a regravação, mas não a consulta das demais."""
-    history, original = store.conversation_snapshot(pid)
+def readable_rows(history, original):
     valid = {}
     for key, turn in history.items():
         try:
@@ -114,8 +118,18 @@ def open_history(store, pid, metadata):
         except StorageError:
             continue
         valid[key] = turn
+    invalid = len(history) - len(valid)
+    if invalid and valid and all("retry_id" not in t or t["retry_id"] in valid for t in valid.values()):
+        return valid, {"revision": digest(original), "invalid": invalid}
+    return valid, None
+
+
+def open_history(store, pid, metadata):
+    """Uma linha ilegível impede a regravação, mas não a consulta das demais."""
+    history, original = store.conversation_snapshot(pid)
+    valid, recovery = readable_rows(history, original)
     if len(valid) != len(history):
-        return valid, "Algumas mensagens não puderam ser lidas. O histórico foi preservado. Confira Dados locais."
+        return valid, "Algumas mensagens não puderam ser lidas. O histórico foi preservado. Confira Dados locais.", recovery
     legacy = {k: t["context"] for k, t in history.items() if "context" in t}
     if legacy and metadata is not None:
         turns = metadata.setdefault("turns", {})
@@ -126,7 +140,7 @@ def open_history(store, pid, metadata):
                 details["context"] = counts
                 changed = True
             elif details["context"] != counts:
-                return valid, "Há duas contagens diferentes para uma mensagem. O histórico foi preservado."
+                return valid, "Há duas contagens diferentes para uma mensagem. O histórico foi preservado.", None
         # Primeiro copie os contadores. Uma interrupção deixa a operação repetível.
         try:
             if changed:
@@ -134,9 +148,9 @@ def open_history(store, pid, metadata):
             clean = {k: {f: v for f, v in t.items() if f != "context"} for k, t in history.items()}
             store.migrate_conversation(pid, clean, original)
         except (StorageError, OSError):
-            return valid, "Não foi possível atualizar o histórico. Confira Dados locais antes de continuar."
-        return clean, None
-    return valid, None
+            return valid, "Não foi possível atualizar o histórico. Confira Dados locais antes de continuar.", None
+        return clean, None, None
+    return valid, None, None
 
 
 def save(store, pid, turn):

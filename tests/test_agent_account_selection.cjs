@@ -40,7 +40,7 @@ const nodes = root => [root, ...root.children.filter(item => item instanceof Ele
 const text = root => (root.textContent || "") + root.children.map(child => child instanceof Element ? text(child) : child).join("");
 
 async function fixture(accounts = rows, runs = [prior], archived = false, startError = null, {
-  preferences = new Map(), approvals = [{action: "development_scope", state: "approved"}],
+  runtimeConfig = {}, preferences = new Map(), approvals = [{action: "development_scope", state: "approved"}],
   continueError = null, modules = [], pid = "project", queueDelegation = false, confirmAction = () => true,
   tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]], game = true, consent,
 } = {}) {
@@ -65,7 +65,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
         data = {accounts: liveAccounts};
       } else if (url.endsWith("/agent-runtime") && method === "PUT" && consent && !body.consent_id) {
         data = {state: "preview", action: "runtime_config", subject_digest: "digest"};
-      } else if (url.endsWith("/agent-runtime")) data = {revision: "rev", enabled: true, agents: {}};
+      } else if (url.endsWith("/agent-runtime")) data = {revision: "rev", enabled: true, agents: {}, ...runtimeConfig};
       else if (url.endsWith("/approvals")) data = {requests: approvals};
       else if (url.endsWith("/agent-runs/prior/continue") && method === "POST") {
         if (continueError) return {ok: false, status: 409, json: async () => continueError};
@@ -124,6 +124,18 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
 }
 
 (async () => {
+  const configured = {path:"codex.exe", ref:"cli:old"};
+  const detected = {path:"codex.exe", ref:"cli:new"};
+  const panel = await fixture(rows, [], false, null, {runtimeConfig:{
+    agents:{codex:{executable:configured.ref}}, candidates:{codex:detected.ref}, codex_cli:{configured, detected}
+  }});
+  const change = panel.button("Usar o Codex detectado");
+  assert.equal(change.hidden, false);
+  await panel.button("Aprovar e salvar contrato").onclick();
+  change.onclick();
+  await panel.button("Aprovar e salvar contrato").onclick();
+  assert.deepEqual(panel.requests.filter(r => r.method === "PUT").map(r => r.body.agents.codex.executable),
+    [configured.ref, detected.ref]);
   for (const denied of [false, true]) {
     const contract = await fixture(rows, [], false, null, {consent: async pending => {
       assert.equal(pending.action, "runtime_config");

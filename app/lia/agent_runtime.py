@@ -196,19 +196,27 @@ def get_contract(storage, pid) -> dict:
     return {**cfg, "revision": _revision(cfg)}
 
 
+def public_config(cfg):
+    if "agents" not in cfg:  # prévia de consentimento
+        return cfg
+    return {**cfg, "agents": {
+        agent: {**item, "executable": agent_accounts.cli_ref(agent, item["executable"])}
+        for agent, item in cfg["agents"].items()}}
+
+
 def get_config(storage, pid) -> dict:
     cfg = get_contract(storage, pid)
     candidates = discover_clis()
     configured = cfg["agents"].get("codex", {}).get("executable")
     installed = candidates.get("codex")
     recognized = configured == installed or configured in set(_npm_executables("codex"))
-    return {**cfg, "candidates": candidates,
+    return {**public_config(cfg), "candidates": {a: agent_accounts.cli_ref(a, path) for a, path in candidates.items()},
             "codex_cli": {"detected": agent_accounts.cli_info("codex", installed),
                           "configured": agent_accounts.cli_info("codex", configured, inspect_version=recognized)},
             "warning": "Execução real usa conta/custos do CLI do Dev; não é sandbox."}
 
 
-def prepare_config(data) -> dict:
+def prepare_config(data, *, resolve_cli=None) -> dict:
     required = {"enabled", "agents", "edit_roots", "read_roots", "confirm"}
     if type(data) is not dict or not required <= data.keys() or data.keys() - (required | {"parallel_edits"}):
         raise StorageError("confirme o contrato do Agent Runtime (executáveis, orçamento, tempo)")
@@ -219,6 +227,8 @@ def prepare_config(data) -> dict:
     _config_valid(cfg)
     cfg["agents"] = {agent: dict(item) for agent, item in cfg["agents"].items()}
     for agent, item in cfg["agents"].items():
+        if resolve_cli and item["executable"].startswith("cli:"):
+            item["executable"] = resolve_cli(agent, item["executable"])
         exe = godot._executable(item["executable"])
         if exe.name.casefold() != AGENTS[agent]:
             raise StorageError(f"o executável de {agent} deve se chamar {AGENTS[agent]}")
@@ -234,7 +244,16 @@ def prepare_config(data) -> dict:
 
 
 def save_config(storage, pid, data, *, consent=None) -> dict:
-    cfg = prepare_config(data)
+    def resolve_cli(agent, ref):
+        configured = get_contract(storage, pid)["agents"].get(agent, {}).get("executable")
+        if configured and agent_accounts.cli_ref(agent, configured) == ref:
+            return configured
+        detected = discover_clis().get(agent)
+        if detected and agent_accounts.cli_ref(agent, detected) == ref:
+            return detected
+        raise StorageError("O executável mudou. Reabra o painel e confira a escolha.")
+
+    cfg = prepare_config(data, resolve_cli=resolve_cli)
     with storage.stage_lock:
         entry = storage.get_entry(pid)
         if not entry or entry.get("archived"):

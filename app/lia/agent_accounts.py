@@ -185,6 +185,12 @@ def _save(storage, data, *, migrating=False):
     # Writers take stage_lock before _LOCK, as development_policy does.
     # The structured write reenters stage_lock while both are held.
     validate(data)
+    if not migrating:
+        # _load permite consulta após falha de migração. Uma edição, inclusive
+        # a remoção da conta, não pode apagar a única cópia da data.
+        current = storage.read_structured_global(NAME)
+        if current and any("declared_at" in row for row in current["accounts"].values()):
+            raise StorageError("Não foi possível salvar as datas das contas. Confira Dados locais antes de editar.")
     registry = {"accounts": {}}
     dates = {}
     for aid, row in data["accounts"].items():
@@ -458,12 +464,22 @@ def _cli_version(executable, stamp):
     return match.group() if match else None
 
 
+_CLI_REF_KEY = os.urandom(32)
+
+
+def cli_ref(agent, executable):
+    """Identifica o executável apenas durante a sessão do servidor."""
+    identity = [agent, os.path.normcase(executable), _executable_stamp(validate_executable(agent, executable))]
+    return "cli:" + hmac.new(_CLI_REF_KEY, json.dumps(identity).encode(), hashlib.sha256).hexdigest()
+
+
 def cli_info(agent, executable, *, inspect_version=True):
     valid = validate_executable(agent, executable)
     if not executable:
         return None
     version = _cli_version(valid, _executable_stamp(valid)) if valid and inspect_version else None
-    info = {"path": Path(str(executable).replace("\\", "/")).name, "version": version, "available": valid is not None}
+    info = {"path": Path(str(executable).replace("\\", "/")).name, "ref": cli_ref(agent, executable),
+            "version": version, "available": valid is not None}
     if agent == "codex":
         minimum = CODEX_GPT62_MIN_VERSION
         match = _CLI_VERSION.fullmatch(version) if version else None

@@ -238,13 +238,13 @@ def _decode_json(text: str, name: str, *, display_only=False) -> Any:
             type(raw) is not dict or set(raw) != {"schema_version", "data"}):
         raise StorageError("estrutura inválida nas preferências de agentes")
     if isinstance(raw, dict) and "schema_version" in raw:
-        if name in ("conversation.json", "conversation_metadata.json") and set(raw) != {"schema_version", "data"}:
-            raise StorageError("Formato de conversa desconhecido. Confira Dados locais.")
         if name == PREFERENCES_FILE and raw["schema_version"] == SCHEMA_VERSION and set(raw) != {"schema_version", "data"}:
             raise StorageError("estrutura inválida nas preferências gerais")
         version = EXTERNAL_ACCOUNTS_VERSION if _external_accounts(name, raw.get("data")) else SCHEMA_VERSION
         if type(raw.get("schema_version")) is not int or raw["schema_version"] != version or "data" not in raw:
             raise StorageError(f"versão ou formato incompatível em {name}")
+        if name in ("conversation.json", "conversation_metadata.json") and set(raw) != {"schema_version", "data"}:
+            raise StorageError("Formato de conversa desconhecido. Confira Dados locais.")
         raw = raw["data"]
     elif _external_accounts(name, raw):
         raise StorageError("perfis externos exigem a versão compatível do cadastro de contas")
@@ -1435,6 +1435,28 @@ class Storage:
     def migrate_conversation(self, project_id, history, original):
         self._authorize_write(project_id)
         self._write_json(self.project_path(project_id) / "conversation.json", history, expected=original)
+
+    @_under_stage_lock
+    def recover_conversation(self, project_id, revision):
+        """Preserva a versão danificada fora do backup rotativo antes de trocar o arquivo ativo."""
+        from . import conversation_runs as runs
+        self._authorize_write(project_id)
+        path = self.project_path(project_id) / runs.NAME
+        history, original = self.conversation_snapshot(project_id)
+        valid, recovery = runs.readable_rows(history, original)
+        if not recovery or recovery["revision"] != revision:
+            raise StorageError("O histórico mudou. Reabra a conversa e confira as mensagens.")
+        content = json.dumps({"schema_version": SCHEMA_VERSION, "data": valid}, ensure_ascii=False, indent=2)
+        _decode_json(content, runs.NAME)
+        saved = path.with_name(f"{runs.NAME}.corrupt-{revision}")
+        if saved.is_symlink() or self._backup_path(path).is_symlink():
+            raise StorageError("Recuperação por link simbólico não permitida.")
+        if not saved.exists():
+            self._atomic_write(saved, original, newline="")
+        if saved.read_bytes() != original.encode("utf-8"):
+            raise StorageError("Não foi possível preservar o histórico original.")
+        self._atomic_write(path, content, expected=original)
+        return {"recovered": True, "preserved": saved.name}
 
     def iter_optional_structured(self, name: str):
         """Percorre um índice sob L1, ignorando arquivos indisponíveis por projeto."""

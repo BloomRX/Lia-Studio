@@ -577,7 +577,7 @@ def api_projects(handler, pid: Optional[str], sub: list, method: str, body, quer
             if method == "PUT":
                 _require_policy_owner(handler, pid)
                 consent = _consent(handler, body) if _desktop(handler) else None
-                return agent_runtime.save_config(storage, pid, body, consent=consent)
+                return agent_runtime.public_config(agent_runtime.save_config(storage, pid, body, consent=consent))
         if method == "PUT" and sub == ["agent-runtime", "parallel-edits"]:
             return agent_runtime.set_parallel_edits(storage, pid, body, consent=_consent(handler, body))
         if sub == ["agent-runs"]:

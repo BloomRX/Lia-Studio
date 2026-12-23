@@ -58,12 +58,17 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   const rows = {};
   for (const name of ["claude", "codex"]) {
     const a = agentsCfg[name] || {};
+    const executable = a.executable || cfg.candidates?.[name] || "";
+    const ref = executable.startsWith("cli:") ? executable : null;
     rows[name] = {
       use: h("input", { type: "checkbox", checked: Boolean(agentsCfg[name]) }),
-      exe: h("input", { value: a.executable || (cfg.candidates || {})[name] || "", size: 58 }),
+      ref,
+      exe: h("input", { value: ref ? name + ".exe" : executable, size: 58,
+        title: "Executável do agente. Para trocar, informe o caminho local completo." }),
       billing: h("select", {}, ...BILLING.map(([v, l]) => new Option(l, v, false, (a.billing || "subscription") === v))),
       model: h("input", { value: a.model || "", size: 14, placeholder: name === "claude" ? "ex.: haiku" : "padrão" }),
     };
+    rows[name].exe.oninput = () => { rows[name].ref = null; };
   }
   const budget = h("input", { type: "number", min: "0.05", max: "5", step: "0.05", value: (agentsCfg.claude || {}).max_budget_usd || 0.25 });
   const timeout = h("input", { type: "number", min: "10", max: "1800", value: (agentsCfg.claude || {}).timeout_s || 150 });
@@ -77,7 +82,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     const agents = {};
     for (const [name, r] of Object.entries(rows)) {
       if (r.use.checked && r.exe.value.trim()) {
-        agents[name] = { executable: r.exe.value.trim(), max_budget_usd: Number(budget.value),
+        agents[name] = { executable: r.ref || r.exe.value.trim(), max_budget_usd: Number(budget.value),
           timeout_s: Number(timeout.value), billing: r.billing.value, model: r.model.value.trim() };
       }
     }
@@ -656,12 +661,13 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   const updateCodex = h("button", {type: "button", className: "ghost", disabled: archived}, "Usar o Codex detectado");
   const detected = cfg.codex_cli?.detected;
   const configured = cfg.codex_cli?.configured;
-  const differentCli = configured && detected && configured.path.toLowerCase() !== detected.path.toLowerCase();
+  const differentCli = configured?.ref && detected?.ref && configured.ref !== detected.ref;
   if (configured) codexNotice.textContent = `Codex do contrato ${configured.version || "· versão indisponível"}.` +
     (configured.outdated ? ` GPT-6.2 exige ${configured.minimum_version} ou superior.` : "") +
     (differentCli ? ` Contas e agentes usa ${detected.version || "outro executável"}.` : "");
   updateCodex.hidden = !differentCli;
   updateCodex.onclick = () => {
+    rows.codex.ref = detected.ref;
     rows.codex.exe.value = detected.path;
     codexNotice.textContent = `Codex ${detected.version || "detectado"} selecionado. Aprove e salve o contrato para aplicar.`;
     save.focus();
