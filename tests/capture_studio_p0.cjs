@@ -356,7 +356,7 @@ async function run(browser, revision, options) {
     if (!preModal) {
       const readScroll = () => page.locator('.v2-scroll').evaluate(el=>el.scrollTop);
       const position = await readScroll();
-      await button('Sugerir rota').click();
+      await button('Sugerir como começar').click();
       assert.equal(await page.getByRole('dialog',{name:'Criar projeto',exact:true}).count(),1);
       await page.locator('#np-suggestion').filter({hasText:'Pedido de brief'}).waitFor();
       assert.equal(await page.locator('dialog[open]').count(),1);

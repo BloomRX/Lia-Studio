@@ -247,7 +247,7 @@ const actionsVisible = () => inChat(title) && heading.querySelectorAll('button')
 // Na largura original conferir também as cópias de pedido, plano e resposta.
 const decisionVisible = () => actionsVisible() && [...last.querySelectorAll('button')].every(inChat);
 const diff = [...(last?.querySelectorAll('.chat-result summary') || [])]
-    .find(e => visible(e) && e.textContent.includes('Ver alterações (diff)'));
+    .find(e => visible(e) && e.textContent === 'Ver alterações');
 const changes = [...(last?.querySelectorAll('.chat-result details[open] pre') || [])]
     .find(e => visible(e) && e.textContent.includes('+# Atlas'));
 const diffVisible = () => {

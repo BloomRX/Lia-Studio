@@ -238,11 +238,31 @@ def copy_coord_fixtures(suite, target):
         shutil.copyfile(path, target / filename)
 
 
+def ui_verifier():
+    """Lia-AgentHub b1cd117. Só o verificador, sem instalar a Skill ou importar o Hub."""
+    member = Path("skills/lia-ui-ux-quality/scripts/verifica_ui.py")
+    if os.environ.get("LIA_TEST_SANDBOX") == "1":
+        source = validate(os.environ) / member.name
+    else:
+        source = REPO / ".agents" / member
+        if not source.exists():
+            # Checkout de revisão autorizado enquanto a Skill aguarda distribuição.
+            source = REPO.parent / "hub-uiux" / member
+    if not source.is_file() or source.resolve(strict=True) != source or source.stat().st_nlink != 1:
+        raise Violation("verifica_ui.py ausente ou redirecionado")
+    data = source.read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(data).hexdigest() != "5ef564856a1a74b62ffbd7d96687920ec4524d52ea7b868014bd3246f067ab29":
+        raise Violation("verifica_ui.py diverge da revisão fixada do Hub")
+    return data
+
+
 @contextmanager
 def fresh(*, alethe=False, suite=None):
     """Uma raiz por check, inclusive para as provas negativas aninhadas."""
     with _temporary_root() as root, _lease(root) as ticket:
         reject_installed_hub(root)
+        if suite == "tests/test_ui_quality.py":
+            (root / "verifica_ui.py").write_bytes(ui_verifier())
         (root / "ports").mkdir()
         env = {key: os.environ[key] for key in (
             "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",

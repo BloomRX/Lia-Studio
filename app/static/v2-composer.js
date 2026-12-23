@@ -9,7 +9,8 @@ function homeComposer() {
   label.htmlFor = input.id;
   label.append(LiaV2.icon("idea"), "Descreva sua ideia");
   const desktop = window.LiaConversation?.desktop;
-  const title = desktop ? "Criar e conversar" : "Sugerir rota";
+  const suggestion = "Sugerir como começar";
+  const title = desktop ? "Criar e conversar" : suggestion;
   const action = LiaV2.button(title, {primary: true, symbol: "next"});
   action.setAttribute("aria-haspopup", "dialog");
   action.setAttribute("aria-keyshortcuts", "Control+Enter Meta+Enter");
@@ -22,7 +23,7 @@ function homeComposer() {
     if (input.value.trim()) suggestStartRoute();
   }
   if (desktop) {
-    const options = LiaV2.button("Sugerir rota");
+    const options = LiaV2.button(suggestion);
     options.setAttribute("aria-haspopup", "dialog");
     options.addEventListener("click", () => suggest(options));
     const heading = document.createElement("div");

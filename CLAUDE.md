@@ -1,5 +1,7 @@
 # Lia Studio — orientação local para Claude Code
 
+Em toda mudança de tela, aplique a Skill [Lia UI/UX Quality](https://github.com/BloomRX/Lia-AgentHub/tree/b1cd117/skills/lia-ui-ux-quality) do Hub com o módulo `conversa-e-agentes`. Siga a [verificação local](docs/RUNNER-GATES.md#qualidade-da-interface) e separe o que foi comprovado na janela real.
+
 Antes de alterar UI/UX, consulte o [manifesto canônico do Stitch Design Hub](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/REVISOES-VISUAIS.md) e confira a revisão da superfície. Siga o [fluxo seletivo](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/TRANSFERENCIA-STITCH.md) para recuperar apenas as referências necessárias. Mantenha designs candidatos isolados até o aceite humano.
 
 - Produto: Lia Studio. `main` é a base canônica da aplicação e da documentação; branches Arena do Studio são temporárias. Preserve o trabalho existente e confira o estado local antes de editar. Não faça merge, release, instalação ou publicação sem autorização específica. Leia `docs/BRANCH-CLEANUP-2026-11-26.md` para a consolidação e `docs/research/README.md` antes de repetir pesquisas históricas.

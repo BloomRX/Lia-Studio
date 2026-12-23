@@ -62,6 +62,7 @@ class Rules(unittest.TestCase):
             ("part9", "project_chat", "tests/test_project_chat.cjs"),
             ("part10", "desktop_flow", "tests/p05/test_desktop_flow.py"),
             ("part10", "homologa_janela", "tests/test_homologa_janela.py"),
+            ("part10", "ui_quality", "tests/test_ui_quality.py"),
         ):
             with self.subTest(suite=key):
                 self.assertIn(key, plan[part]["keys"])

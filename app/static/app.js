@@ -436,7 +436,7 @@ async function suggestStartRoute() {
       ? ` Sugestão: ${result.suggested === "brief" ? "brief para executor" : "preparação guiada"}. Se concordar, selecione essa opção no formulário.`
       : "");
   } catch (e) {
-    if (current()) status.textContent = "Não foi possível sugerir a rota: " + e.message;
+    if (current()) status.textContent = "Não foi possível sugerir como começar. " + e.message;
   }
 }
 async function linkLocalProject() {

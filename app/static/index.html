@@ -39,7 +39,7 @@
   <dialog id="newproj" class="v2 v2-dialog v2-project-dialog v2-create" aria-labelledby="np-title">
     <header>
       <h2 id="np-title">Criar projeto</h2>
-      <button id="np-close" type="button" class="v2 v2-button" aria-label="Fechar">×</button>
+      <button id="np-close" type="button" class="v2 v2-button" aria-label="Fechar" title="Fechar (Esc)">×</button>
     </header>
     <div id="np-body" class="v2-general">
       <p id="np-error" role="alert" hidden></p>
@@ -73,11 +73,11 @@
           <p id="np-route-error" role="alert" hidden>Escolha como você quer começar.</p>
           <label><input type="radio" name="np-route" value="guided" required><span><b>Preparar o projeto comigo</b><small>Organize a ideia, o escopo e as decisões na Etapa 0.</small></span></label>
           <label><input type="radio" name="np-route" value="brief" required><span><b>Preparar um brief para executor</b><small>Crie um texto revisável para outra IA e os mesmos documentos da Etapa 0.</small></span></label>
-          <label id="np-chat" hidden><input type="radio" name="np-route" value="chat"><span><b>Conversar</b><small>Abra o Chat e decida os próximos passos depois.</small></span></label>
+          <label id="np-chat" hidden><input type="radio" name="np-route" value="chat" aria-describedby="route-help"><span><b>Conversar</b><small>Abra o Chat e decida os próximos passos depois.</small></span></label>
         </fieldset>
         <p id="route-help">A preparação e o brief exigem sua aprovação. Nenhum agente é acionado aqui.</p>
         <p id="np-suggestion" role="status" aria-live="polite"></p>
-        <button id="np-suggest" class="v2 v2-button" type="button">Sugerir rota</button>
+        <button id="np-suggest" class="v2 v2-button" type="button">Sugerir como começar</button>
         <details>
           <summary>Vincular projeto local existente</summary>
           <label class="v2 v2-field" for="np-source">Caminho absoluto da raiz Git ou do descritor de engine

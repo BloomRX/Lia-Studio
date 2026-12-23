@@ -67,6 +67,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
         data = {state: "preview", action: "runtime_config", subject_digest: "digest"};
       } else if (url.endsWith("/agent-runtime")) data = {revision: "rev", enabled: true, agents: {}, ...runtimeConfig};
       else if (url.endsWith("/approvals")) data = {requests: approvals};
+      else if (url.endsWith("/agent-runs/prior/diff") && method === "GET") data = {diff: "+<exemplo>"};
       else if (url.endsWith("/agent-runs/prior/continue") && method === "POST") {
         if (continueError) return {ok: false, status: 409, json: async () => continueError};
         data = {run_id: "continued", task_id: "task2"};
@@ -445,7 +446,13 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   assert.equal(archived.button("Retomar sessão"), undefined);
   const generic = await fixture(rows, [{...prior, status: "completed", mode: "edit", review: "accepted",
     result: {diff: {files: ["docs/index.md"]}}}], false, null, {game: false});
-  assert.ok(generic.button("Ver diff"));
+  assert.ok(generic.button("Ver alterações"));
+  await generic.button("Ver alterações").onclick();
+  assert.deepEqual(generic.requests.at(-1), {
+    url: "/api/projects/project/agent-runs/prior/diff", method: "GET", body: undefined,
+  });
+  assert.ok(nodes(generic.root).some(n => n.tagName === "pre" && !n.hidden && n.textContent === "+<exemplo>"));
+  assert.doesNotMatch(text(generic.root), /\bdiff\b/i);
   assert.equal(generic.button("Compilar no worktree"), undefined);
   assert.equal(generic.button("Executar Automation"), undefined);
   const qa = await fixture(rows, [{...prior, status: "completed", mode: "edit", review: "accepted", result: {

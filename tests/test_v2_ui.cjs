@@ -3133,6 +3133,42 @@ test('Criar e abrir sem a sessão desktop exige uma rota e mantém o contrato de
   }
 });
 
+test('A sugestão de início tem o mesmo nome na página e no diálogo', () => {
+  assert.match(index, /id="np-suggest"[^>]*>Sugerir como começar</);
+  assert.match(read('v2-composer.js'), /"Sugerir como começar"/);
+  assert.doesNotMatch(index + read('v2-composer.js') + read('app.js'), /sugerir (?:a )?rota/i);
+  assert.match(index, /id="np-close"[^>]*title="Fechar/);
+  assert.match(index, /name="np-route" value="chat" aria-describedby="route-help"/);
+});
+
+test('Superfícies escuras e foco seguem a Foundation inclusive na interface de compatibilidade', () => {
+  const styles = read('styles.css');
+  const dark = palette(':root');
+  assert.deepEqual([dark.bg, dark.panel, dark.field, dark.hover, dark.active, dark.ink, dark.focus],
+    ['141122', '1c192b', '201d2f', '2b283a', '363245', 'e6dff8', 'ffb1c5']);
+  // As páginas independentes não carregam v2.css. No Studio os dois níveis
+  // precisam resolver os aliases, inclusive com a barra lateral desativada.
+  assert.ok(index.indexOf('/styles.css') < index.indexOf('/v2.css'));
+  assert.match(css, /:root, body\s*\{\s*--bg: var\(--v2-bg\);\s*--panel: var\(--v2-panel\);\s*--panel-2: var\(--v2-field\);/);
+  assert.doesNotMatch(styles.slice(styles.indexOf('* { box-sizing:')), /#[0-9a-f]{6}/i);
+  assert.doesNotMatch(css + styles, /outline-offset:\s*-/);
+  assert.match(css, /outline-offset: var\(--lia-color-focus-offset\)/);
+  assert.match(css, /\.shell-v2 :is\(pre, code\)\s*\{\s*font-family: var\(--lia-font-family-mono\)/);
+  assert.match(styles, /textarea \{[^}]*font-family: var\(--lia-font-family-mono,/);
+});
+
+test('Conversa mantém alvos de 44 px e leitura de 14 px', () => {
+  assert.match(css, /\.chat-menu-heading\s*\{[^}]*font-size: max\(14px, \.875rem\)/);
+  assert.match(css, /#project-conversation summary\s*\{[^}]*min-height: 44px;[^}]*padding-inline:/);
+  assert.match(css, /\.v2-button, \.v2-control\s*\{[^}]*min-height: max\(44px, 2\.75rem\)/);
+  assert.match(css, /\.v2-composer #lia-chat-prompt\s*\{[^}]*min-height: max\(44px,/);
+  assert.match(css, /\.chat-markdown table\s*\{[^}]*table-layout: fixed/);
+  assert.match(css, /\.chat-markdown :is\(th,td\)\s*\{[^}]*overflow-wrap: anywhere/);
+  assert.match(css, /\.chat-markdown pre > code\s*\{[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere/);
+  assert.match(css, /pre\.diff\s*\{[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere/);
+  assert.doesNotMatch(css, /#lia-chat-prompt\s*\{[^}]*outline: none/);
+});
+
 test('P1 • Fundação, uma única rolagem vertical e faixa independente', () => {
   assert.ok(index.indexOf('lia-foundation-tokens.css') >= 0 &&
     index.indexOf('lia-foundation-tokens.css') < index.indexOf('v2.css'));

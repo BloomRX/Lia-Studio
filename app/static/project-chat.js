@@ -43,12 +43,16 @@ window.LiaConversation = (() => {
     let version = 0;
     button.onclick = async () => {
       const current = ++version;
+      feedback.textContent = "";
+      let result;
       try {
         await navigator.clipboard.writeText(text);
-        feedback.textContent = "Copiado";
+        result = "Copiado";
       } catch (_) {
-        feedback.textContent = "Selecione o texto e use Ctrl+C";
+        result = "Selecione o texto e use Ctrl+C";
       }
+      if (current !== version) return;
+      feedback.textContent = result;
       setTimeout(() => { if (current === version) feedback.textContent = ""; }, 2200);
     };
     return button;
@@ -434,7 +438,9 @@ window.LiaConversation = (() => {
     chatOptions.append(accounts);
     projectOptions.append(folders);
     conversationOptions.append(privacy);
-    root.append(log);
+    const start = el("p", "", "chat-start");
+    start.hidden = true;
+    root.append(start, log);
     const issue = el("p", "", "chat-status");
     issue.id = "lia-chat-choice-issue";
     issue.setAttribute("role", "alert");
@@ -500,6 +506,16 @@ window.LiaConversation = (() => {
       const stop = pendingCancel || running();
       const isTask = mode === "task";
       const ready = !!(choice || principal || localModel || canTask || catalog.length || stop);
+      start.hidden = !prefs || cards.size > 0;
+      if (!start.hidden) {
+        if (!ready) start.textContent = "Para começar, escolha Vincular conta abaixo.";
+        else if (isTask) start.textContent = "Descreva a tarefa e escolha Enviar. Você poderá conferir o plano antes de autorizar.";
+        else if (!principal && !localModel) start.textContent = canTask && !catalog.length
+          ? "Escolha Pedir tarefa para solicitar um plano." : "Escolha uma conta abaixo para conversar.";
+        else start.textContent = input.value.trim()
+          ? "Revise a mensagem abaixo e escolha Enviar para começar."
+          : "Escreva o que quer fazer neste projeto e escolha Enviar.";
+      }
       const tooLong = [...input.value].length > 2000;
       send.textContent = stop ? "Parar" : "Enviar";
       send.title = stop ? "Parar pedido “" + [...stop.turn.message].slice(0, 60).join("") + "”" : "Enviar";
@@ -948,6 +964,8 @@ window.LiaConversation = (() => {
         if (!current()) return;
         render(turn, true);
       }
+      if (body.action === "accept" && turn.state === "completed" && turn.files)
+        cards.get(turn.id).heading.scrollIntoView({block: "nearest"});
       status.textContent = outcome(turn);
       progress(turn);
       return turn;
@@ -1028,8 +1046,8 @@ window.LiaConversation = (() => {
             buttons.append(note("Aplicada ao projeto · " + target));
           } else {
             buttons.append(row(action(turn.application ? "Retomar aplicação" : "Aplicar ao projeto", "apply", true)));
-            info.append(note(target ? "Branch de destino · " + target : "Confira a branch de destino na confirmação."),
-              note("Avanço local, sem publicação. Salve os arquivos no editor antes de continuar."));
+            info.append(note(target ? "Destino no projeto · " + target : "Confira o destino na confirmação."),
+              note("Salve os arquivos antes de aplicar. A mudança fica neste computador, sem publicação."));
           }
         }
         if (turn.state === "review") info.append(note("Aceitar guarda a entrega da tarefa. Depois você decide se quer aplicá-la ao projeto."));
@@ -1059,11 +1077,11 @@ window.LiaConversation = (() => {
       }
       if (turn.files && !before.files) {
         card.append(el("strong", "Arquivos alterados"), el("p", turn.files.join("\n"), "chat-copy"),
-          el("strong", "Evidências do Git"), el("pre", turn.stat));
+          el("strong", "Resumo das alterações"), el("pre", turn.stat));
         const changes = el("details");
         const diff = el("pre");
         diff.tabIndex = 0;
-        changes.append(el("summary", "Ver alterações (diff)"), diff);
+        changes.append(el("summary", "Ver alterações"), diff);
         changes.ontoggle = async () => {
           if (!changes.open || diff.textContent) return;
           diff.textContent = "Carregando…";
@@ -1074,6 +1092,12 @@ window.LiaConversation = (() => {
           } catch (_) { diff.textContent = "Alterações indisponíveis. Confira o histórico."; }
         };
         card.append(changes);
+      }
+      // A decisão sobre o plano fica no topo. A aplicação acompanha os arquivos da entrega aceita.
+      if (turn.state === "completed" && turn.files && before.state !== "completed") {
+        article.heading.remove();
+        info.remove();
+        card.append(info, article.heading);
       }
       if (!article.details) {
         article.footer = el("footer", "", "chat-meta");
@@ -1095,7 +1119,9 @@ window.LiaConversation = (() => {
       if (turn.principal_run && !before.principal_run && turn.principal_run !== before.run_id)
         article.details.append(note("Execução do Principal " + turn.principal_run));
       if (turn.branch && !before.branch)
-        article.details.append(note("Branch " + turn.branch), note("SHA-256 do diff " + turn.diff_sha256));
+        article.details.append(note("Branch " + turn.branch), note("SHA-256 das alterações " + turn.diff_sha256));
+      if (turn.target_branch && !before.target_branch)
+        article.details.append(note("Branch de destino · " + turn.target_branch));
       if (turn.application?.state === "applied" && before.application?.state !== "applied")
         article.details.append(note("Commit " + turn.application.commit));
       if (card.lastElementChild !== article.footer) card.append(article.footer);

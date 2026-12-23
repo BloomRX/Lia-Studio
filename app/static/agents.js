@@ -99,7 +99,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
 
   const agent = h("select", {}, new Option("Claude Code", "claude"), new Option("Codex", "codex"));
   const mode = h("select", {}, new Option("Somente leitura (análise)", "read_only"),
-    new Option("Edição em worktree próprio (diff para revisão)", "edit"));
+    new Option("Editar em cópia separada e revisar as alterações", "edit"));
   const newTask = "new-task";
   const task = h("select", {}, ...tasks.map(([key, label]) => new Option(label, key)),
     new Option("Nova Task a partir da instrução", newTask));
@@ -590,7 +590,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     }
     if (r.mode === "edit" && info.diff) {
       card.append(h("div", { className: "muted" }, "Arquivos: " + info.diff.files.join(", ")));
-      const view = h("button", { type: "button", className: "ghost" }, "Ver diff");
+      const view = h("button", { type: "button", className: "ghost" }, "Ver alterações");
       view.onclick = async () => { try { diffBox.textContent = (await call("GET", `/agent-runs/${r.id}/diff`)).diff; diffBox.hidden = false; } catch (e) { notify(e.message); } };
       card.append(view);
       if (game && (r.review === "pending" || r.review === "accepted")) {

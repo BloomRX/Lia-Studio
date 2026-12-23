@@ -7,6 +7,21 @@ Windows e autorização de publicação continuam separados.
 
 O workflow [Studio Windows](../.github/workflows/studio-windows.yml) exige links simbólicos com `LIA_EXIGE_LINKS=1` para validação no GitHub, sem substituir a homologação no Windows do proprietário.
 
+## Qualidade da interface
+
+A parte 10 de `verify_alpha.py` inclui `ui_quality`. Para conferir só a triagem offline,
+rode `python -B -S tests/test_ui_quality.py -v` com Python 3.11 ou superior.
+O teste usa `skills/lia-ui-ux-quality/scripts/verifica_ui.py` sob `.agents/` ou,
+durante a revisão, sob o checkout irmão `hub-uiux/` do Lia-AgentHub em `b1cd117`.
+A bancada confere o SHA-256 e entrega apenas esse arquivo ao processo isolado.
+Ausência ou divergência bloqueia a verificação. Não há instalação nem acesso à rede.
+
+A comparação de `app/static` com `tests/ui-base.json` falha por ocorrência nova.
+A prova negativa simula uma violação em memória. Após corrigir avisos, compare primeiro
+com a base anterior e revise as remoções antes de atualizar a base com `--gravar-base`.
+Não inclua desvios novos para fazer o teste passar. A triagem estática não cobre
+o DOM gerado por JavaScript nem substitui a homologação na janela real.
+
 ## Uso
 
 Na raiz do checkout, confira o plano e rode a suíte do orquestrador em Python 3.11.

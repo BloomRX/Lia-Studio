@@ -44,7 +44,7 @@ const chosen = {available: true, selection: principal};
 const executor = {...principal, account_id: "b", name: "Revisão"};
 const plan = {objective: "<em>Texto</em>", paths: ["guia.md"], verify: "Conferir links", mode: "edit"};
 async function fixture({empty, denied, consentResult, claude, moved, unavailable, profile = "Pessoal", turns = [],
-  respond, code = source, share, selection, suspended, warning, recovery, confirm = () => true, replyHeight = 0, initialTop = 250,
+  respond, clipboard, code = source, share, selection, suspended, warning, recovery, confirm = () => true, replyHeight = 0, initialTop = 250,
   state = {draft: "Organize"}} = {}) {
   const calls = [];
   const root = new Node("div"), input = new Node("textarea"), send = new Node("button");
@@ -128,7 +128,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     "lia-chat-options": options, "lia-chat-more": more, "project-conversation": root, "lia-chat-scroll": scroll, "lia-chat-send": send, "lia-chat-prompt": input})[id]};
   const copies = [];
   vm.runInNewContext(code, {window, api, URL, renderProject: pid => calls.push(["reopen", pid]),
-    navigator: {clipboard: {writeText: text => copies.push(text)}},
+    navigator: {clipboard: clipboard || {writeText: text => copies.push(text)}},
     crypto: {randomUUID: () => "abc"}, document,
     setTimeout: fn => setImmediate(fn), Option: class extends Node {
       constructor(label, value) { super("option"); this.value = value; this.textContent = label; }
@@ -186,6 +186,41 @@ function journeyDOM(view, script = journey) {
   return expression => vm.runInNewContext("(() => {" + script + "\nreturn (" + expression + ");})()",
     {document, innerWidth: 760, innerHeight: 700});
 }
+
+test("Conversa vazia orienta sem enviar, respeita a conta e sai ao chegar o primeiro turno", async () => {
+  const view = await fixture({state: {draft: ""}});
+  const hint = v => v.root.all.find(n => n.className === "chat-start" && !n.hidden);
+  assert.match(hint(view).textContent, /Escreva.*Enviar/);
+  assert.ok(view.calls.every(c => c[0] === "GET"));
+  view.input.value = "Organize";
+  view.input.oninput();
+  assert.match(hint(view).textContent, /Revise.*Enviar/);
+  view.find("Pedir tarefa").click();
+  assert.match(hint(view).textContent, /plano/);
+  await view.send.click();
+  assert.ok(!hint(view) && view.find("Autorizar e iniciar"));
+  assert.match(hint(await fixture({empty: true})).textContent, /Vincular conta/);
+  assert.ok(!hint(await fixture({warning: "Conversa indisponível"})));
+});
+
+test("A entrega aceita põe a aplicação junto das alterações e mantém uma única decisão", async () => {
+  const turn = {id: "id", message: "Guia", plan, executor, state: "review", card: "a",
+    files: ["guia.md"], stat: "1 arquivo", answer: "Guia criado.", run_id: "run"};
+  const done = {...turn, state: "completed", card: "b"};
+  const live = await fixture({turns: [turn], respond: body => body.action === "accept"
+    ? {...turn, pending: {action: "accept_delivery", subject_digest: "sha"}} : done});
+  assert.ok(!live.find("Aplicar ao projeto"));
+  await live.find("Aceitar entrega").click();
+  assert.equal(live.root.all.find(n => n.className === "chat-heading").scrolled.block, "nearest");
+  for (const view of [live, await fixture({turns: [done]})]) {
+    const card = view.root.all.find(n => n.className === "chat-result");
+    const changes = view.find("Ver alterações");
+    assert.ok(changes && card.contains(changes) && view.find("Resumo das alterações"));
+    assert.equal(card.all.filter(n => n.textContent === "Aplicar ao projeto").length, 1);
+    assert.ok(card.all.indexOf(changes) < card.all.indexOf(view.find("Aplicar ao projeto")));
+    assert.ok(card.all.every(n => !/Evidências do Git|\(diff\)/.test(n.textContent)));
+  }
+});
 
 test("A jornada encontra os controles e o resultado no chat montado", async () => {
   const turn = {id: "t", message: "Guia", executor, plan, state: "proposed", card: "a"};
@@ -621,6 +656,21 @@ async function markdown(answer) {
   return view.root.all.find(n => n.className === "chat-markdown");
 }
 
+test("Cópia anterior não confirma uma tentativa recusada nem troca o nome do botão", async () => {
+  let finish;
+  const clipboard = {writeText: () => new Promise(resolve => { finish = resolve; })};
+  const view = await fixture({clipboard, turns: [{id: "t", state: "completed", message: "Oi", answer: "Olá"}]});
+  const copy = view.root.all.find(n => n["aria-label"] === "Copiar resposta");
+  const first = copy.click();
+  assert.ok(!view.find("Copiado"));
+  clipboard.writeText = async () => { throw Error("Recusado"); };
+  await copy.click();
+  finish();
+  await first;
+  assert.ok(view.find("Selecione o texto e use Ctrl+C") && !view.find("Copiado"));
+  assert.equal(copy["aria-label"], "Copiar resposta");
+});
+
 test("Separadores Unicode não escondem partes da resposta copiada", async () => {
   for (const sep of ["\u2028", "\u2029"]) {
     const v = await fixture({turns: [{id:"a", state:"completed", message:"Oi", answer:"- Marco" + sep + "Abril"}]});
@@ -913,6 +963,7 @@ test("Cancelar, repetir e aplicar usam a revisão do cartão, preservam o editor
     : {...done, card: "b", application: {state: "applied", branch: "main", commit: "abcd"}}});
   apply.document.activeElement = apply.input;
   assert.ok(apply.find("Branch de destino · main"));
+  assert.ok(apply.find("Destino no projeto · main"));
   await apply.find("Aplicar ao projeto").click();
   assert.ok(apply.composer.all.some(n => n.textContent.includes("Alterações aplicadas.")));
   assert.deepEqual(apply.calls.filter(c => c[0] === "POST").map(c => c[2]), [
