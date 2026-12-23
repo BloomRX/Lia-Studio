@@ -43,7 +43,7 @@ function agentAccountAge(seconds) {
 function agentAccountQuota(windows, compact) {
   if (!windows?.length) return "Consumo desconhecido";
   const provenance = [...new Set(windows.filter(window => ["current", "history"].includes(window.source)).map(window =>
-    `${window.source === "current" ? "Última consulta nesta execução" : "Histórico de"} ${agentAccountDate(window.sample_at)}`))];
+    `${window.source === "current" ? "Última consulta nesta execução" : "Leitura salva em"} ${agentAccountDate(window.sample_at)}`))];
   return `${provenance.map(label => `<p>${esc(label)}</p>`).join("")}<ul class="clean">${windows.map(window => {
     const kind = window.kind === "five_hour" ? "5 horas" : window.kind === "weekly" ? "semanal" : "";
     const name = [window.label, kind].filter(Boolean).join(" · ") || "Limite do plano";
@@ -120,6 +120,21 @@ const accountAgents = {
   ollama: {label: "Ollama local", local: true},
 };
 
+const accountStatesShort = {
+  unchecked: "Não conferida", connecting: "Conectando", connected: "Conectada",
+  disconnected: "Desconectada", unavailable: "Indisponível", expired: "Autenticação expirada",
+  limited: "Limite atingido", api_paid: "API paga", unsupported_auth: "Autenticação incompatível",
+  identity_unavailable: "Identidade indisponível", identity_changed: "Identidade alterada",
+};
+
+function accountWhen(date, renewal = false) {
+  if (Number.isNaN(date.getTime())) return "data indisponível";
+  const time = date.toLocaleTimeString("pt-BR", {hour: "2-digit", minute: "2-digit"});
+  if (date.toDateString() === new Date().toDateString()) return "hoje, " + time;
+  const day = date.toLocaleDateString("pt-BR", {day: "2-digit", month: "2-digit"});
+  return "em " + day + (renewal ? ", " + time : "");
+}
+
 function accountMeasure(account, kind, label) {
   const windows = account.quota_windows?.filter(w => w.kind === kind) || [];
   const sample = windows.length === 1 ? windows[0] : windows.find(w => w.label === account.agent);
@@ -127,11 +142,13 @@ function accountMeasure(account, kind, label) {
     Number.isFinite(sample.used_percent) && sample.used_percent >= 0 && sample.used_percent <= 100 &&
     Number.isFinite(sample.renews_at) && sample.renews_at * 1000 > Date.now();
   if (!valid) return `<span class="account-measure">${label}<strong>sem leitura</strong></span>`;
-  const remaining = (100 - sample.used_percent).toLocaleString("pt-BR", {maximumFractionDigits: 2});
-  const reset = new Date(sample.renews_at * 1000).toLocaleString("pt-BR",
-    {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"});
-  return `<span class="account-measure"><strong>${label} · ${remaining}% restante</strong>
-    ${sample.source === "history" ? "Histórico · " : ""}Renova ${esc(reset)}</span>`;
+  const free = 100 - sample.used_percent;
+  const remaining = free.toLocaleString("pt-BR", {maximumFractionDigits: 2});
+  const reset = accountWhen(new Date(sample.renews_at * 1000), true);
+  return `<span class="account-measure${free < 15 ? " account-low" : ""}">
+    <span>${label}<meter min="0" max="100" value="${free}" aria-label="Franquia livre · ${label}"></meter>
+      <strong>${remaining}% livre</strong></span>
+    <span>renova ${esc(reset)}</span>${free < 15 ? "<strong>quase no fim</strong>" : ""}</span>`;
 }
 
 function agentAccountDetails(account, capabilities) {
@@ -167,46 +184,57 @@ function agentAccountCard(account, agent, draft = {}) {
   const info = {...accountAgents[account.agent], ...agent};
   const id = esc(account.id);
   const values = {...account, ...draft};
-  const state = agentAccountStates.get(account.state) || "Estado indisponível";
+  const missing = !info.available ? info.label + " não encontrado" : "";
+  const state = missing || (!account.enabled ? "Desabilitada no Studio" : accountStatesShort[account.state] || "Indisponível");
+  const checked = verification?.verified_at && !missing && account.state !== "connecting"
+    ? "conferida " + accountWhen(new Date(verification.verified_at)) : "";
   const login = ["unchecked", "disconnected"].includes(account.state) ? "Conectar" : "Reautenticar";
-  const cli = info.available && !account.profile_issue ? "" : " disabled";
-  const symbol = account.state === "connected" && account.enabled ? "✓" : account.state === "connecting" ? "…" : "!";
+  const blocked = missing || account.profile_issue;
+  const cli = blocked ? ` disabled title="${esc(blocked)}"` : "";
+  const symbol = !blocked && account.state === "connected" && account.enabled ? "✓" : account.state === "connecting" ? "…" : "!";
   const declaration = !account.subscription_only ? "Ainda não declarado" : account.declared_at
     ? "Declarado por você em " + agentAccountDate(account.declared_at) : "Declarado por você · data indisponível";
   return `<form class="account-row" data-account-id="${id}" aria-labelledby="account-heading-${id}">
     <div class="account-line">
       <div><strong id="account-heading-${id}">${esc(info.icon || "")} ${esc(info.label)} · ${esc(account.name)}</strong>
         <span>${esc(account.plan || "Plano sem leitura")}${account.default ? " · Padrão" : ""}</span></div>
-      <div class="account-state"><b aria-hidden="true">${symbol}</b> ${historical ? "Última verificação salva · " : ""}${esc(state)}
-        ${account.enabled ? "" : " · Desabilitada no Studio"}</div>
+      <div class="account-state"><b aria-hidden="true">${symbol}</b> ${esc(state)}
+        ${checked ? `<span>${esc(checked)}</span>` : ""}</div>
       ${accountMeasure(account, "five_hour", "5 horas")}
       ${accountMeasure(account, "weekly", "Semana")}
-      <button type="button" id="account-status-${id}" class="ghost" data-account-action="status"${cli}
-        title="${info.quota ? "Verificar e atualizar catálogo" : "Verificar autenticação"}">Verificar</button>
+      <button type="button" id="account-status-${id}" class="ghost" data-account-action="status"${blocked ? " disabled" : ""}
+        title="${esc(blocked || (info.quota ? "Verificar e atualizar catálogo" : "Verificar autenticação"))}">Verificar</button>
       <details class="account-more"${Object.keys(draft).length ? " open" : ""}>
         <summary id="account-more-${id}">Mais ações</summary>
         <fieldset>
-          <label for="account-name-${id}">Renomear conta</label>
-          <input id="account-name-${id}" name="name" type="text" value="${esc(values.name)}" maxlength="80" required />
-          <label><input type="checkbox" name="enabled"${values.enabled ? " checked" : ""} /> Habilitar no Studio</label>
-          <label><input type="checkbox" name="default"${values.enabled ? (values.default ? " checked" : "") : " disabled"} /> Usar como padrão para ${esc(info.label)}</label>
-          <strong>Limites e créditos extras</strong>
-          <p>Confira no provedor se os créditos extras e as recargas automáticas estão desativados.</p>
-          <label><input type="checkbox" name="subscription_only"${values.subscription_only ? " checked" : ""} /> Declaro que uso só a franquia incluída</label>
-          <p>${esc(declaration)}. Esta declaração não verifica a cobrança no provedor.</p>
-          <div class="actions">
-            <button type="submit" id="account-save-${id}">Salvar alterações</button>
-            ${account.external ? "" : `<button type="button" id="account-login-${id}" class="ghost" data-account-action="login"${account.state === "connecting" ? " disabled" : cli}>${login}</button>`}
-            ${info.native ? `<button type="button" id="account-inspect-${id}" class="ghost" data-account-action="inspect"
-              aria-describedby="account-native-help-${id}"${account.client_open || account.state === "connecting" ? " disabled" : cli}>Consultar modelos e uso no Claude Code</button>` : ""}
-            ${account.external ? "" : `<button type="button" id="account-logout-${id}" class="ghost" data-account-action="logout"${cli}>Desconectar</button>`}
-            <button type="button" id="account-remove-${id}" class="ghost" data-account-action="remove">${account.external ? "Remover vínculo" : "Remover perfil"}</button>
+          <div class="account-options">
+            <label for="account-name-${id}">Renomear conta</label>
+            <input id="account-name-${id}" name="name" type="text" value="${esc(values.name)}" maxlength="80" required />
+            <label><input type="checkbox" id="account-enabled-${id}" name="enabled"${values.enabled ? " checked" : ""} /> Habilitar no Studio</label>
+            <label><input type="checkbox" name="default"${values.enabled ? (values.default ? " checked" : "") : " disabled"} /> Usar como padrão para ${esc(info.label)}</label>
+          </div>
+          <div>
+            <strong>Limites e créditos extras</strong>
+            <p>Confira no provedor se os créditos extras e as recargas automáticas estão desativados.</p>
+            <label><input type="checkbox" id="account-declare-${id}" name="subscription_only"${values.subscription_only ? " checked" : ""} /> Declaro que uso só a franquia incluída</label>
+            <p>${esc(declaration)}. Esta declaração não verifica a cobrança no provedor.</p>
+            <div class="actions">
+              <button type="submit" id="account-save-${id}">Salvar alterações</button>
+              ${account.external ? "" : `<button type="button" id="account-login-${id}" class="ghost" data-account-action="login"${account.state === "connecting" ? " disabled" : cli}>${login}</button>`}
+              ${info.native ? `<button type="button" id="account-inspect-${id}" class="ghost" data-account-action="inspect"
+                aria-describedby="account-native-help-${id}"${account.client_open || account.state === "connecting" ? " disabled" : cli}>Consultar modelos e uso no Claude Code</button>` : ""}
+              ${account.external ? "" : `<button type="button" id="account-logout-${id}" class="ghost" data-account-action="logout"${cli}>Desconectar</button>`}
+            </div>
+            <div class="account-removal">
+              <button type="button" id="account-remove-${id}" class="danger" data-account-action="remove">${account.external ? "Remover vínculo" : "Remover perfil"}</button>
+            </div>
           </div>
         </fieldset>
       </details>
       <details class="account-tech"><summary id="account-tech-${id}">Detalhes</summary>
         <div>
-          ${verification ? `<p>Verificada em ${esc(agentAccountDate(verification.verified_at))}</p>` : ""}
+          <p id="account-response-${id}"></p>
+          ${verification ? `<p>Verificada em ${esc(agentAccountDate(verification.verified_at))} · ${esc(agentAccountStates.get(verification.state) || "Indisponível")}</p>` : ""}
           ${info.native ? `<p id="account-native-help-${id}">No terminal oficial, use <code>/model</code> para ver os modelos e as opções de esforço.
             Use <code>/usage</code> para ver as janelas de cinco horas e semanal, limites por modelo e horários de renovação.</p>` : ""}
           ${agentAccountDetails(account, info)}
@@ -214,9 +242,8 @@ function agentAccountCard(account, agent, draft = {}) {
       </details>
     </div>
     ${account.profile_issue ? `<p class="banner warn">${esc(account.profile_issue)}</p>` : ""}
-    ${info.available ? "" : '<p>Cliente oficial indisponível neste computador.</p>'}
     ${account.extra_credits_reported ? '<p class="banner warn">O provedor informou créditos adicionais nesta conta.</p>' : ""}
-    ${account.catalog_stale ? '<p class="banner warn">O executável do CLI mudou. Atualize o catálogo desta conta.</p>' : ""}
+    ${info.available && account.catalog_stale ? '<p class="banner warn">O programa mudou. Use Verificar para atualizar o catálogo.</p>' : ""}
     <p data-account-message role="status" aria-live="polite"></p>
   </form>`;
 }
@@ -236,7 +263,7 @@ function agentExecutors(agents, checked = false) {
     const build = cli ? `<dl class="history-fields"><dt>Versão do CLI</dt><dd>${esc(version)}</dd>
       <dt>Executável</dt><dd><code>${esc(cli.path)}</code></dd></dl>` : "";
     const update = cli?.outdated ? `<p class="banner warn">Codex CLI desatualizado. GPT-6.2 Astra e Sol exigem ${esc(cli.minimum_version)} ou superior.</p>` : "";
-    return `<div class="card"><h3>${esc(label)}</h3><p>${esc(agentAccountProviders.get(provider) || provider)} · ${available ? "CLI detectado" : "CLI indisponível"}</p>${build}${update}</div>`;
+    return `<div class="card"><h3>${esc(label)}</h3><p>${esc(agentAccountProviders.get(provider) || provider)} · ${available ? "programa encontrado" : "programa não encontrado"}</p>${build}${update}</div>`;
   }).join("");
 }
 
@@ -385,7 +412,39 @@ function bindHygieneSection(current) {
   };
 }
 
-function bindRolePreferences(current, accounts) {
+function accountFeedback(node, text, kind = "") {
+  node.className = kind ? "account-" + kind : "";
+  node.textContent = (kind === "success" ? "✓ " : "") + text;
+}
+
+function roleIssue(reason, option, agents) {
+  const id = option?.account_id;
+  const agent = agents.find(item => item.id === option?.agent);
+  if (agent?.available === false || reason === "Cliente oficial indisponível.") {
+    return [(agent?.label || accountAgents[option?.agent]?.label || "Programa") + " não encontrado", "account-list-retry"];
+  }
+  switch (reason) {
+    case "Confirme o uso exclusivo da assinatura.":
+      return ["Falta declarar o uso só da franquia", "account-declare-" + id];
+    case "Conta desabilitada.": return ["Conta desabilitada", "account-enabled-" + id];
+    case "Identidade ausente ou divergente.":
+    case "Verifique a autenticação e os limites da conta.":
+    case "Verifique a conta para confirmar catálogo e ausência de créditos extras.":
+      return ["Falta verificar a conta", "account-status-" + id];
+    case "Franquia ausente, esgotada ou vencida.": return ["Franquia indisponível", "account-status-" + id];
+    case "Perfil local indisponível.": return ["Perfil indisponível", "account-more-" + id];
+    case "Perfil externo indisponível. Remova o vínculo e localize a conta novamente.":
+      return ["Vincule o perfil novamente", "account-more-" + id];
+    case "Conta ausente ou de outro agente.": return ["Escolha outra conta"];
+    case "Modelo ou esforço indisponível para a conta.": return ["Confira modelo e esforço"];
+    case "Consulte os modelos locais.":
+    case "Consulte o Ollama local e selecione um modelo disponível.":
+      return ["Consulte o Ollama local", "role-local"];
+    default: return [reason];
+  }
+}
+
+function bindRolePreferences(current, accounts, agents = () => []) {
   const form = document.getElementById("role-form");
   const fields = document.getElementById("role-fields");
   let owner;
@@ -400,7 +459,7 @@ function bindRolePreferences(current, accounts) {
     if (JSON.stringify(editors.get(role)()) === original.get(role)) changed.delete(role);
     else changed.add(role);
     save.hidden = !changed.size;
-    notice.textContent = changed.size ? "Alterações sem salvar." : "";
+    accountFeedback(notice, changed.size ? "Alterações sem salvar." : "");
   }
   const editors = new Map();
   const changed = new Set();
@@ -414,7 +473,9 @@ function bindRolePreferences(current, accounts) {
     editors.clear();
     save.hidden = true;
     changed.clear();
-    fields.replaceChildren();
+    const columns = ["Conta", "Modelo", "Esforço"];
+    fields.replaceChildren(element("div", {className: "role-header"},
+      ...["Papel", ...columns].map(textContent => element("strong", {textContent}))));
     for (const [role, title] of Object.entries(titles)) {
       const group = element("div", {className: "role-group"}, element("strong", {}, title));
       const multiple = role === "executors";
@@ -433,12 +494,13 @@ function bindRolePreferences(current, accounts) {
           choices.push({...saved, models: {}, reason: item.reason});
         }
         const account = element("select", {}, new Option("Sem seleção", ""));
+        const display = element("span", {className: "role-name", ariaHidden: "true"});
         for (const option of choices) {
           const name = accounts().find(a => a.id === option.account_id)?.name;
           const info = accountAgents[option.agent];
           const label = info?.local ? info.label : option.pending ? option.agent :
             (info?.label || option.agent) + " · " + (name || option.account_id.slice(0, 8));
-          account.append(new Option(label + (option.reason ? " · indisponível" : ""), option.account_id));
+          account.append(new Option(label, option.account_id));
         }
         account.value = saved?.account_id || "";
         const model = element("select", {});
@@ -453,7 +515,7 @@ function bindRolePreferences(current, accounts) {
           const available = Array.isArray(supported) ? supported : [];
           effort.replaceChildren(new Option("Padrão", ""),
             ...available.map(id => new Option(levels[id] || id, id)));
-          if (value && !available.includes(value)) effort.append(new Option(value + " · indisponível", value));
+          if (value && !available.includes(value)) effort.append(new Option(value, value));
           effort.value = value;
           effort.disabled = !available.length && !value;
         }
@@ -465,13 +527,29 @@ function bindRolePreferences(current, accounts) {
             const kind = option.aliases.includes(id) ? "apelido (acompanha a versão atual)" : "versão fixa";
             return new Option(id + " · " + kind, id);
           }));
-          if (value && !names.includes(value)) model.append(new Option(value + " · indisponível", value));
+          if (value && !names.includes(value)) model.append(new Option(value, value));
           model.value = value;
           model.disabled = !names.length && !value;
         }
-        function showStatus(message) {
+        function showStatus(reason) {
           const option = selected();
-          status.textContent = message;
+          display.textContent = [...account.children].find(o => o.value === account.value)?.textContent || "Sem seleção";
+          status.textContent = "";
+          if (reason) {
+            const [message, target] = roleIssue(reason, option, agents());
+            if (target) {
+              const shortcut = element("button", {type: "button", className: "ghost role-shortcut",
+                textContent: message, title: "Ir para a ação que resolve esta pendência", onclick() {
+                  const control = document.getElementById(target);
+                  if (!control) return;
+                  const panel = control.closest("details");
+                  if (panel) panel.open = true;
+                  control.focus();
+                }});
+              status.append(shortcut);
+            } else status.textContent = message;
+            return;
+          }
           if (!accountAgents[option?.agent]?.native || (model.value && !Object.hasOwn(option.models, model.value))) return;
           const observed = option.observed_models?.[model.value];
           status.textContent += model.value ? " Modelo conhecido." : " Padrão do cliente.";
@@ -480,25 +558,29 @@ function bindRolePreferences(current, accounts) {
         }
         function edit() {
           editRole(role);
-          showStatus(selected()?.reason ? "Indisponível · " + selected().reason : "");
+          const option = selected();
+          const supported = option?.models[model.value];
+          const unsupported = model.value && (!Array.isArray(supported) || effort.value && !supported.includes(effort.value));
+          showStatus(option?.reason || (unsupported ? "Confira modelo e esforço" : ""));
         }
         account.onchange = () => { fillModel(); fillEffort(); edit(); };
         model.onchange = () => { fillEffort(); edit(); };
         effort.onchange = edit;
         fillModel(saved?.model);
         fillEffort(saved?.effort);
-        showStatus(item?.available || !saved ? "" : "Indisponível · " + (item?.reason || "Escolha uma conta."));
-        const row = element("div", {className: "role-choice"}, element("label", {}, "Conta ", account),
-          element("label", {}, "Modelo ", model), element("label", {}, "Esforço ", effort), status);
+        showStatus(item?.available || !saved ? "" : item?.reason || "Escolha uma conta.");
+        const labels = [account, model, effort].map((field, index) => {
+          field.ariaLabel = title + " · " + columns[index];
+          return element("label", {}, element("span", {className: "role-caption", textContent: columns[index]}), field);
+        });
+        labels[0].append(display);
+        const row = element("div", {className: "role-choice"}, ...labels, status);
         if (multiple) row.append(element("button", {type: "button", className: "ghost", onclick() {
           entries.delete(read);
           editRole(role);
           row.remove();
           group.lastElementChild?.focus({preventScroll: true});
         }}, "Retirar"));
-        for (const [control, name] of [[account, "Conta"], [model, "Modelo"], [effort, "Esforço"]]) {
-          control.ariaLabel = title + " · " + name;
-        }
         rows.append(row);
         return account;
       }
@@ -528,7 +610,7 @@ function bindRolePreferences(current, accounts) {
     if (!current() || busy || (write && !changed.size)) return;
     const headers = {};
     if (owner) {
-      if (!owner.value) { notice.textContent = "Informe a credencial do proprietário para esta operação."; owner.focus(); return; }
+      if (!owner.value) { accountFeedback(notice, "Informe a credencial do proprietário para esta operação.", "error"); owner.focus(); return; }
       headers.Authorization = "Bearer " + owner.value;
       owner.value = "";
     }
@@ -536,7 +618,7 @@ function bindRolePreferences(current, accounts) {
     const body = write ? {version: 1, revision, roles: edits()} : undefined;
     const url = "/api/preferences/roles";
     busy = fields.disabled = true;
-    notice.textContent = "Consultando o Studio…";
+    accountFeedback(notice, "Consultando o Studio…");
     try {
       let result = await api(write ? "PUT" : "GET", url, body, headers);
       if (result.state === "preview") {
@@ -550,7 +632,8 @@ function bindRolePreferences(current, accounts) {
       if (!current()) return;
       const restore = document.activeElement === save;
       render(result, write ? {} : {...restored, ...edits()});
-      notice.textContent = write ? "Papéis salvos." : changed.size ? "Confira as escolhas e salve novamente." : "Papéis carregados.";
+      accountFeedback(notice, write ? "Papéis salvos." : changed.size ? "Confira as escolhas e salve novamente." : "Papéis carregados.",
+        write ? "success" : "");
       if (restore) notice.focus({preventScroll: true});
     } catch (error) {
       if (!current()) return;
@@ -559,8 +642,8 @@ function bindRolePreferences(current, accounts) {
         form.prepend(element("label", {}, "Credencial do proprietário no navegador ", owner));
         notice.textContent = "Abra a janela do Studio ou autorize a leitura no navegador.";
       } else {
-        notice.textContent = error.status === 409 ? "Os dados mudaram. Recarregue os papéis e confira suas escolhas." :
-          "Não foi possível concluir. " + error.message;
+        accountFeedback(notice, error.status === 409 ? "Os dados mudaram. Recarregue os papéis e confira suas escolhas." :
+          "Não foi possível concluir. " + error.message + " Confira as escolhas e tente novamente.", "error");
       }
     } finally { busy = fields.disabled = false; }
   }
@@ -620,7 +703,8 @@ async function renderAgentAccounts(container = view) {
         <summary>Detalhes avançados</summary>
     <section aria-labelledby="executor-heading">
       <h2 id="executor-heading">Agentes locais</h2>
-      <p>Verificar versões executa os CLIs detectados com <code>--version</code>.</p>
+      <p>Se o programa já estiver instalado, confira o PATH e reinicie o Studio.</p>
+      <p>Verificar versões executa os programas encontrados com <code>--version</code>.</p>
       <button id="executor-verify" class="ghost" type="button" disabled>Verificar versões</button>
       <p id="executor-status" role="status"></p>
       <div id="executor-list"></div>
@@ -638,22 +722,22 @@ async function renderAgentAccounts(container = view) {
   const verify = document.getElementById("executor-verify");
   const versionStatus = document.getElementById("executor-status");
   let data = { accounts: [], agents: [] };
-  const roles = bindRolePreferences(current, () => data.accounts);
+  const roles = bindRolePreferences(current, () => data.accounts, () => data.agents);
   let checkingVersions = false;
   verify.onclick = async () => {
     if (!current() || verify.disabled) return;
     const inventory = data;
     checkingVersions = verify.disabled = true;
-    versionStatus.textContent = "Verificando versões…";
+    accountFeedback(versionStatus, "Verificando versões…");
     try {
       const response = await api("POST", `${agentAccountsPath}/versions`, {confirm: true});
       if (!current() || data !== inventory) return;
       data.agents = response.agents;
       updateRegistration();
       executors.innerHTML = agentExecutors(response.agents, true);
-      versionStatus.textContent = "Verificação concluída.";
+      accountFeedback(versionStatus, "Verificação concluída.", "success");
     } catch {
-      if (current() && data === inventory) versionStatus.textContent = "Não foi possível verificar as versões.";
+      if (current() && data === inventory) accountFeedback(versionStatus, "Confira os programas e tente novamente.", "error");
     } finally {
       checkingVersions = false;
       if (current()) verify.disabled = !data.agents.some(agent => agent.available);
@@ -680,12 +764,12 @@ async function renderAgentAccounts(container = view) {
     opener.disabled = !anyCLI;
     signup.disabled = opener.disabled;
     addButton.disabled = !selected?.available;
-    retry.hidden = !addButton.disabled;
+    retry.hidden = !addButton.disabled && !data.accounts.some(a => data.agents.some(agent => agent.id === a.agent && !agent.available));
+    status.className = "";
     if (!anyCLI) {
-      status.textContent = "Nenhuma CLI de agente encontrada. Instale o cliente oficial do Codex ou do Claude Code. " +
-        "Se já estiver instalado, confira o PATH e reinicie o Studio.";
+      status.textContent = "Não encontrei o Codex nem o Claude Code neste computador. Instale um deles pelo site oficial e clique em Procurar de novo.";
     } else if (addButton.disabled) {
-      status.textContent = "Cliente indisponível. Selecione um agente encontrado ou confira o PATH e reinicie o Studio.";
+      status.textContent = "Selecione um programa encontrado ou clique em Procurar de novo.";
     } else {
       status.textContent = message || (data.accounts.length
         ? `${data.accounts.length} ${data.accounts.length === 1 ? "conta cadastrada" : "contas cadastradas"}`
@@ -728,7 +812,7 @@ async function renderAgentAccounts(container = view) {
   async function openDialog() {
     if (opener.disabled || !current() || flow) return;
     const request = flow = {controller: new AbortController()};
-    feedback.textContent = "Procurando perfis locais…";
+    accountFeedback(feedback, "Procurando perfis locais…");
     cancel.textContent = "Cancelar";
     signup.disabled = addButton.disabled = true;
     dialog.showModal();
@@ -739,7 +823,7 @@ async function renderAgentAccounts(container = view) {
     } catch (error) {
       if (!current() || flow !== request) return;
       if (error.status !== 403) {
-        feedback.textContent = "Não foi possível consultar os perfis. Cancele e tente novamente.";
+        accountFeedback(feedback, "Não foi possível consultar os perfis. Cancele e tente novamente.", "error");
         return;
       }
     }
@@ -813,10 +897,14 @@ async function renderAgentAccounts(container = view) {
       const focused = editor.contains(active);
       const selection = focused && active.type === "text" ? [active.selectionStart, active.selectionEnd] : null;
       const open = [...editor.querySelectorAll("details")].map(node => node.open);
-      const previous = editor.querySelector("[data-account-message]").textContent;
+      const previous = editor.querySelector("[data-account-message]");
+      const previousDetail = document.getElementById("account-response-" + id).textContent;
       editor.outerHTML = markup(account);
       const updated = document.getElementById("account-status-" + id).closest("form[data-account-id]");
-      updated.querySelector("[data-account-message]").textContent = previous;
+      const progress = updated.querySelector("[data-account-message]");
+      progress.textContent = previous.textContent;
+      progress.className = previous.className;
+      document.getElementById("account-response-" + id).textContent = previousDetail;
       updated.querySelectorAll("details").forEach((node, index) => { if (open[index]) node.open = true; });
       if (focused) {
         const target = active.id ? document.getElementById(active.id) : updated.elements.namedItem(active.name);
@@ -827,7 +915,7 @@ async function renderAgentAccounts(container = view) {
     for (const removed of existing.values()) removed.remove();
   }
 
-  async function load(savedId, message) {
+  async function load(savedId) {
     const response = await api("GET", agentAccountsPath);
     if (!current()) return;
     const drafts = accountDraft?.edits ?? editedAccounts(savedId);
@@ -848,7 +936,7 @@ async function renderAgentAccounts(container = view) {
     panel.restored = data.agents.length > 0;
     const restored = accountDraft;
     if (panel.restored) accountDraft = null;
-    updateRegistration(message);
+    updateRegistration();
     if (window.LiaConversation && !roles.dirty()) roles.refresh(restored?.roles);
     if (restored?.adding && !opener.disabled) {
       await openDialog();
@@ -861,10 +949,23 @@ async function renderAgentAccounts(container = view) {
     }
   }
 
-  function announce(id, message) {
+  function announce(id, message, kind) {
     const row = document.getElementById("account-status-" + id)?.closest("form[data-account-id]");
-    if (row) row.querySelector("[data-account-message]").textContent = message;
-    else status.textContent = message;
+    if (!row) {
+      accountFeedback(status, message, kind);
+      return;
+    }
+    const progress = row.querySelector("[data-account-message]");
+    const detail = document.getElementById("account-response-" + id);
+    detail.textContent = "";
+    accountFeedback(progress, message, kind);
+    // Mensagens do servidor podem ser longas. Preserve o texto completo em Detalhes.
+    if (progress.scrollHeight > progress.clientHeight) {
+      detail.textContent = message;
+      const summary = kind === "error" ? "Confira os detalhes e tente novamente." :
+        kind === "success" ? "Concluído. Veja os detalhes." : "Aguarde…";
+      accountFeedback(progress, summary, kind);
+    }
   }
 
   async function change(editor, method, path, body, message, {focusId, nextFocusId, savedId} = {}) {
@@ -879,22 +980,24 @@ async function renderAgentAccounts(container = view) {
     try {
       const result = await api(method, path, body);
       if (!current()) return;
-      if (path.endsWith("/status") && agentAccountStates.has(result?.state)) {
-        message += " " + agentAccountStates.get(result.state) + ".";
+      let kind = "success";
+      if (path.endsWith("/status") && result?.state !== "connected") {
+        kind = "error";
+        message = (accountStatesShort[result?.state] || "Verificação indisponível") + ". Confira a conta em Mais ações e tente novamente.";
       }
       try {
-        await load(savedId, message);
+        await load(savedId);
         if (!current()) return;
-        announce(id, message);
+        announce(id, message, kind);
         restoreFocus = nextFocusId || focusId;
       } catch (error) {
         if (current()) {
-          announce(id, `${message} Não foi possível recarregar a lista. ${error.message}`);
+          announce(id, `${message} Não foi possível recarregar a lista. Use Procurar de novo.`, "error");
           retry.hidden = false;
         }
       }
     } catch (error) {
-      if (current()) announce(id, error.message);
+      if (current()) announce(id, error.message + " Confira a conta e tente novamente.", "error");
     } finally {
       activeFieldset.disabled = false;
       if (current()) focusAccountControl(restoreFocus, initialFocus);
@@ -908,11 +1011,12 @@ async function renderAgentAccounts(container = view) {
     const request = flow;
     if (!request || request.busy || request.done || !current()) return;
     const name = form.elements.namedItem("name").value.trim();
-    if (!name) { feedback.textContent = "Informe o nome da conta."; return; }
+    if (!name) { accountFeedback(feedback, "Informe o nome da conta.", "error"); return; }
     const live = () => current() && flow === request;
     const signal = request.controller.signal;
     request.busy = signup.disabled = addButton.disabled = true;
-    feedback.textContent = "Preparando a solicitação…";
+    accountFeedback(feedback, "Preparando a solicitação…");
+    let kind = "success";
     let account, message;
     try {
       if (request.desktop && profile.value) {
@@ -938,6 +1042,7 @@ async function renderAgentAccounts(container = view) {
             await api("POST", `${agentAccountsPath}/${encodeURIComponent(account.id)}/login`, {confirm: true});
             message = "Perfil cadastrado. Entre no terminal oficial e depois use Verificar.";
           } catch (error) {
+            kind = "error";
             message = `Perfil cadastrado. O login não abriu. ${error.message} Use Conectar em Mais ações.`;
           }
         }
@@ -945,20 +1050,21 @@ async function renderAgentAccounts(container = view) {
       if (!current() || !account?.id) return;
       request.done = true;
       try {
-        await load(null, message);
-        if (current()) announce(account.id, message);
+        await load();
+        if (current()) announce(account.id, message, kind);
       } catch {
+        kind = "error";
         message += " Não foi possível atualizar a lista. Use Procurar de novo.";
         retry.hidden = false;
       }
       if (live()) {
-        feedback.textContent = message;
+        accountFeedback(feedback, message, kind);
         addButton.disabled = signup.disabled = true;
         cancel.textContent = "Concluir";
         cancel.focus({preventScroll: true});
       }
     } catch (error) {
-      if (live()) feedback.textContent = `${error.message} Confira os dados e tente novamente ou cancele.`;
+      if (live()) accountFeedback(feedback, `${error.message} Confira os dados e tente novamente ou cancele.`, "error");
     } finally {
       if (live() && !request.done) request.busy = signup.disabled = addButton.disabled = false;
     }
@@ -983,7 +1089,7 @@ async function renderAgentAccounts(container = view) {
     event.preventDefault();
     const id = editor.dataset.accountId;
     const values = agentAccountValues(editor);
-    if (!values.name) { editor.querySelector("[data-account-message]").textContent = "Informe o nome da conta."; return; }
+    if (!values.name) { announce(id, "Informe o nome da conta.", "error"); return; }
     return change(editor, "PUT", `${agentAccountsPath}/${encodeURIComponent(id)}`, values,
       "Alterações salvas.", {focusId: document.activeElement?.form === editor && document.activeElement.id ||
         `account-save-${id}`, savedId: id});
@@ -1022,13 +1128,13 @@ async function renderAgentAccounts(container = view) {
     busy = retry.disabled = true;
     try { await load(); }
     catch (error) {
-      if (current()) status.textContent = `Não foi possível carregar contas. ${error.message}`;
+      if (current()) accountFeedback(status, "Não foi possível carregar contas. Use Procurar de novo.", "error");
     } finally { busy = retry.disabled = false; }
   };
   try { await load(); }
   catch (error) {
     if (current()) {
-      status.textContent = `Não foi possível carregar contas. ${error.message}`;
+      accountFeedback(status, "Não foi possível carregar contas. Use Procurar de novo.", "error");
       retry.hidden = false;
     }
   }

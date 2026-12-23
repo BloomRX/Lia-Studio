@@ -23,6 +23,40 @@ from tests.test_coord import HEALTHY, task
 SCRIPT = os.environ.get("ALETHE_QUEUE_PY")
 
 
+def validate_1f61d49(data):
+    """Cópia do validador anterior com campos congelados e auxiliares inalterados."""
+    import re
+    _OPTIONS = {"name", "enabled", "default", "subscription_only"}
+    _ACCOUNT_FIELDS = _OPTIONS | {"agent", "profile", "identity"}
+    if not isinstance(data, dict) or set(data) != {"accounts"} or not isinstance(data["accounts"], dict):
+        raise StorageError("cadastro de contas de agentes inválido")
+    defaults = set()
+    profiles = set()
+    external = set()
+    for account_id, row in data["accounts"].items():
+        if (not registry.valid_id(account_id) or not isinstance(row, dict)
+            or set(row) - {"last_verification", "external"} != _ACCOUNT_FIELDS
+            or "last_verification" in row and not registry._valid_verification(row["last_verification"])
+            or not isinstance(row["agent"], str) or row["agent"] not in registry.AGENTS
+            or not registry.valid_id(row["profile"]) or row["profile"] in profiles or registry._name(row["name"], stored=True) != row["name"]
+            or row["identity"] is not None and (not isinstance(row["identity"], str) or not registry.FINGERPRINT.fullmatch(row["identity"]))
+            or any(type(row[k]) is not bool for k in _OPTIONS - {"name"})
+            or row["default"] and (not row["enabled"] or row["agent"] in defaults)):
+            raise StorageError("registro de conta de agente inválido")
+        profiles.add(row["profile"])
+        if "external" in row:
+            ref = row["external"]
+            if (type(ref) is not dict or ref.keys() != {"path", "physical"}
+                    or type(ref["path"]) is not str or not ref["path"] or "\0" in ref["path"]
+                    or not Path(ref["path"]).is_absolute() or ".." in Path(ref["path"]).parts
+                    or type(ref["physical"]) is not str or not re.fullmatch("[0-9a-f]+-[0-9a-f]+", ref["physical"])
+                    or ref["physical"] in external or row["identity"] is None):
+                raise StorageError("referência de perfil externo inválida ou incompatível com esta instalação")
+            external.add(ref["physical"])
+        if row["default"]:
+            defaults.add(row["agent"])
+
+
 class Fixture(unittest.TestCase):
     def setUp(self):
         self.temp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -453,6 +487,78 @@ class Roles(Fixture):
         self.assertEqual(call(approved, 201, path=path, method="POST")["name"], "Teste")
         call(approved, 403, path=path, method="POST")
 
+    def test_registry_rollback(self):
+        def check():
+            data = self.store.read_structured_global(registry.NAME)
+            validate_1f61d49(data)
+            return data["accounts"]
+
+        aid = registry.create(self.store, {"agent": "codex", "name": "Nova"})["id"]
+        self.assertFalse(check()[aid]["subscription_only"])
+        self.allow(aid)
+        self.assertTrue(check()[aid]["subscription_only"])
+        with patch.object(registry, "_capture", side_effect=AssertionError("CLI")):
+            registry.operate(self.store, aid, "logout", {"confirm": True}, self.clis)
+        self.assertFalse(check()[aid]["subscription_only"])
+        self.assertNotIn(aid, self.dates())
+
+        registry._default_profile("claude").mkdir()
+        window = SimpleNamespace(ref_key=b"fixture", account_consent=lambda *_: lambda *_: None)
+        candidate = next(c for c in registry.discoverable(self.store, window.ref_key) if c["agent"] == "claude")
+        status = dict(state="connected", _identity="c" * 64, _cli_stamp=registry._executable_stamp(self.clis["claude"]))
+        with patch.object(registry, "probe", return_value=status):
+            linked, code = registry.adopt(self.store, dict(name="Vínculo", ref=candidate["ref"]), self.clis, window, None)
+        self.assertEqual(code, 201)
+        self.assertIn("external", check()[linked["id"]])
+        self.assertEqual(self.dates()[linked["id"]], linked["declared_at"])
+        registry.operate(self.store, linked["id"], "remove", {"confirm": True}, self.clis)
+        self.assertNotIn(linked["id"], check())
+        self.assertNotIn(linked["id"], self.dates())
+
+    def dates(self):
+        return json.loads((self.store.projects_dir / registry.DECLARATIONS).read_text(encoding="utf-8"))["dates"]
+
+    def test_development_registry_migration(self):
+        data = self.store.read_structured_global(registry.NAME)
+        stamp = "2026-10-01T11:50:00+00:00"
+        data["accounts"][self.first]["declared_at"] = stamp
+        self.store.write_structured_global(registry.NAME, data)
+        with self.assertRaises(StorageError):
+            validate_1f61d49(data)
+        self.assertEqual(registry._load(self.store)["accounts"][self.first]["declared_at"], stamp)
+        validate_1f61d49(self.store.read_structured_global(registry.NAME))
+        self.assertEqual(self.dates()[self.first], stamp)
+        self.assertIn(self.external, self.dates())
+
+    def test_optional_dates(self):
+        path = self.store.projects_dir / registry.DECLARATIONS
+        dates = self.dates()
+        path.unlink()
+        for payload in (None, "{", "[]", json.dumps({"version": 2, "dates": dates}),
+                        json.dumps({"version": 1, "dates": {self.first: "inválida"}})):
+            if payload is not None:
+                path.write_text(payload, encoding="utf-8")
+            rows = registry.list_accounts(self.store, self.clis)["accounts"]
+            self.assertEqual({a["id"] for a in rows}, {self.first, self.external})
+            self.assertTrue(all(a["subscription_only"] and "declared_at" not in a for a in rows))
+
+    def test_declaration_write_failure(self):
+        self.allow(self.first, subscription=False)
+        before = self.dates()
+
+        def reject_date(path, committed):
+            if path.name == registry.DECLARATIONS:
+                self.assertTrue(self.store.stage_lock.held_by_me())
+                raise OSError("escrita indisponível")
+
+        self.store.set_write_hook(reject_date)
+        updated = registry.update(self.store, self.first, dict(name="Nova", enabled=True, default=False,
+                                                               subscription_only=True))
+        self.assertTrue(updated["subscription_only"])
+        self.assertNotIn("declared_at", updated)
+        self.assertEqual(self.dates(), before)
+        validate_1f61d49(self.store.read_structured_global(registry.NAME))
+
     def test_declaration_date(self):
         def read():
             return registry._load(self.store)["accounts"][self.first]
@@ -464,10 +570,12 @@ class Roles(Fixture):
         self.assertEqual(read()["declared_at"], stamp)
         self.allow(self.first, subscription=False)
         self.assertNotIn("declared_at", read())
+        self.assertNotIn(self.first, self.dates())
         self.allow(self.first)
         self.confirm(self.first, _identity="b" * 64)
         self.assertFalse(read()["subscription_only"])
         self.assertNotIn("declared_at", read())
+        self.assertNotIn(self.first, self.dates())
 
     def test_http(self):
         from app import server

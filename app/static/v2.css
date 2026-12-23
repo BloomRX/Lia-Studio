@@ -960,6 +960,7 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   outline: 3px solid var(--v2-focus);
   outline-offset: 2px;
 }
+.shell-v2 main#view[tabindex="-1"]:focus { outline: none; }
 .shell-v2 :is(.project-tools, .project-support) > summary:focus-visible { outline-offset: -3px; }
 .shell-v2 :is(.project-areas, .stage-pipeline) a:is([aria-current="page"], .selected) {
   background: var(--v2-active);
@@ -1048,12 +1049,13 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .v2-settings-grid .v2-description { flex: 1; }
 .v2-settings-grid a { text-decoration: none; margin-top: 1rem; color: var(--v2-muted); }
 .v2-settings-grid a:hover { background: var(--v2-hover); text-decoration: underline; }
-.shell-v2 .view:has(.v2-settings[data-tab="accounts"]:not([hidden])) { padding-block: .5rem; }
+.shell-v2 .view:has(.v2-settings[data-tab="accounts"]:not([hidden])) { padding-block: .25rem; }
 .v2-settings[data-tab="accounts"] header { padding-bottom: .375rem; margin-bottom: .375rem; }
 .v2-settings[data-tab="accounts"] header p,
 .v2-settings[data-tab="accounts"] section:has(> #v2-accounts) > :is(h2, p) { display: none; }
 .v2-settings[data-tab="accounts"] header > .v2-icon:first-child { width: 2.5rem; height: 2.5rem; padding: .5rem; }
-.v2-settings[data-tab="accounts"] .v2-panel { padding-block: .375rem; }
+.v2-settings[data-tab="accounts"] .v2-panel { padding-block: .25rem; }
+.v2-settings[data-tab="accounts"] .v2-tablist { padding-block: 0; }
 .v2-settings[data-tab="accounts"] .v2-tablist button { min-height: 44px; }
 @container (min-width: 62rem) {
   .v2-settings[data-tab="accounts"]:not([hidden]) {
@@ -1109,23 +1111,27 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
   align-items: center;
   gap: .5rem;
 }
-.account-page .account-bar { margin-block: .25rem; }
+.account-page .account-bar { margin-block: .125rem; }
 .account-page .account-bar h2 { font-size: 1.125rem; margin: 0; }
 .account-page .account-bar > p { flex: 1 1 9rem; }
 .account-page #account-list { background: var(--panel); border-radius: var(--v2-radius); }
 .account-row + .account-row, .account-advanced { border-top: 1px solid var(--line); }
-.account-row { margin: 0; padding: .5rem .625rem; }
+.account-row { margin: 0; padding: .125rem .625rem 0; }
 .account-line {
   display: grid;
   align-items: center;
-  grid-template-columns: 1.3fr 1fr 1.12fr 1.12fr auto auto auto;
+  grid-template-columns: 1.45fr 1fr 1.1fr 1.1fr auto auto auto;
   gap: .5rem;
-  min-height: 3rem;
+  min-height: 44px;
 }
 .account-line > div > span, .account-measure { display: grid; color: var(--muted); }
 .account-measure strong { color: var(--ink); font-weight: 500; font-variant-numeric: tabular-nums; }
-.account-state b, .account-page [data-account-message]:not(:empty) { color: var(--v2-sakura); }
-.account-page [data-account-message]:not(:empty) { padding-top: .375rem; font-weight: 600; }
+.account-measure > span:first-child { display: flex; align-items: center; gap: .375rem; }
+.account-page .account-measure meter { flex: 1; width: 0; height: .5rem; margin: 0; }
+.account-low strong, .account-page .account-error { color: var(--v2-error); }
+.account-page [data-account-message] { block-size: 1lh; }
+.account-page .account-success { color: var(--v2-success); }
+.account-state b { color: var(--muted); }
 .account-line > details[open] { grid-column: 1 / -1; grid-row: 2; }
 .account-line > details.account-tech[open] { grid-row: 3; }
 .account-page fieldset { padding: 0; margin: 0; border: 0; }
@@ -1138,52 +1144,76 @@ button.v2-button:hover:not(:disabled), .v2-control:hover:not(:disabled) {
 .account-page dt { margin-top: .5rem; color: var(--muted); }
 .account-page meter { display: block; width: 100%; margin-block: .375rem; }
 .account-page meter::-webkit-meter-optimum-value { background: var(--v2-success); }
+.account-page .account-low meter::-webkit-meter-optimum-value { background: var(--v2-error); }
+.account-options input[type=text] { display: block; max-width: 360px; margin-block: .25rem; }
+.account-more fieldset { display: grid; gap: .875rem; }
+.account-removal { margin-top: .75rem; padding-top: .75rem; border-top: 1px solid var(--line); }
 .account-page .actions { margin-top: .625rem; }
 .account-page #account-dialog { color: var(--ink); background: var(--panel); }
 .account-page #account-add { width: 100%; }
 #account-add label { margin-block: .625rem .25rem; }
 #account-add :is(p, .actions) { margin-top: .75rem; }
 #account-add .actions { justify-content: flex-end; }
-.account-page .role-group {
-  display: grid;
-  align-items: center;
-  grid-template-columns: 10rem minmax(0, 1fr);
-  gap: .25rem .625rem;
-  margin-bottom: .25rem;
-}
-.role-group > div { grid-column: 2; grid-row: 1 / span 2; }
-.role-group > button { padding-inline: .375rem; }
-.role-choice {
-  display: grid;
-  align-items: center;
-  grid-template-columns: 1.25fr 1fr .9fr 5rem;
-  gap: 0 .5rem;
-}
-.role-choice + .role-choice { margin-top: .25rem; }
-.role-choice label { display: flex; align-items: center; gap: .375rem; }
-.role-choice button { grid-column: 4; grid-row: 1; padding-inline: .25rem; }
-.role-choice p { grid-column: 1 / -1; }
+.account-advanced h2 { font-size: 1rem; }
+.account-advanced h3 { font-size: max(14px, .9375rem); }
+.account-advanced section + section { margin-top: 1rem; }
+.role-header { display: none; }
+.role-group, .role-choice { display: grid; gap: .375rem; }
+.role-group { margin-top: .5rem; }
+.role-choice + .role-choice { margin-top: .5rem; }
+.role-choice label { display: grid; grid-template-columns: 5rem minmax(0, 1fr); align-items: center; }
+.role-choice select, .role-name { grid-area: 1 / 2; }
+/* O select nativo continua interativo. A cópia visível pode quebrar nomes longos. */
+.role-choice label:first-child select { align-self: stretch; text-indent: -200vw; }
+.role-choice option { text-indent: 0; }
+.role-name { z-index: 1; pointer-events: none; padding: .25rem 1.5rem .25rem .625rem; color: var(--ink); }
+.role-group > button, .role-choice > button { justify-self: start; }
 .role-choice p:empty { display: none; }
 .account-page .role-choice p { margin: 0; font-size: max(14px, .875rem); }
-.account-page .role-choice select { flex: 1; }
-.account-page .role-choice label { white-space: nowrap; }
-.account-page .role-choice select { white-space: normal; }
+.account-page .role-choice .role-shortcut { padding: 0 .25rem; line-height: 1.25; text-decoration: underline; }
 .account-page #executor-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1rem; }
 .account-page #executor-verify { margin-block: .75rem; }
-@container contas (max-width: 60rem) {
+@media (min-width: 900px) {
+  .account-more fieldset { grid-template-columns: minmax(0, min(40%, 360px)) minmax(0, 1fr); }
+  .account-page #role-fields {
+    --role-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(7rem, .7fr) minmax(0, 1.3fr) 4.5rem;
+    --role-title: 8rem;
+  }
+  .role-header, .role-group, .role-choice { column-gap: .5rem; row-gap: .125rem; }
+  .role-header { display: grid; grid-template-columns: var(--role-title) var(--role-columns); color: var(--muted); }
+  .role-group { grid-template-columns: var(--role-title) minmax(0, 1fr); margin-top: .125rem; }
+  .role-group > strong { display: flex; align-items: center; min-height: max(44px, 2.75rem); align-self: start; }
+  .role-group > button { grid-column: 2; }
+  .role-choice { grid-template-columns: var(--role-columns); align-items: center; }
+  .role-choice + .role-choice { margin-top: .125rem; }
+  .role-caption { display: none; }
+  .role-choice label { grid-template-columns: minmax(0, 1fr); }
+  .role-choice select, .role-name { grid-column: 1; }
+  .role-choice > button { grid-column: 5; grid-row: 1; padding-inline: .375rem; }
+}
+@media (max-height: 800px) {
+  @container contas (min-width: 900px) {
+    .account-row { padding-block: 0; }
+    .account-page .account-bar { margin-block: 0; }
+    .role-group, .role-choice + .role-choice { margin-top: 1px; }
+  }
+}
+@container contas (width < 900px) {
   .account-line { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  .role-choice label { flex-direction: column; align-items: stretch; }
-  .account-page .role-choice select { flex: auto; }
-  .role-choice button { align-self: end; }
+  .account-page [data-account-message] { block-size: 2lh; }
+  @media (min-width: 900px) {
+    .account-page #role-fields { --role-columns: minmax(0, 1.5fr) minmax(0, 1fr) minmax(7rem, .8fr) 4.5rem; }
+    .role-choice > button { grid-column: 4; }
+    .role-choice p { grid-column: 1 / -1; }
+  }
 }
 @container contas (max-width: 44rem) {
   .account-line { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .account-page .role-group, .role-choice { grid-template-columns: minmax(0, 1fr); gap: .375rem; }
-  .role-group > div, .role-choice button { grid-column: auto; grid-row: auto; }
-  .role-choice label { display: grid; grid-template-columns: 5rem minmax(0, 1fr); align-items: center; }
 }
 @container contas (max-width: 21rem) {
+  .account-page [data-account-message] { block-size: 3lh; }
   .account-line, .role-choice label { grid-template-columns: minmax(0, 1fr); }
+  .role-choice select, .role-name { grid-area: 2 / 1; }
   .account-line > details[open] { grid-row: auto; }
 }
 @container (max-width: 48rem) {

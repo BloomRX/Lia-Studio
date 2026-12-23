@@ -318,7 +318,7 @@ WAIT = {threading.Event.wait.__code__, threading.Condition.wait.__code__, thread
 
 
 @contextmanager
-def observe(store=None):
+def observe(store=None, *, declaration=False):
     """Uma operação por grafo. Registrar violações mesmo quando a aplicação captura erros."""
     if held():
         raise AssertionError("trava herdada de outra prova")
@@ -349,10 +349,11 @@ def observe(store=None):
             errors.append("espera")
         elif store is not None and frame.f_code in boundaries:
             name = boundaries[frame.f_code]
-            writes.append(name)
+            sidecar = name == "_atomic_write" and frame.f_locals["path"].name == accounts.DECLARATIONS
+            writes.append("declaration" if sidecar else name)
             # _write_json adquire L1 outra vez para gravar o arquivo e o backup.
             expected = (store.stage_lock, accounts._LOCK)
-            if name == "_atomic_write":
+            if name == "_atomic_write" and not sidecar:
                 expected += (store.stage_lock,)
             if stack != expected:
                 errors.append("proteção " + name)
@@ -369,7 +370,10 @@ def observe(store=None):
     if errors:
         raise LockViolation(errors[0])
     if store is not None:
-        if writes != ["_save", "write_structured_global", "_write_json", "_atomic_write", "_atomic_write"]:
+        expected = ["_save", "write_structured_global", "_write_json", "_atomic_write", "_atomic_write"]
+        if declaration:
+            expected.append("declaration")
+        if writes != expected:
             raise LockViolation("sequência de escrita")
         if edges != {(STAGE, ACCOUNT)}:
             raise LockViolation("aresta ausente")
@@ -442,7 +446,7 @@ def check_write(test, action, *, failure=False, change=None):
     # Injetar a falha na troca do principal, já na reentrada de _write_json.
     fault = patch.object(os, "replace", fail_replace) if failure else nullcontext()
     with (change or nullcontext(), fault, patch.object(accounts, "_native", side_effect=intercept_console) as console,
-          observe(store)):
+          observe(store, declaration=action == "update" and not failure)):
         if failure and WRITERS[action][0] == "operate":
             with test.assertRaises(storage.StorageError) as caught:
                 write()

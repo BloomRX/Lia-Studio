@@ -2,7 +2,9 @@
 
 ## Autoridade e limites
 
-O Studio registra em `agent_accounts.json` a declaração de uso exclusivo da franquia. **Mais ações** mostra a data (`declared_at`), quando disponível. A declaração não comprova a cobrança do provedor. Selecionar uma conta para um papel não altera a conta padrão nem concede acesso a um projeto.
+O Studio registra em `agent_accounts.json` a declaração de uso exclusivo da franquia. A data fica em `agent_account_declarations.json`, por ID de conta, sob a mesma trava. Ao abrir um cadastro de desenvolvimento com `declared_at`, o Studio separa as datas para manter a compatibilidade com a versão anterior. Se o arquivo de datas estiver ausente, inválido ou em versão desconhecida, **Mais ações** mostra “data indisponível”. Retirar a declaração, mudar de identidade, desconectar ou remover a conta elimina a data correspondente.
+
+A declaração não comprova a cobrança do provedor. Selecionar uma conta para um papel não altera a conta padrão nem concede acesso a um projeto.
 
 O Conductor lê o registro pelo contrato local v1. A fila durável continua no AletheFila `68ab9d7`. O passe faz propostas, sem chamar modelos. Somente gates locais já autorizados seguem o fluxo de [coordenação determinística](COORDENACAO-DETERMINISTICA.md). A adoção abaixo não instala nada, não muda agendamentos e não libera despacho de planos.
 

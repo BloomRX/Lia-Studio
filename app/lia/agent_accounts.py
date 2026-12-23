@@ -21,6 +21,7 @@ from . import consent_text, engine_process, godot, profile_lock
 from .storage import FieldError, StorageError
 
 NAME = "agent_accounts.json"
+DECLARATIONS = "agent_account_declarations.json"
 AGENTS = {
     "codex": {"provider": "openai", "label": "Codex", "profile_env": "CODEX_HOME",
               "icon": "⌘", "native": False, "quota": True, "folder": ".codex"},
@@ -114,6 +115,7 @@ def validate(data):
     external = set()
     for account_id, row in data["accounts"].items():
         if (not valid_id(account_id) or not isinstance(row, dict)
+            # O diagnóstico de integridade também lê o formato de desenvolvimento antes da migração.
             or set(row) - {"last_verification", "external", "declared_at"} != _ACCOUNT_FIELDS
             or "declared_at" in row and (not row.get("subscription_only") or not _auth_date(row["declared_at"]))
             or "last_verification" in row and not _valid_verification(row["last_verification"])
@@ -137,24 +139,84 @@ def validate(data):
             defaults.add(row["agent"])
 
 
+def _declarations(storage):
+    # Metadado opcional, fora dos arquivos obrigatórios da recuperação global.
+    path = storage.projects_dir / DECLARATIONS
+    try:
+        if path.is_symlink():
+            return None
+        if not path.exists():
+            return {}
+        payload = json.loads(storage._json_text(path))
+        if not isinstance(payload, dict):
+            return {}
+        if type(payload.get("version")) is not int or payload["version"] != 1:
+            return None  # Não substituir uma versão desconhecida.
+        dates = payload.get("dates")
+        if not isinstance(dates, dict) or set(payload) != {"version", "dates"}:
+            return {}
+        return {aid: stamp for aid, stamp in dates.items() if valid_id(aid) and _auth_date(stamp)}
+    except (StorageError, OSError):
+        return None
+    except (ValueError, RecursionError):
+        return {}
+
+
 def _load(storage):
-    # A leitura global revalida a raiz sob L1. Sempre tomar L1 antes de _LOCK.
-    data = storage.read_structured_global(NAME)
-    if not data:
-        data = {"accounts": {}}
-    validate(data)
-    return data
+    # A migração também exige L1 antes de _LOCK, inclusive na primeira leitura.
+    with storage.stage_lock, _LOCK:
+        data = storage.read_structured_global(NAME) or {"accounts": {}}
+        rows = data.get("accounts") if isinstance(data, dict) else None
+        inline = {}
+        if isinstance(rows, dict):
+            for aid, row in rows.items():
+                if isinstance(row, dict) and "declared_at" in row:
+                    inline[aid] = row.pop("declared_at")
+        validate(data)
+        dates = _declarations(storage) or {}
+        for aid, row in rows.items():
+            stamp = inline.get(aid, dates.get(aid))
+            if row["subscription_only"] and _auth_date(stamp):
+                row["declared_at"] = stamp
+        if inline:
+            try:
+                _save(storage, data)
+            except (StorageError, OSError):
+                # Em modo somente leitura a próxima abertura tentará novamente.
+                pass
+        return data
 
 
 def _save(storage, data):
     # Writers take stage_lock before _LOCK, as development_policy does.
     # The structured write reenters stage_lock while both are held.
     validate(data)
+    registry = {"accounts": {}}
+    dates = {}
+    for aid, row in data["accounts"].items():
+        saved = registry["accounts"][aid] = row.copy()
+        stamp = saved.pop("declared_at", None)
+        if stamp:
+            dates[aid] = stamp
     try:
-        storage.write_structured_global(NAME, data)
+        storage.write_structured_global(NAME, registry)
     except OSError:
-        if storage.read_structured_global(NAME) != data:
+        if storage.read_structured_global(NAME) != registry:
             raise
+    previous = _declarations(storage)
+    if dates == previous:
+        return
+    if previous is not None:
+        try:
+            storage._atomic_write(storage.projects_dir / DECLARATIONS,
+                                  json.dumps({"version": 1, "dates": dates}))
+            return
+        except (StorageError, OSError):
+            pass
+    # O cadastro já foi confirmado. Não anunciar uma data que não foi salva.
+    for aid, stamp in dates.items():
+        if (previous or {}).get(aid) != stamp:
+            data["accounts"][aid].pop("declared_at", None)
 
 
 def _row(data, account_id):

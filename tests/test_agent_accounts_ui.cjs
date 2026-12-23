@@ -95,6 +95,40 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     if (url.endsWith("/status")) return {id: "two", state: "connected"};
     return {id: "new"};
   };
+  const review = fixture(response, profiles, providers.map(agent => ({...agent, available: false})));
+  await review.enter();
+  assert.equal(review.status.textContent, "Não encontrei o Codex nem o Claude Code neste computador. Instale um deles pelo site oficial e clique em Procurar de novo.");
+  assert.doesNotMatch(review.list.html, /Cliente oficial indisponível neste computador|PATH|Instale um deles/);
+  assert.match(review.list.html, /class="account-state"[^>]*>[^<]*.*Claude Code não encontrado/);
+  assert.match(review.list.html, /data-account-action="status" disabled\s+title="Claude Code não encontrado[^"]*"/);
+  assert.match(review.controls.view.innerHTML, /Detalhes avançados[\s\S]*PATH.*reinicie/);
+  const saved = fixture((method, url, body, data) => method === "PUT" ? {} : data);
+  await saved.enter();
+  await saved.list.onsubmit(saved.event(saved.list.editors[0]));
+  const success = saved.list.editors[0].progress;
+  assert.equal(success.className, "account-success");
+  assert.equal(success.textContent, "✓ Alterações salvas.");
+  const failure = fixture(response);
+  await failure.enter();
+  await failure.list.onsubmit(failure.event(failure.list.editors[0]));
+  const failed = failure.list.editors[0].progress;
+  assert.equal(failed.className, "account-error");
+  assert.match(failed.textContent, /^Conta alterada em outra janela\. Confira.*tente novamente\.$/);
+  const css = fs.readFileSync(path.join(__dirname, "../app/static/v2.css"), "utf8");
+  assert.match(css, /\.account-error\s*\{[^}]*color: var\(--v2-error\)/);
+  assert.match(css, /\[data-account-message\]\s*\{ block-size: 1lh;/);
+  assert.match(css, /\.shell-v2 main#view\[tabindex="-1"\]:focus \{ outline: none; \}/);
+  assert.match(css, /\.account-page :is\(button, input, select, summary\):focus-visible \{ outline: 3px solid var\(--v2-focus\)/);
+  Object.assign(failed, {scrollHeight: 60, clientHeight: 20});
+  await failure.list.onsubmit(failure.event(failure.list.editors[0]));
+  assert.equal(failed.textContent, "Confira os detalhes e tente novamente.");
+  assert.equal(failure.controls["account-response-one"].textContent, "Conta alterada em outra janela. Confira a conta e tente novamente.");
+  const expired = fixture((method, url, body, data) => url.endsWith("/status") ? {state: "expired"} : data);
+  await expired.enter();
+  await expired.list.onclick(expired.event(expired.button("status", expired.list.editors[2])));
+  assert.equal(expired.list.editors[2].progress.className, "account-error");
+  assert.match(expired.list.editors[2].progress.textContent, /^Autenticação expirada.*Mais ações/);
+  assert.equal(expired.list.editors[0].progress.textContent, "");
   for (const moved of [true, false]) {
     let finishLogin;
     const delayed = fixture((method, url, body, data) => url.endsWith("/login")
@@ -150,7 +184,21 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.match(f.addForm.fields.agent.innerHTML, /<option value="future" disabled>Agente futuro<\/option>/);
   assert.equal((f.list.html.match(/data-account-id=/g) || []).length, 3);
   assert.match(f.list.html, /Codex · Principal &lt;dev&gt;[\s\S]*Codex · Codex QA[\s\S]*Claude Code · Claude Design/);
-  assert.match(f.list.html, /5 horas · 100% restante[\s\S]*Renova .*<\/span>[\s\S]*Semana<strong>sem leitura/);
+  assert.match(f.list.html, /5 horas<meter[^>]*value="100".*<\/meter>\s*<strong>100% livre[\s\S]*renova em \d\d\/\d\d, \d\d:\d\d<\/span>[\s\S]*Semana<strong>sem leitura/);
+  const measure = used_percent => f.context.accountMeasure({quota_windows: [{...fiveHour, used_percent, source: "history"}]}, "five_hour", "5 horas");
+  assert.match(measure(86), /account-low[\s\S]*value="14"[\s\S]*14% livre[\s\S]*quase no fim/);
+  assert.doesNotMatch(measure(85), /account-low|quase no fim|Histórico/);
+  assert.match(measure(36), /64% livre/);
+  assert.doesNotMatch(measure(null), /<meter|livre|renova/);
+  const today = new Date();
+  today.setHours(22, 54);
+  assert.equal(f.context.accountWhen(today), "hoje, 22:54");
+  assert.equal(f.context.accountWhen(new Date(2000, 11, 20, 1, 54)), "em 20/12");
+  assert.equal(f.context.accountWhen(new Date(2000, 11, 25, 20, 54), true), "em 25/12, 20:54");
+  assert.match(f.context.agentAccountCard({...profiles[2], declared_at: undefined}, providers[1]), /Declarado por você · data indisponível/);
+  assert.match(f.context.agentAccountCard({...profiles[0], state: "unchecked",
+    last_verification: {state: "connected", verified_at: today.toISOString()}}, providers[0]),
+    /✓<\/b> Conectada\s*<span>conferida hoje, 22:54/);
   assert.match(f.list.html, /aria-live="polite"/);
   assert.match(f.controls.view.innerHTML, /<details class="account-advanced">\s*<summary>Detalhes avançados/);
   const summary = f.controls["account-more-one"];
@@ -163,7 +211,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   const executors = f.controls["executor-list"];
   assert.doesNotMatch(f.list.html, /Versão do CLI|Executável/);
   assert.match(executors.innerHTML, /Versão do CLI<\/dt><dd>Não verificada/);
-  assert.match(executors.innerHTML, /Agente futuro.*CLI indisponível/);
+  assert.match(executors.innerHTML, /Agente futuro.*programa não encontrado/);
+  assert.match(executors.innerHTML, /Codex.*programa encontrado/);
   assert.match(executors.innerHTML, /C:\/CLI &lt;antigo&gt;\/codex\.exe/);
   const verify = f.controls["executor-verify"];
   assert.equal(f.calls.length, 1);
@@ -171,7 +220,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.deepEqual(JSON.parse(JSON.stringify(f.calls.slice(1))), [["POST", "/api/agent-accounts/versions", {confirm: true}]]);
   assert.match(executors.innerHTML, /Versão do CLI<\/dt><dd>0\.164\.0/);
   assert.match(executors.innerHTML, /Codex CLI desatualizado.*0\.166\.0/);
-  assert.match(f.list.html, /O executável do CLI mudou/);
+  assert.match(f.list.html, /O programa mudou. Use Verificar para atualizar o catálogo/);
   assert.match(f.list.html, /Última consulta nesta execução/);
   assert.ok(f.list.html.includes(`5 horas · ATUAL · 100% restante · há 12 min · Renovação em ${new Date(renewal * 1000).toLocaleString("pt-BR")}`));
   assert.match(f.list.html, /semanal · INDISPONÍVEL/);
@@ -218,9 +267,10 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.match(reopened.list.html, /Limite de uso atingido/);
   assert.match(reopened.list.html, /<dt>Plano<\/dt><dd>Pro/);
   assert.match(reopened.list.html, /<dt>Modelos<\/dt><dd>2 modelos informados/);
-  assert.match(reopened.list.html, /Histórico de/);
+  assert.ok(reopened.list.html.includes("Leitura salva em " + new Date(sampleAt).toLocaleString("pt-BR")));
   assert.doesNotMatch(reopened.list.html, /Última consulta nesta execução/);
-  assert.match(reopened.list.html, /Última verificação salva/);
+  assert.match(reopened.list.html, /Limite atingido\s*<span>conferida (hoje, \d\d:\d\d|em \d\d\/\d\d)/);
+  assert.doesNotMatch(reopened.list.html, /Última verificação salva|Histórico/);
   assert.match(reopened.list.html, /5 horas · HISTÓRICA · Consumo desconhecido · há 3 h.*O horário de renovação informado na amostra já passou/);
   assert.doesNotMatch(reopened.list.html, /30% restante/);
   assert.match(reopened.list.html, /semanal · HISTÓRICA · 85% restante · há 3 h · Renovação indisponível/);
@@ -232,7 +282,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
 
   await f.list.onclick(f.event(f.button("inspect", f.list.editors[2])));
   assert.deepEqual(JSON.parse(JSON.stringify(f.calls.at(-2))), ["POST", "/api/agent-accounts/three/inspect", {confirm: true}]);
-  assert.match(f.status.textContent, /Digite \/model ou \/usage/);
+  assert.match(f.list.editors[2].progress.textContent, /^✓ .*Digite \/model ou \/usage/);
 
   const first = f.list.editors[0];
   f.list.onchange({target: {name: "enabled", checked: false, form: first}});
@@ -244,7 +294,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   first.fields.name.value = "Novo nome em rascunho";
   first.fields.subscription_only.checked = true;
   await f.list.onsubmit(f.event(first));
-  assert.equal(first.progress.textContent, "Conta alterada em outra janela.");
+  assert.equal(first.progress.textContent, "Conta alterada em outra janela. Confira a conta e tente novamente.");
   assert.equal(first.fields.name.value, "Novo nome em rascunho");
   assert.equal(first.fieldset.disabled, false);
   assert.deepEqual(JSON.parse(JSON.stringify(f.calls.at(-1))), ["PUT", "/api/agent-accounts/one", {
@@ -266,7 +316,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   assert.equal(f.calls.at(-1)[1], "/api/agent-accounts/two/logout");
   await f.list.onclick(f.event(f.button("status", twoReloaded)));
   assert.equal(f.calls.at(-2)[1], "/api/agent-accounts/two/status");
-  assert.match(f.status.textContent, /Consulta de autenticação concluída/);
+  assert.equal(twoReloaded.progress.textContent, "✓ Consulta de autenticação concluída.");
 
   await f.controls["account-open"].onclick();
   f.addForm.fields.agent.value = "claude";
@@ -293,7 +343,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     assert.equal(missing.controls["account-open"].disabled, true);
     assert.equal(missing.controls["account-add-submit"].disabled, true);
     assert.equal(missing.controls["executor-verify"].disabled, true);
-    assert.match(missing.status.textContent, /Nenhuma CLI.*[Ii]nstale.*PATH.*reinicie/i);
+    assert.equal(missing.status.textContent, "Não encontrei o Codex nem o Claude Code neste computador. Instale um deles pelo site oficial e clique em Procurar de novo.");
+    assert.match(missing.controls.view.innerHTML, /Detalhes avançados[\s\S]*PATH.*reinicie/);
     assert.equal(missing.retry.hidden, false);
     if (agents.length) assert.equal(missing.list.editors.length, profiles.length);
     missing.addForm.fields.name.value = "Teste";
@@ -303,8 +354,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
     else agents.push(providers[0]);
     await missing.retry.onclick();
     assert.equal(missing.addForm.fieldset.disabled, false);
-    assert.equal(missing.retry.hidden, true);
-    assert.doesNotMatch(missing.status.textContent, /Nenhuma CLI/);
+    assert.equal(missing.retry.hidden, agents.length === 1);
+    assert.doesNotMatch(missing.status.textContent, /Não encontrei/);
     if (agents.length > 1) {
       await missing.controls["account-open"].onclick();
       missing.addForm.fields.agent.value = agents[1].id;
@@ -319,7 +370,7 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   await noCLI(unavailableAgents());
   for (const [original, replacement] of [
     ["disabled = !anyCLI", "disabled = false"],
-    ["Nenhuma CLI de agente encontrada", "Nenhuma conta cadastrada"],
+    ["Não encontrei o Codex nem o Claude Code", "Nenhuma conta cadastrada"],
     ["agent.id === agentSelect.value && agent.available", "agent.id === agentSelect.value"],
   ]) {
     assert.equal(source.split(original).length, 2);
