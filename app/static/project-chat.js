@@ -402,7 +402,12 @@ window.LiaConversation = (() => {
           await api("POST", "/api/conversation/projects", {action: "reveal", project_id: pid, folder});
           status.textContent = "Pasta aberta no Explorador de Arquivos.";
         }))));
-    document.getElementById("lia-chat-options").append(accounts, folders, privacy);
+    const chatOptions = document.getElementById("lia-chat-options");
+    const projectOptions = document.getElementById("lia-chat-project-options") || chatOptions;
+    const conversationOptions = document.getElementById("lia-chat-conversation-options") || chatOptions;
+    chatOptions.append(accounts);
+    projectOptions.append(folders);
+    conversationOptions.append(privacy);
     root.append(log);
     controls.parentElement.append(status);
     let busy = false, prefs, setup, share;
@@ -686,7 +691,8 @@ window.LiaConversation = (() => {
           globalChoices);
         manage.append(global);
       }
-      options.append(manage, button("Buscar modelos locais", async () => {
+      const localOptions = row();
+      options.append(button("Buscar modelos locais", async () => {
         const result = await api("POST", "/api/providers/local-model/probe", {confirm: true});
         if (!result.models?.length) {
           status.textContent = "Nenhum modelo local encontrado.";
@@ -703,9 +709,7 @@ window.LiaConversation = (() => {
         });
         localOptions.replaceChildren(models, use);
         models.focus();
-      }));
-      const localOptions = row();
-      options.append(localOptions);
+      }), localOptions, manage);
       if (!canTask && setup.accounts.length) options.append(note("Confira a seleção do coordenador e de um executor Codex em Contas e agentes."));
       sync();
     }

@@ -900,9 +900,21 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
       <h1 data-project-name="${esc(pid)}">${esc(entry.name)}</h1>
       <div id="lia-chat-open"></div><div id="v2-project-details"></div><div id="lia-chat-menu"></div>
     </header>
-    <aside id="lia-chat-more" class="v2 chat-popover" popover aria-label="Mais opções do projeto">
-      ${tools}<div id="lia-chat-options">${unified || entry.archived ? "" : localChatOptions()}</div>
-      <button class="v2 v2-button" id="lia-chat-reload" type="button">Recarregar interface</button>
+    <aside id="lia-chat-more" class="v2 chat-popover chat-menu" popover aria-label="Mais opções do projeto">
+      <section class="chat-menu-group" aria-labelledby="lia-chat-group-accounts-title">
+        <h2 class="chat-menu-heading" id="lia-chat-group-accounts-title">Conta e modelos</h2>
+        <div id="lia-chat-options">${unified || entry.archived ? "" : localChatOptions()}</div>
+      </section>
+      <section class="chat-menu-group" aria-labelledby="lia-chat-group-project-title">
+        <h2 class="chat-menu-heading" id="lia-chat-group-project-title">Projeto</h2>
+        <div id="lia-chat-project-options"></div>
+        ${tools}
+      </section>
+      <section class="chat-menu-group" aria-labelledby="lia-chat-group-conversation-title">
+        <h2 class="chat-menu-heading" id="lia-chat-group-conversation-title">Conversa</h2>
+        <div id="lia-chat-conversation-options"></div>
+        <button class="v2 v2-button chat-menu-item" id="lia-chat-reload" type="button">Recarregar interface</button>
+      </section>
     </aside>
     <div class="v2-scroll" id="lia-chat-scroll">
       <section class="chat-column" aria-label="Conversa do projeto">

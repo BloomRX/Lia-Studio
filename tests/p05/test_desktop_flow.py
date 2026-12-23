@@ -56,8 +56,24 @@ def unredirect(path):
     path.rmdir() if os.name == "nt" else path.unlink()
 
 
+def _unexpected_show_error(message):
+    raise AssertionError(f"desktop._show_error inesperado: {message}")
+
+
+_SHOW_ERROR_GUARD = patch.object(desktop, "_show_error", new=_unexpected_show_error)
+
+
+def setUpModule():
+    _SHOW_ERROR_GUARD.start()
+
+
+def tearDownModule():
+    _SHOW_ERROR_GUARD.stop()
+
+
 class Flow(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(desktop, "_show_error", new=_unexpected_show_error))
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
@@ -658,6 +674,9 @@ class Flow(unittest.TestCase):
 
 
 class Native(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(desktop, "_show_error", new=_unexpected_show_error))
+
     def test_close_during_creation(self):
         win = windows_consent
         entered, resume, destroyed = (threading.Event() for _ in range(3))
@@ -994,7 +1013,9 @@ class Native(unittest.TestCase):
         manager = Mock()
         cookie = SimpleNamespace()
         manager.CreateCookie.return_value = cookie
-        core = SimpleNamespace(Source=url, CookieManager=manager, NavigationStarting=MockEvent(), Reload=Mock())
+        settings = SimpleNamespace(AreDefaultContextMenusEnabled=False)
+        core = SimpleNamespace(Source=url, CookieManager=manager, NavigationStarting=MockEvent(),
+                               Settings=settings, Reload=Mock())
         form = SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda: 7), Invoke=lambda callback: callback(),
                                Controls=[SimpleNamespace(CoreWebView2=core)])
         window = SimpleNamespace(native=form, events=SimpleNamespace(loaded=MockEvent()))
@@ -1006,6 +1027,7 @@ class Native(unittest.TestCase):
         self.assertEqual(cookie.SameSite, 2)
         self.assertEqual(manager.CreateCookie.call_args.args[2:], ("127.0.0.1", "/api/"))
         manager.AddOrUpdateCookie.assert_called_once_with(cookie)
+        self.assertIs(settings.AreDefaultContextMenusEnabled, True)
         core.Reload.assert_called_once()
         event = SimpleNamespace(Uri="http://127.0.0.1:8001/", Cancel=False)
         core.NavigationStarting.callback(None, event)
@@ -1069,6 +1091,9 @@ class MockEvent:
 
 
 class Mutants(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(desktop, "_show_error", new=_unexpected_show_error))
+
     def test_cancel_guards(self):
         from app.lia import conversation_tasks
 
