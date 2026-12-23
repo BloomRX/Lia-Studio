@@ -278,7 +278,7 @@ class Supervisor(WindowFixture):
         self.assertEqual(record.call_args.args, ("persistencia",))
         program = "\n".join(c.args[0] for c in window.evaluate_js.call_args_list)
         self.assertIn("completed('Guia criado.')", program)
-        self.assertIn("has('Aplicada ao projeto · main')", program)
+        self.assertIn("has('Alterações aplicadas ao projeto.')", program)
         self.assertIn("has('Guia criado.')", program)
         for operation in ("fetch(", "/api/", "click(send)", "document.cookie", "localStorage"):
             self.assertNotIn(operation, program)
@@ -318,7 +318,7 @@ class Supervisor(WindowFixture):
                     check.assert_called_once()
                     self.assertEqual(journey.commit, "c"*40)
                     scripts = [c.args[0].split("return !!(")[-1] for c in window.evaluate_js.call_args_list]
-                    self.assertTrue(any("Plano do Principal" in s and "decisionVisible()" in s for s in scripts))
+                    self.assertTrue(any("Plano da tarefa" in s and "decisionVisible()" in s for s in scripts))
                     self.assertTrue(any("Aguardando aceite" in s and "decisionVisible()" in s for s in scripts))
                     for label in ("Autorizar e iniciar", "Aceitar entrega"):
                         self.assertTrue(any(label in s and "compact()" in s and "actionsVisible()" in s for s in scripts))

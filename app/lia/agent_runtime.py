@@ -2047,8 +2047,8 @@ def reconcile_integration(storage, pid, rid, commit):
         return record
 
 
-def review(storage, pid, rid, data) -> dict:
-    """accept = commit na branch do worktree (SEM merge); reject = descarta worktree e branch."""
+def review(storage, pid, rid, data, *, keep_worktree=False) -> dict:
+    """accept = commit na branch do worktree (SEM merge); reject preserva a cópia se solicitado."""
     if (type(data) is not dict or set(data) != {"decision", "confirm"} or data["confirm"] is not True
             or data["decision"] not in ("accept", "reject")):
         raise StorageError("informe decisão (accept/reject) e confirmação")
@@ -2090,6 +2090,9 @@ def review(storage, pid, rid, data) -> dict:
             _update(storage, pid, rid, review="accepted")
             return {"id": rid, "review": "accepted", "branch": r["branch"], "commit": sha,
                     "note": "Nada foi mesclado: o Dev decide o merge da branch."}
+        if keep_worktree:
+            _update(storage, pid, rid, review="rejected")
+            return {"id": rid, "review": "rejected"}
         if _git(workspace, "worktree", "remove", "--force", str(cwd)).returncode != 0:
             raise StorageError("o Git não confirmou a remoção do worktree")
         if _git(workspace, "branch", "-D", r["branch"]).returncode != 0:

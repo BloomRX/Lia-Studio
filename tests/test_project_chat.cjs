@@ -109,7 +109,8 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
       {state: "preview", action: data.consent_id ? "adopt_account" : "inspect_account",
         subject_digest: data.consent_id ? "d" : "consulta"};
     if (url.endsWith("/probe")) return {models: ["Exemplo"]};
-    if (url.endsWith("/diff")) return {diff: "+<script>"};
+    if (url.endsWith("/diff")) return {diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-antes\n+<script>"};
+    if (url === "/api/conversation/projects") return {};
     if (url !== "/api/projects/p/conversation") throw Error(url);
     if (method === "GET") return {turns, share, selection, suspended, warning, recovery};
     if (data.action === "suspend_selection") return {suspended: true};
@@ -122,7 +123,7 @@ async function fixture({empty, denied, consentResult, claude, moved, unavailable
     if (data.action === "adjust") return {...item, state: "discarded"};
     throw Error("ação inesperada");
   };
-  const document = {createElement: tag => Object.assign(new Node(tag), {
+  const document = {addEventListener(name, fn) { this["on" + name] = fn; }, createElement: tag => Object.assign(new Node(tag), {
     getBoundingClientRect: () => ({top: 40 + 450 - scroll.scrollTop})
   }), getElementById: id => ({
     "lia-chat-options": options, "lia-chat-more": more, "project-conversation": root, "lia-chat-scroll": scroll, "lia-chat-send": send, "lia-chat-prompt": input})[id]};
@@ -187,6 +188,19 @@ function journeyDOM(view, script = journey) {
     {document, innerWidth: 760, innerHeight: 700});
 }
 
+test("Exemplos preenchem sem enviar nem apagar um rascunho", async () => {
+  const v = await fixture({state: {draft: ""}});
+  const examples = v.root.all.find(n => n.className?.includes("chat-examples"));
+  assert.ok(!examples.hidden && examples.children.length === 2);
+  assert.ok(v.root.all.some(n => /Conversar só lê.*Pedir tarefa.*autorização/.test(n.textContent)));
+  examples.children[0].click();
+  assert.equal(v.input.value, examples.children[0].textContent);
+  assert.ok(v.input.focused && examples.hidden);
+  examples.children[1].click();
+  assert.equal(v.input.value, examples.children[0].textContent);
+  assert.ok(v.calls.every(c => c[0] === "GET"));
+});
+
 test("Conversa vazia orienta sem enviar, respeita a conta e sai ao chegar o primeiro turno", async () => {
   const view = await fixture({state: {draft: ""}});
   const hint = v => v.root.all.find(n => n.className === "chat-start" && !n.hidden);
@@ -201,6 +215,33 @@ test("Conversa vazia orienta sem enviar, respeita a conta e sai ao chegar o prim
   assert.ok(!hint(view) && view.find("Autorizar e iniciar"));
   assert.match(hint(await fixture({empty: true})).textContent, /Vincular conta/);
   assert.ok(!hint(await fixture({warning: "Conversa indisponível"})));
+});
+
+test("Resumo em português e valores técnicos só em Detalhes", async () => {
+  const stat = "guia.md | 4 +++-\n 1 file changed, 3 insertions(+), 1 deletion(-)";
+  const v = await fixture({turns: [{id: "a", state: "review", message: "Guia", plan,
+    executor: {...executor, effort: "high"}, files: ["guia.md"], stat}]});
+  assert.ok(v.find("1 arquivo alterado, 3 linhas adicionadas, 1 linha removida."));
+  assert.ok(v.root.all.some(n => n.textContent.includes("Esforço Alto")));
+  assert.equal(v.find(stat).parentElement.tag, "details");
+  assert.equal(v.find("Esforço do executor · high").parentElement.tag, "details");
+});
+
+test("Recusa preserva a entrega e oferece nova tentativa. Até três arquivos abrem juntos", async () => {
+  for (const count of [1, 3, 4]) {
+    const item = {id: "a", message: "Guia", kind: "task", plan, executor, state: "review", card: "a",
+      files: Array(count).fill("guia.md"), run_id: "run"};
+    const v = await fixture({turns: [item], respond: body => {
+      if (body.action === "reject") return {...item, pending: {action: "owner_review", subject_digest: "sha"}};
+      assert.equal(body.action, "confirm_reject");
+      return {...item, state: "cancelled", reason: "Nada aplicado", card: "b"};
+    }});
+    assert.equal(v.root.all.find(n => n.ontoggle).open, count <= 3);
+    assert.equal(v.root.all.find(n => n.className === "chat-heading")["data-review"], "true");
+    await v.find("Recusar entrega").click();
+    assert.ok(v.find("Entrega recusada") && v.find("Tentar de novo") && v.find("Nada aplicado"));
+    assert.ok(!v.find("Aplicar ao projeto"));
+  }
 });
 
 test("A entrega aceita põe a aplicação junto das alterações e mantém uma única decisão", async () => {
@@ -252,7 +293,16 @@ test("A jornada encontra os controles e o resultado no chat montado", async () =
   assert.ok(check("action('Aceitar entrega') && diff && changes && reply"));
   const rect = (top, bottom) => () => ({top, bottom, left: 10, right: 700});
   const pre = check("changes");
-  pre.firstChild = {};
+  const toggle = check("diff");
+  let clicks = 0;
+  toggle.onclick = () => { clicks++; details.open = !details.open; };
+  assert.equal(check("checkDiffToggle()"), true);
+  assert.equal(clicks, 2);
+  assert.equal(pre.scrolled.block, "end");
+  details.open = false;
+  assert.equal(check("checkDiffToggle()"), false);
+  details.open = true;
+  pre.append(Object.assign(new Node("span"), {className: "diff-added", firstChild: {}, textContent: "+# Atlas"}));
   review.scroll.getBoundingClientRect = rect(50, 350);
   let line = rect(240, 260);
   review.document.createRange = () => ({setStart() {}, setEnd() {}, getClientRects: () => [{}],
@@ -264,7 +314,7 @@ test("A jornada encontra os controles e o resultado no chat montado", async () =
   line = rect(340, 351);
   assert.equal(check("diffVisible()"), false);
   assert.match(fs.readFileSync(path.join(__dirname, "../tools/homologa_janela.py"), "utf8"),
-    /self\.step\("diff", "click\(diff\)", "diffVisible\(\)"\)/);
+    /self\.step\("diff", "checkDiffToggle\(\)", "diffVisible\(\) && actionsVisible\(\)"\)/);
   assert.equal(check("completed('Guia criado.')"), false);
   const done = await fixture({turns: [{...delivery, state: "completed"}]});
   assert.ok(journeyDOM(done)("completed('Guia criado.') && action('Aplicar ao projeto')"));
@@ -405,7 +455,7 @@ test("A conta selecionada configura os papéis pela janela, sem trocar o provedo
   const roles = find("Configurar papéis em todos os projetos").parentElement;
   assert.ok(!roles.open && roles.contains(find("Conversar, planejar e executar tarefas")));
   await find("Conversar, planejar e executar tarefas").click();
-  assert.ok(composer.all.some(n => n.textContent.includes("Principal global · Oficina")));
+  assert.ok(composer.all.some(n => n.textContent.includes("Conta padrão · Oficina")));
   const updates = calls.filter(c => c[0] === "PUT");
   assert.equal(updates.length, 2);
   assert.equal(calls.filter(c => c[1] === "/api/consents" && c[2].action === "role_preferences").length, 1);
@@ -499,7 +549,7 @@ test("O aviso separa a conta fixa da nova Principal e a repetição envia a esco
   const selection = {...principal, account_id: "b", model: "beta", effort: "high"};
   const v = await fixture({selection, turns: [{kind: "chat", state: "blocked", id: "id", card: "c", message: "Oi"}]});
   await v.find("Conversar, planejar e executar tarefas").click();
-  assert.ok(v.composer.all.some(n => /Principal global · Oficina.*Nesta conversa · Revisão/.test(n.textContent)));
+  assert.ok(v.composer.all.some(n => /Conta padrão · Oficina.*Nesta conversa · Revisão/.test(n.textContent)));
   await v.find("Tentar de novo").click();
   assert.deepEqual(v.calls.at(-1)[2], {action: "retry", id: "id", card: "c", selection});
 });
@@ -536,6 +586,27 @@ test("Recusar o vínculo depois da consulta não adota nem seleciona a conta", a
   assert.ok(!calls.some(c => c[0] === "PUT"));
 });
 
+test("Foco na abertura, no atalho e no envio. Uma parada de cópia por histórico", async () => {
+  const v = await fixture({turns: Array.from({length: 24}, (_, i) =>
+    ({id: String(i), message: "Guia", answer: "Resposta", state: "completed"}))});
+  assert.ok(v.input.focused);
+  journeyDOM(v);
+  const group = v.document.querySelectorAll("#lia-chat-scroll .chat-copy-button");
+  assert.equal(group.length, 48);
+  assert.equal(group.filter(b => b.tabIndex === 0).length, 1);
+  group[0].onkeydown({key: "ArrowUp", preventDefault() {}});
+  assert.ok(group.at(-1).focused);
+  assert.equal(group.filter(b => b.tabIndex === 0).length, 1);
+  v.input.focused = false;
+  v.document.onkeydown({key: "m", altKey: true, preventDefault() {}});
+  assert.ok(v.input.focused);
+  v.input.focused = false;
+  await v.send.click();
+  assert.ok(v.input.focused);
+  assert.match(read("index.html"), /Ir para a mensagem/);
+  assert.match(read("app.js"), /title="Mensagem .Alt\+M/);
+});
+
 test("Plano em texto, clique duplo, diff e foco", async () => {
   const {find, send, calls, mode, root} = await fixture();
   mode.children[1].click();
@@ -553,7 +624,9 @@ test("Plano em texto, clique duplo, diff e foco", async () => {
   const diff = root.all.find(n => n.ontoggle);
   diff.open = true;
   await diff.ontoggle();
-  assert.ok(find("+<script>"));
+  assert.equal(find("+<script>").className, "diff-added");
+  assert.equal(find("-antes\n").className, "diff-removed");
+  assert.equal(find("+++ b/x\n").className, "");
 });
 
 test("Negação não inicia a tarefa e Ajustar devolve o rascunho", async () => {
@@ -622,7 +695,7 @@ async function checkTransition(code, state, manual) {
   }
   await new Promise(setImmediate);
   const heading = view.root.all.find(n => n.className === "chat-heading");
-  const [title, action] = {proposed: ["Plano do Principal", "Autorizar e iniciar"],
+  const [title, action] = {proposed: ["Plano da tarefa", "Autorizar e iniciar"],
     review: ["Aguardando aceite", "Aceitar entrega"], blocked: ["Bloqueada", "Tentar de novo"]}[state];
   assert.ok(heading.contains(view.find(title)) && heading.contains(view.find(action)));
   assert.equal(heading.scrolled, undefined);
@@ -682,6 +755,19 @@ async function markdown(answer) {
   const view = await fixture({turns: [{id: "a", state: "completed", message: "Oi", answer}]});
   return view.root.all.find(n => n.className === "chat-markdown");
 }
+
+test("Dicas no foco incluem teclas e Esc dispensa a dica. Copiar permanece visível", async () => {
+  const v = await fixture({turns:[{id:"t", message:"Oi", answer:"Olá", state:"completed"}]});
+  v.send.onfocus();
+  const tip = v.composer.all.find(n => n.id === "lia-chat-tip");
+  assert.match(tip.textContent, /Enter ou Ctrl\+Enter.*Shift\+Enter/);
+  v.send.onkeydown({key:"Escape"});
+  assert.equal(tip.textContent, "");
+  const copy = v.root.all.find(n => n["aria-label"] === "Copiar pedido");
+  copy.oncontextmenu({preventDefault() {}});
+  assert.deepEqual(v.copies, ["Oi"]);
+  assert.doesNotMatch(read("v2.css"), /chat-copy-button[^{]*\{[^}]*opacity: 0/);
+});
 
 test("Cópia anterior não confirma uma tentativa recusada nem troca o nome do botão", async () => {
   let finish;
@@ -748,15 +834,16 @@ test("Recuos mistos criam listas dentro de li e voltam ao pai", async () => {
   assert.equal(nested.children[0].tag, "li");
 });
 
-test("Código longo fica em bloco focável com rolagem horizontal local", async () => {
+test("Código longo fica focável e quebra linhas sem rolagem horizontal", async () => {
   const line = "MAX_RUN_INSTRUCTION ".repeat(600);
   const box = await markdown("```python\n" + line + "\n```");
   const pre = box.children.find(n => n.tag === "pre");
   assert.equal(pre.tabIndex, 0);
   assert.equal(pre.children[0].textContent, line);
   const rule = read("v2.css").match(/\.chat-markdown pre:has\(code\)\s*\{([^}]+)\}/)?.[1] || "";
-  assert.match(rule, /white-space:\s*pre;/);
-  assert.match(rule, /overflow-x:\s*auto/);
+  assert.match(rule, /white-space:\s*pre-wrap;/);
+  assert.match(rule, /overflow-wrap:\s*anywhere/);
+  assert.doesNotMatch(rule, /overflow-x:\s*auto/);
   assert.match(rule, /max-width:\s*100%/);
 });
 
@@ -990,12 +1077,16 @@ test("Cancelar, repetir e aplicar usam a revisão do cartão, preservam o editor
     : {...done, card: "b", application: {state: "applied", branch: "main", commit: "abcd"}}});
   apply.document.activeElement = apply.input;
   assert.ok(apply.find("Branch de destino · main"));
-  assert.ok(apply.find("Destino no projeto · main"));
+  assert.ok(apply.find("Destino: pasta do projeto."));
   await apply.find("Aplicar ao projeto").click();
   assert.ok(apply.composer.all.some(n => n.textContent.includes("Alterações aplicadas.")));
   assert.deepEqual(apply.calls.filter(c => c[0] === "POST").map(c => c[2]), [
     {action: "apply", id: "id", card: "a"}, {action: "apply_delivery", subject_digest: "sha"},
     {action: "confirm", id: "id", consent_id: "native", subject_digest: "sha"}]);
+  const open = apply.root.all.find(n => n.textContent === "Abrir pasta do projeto");
+  await open.click();
+  assert.deepEqual(apply.calls.at(-1).slice(0,3), ["POST", "/api/conversation/projects",
+    {action:"reveal", project_id:"p", folder:"source"}]);
   assert.ok(!apply.find("Concluída") && !apply.find("Aplicar ao projeto") && apply.find("Commit abcd"));
 });
 
@@ -1040,10 +1131,20 @@ test("Escolha do projeto usa só o catálogo da conta, persiste e não altera a 
   assert.ok(stale.send.disabled);
 });
 
-test("Parar usa a revisão atual, Enter nunca cancela, detalhes ocultam o contexto", async () => {
+test("O plano indica a etapa e o tempo desde o pedido, sem inventar horários", async () => {
+  const item = {id:"t", message:"Guia", kind:"task", state:"working", card:"a", run_id:"r", executor};
+  const v = await fixture({turns:[item, {...item, id:"b", plan, created_at:new Date(Date.now()-65000).toISOString()}],
+    respond: body => ({...item, id:body.id, state:"completed", card:"b"})});
+  assert.ok(v.find("Preparando o plano"));
+  assert.ok(v.root.all.some(n => /Executando o plano · 1 min 0[5-9] s desde o pedido/.test(n.textContent)));
+  v.find("Pedir tarefa").click();
+  assert.ok(v.composer.all.some(n => !n.hidden && n.href && n.textContent.includes("Mudar em Contas e agentes")));
+});
+
+test("Cancelar tarefa usa a revisão atual, Enter nunca cancela, detalhes ocultam o contexto", async () => {
   const turn = {kind:"chat", message:"Pedido", run_id:"r", card:"1", id:"t", state:"working", principal};
   const v = await fixture({turns:[turn], respond: () => ({...turn, state:"cancelled", card:"2"})});
-  assert.equal(v.send.textContent, "Parar");
+  assert.equal(v.send.textContent, "Cancelar tarefa");
   assert.ok(journeyDOM(v)("has('Trabalhando') && action('Cancelar tarefa') && send.title.includes('Pedido')"));
   v.input.onkeydown({key:"Enter", preventDefault() {}});
   assert.ok(v.calls.every(c => c[0] === "GET"));
@@ -1070,7 +1171,7 @@ test("Parar permite repetir após falha enquanto a confirmação continua penden
   await new Promise(setImmediate);
   v.send.click();
   await new Promise(setImmediate);
-  const warning = v.find("Não foi possível parar. Servidor indisponível");
+  const warning = v.find("Não foi possível cancelar. Servidor indisponível");
   v.send.click();
   finish({state:"approved"});
   await pending;
@@ -1084,9 +1185,9 @@ test("Confirmar Principal mantém a conversa sem conta fixa e o foco começa em 
   const picker = v.composer.all.find(n => n.className?.includes("chat-picker"));
   const account = picker.all.find(n => n.tag === "select");
   picker.onbeforetoggle({newState:"open"});
-  assert.match(v.composer.all.find(n => n.popoverTargetElement === picker).textContent, /^Principal · /);
+  assert.match(v.composer.all.find(n => n.popoverTargetElement === picker).textContent, /^Conta padrão · /);
   assert.equal(account.value, "");
-  assert.equal(account.options[0].textContent, "Principal");
+  assert.equal(account.options[0].textContent, "Conta padrão");
   assert.equal(account.autofocus, true);
   picker.onkeydown({key:"Escape", preventDefault() {}});
   assert.ok(picker.closed && v.composer.all.find(n => n.popoverTargetElement === picker).focused);
@@ -1104,10 +1205,10 @@ test("A conta removida não volta sozinha e o Principal exige escolha explícita
   assert.deepEqual(v.calls.at(-1)[2], {action:"suspend_selection", previous:selection});
   v.setup.accounts.push(account);
   await v.find("Atualizar contas").click();
-  assert.ok(v.send.disabled && v.find("Usar o Principal").parentElement.hidden === false);
+  assert.ok(v.send.disabled && v.find("Usar a conta padrão").parentElement.hidden === false);
   const reopened = await fixture({selection, suspended:true});
   assert.ok(reopened.send.disabled);
-  await reopened.find("Usar o Principal").click();
+  await reopened.find("Usar a conta padrão").click();
   assert.deepEqual(reopened.calls.at(-1)[2], {action:"selection", previous:selection, selection:null});
   assert.equal(reopened.send.disabled, false);
 });

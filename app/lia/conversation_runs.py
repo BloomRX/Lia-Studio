@@ -173,7 +173,7 @@ def request(turn):
     if turn.get("plan"):
         return plans.payload(turn)
     choice = turn["principal"]
-    return dict(request_id="chat_" + turn["id"], title="Plano do Principal" if turn["kind"] == "task" else "Conversa",
+    return dict(request_id="chat_" + turn["id"], title="Plano da tarefa" if turn["kind"] == "task" else "Conversa",
                 mode="read_only", budget={"maxCalls": 1},
                 **{key: choice[key] for key in ("agent", "account_id", "model", "effort")})
 
@@ -253,6 +253,12 @@ def finished(store, pid, run):
         save(store, pid, turn)
 
 
+def rejected(turn):
+    # O leitor do candidato 8 já admite cancelamento, motivo e nova tentativa.
+    turn.pop("pending", None)
+    turn.update(state="cancelled", reason="Entrega recusada. A cópia da tarefa foi preservada. Nada foi aplicado ao projeto.")
+
+
 def refresh(store, pid, turn):
     if turn["state"] == "starting":
         # Houve queda na fronteira do lançamento. Anexe a execução original, nunca a repita.
@@ -271,6 +277,8 @@ def refresh(store, pid, turn):
         if run.get("review") == "accepted":
             turn.pop("pending", None)
             turn["state"] = "completed"
+        elif run.get("review") == "rejected" and turn.get("files"):
+            rejected(turn)
         elif (run.get("review") != "pending" or not diff or diff.get("diff_truncated")
               or not set(diff["files"]) <= set(turn["plan"]["paths"])):
             block(turn, "Não há uma alteração completa dentro do plano. Confira o histórico.")

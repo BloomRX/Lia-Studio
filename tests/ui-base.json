@@ -16,6 +16,12 @@
     {
       "regra": "cor-literal",
       "arquivo": "animation.css",
+      "sha256": "1015a92a71cc55f7bb2022458dfed452955870c62f47416f62a239d88bb5eed5",
+      "total": 1
+    },
+    {
+      "regra": "cor-literal",
+      "arquivo": "animation.css",
       "sha256": "28242eb1048255187d5f7013facb7e266ef74ad21adb3531c38c9e06ec49539c",
       "total": 1
     },
@@ -64,6 +70,12 @@
     {
       "regra": "cor-literal",
       "arquivo": "animation.css",
+      "sha256": "bca7437b6340821e03efe9200b3d0eef6ebf7b63dec1c5a90ec48e3d2cb7b7ea",
+      "total": 1
+    },
+    {
+      "regra": "cor-literal",
+      "arquivo": "animation.css",
       "sha256": "c6dcce4c0a05eb41627e3d16b884bdf8be2afd8155031a6469ebbf3573e946e9",
       "total": 1
     },
@@ -100,6 +112,12 @@
     {
       "regra": "cor-literal",
       "arquivo": "forge-animation.html",
+      "sha256": "2050033ce6d2bc91712bc83beb74b3b180d12c0115091ab32144074679da6f51",
+      "total": 1
+    },
+    {
+      "regra": "cor-literal",
+      "arquivo": "forge-animation.html",
       "sha256": "3dab33de5245242fc4a76a6f78fd787509e16370776dfdc6bcd03d6c7f57c841",
       "total": 1
     },
@@ -113,6 +131,12 @@
       "regra": "cor-literal",
       "arquivo": "forge-animation.html",
       "sha256": "543708dd190fafa66e8cf52390d76a91f961c4d797cd8573ad90b3c225d31ccc",
+      "total": 1
+    },
+    {
+      "regra": "cor-literal",
+      "arquivo": "forge-animation.html",
+      "sha256": "65d1399de25b91d14fd429db4c62d8d02994abcced53db555be3e2eef8e7bde9",
       "total": 1
     },
     {
@@ -149,12 +173,6 @@
       "regra": "sem-dica",
       "arquivo": "animation.html",
       "sha256": "64171103b64be2fd42e8f6ecb00ff24649e888c7c9006c6102747ac89b310164",
-      "total": 1
-    },
-    {
-      "regra": "sem-foco",
-      "arquivo": "v2.css",
-      "sha256": "7ab884499c25bc1401f504eba38816c1ee95f7a00c733df84116757da75c18f6",
       "total": 1
     }
   ]

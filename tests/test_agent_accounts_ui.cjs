@@ -117,7 +117,8 @@ function fixture(serve, accounts = profiles, agents = providers, serveHygiene = 
   const css = fs.readFileSync(path.join(__dirname, "../app/static/v2.css"), "utf8");
   assert.match(css, /\.account-error\s*\{[^}]*color: var\(--v2-error\)/);
   assert.match(css, /\[data-account-message\]\s*\{ block-size: 1lh;/);
-  assert.match(css, /\.shell-v2 main#view\[tabindex="-1"\]:focus \{ outline: none; \}/);
+  assert.match(css, /\.shell-v2 main#view\[tabindex="-1"\]:focus-visible \{\s*outline: 2px solid var\(--v2-focus\)/);
+  assert.doesNotMatch(css, /main#view[^{]*:focus[^{]*\{[^}]*outline: none/);
   assert.match(css, /\.account-page :is\(button, input, select, summary\):focus-visible \{ outline: 3px solid var\(--v2-focus\)/);
   Object.assign(failed, {scrollHeight: 60, clientHeight: 20});
   await failure.list.onsubmit(failure.event(failure.list.editors[0]));

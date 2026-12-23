@@ -1771,7 +1771,7 @@ test('Compatibilidade ?classic=1 preserva rota, rascunho, painéis e foco ao vol
   click(button);
   assert.ok(!sidebar.hidden && body.classes.includes('shell-v2'));
   assert.equal(focused, button);
-  const [toggle, start, heading, list, skills, config] = sidebar.children;
+  const [toggle, start, heading, list, skills, , config] = sidebar.children;
   assert.deepEqual([start, skills, config].map(a => a.href),
     ['#/home', '#/skills', '#/config/v2/general']);
   assert.equal(start.attrs['aria-current'], 'page');
@@ -1914,21 +1914,48 @@ function generalControls(app, repair = false) {
   };
 }
 
-test('P0.1 • Salvar persiste o tema no início, links diretos, diálogo e troca de sistema', async () => {
+test('Troca rápida preserva escala, serializa cliques e mantém a última escolha ao sair', async () => {
+  const app = studio('#/home', false, '', {theme:'auto', scale:110});
+  await settle();
+  const quick = app.sidebar.children.find(n => n.attrs['aria-label'] === 'Usar tema claro');
+  let finish;
+  app.fixtures['/api/preferences'] = new Promise(resolve => { finish = resolve; });
+  click(quick);
+  assert.equal(app.body.dataset.v2Theme, 'light');
+  assert.equal(quick.attrs['aria-label'], 'Usar tema escuro');
+  assert.deepEqual(app.payloads.at(-1), {theme:'light', scale:110});
+  click(quick);
+  assert.equal(app.body.dataset.v2Theme, 'dark');
+  assert.equal(app.canLeave(), false);
+  assert.equal(app.calls.filter(([method]) => method === 'PUT').length, 1);
+  app.fixtures['/api/preferences'] = {theme:'dark', scale:110};
+  finish({theme:'light', scale:110});
+  await settle();
+  assert.deepEqual(app.payloads.at(-1), {theme:'dark', scale:110});
+  await app.go(general);
+  generalControls(app).check('dark', 110, false);
+  assert.equal(app.canLeave(), true);
+});
+
+test('P0.1 • A escolha persiste o tema no início, links diretos, diálogo e troca de sistema', async () => {
   for (const theme of ['dark', 'light', 'auto']) {
     const previous = {theme:theme === 'dark' ? 'light' : 'dark', scale:100};
     const app = studio(general, false, '', previous);
     await settle();
     const form = generalControls(app);
+    app.fixtures['/api/preferences'] = {theme, scale:100};
     form.press(theme);
+    assert.equal(app.body.dataset.v2Theme, theme === 'auto' ? 'dark' : theme);
+    await settle();
+    form.check(theme, 100, false);
+    assert.deepEqual(app.payloads.at(-1), {theme, scale:100});
     form.choose('125');
-    assert.ok(app.calls.every(([method]) => method === 'GET'));
     const saved = {theme, scale:125};
     app.fixtures['/api/preferences'] = saved;
     form.press('save');
     await settle();
     form.check(theme, 125, false);
-    assert.deepEqual(app.calls.filter(([method]) => method !== 'GET'), [['PUT','/api/preferences']]);
+    assert.deepEqual(app.calls.filter(([method]) => method !== 'GET'), Array(2).fill(['PUT','/api/preferences']));
     assert.deepEqual(app.payloads.at(-1), saved);
     for (const route of ['', '#/home', '#/project/ab', '#/skills', '#/recovery', general]) {
       const page = studio(route, true, '', app.payloads.at(-1));
@@ -1971,13 +1998,16 @@ test('Geral mescla a leitura tardia com edições de campo, mesmo saindo durante
     const next = generalControls(app);
     assert.notEqual(next.scale, first.scale);
     next.scale.focus();
+    app.fixtures['/api/preferences'] = {theme: 'dark', scale: 125};
     finish({theme: 'light', scale: 125});
     await settle();
     assert.equal(focused, next.scale);
-    next.check(field === 'theme' ? 'dark' : 'light', field === 'scale' ? 90 : 125, true);
-    next.press('discard');
-    next.check('light', 125, false);
-    assert.deepEqual(app.calls, [['GET', '/api/projects'], readPreferences, ['GET', '/api/projects']]);
+    const theme = field === 'theme' ? 'dark' : 'light';
+    next.check(theme, field === 'scale' ? 90 : 125, field === 'scale');
+    if (field === 'scale') next.press('discard');
+    next.check(theme, 125, false);
+    assert.deepEqual(app.calls, [['GET', '/api/projects'], readPreferences, ['GET', '/api/projects'],
+      ...(field === 'theme' ? [['PUT', '/api/preferences']] : [])]);
   }
 });
 
@@ -2025,7 +2055,7 @@ for (const action of ['save', 'discard', 'retry', 'recover']) {
     await settle();
     const form = generalControls(app, repair);
     const tab = checkSettings(app.nodes, 0, repair).tabs[0];
-    if (!repair) form.press('light');
+    if (!repair) form.choose('125');
     app.context.confirm = () => true;
     form.press(action);
     assert.ok(form.control(action)[repair ? 'hidden' : 'disabled']);
@@ -2042,15 +2072,15 @@ test('Saída protege preferências em envio mesmo quando a prévia volta ao valo
   await settle();
   const form = generalControls(app);
   assert.equal(app.canLeave(), true);
-  form.press('light');
+  form.choose('125');
   assert.equal(app.canLeave(), false);
   let finish;
   app.fixtures['/api/preferences'] = new Promise(resolve => { finish = resolve; });
   form.press('save');
-  form.press('dark');
+  form.choose('100');
   await app.go('#/skills');
   assert.equal(app.canLeave(), false);
-  finish({theme: 'light', scale: 100});
+  finish({theme: 'dark', scale: 125});
   await settle();
   assert.equal(app.canLeave(), false);
   await app.go(general);
@@ -2064,10 +2094,13 @@ test('Geral conserva edições e foco durante gravação, erro e nova tentativa'
   await settle();
   const form = generalControls(app);
   form.check('dark', 100, false);
-  form.press('light');
   form.choose('125');
+  app.fixtures['/api/preferences'] = {theme:'light', scale:100};
+  form.press('light');
+  assert.deepEqual(app.payloads.at(-1), {theme:'light', scale:100});
+  await settle();
   form.check('light', 125, true);
-  assert.deepEqual(app.calls, [['GET', '/api/projects'], readPreferences]);
+  assert.deepEqual(app.calls, [['GET', '/api/projects'], readPreferences, ['PUT', '/api/preferences']]);
   let finish;
   app.fixtures['/api/preferences'] = new Promise(resolve => { finish = resolve; });
   form.press('save');
@@ -2092,7 +2125,7 @@ test('Geral conserva edições e foco durante gravação, erro e nova tentativa'
   next.press('save');
   await settle();
   next.check('light', 110, false);
-  assert.deepEqual(app.calls.filter(([method]) => method !== 'GET'), Array(3).fill(['PUT', '/api/preferences']));
+  assert.deepEqual(app.calls.filter(([method]) => method !== 'GET'), Array(4).fill(['PUT', '/api/preferences']));
 });
 
 test('Leitura inválida mantém Geral recuperável sem escrita nem reativação da V2', async () => {
@@ -2248,7 +2281,7 @@ test('Contas preserva os dois formulários entre abas, lateral, erro e resposta 
   await go(location.hash);
   assert.notEqual(get('account-add'), add);
   check();
-  const [, home, , projects, skills, config] = sidebar.children;
+  const [, home, , projects, skills, , config] = sidebar.children;
   for (const link of [config, skills, {href:'#/recovery'}, projects.children[1], home]) {
     await go(link.href);
     assert.equal(get('account-add'), undefined);
@@ -2334,7 +2367,7 @@ test('Provedores recupera endereço, JSON incompleto e modo pelas cinco abas e l
     get() { assert.fail('A captura não pode ler a chave'); },
     set(value) { assert.equal(value, ''); },
   });
-  const [, home, , projects, skills, config] = sidebar.children;
+  const [, home, , projects, skills, , config] = sidebar.children;
   const json = '{\n  "mode": "fallback"';
   nodes['combo-json'].value = json;
   nodes['mode-sel'].value = 'local';
@@ -2769,7 +2802,7 @@ test('P0.4 • sugestão no diálogo, rota explícita, erro recuperável e duplo
   const dialog = nodes.newproj;
   assert.ok(dialog.open && dialog.contains(nodes['np-suggestion']));
   assert.equal(focused, nodes['np-name']);
-  assert.match(nodes['np-suggestion'].textContent, /brief para executor/);
+  assert.match(nodes['np-suggestion'].textContent, /instruções para quem vai executar/);
   assert.ok(!context.document.querySelector('input[name="np-route"]:checked'));
   const submit = nodes['np-submit'];
   const posts = () => calls.filter(([m,p]) => m==='POST' && p==='/api/projects').length;
@@ -3167,6 +3200,15 @@ test('Conversa mantém alvos de 44 px e leitura de 14 px', () => {
   assert.match(css, /\.chat-markdown pre > code\s*\{[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere/);
   assert.match(css, /pre\.diff\s*\{[^}]*white-space: pre-wrap;[^}]*overflow-wrap: anywhere/);
   assert.doesNotMatch(css, /#lia-chat-prompt\s*\{[^}]*outline: none/);
+});
+
+test('Conversa larga limita a leitura e o Início compacto deixa a página rolar', () => {
+  assert.match(css, /@media \(min-width: 1921px\)[\s\S]*?\.chat-column,[^{]*\{[^}]*1040px/);
+  assert.match(css, /\.chat-markdown :is\(p,ul,ol,blockquote\)[^{]*\{[^}]*max-width: 75ch/);
+  const compact = css.split('@media (max-height: 820px) and (min-width: 1200px)')[1];
+  assert.match(compact, /\.home-shell:has\([^{]*\{[^}]*overflow: visible/);
+  assert.match(compact, /\.v2-categories \{ grid-template-columns: repeat\(6,/);
+  assert.match(read('agent-accounts.js'), /principal conversa.*coordenador planeja.*executores realizam/);
 });
 
 test('P1 • Fundação, uma única rolagem vertical e faixa independente', () => {

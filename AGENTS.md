@@ -1,6 +1,6 @@
 # Lia Studio — instruções universais para agentes
 
-Em toda mudança de tela, aplique a Skill [Lia UI/UX Quality](https://github.com/BloomRX/Lia-AgentHub/tree/b1cd117/skills/lia-ui-ux-quality) do Hub com o módulo `conversa-e-agentes`. Siga a [verificação local](docs/RUNNER-GATES.md#qualidade-da-interface) e separe o que foi comprovado na janela real.
+Em toda mudança de tela, aplique a Skill [Lia UI/UX Quality](https://github.com/BloomRX/Lia-AgentHub/tree/942689d/skills/lia-ui-ux-quality) do Hub com o módulo `conversa-e-agentes`. Siga a [verificação local](docs/RUNNER-GATES.md#qualidade-da-interface) e separe o que foi comprovado na janela real.
 
 Antes de alterar UI/UX, consulte o [manifesto canônico do Stitch Design Hub](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/REVISOES-VISUAIS.md) e confira a revisão da superfície. Siga o [fluxo seletivo](https://github.com/BloomRX/Stitch-Design-Hub/blob/main/docs/TRANSFERENCIA-STITCH.md) para recuperar apenas as referências necessárias. Mantenha designs candidatos isolados até o aceite humano.
 

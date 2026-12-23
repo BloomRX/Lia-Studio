@@ -5,7 +5,7 @@ window.LiaV2Settings = (() => {
   const sections = [
     {
       key: "general", label: "Geral", symbol: "settings",
-      description: "Ajuste a aparência do Studio. A prévia vale até você salvar ou descartar as alterações.",
+      description: "O tema muda na hora. Salve a escala ou restaure os padrões quando quiser.",
       cards: [
         ["Provedores de IA", "Escolha o modo de IA e configure a conexão com o provedor.", "Configurar provedores", "#/config"],
         ["Engines", "Consulte instalações locais e os plugins de cada projeto.", "Ver engines", "#/config/engines"],
@@ -53,7 +53,12 @@ window.LiaV2Settings = (() => {
   const scales = [90, 100, 110, 125];
   const systemLight = window.matchMedia("(prefers-color-scheme: light)");
   // Apenas campos editados sobrepõem a leitura, mesmo se a aba for remontada.
-  let saved, pending, error, notice;
+  let saved, pending, error, notice, queuedTheme;
+  const quickTheme = LiaV2.iconButton("palette", "Trocar tema");
+  const quickLabel = node("span");
+  quickTheme.classList.add("v2-quick-theme");
+  quickTheme.append(quickLabel);
+  quickTheme.addEventListener("click", () => changeTheme(document.body.dataset.v2Theme === "light" ? "dark" : "light"));
   let draft = {};
   const current = () => ({...(saved || defaults), ...draft});
   const same = (a, b) => a.theme === b.theme && a.scale === b.scale;
@@ -69,6 +74,9 @@ window.LiaV2Settings = (() => {
     const {theme, scale} = current();
     data.v2Theme = theme === "auto" ? (systemLight.matches ? "light" : "dark") : theme;
     data.v2Scale = String(scale);
+    quickLabel.textContent = data.v2Theme === "light" ? "Usar tema escuro" : "Usar tema claro";
+    quickTheme.title = quickLabel.textContent;
+    quickTheme.setAttribute("aria-label", quickLabel.textContent);
   }
   systemLight.addEventListener("change", preview);
 
@@ -95,11 +103,28 @@ window.LiaV2Settings = (() => {
       (dirty ? "Alterações não salvas." : notice || "Os padrões afetam somente a aba Geral.");
   }
 
-  async function transfer(method = "GET") {
+  function changeTheme(theme) {
+    draft.theme = theme;
+    queuedTheme = theme;
+    sync();
+    flushTheme();
+  }
+
+  function flushTheme() {
+    if (pending || !saved || !queuedTheme) return;
+    const theme = queuedTheme;
+    queuedTheme = undefined;
+    if (theme !== saved.theme) return transfer("PUT", theme);
+    delete draft.theme;
+    sync();
+  }
+
+  async function transfer(method = "GET", themeOnly) {
     if (pending) return;
     const saving = method === "PUT";
     const recovery = method === "POST";
-    const values = saving ? current() : undefined;
+    // O endpoint recebe o par completo. Trocar o tema não confirma a escala em edição.
+    const values = themeOnly ? {theme: themeOnly, scale: saved.scale} : saving ? current() : undefined;
     pending = saving ? "Salvando preferências…" : "Carregando preferências…";
     error = "";
     sync();
@@ -112,6 +137,7 @@ window.LiaV2Settings = (() => {
       notice = saving ? "Preferências salvas." : recovery ? "Preferências recuperadas." : "";
       // A edição continua disponível durante a gravação.
       if (same(current(), saved)) draft = {};
+      else if (draft.theme === saved.theme) delete draft.theme;
     } catch {
       error = recovery ? "Recuperação indisponível. Verifique a integridade dos dados locais." :
         saving ? "Não foi possível salvar. Seu rascunho foi mantido." :
@@ -119,6 +145,8 @@ window.LiaV2Settings = (() => {
     } finally {
       pending = "";
       sync();
+      if (error && (themeOnly || queuedTheme)) toast(error);
+      flushTheme();
     }
   }
 
@@ -138,6 +166,7 @@ window.LiaV2Settings = (() => {
     }
     function edit(changes) {
       notice = "";
+      if (!changes.theme || changes.theme !== draft.theme) queuedTheme = undefined;
       draft = changes;
       sync();
     }
@@ -147,7 +176,7 @@ window.LiaV2Settings = (() => {
     choices.setAttribute("role", "group");
     choices.setAttribute("aria-label", "Tema");
     for (const [key, label] of Object.entries(themes)) {
-      choices.append(action(key, label, () => edit({...draft, theme: key})));
+      choices.append(action(key, label, () => changeTheme(key)));
     }
     theme.append(choices);
     const size = LiaV2.card("Aparência", "Idioma da interface");
@@ -259,5 +288,5 @@ window.LiaV2Settings = (() => {
     return display();
   }
 
-  return {render, display, appearance, hasDrafts};
+  return {render, display, appearance, hasDrafts, quickTheme};
 })();

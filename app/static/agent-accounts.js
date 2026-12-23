@@ -697,7 +697,8 @@ async function renderAgentAccounts(container = view) {
             <button type="submit" class="ghost">Recarregar papéis</button>
           </form>
         </div>
-        <fieldset id="role-fields"></fieldset>
+        <p id="role-guide">A conta principal conversa com você. O coordenador planeja a tarefa. Os executores realizam os passos autorizados.</p>
+        <fieldset id="role-fields" aria-describedby="role-guide"></fieldset>
       </section>
       <details class="account-advanced">
         <summary>Detalhes avançados</summary>

@@ -433,7 +433,7 @@ async function suggestStartRoute() {
     // Nunca alterar a rota escolhida: o Dev pode selecionar outra enquanto a resposta chega.
     if (!current()) return;
     status.textContent = result.reason + (result.suggested
-      ? ` Sugestão: ${result.suggested === "brief" ? "brief para executor" : "preparação guiada"}. Se concordar, selecione essa opção no formulário.`
+      ? ` Sugestão: ${result.suggested === "brief" ? "instruções para quem vai executar" : "preparação guiada"}. Se concordar, selecione essa opção no formulário.`
       : "");
   } catch (e) {
     if (current()) status.textContent = "Não foi possível sugerir como começar. " + e.message;
@@ -949,7 +949,7 @@ async function renderProject(pid, section = "chat", visualStage, historySelectio
       const state = projectChat(pid);
       mountedChat = {state};
       window.LiaConversation.mount(pid, state);
-    } else wireChat(pid);
+    } else wireChat(pid, true);
     return;
   }
 
@@ -1059,7 +1059,7 @@ function projectChat(pid) {
 
 function chatInput() {
   return `<label for="lia-chat-prompt">Mensagem</label>
-    <textarea id="lia-chat-prompt" rows="1" aria-describedby="lia-chat-status" autocomplete="off" placeholder="Escreva uma mensagem sem incluir segredos."></textarea>
+    <textarea id="lia-chat-prompt" aria-keyshortcuts="Alt+M" title="Mensagem (Alt+M) · Enter para enviar · Shift+Enter para uma nova linha" rows="1" aria-describedby="lia-chat-status" aria-description="Alt+M para ir à mensagem. Enter envia. Shift+Enter cria uma linha." autocomplete="off" placeholder="Escreva uma mensagem sem incluir segredos."></textarea>
     <button type="button" id="lia-chat-send" disabled>Enviar após confirmação</button>`;
 }
 
@@ -1083,7 +1083,7 @@ function chatMarkup({inlineInput = false} = {}) {
   </div>`;
 }
 
-function wireChat(pid) {
+function wireChat(pid, focusMessage = false) {
   const probe = document.getElementById("lia-chat-probe");
   if (!probe) return;
   const state = projectChat(pid);
@@ -1095,7 +1095,9 @@ function wireChat(pid) {
   const scroll = document.getElementById("lia-chat-scroll") || log;
   const limit = "Escreva uma mensagem de até 2.000 caracteres.";
   let probing = false, shown = 0;
-  const offline = "Envio indisponível. Escolha um modelo local" + (document.getElementById("lia-chat-more") ? " em Mais." : ".");
+  const offline = document.getElementById("lia-chat-more")
+    ? "Conversa com contas indisponível aqui. Abra o Studio pela janela do aplicativo ou escolha um modelo local em Mais."
+    : "Envio indisponível até você escolher um modelo local.";
   function controls() {
     const tooLong = [...state.draft].length > 2000;
     send.disabled = state.busy || !select.value || !state.draft.trim() || tooLong;
@@ -1113,7 +1115,7 @@ function wireChat(pid) {
         const turn = state.turns[shown++];
         const split = turn.indexOf("\n");
         const author = turn.slice(0, split);
-        const block = window.LiaConversation.message(turn.slice(split + 1), author === "Você");
+        const block = window.LiaConversation.message(turn.slice(split + 1), author === "Você", shown === 1);
         if (author !== "Você") reply = block;
         log.append(Object.assign(document.createElement("strong"), {textContent: author}), block);
       }
@@ -1131,6 +1133,7 @@ function wireChat(pid) {
     controls();
   }
   mountedChat = {state, refresh};
+  if (focusMessage) prompt.focus({preventScroll: true});
   refresh();
   prompt.addEventListener("keydown", event => {
     if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
@@ -1168,6 +1171,7 @@ function wireChat(pid) {
     if (state.busy || mountedChat?.refresh !== refresh || state.draft !== message || select.value !== model) return;
     state.busy = true;
     state.draft = "";
+    prompt.focus({preventScroll: true});
     state.turns.push("Você\n" + message);
     refresh();
     try {
@@ -1334,7 +1338,7 @@ function projectBootstrap(pid, data) {
       ${game ? `<a class="btn" href="#/project/${esc(pid)}/gameplay-loop">Formular hipótese do loop →</a>` : ""} <a class="btn ghost" href="#/project/${esc(pid)}/plan">Ir para Plano →</a>
       ${briefMode ? `<a class="btn ghost" href="#/project/${esc(pid)}/docs">Revisar brief de execução →</a>` : ""}</div>`;
   }
-  return `<h1>Etapa 0 — ${briefMode ? "brief para executor" : title}</h1>
+  return `<h1>Etapa 0 — ${briefMode ? "instruções para quem vai executar" : title}</h1>
     <div class="banner info">${briefMode ? "Rota breve: organize a ideia e a autonomia delegada em um texto revisável. Também criamos os documentos normais da Etapa 0; nenhum agente é acionado aqui." : "Conversa guiada. Não exigimos vocabulário técnico e não reduzimos sua ambição. Campos não preenchidos viram <b>[em aberto]</b>. Nenhum código é escrito aqui."}</div>
     <div class="card" id="bootstrap-fields">
       <label for="b-idea">Ideia em uma frase *</label><input id="b-idea" type="text" placeholder="${game ? "Ex.: um jogo calmo onde você cultiva ilhas flutuantes" : "Ex.: organizar um acervo de referências"}" />

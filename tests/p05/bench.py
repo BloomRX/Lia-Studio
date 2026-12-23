@@ -239,7 +239,7 @@ def copy_coord_fixtures(suite, target):
 
 
 def ui_verifier():
-    """Lia-AgentHub b1cd117. Só o verificador, sem instalar a Skill ou importar o Hub."""
+    """Lia-AgentHub 942689d. Só o verificador, sem instalar a Skill ou importar o Hub."""
     member = Path("skills/lia-ui-ux-quality/scripts/verifica_ui.py")
     if os.environ.get("LIA_TEST_SANDBOX") == "1":
         source = validate(os.environ) / member.name
@@ -247,11 +247,11 @@ def ui_verifier():
         source = REPO / ".agents" / member
         if not source.exists():
             # Checkout de revisão autorizado enquanto a Skill aguarda distribuição.
-            source = REPO.parent / "hub-uiux" / member
+            source = REPO.parent / "hub-uiux-final" / member
     if not source.is_file() or source.resolve(strict=True) != source or source.stat().st_nlink != 1:
         raise Violation("verifica_ui.py ausente ou redirecionado")
     data = source.read_bytes().replace(b"\r\n", b"\n")
-    if hashlib.sha256(data).hexdigest() != "5ef564856a1a74b62ffbd7d96687920ec4524d52ea7b868014bd3246f067ab29":
+    if hashlib.sha256(data).hexdigest() != "aab59f180460849ea8e2cbcf2243eaa0a6f7e136b3731bdcd70042db3e977c08":
         raise Violation("verifica_ui.py diverge da revisão fixada do Hub")
     return data
 

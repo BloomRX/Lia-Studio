@@ -65,7 +65,7 @@ vm.runInNewContext(source.replace(/navigate\(\);\s*$/, ''),context);
   assert.equal(calls.filter(([url,opts])=>url==='/api/projects'&&opts.method==='POST').length,0);
   assert.equal(radios[0].checked,false); // sugestão não troca a escolha
   assert.equal(radios[1].checked,false);
-  assert.match(elements['np-suggestion'].textContent,/Sugestão: brief para executor/);
+  assert.match(elements['np-suggestion'].textContent,/Sugestão: instruções para quem vai executar/);
   // Uma resposta atrasada, inclusive de erro, não pode substituir a intenção atual.
   const fetch = context.fetch;
   for (const ok of [false, true]) {

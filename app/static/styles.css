@@ -479,7 +479,7 @@ body[data-space="recovery"] .topnav [data-nav="recovery"] { background: var(--v2
 .v2-sidebar a:hover { background: var(--v2-hover); }
 .v2-sidebar a[aria-current] {
   background: var(--v2-active);
-  border-color: var(--v2-sakura);
+  border-color: var(--v2-edge);
   font-weight: 700;
 }
 .v2-sidebar a:focus-visible, .v2-sidebar .v2-button:focus-visible {
@@ -488,6 +488,14 @@ body[data-space="recovery"] .topnav [data-nav="recovery"] { background: var(--v2
 }
 .v2-sidebar .v2-button { width: 44px; padding: 0; flex: none; border-color: transparent; }
 .v2-sidebar > .v2-button { align-self: flex-end; background: transparent; }
+.v2-sidebar[data-expanded="true"] > .v2-quick-theme {
+  width: 100%;
+  justify-content: flex-start;
+  gap: 12px;
+  padding-inline: 12px;
+}
+.v2-sidebar[data-expanded="false"] .v2-quick-theme span:last-child { display: none; }
+.v2-sidebar .v2-quick-theme:focus-visible::after { left: 0; right: auto; }
 .v2-projects-heading {
   justify-content: space-between;
   padding: 8px 0 0 12px;

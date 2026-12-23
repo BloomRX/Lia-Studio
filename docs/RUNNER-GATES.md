@@ -12,7 +12,7 @@ O workflow [Studio Windows](../.github/workflows/studio-windows.yml) exige links
 A parte 10 de `verify_alpha.py` inclui `ui_quality`. Para conferir só a triagem offline,
 rode `python -B -S tests/test_ui_quality.py -v` com Python 3.11 ou superior.
 O teste usa `skills/lia-ui-ux-quality/scripts/verifica_ui.py` sob `.agents/` ou,
-durante a revisão, sob o checkout irmão `hub-uiux/` do Lia-AgentHub em `b1cd117`.
+durante a revisão, sob o checkout irmão `hub-uiux-final/` do Lia-AgentHub em `942689d`.
 A bancada confere o SHA-256 e entrega apenas esse arquivo ao processo isolado.
 Ausência ou divergência bloqueia a verificação. Não há instalação nem acesso à rede.
 
@@ -21,6 +21,11 @@ A prova negativa simula uma violação em memória. Após corrigir avisos, compa
 com a base anterior e revise as remoções antes de atualizar a base com `--gravar-base`.
 Não inclua desvios novos para fazer o teste passar. A triagem estática não cobre
 o DOM gerado por JavaScript nem substitui a homologação na janela real.
+
+A base em `942689d` retém duas categorias verificadas contra o Studio em `78dff2e`.
+
+- `cor-literal` reúne 28 cores preexistentes nos editores de animação, incluindo quatro que a nova análise de CSS passou a detectar. A migração desses editores fica fora desta mudança de conversa.
+- `sem-dica` corresponde ao campo de arquivo oculto de `animation.html`. A pessoa usa o botão visível “Importar rascunho”.
 
 ## Uso
 

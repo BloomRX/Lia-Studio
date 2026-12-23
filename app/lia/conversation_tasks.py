@@ -13,6 +13,7 @@ from .storage import StorageError
 
 _FIELDS = {
     "message": {"kind", "message", "selection", "confirm"}, "refresh": set(), "adjust": {"card"},
+    "reject": {"card"}, "confirm_reject": {"subject_digest", "consent_id"},
     "authorize": {"card"}, "accept": {"card"}, "confirm": {"subject_digest", "consent_id"},
     "retry": {"card", "selection"}, "cancel": {"card"}, "apply": {"card"},
 }
@@ -134,6 +135,33 @@ def _policy(store, pid, turn, body, window):
     if applied["project_id"] != pid:
         raise StorageError("O vínculo do projeto mudou.")
     return workspace, applied["authority_id"]
+
+
+def _reject(store, pid, turn, body, window):
+    rid = turn["run_id"]
+    run = runtime.get_run(store, pid, rid)
+    task = runtime.task_of(store, pid, run["module_id"], run["task_id"])
+    diff = (run.get("result") or {}).get("diff") or {}
+    sha = diff.get("diff_sha256")
+    if (task.get("operational_request", {}).get("id") != runs.request(turn)["request_id"]
+            or run["state"] != "completed" or run.get("integration") or diff.get("diff_truncated")
+            or diff.get("files") != turn["files"] or sha != turn["diff_sha256"] or run["branch"] != turn["branch"]):
+        raise StorageError("A entrega mudou desde a revisão. Confira o histórico.")
+    if run["review"] == "rejected":  # Queda depois do registro no núcleo e antes de salvar o cartão.
+        runs.rejected(turn)
+        return
+    if run["review"] != "pending":
+        raise StorageError("Esta entrega já foi avaliada. Reabra a conversa.")
+    runtime.read_diff(store, pid, rid)
+    text = consent_text.delivery("Recusar a entrega? A cópia da tarefa será mantida, sem aplicar ao projeto.",
+                                 store.get_entry(pid)["name"], rid, run, sha, files=turn["files"])
+    # A decisão faz parte do objeto autorizado. Uma confirmação de aceite nunca vale para recusa.
+    if body["action"] == "confirm_reject":
+        body = dict(body, action="confirm")
+    if not _consent(window, pid, turn, body, "owner_review", ["reject", rid, sha, turn["branch"]], text):
+        return
+    runtime.review(store, pid, rid, {"decision": "reject", "confirm": True}, keep_worktree=True)
+    runs.rejected(turn)
 
 
 def _accept(store, pid, turn, body, window):
@@ -327,7 +355,7 @@ def transition(store, pid, body, window):
                             return response(turn)
                     runs.save(store, pid, turn)
                 return response(turn)
-            elif action == "confirm":
+            elif action in ("confirm", "confirm_reject"):
                 if not turn.get("pending"):
                     return response(turn)
                 if turn["pending"]["subject_digest"] != body["subject_digest"]:
@@ -356,6 +384,10 @@ def transition(store, pid, body, window):
                     raise StorageError("A conta deste pedido mudou. Confira a escolha e envie novamente.")
             if action == "adjust" and turn["state"] in ("proposed", "requested"):
                 turn["state"] = "discarded"
+            elif turn["state"] == "review" and action in ("reject", "confirm_reject"):
+                _reject(store, pid, turn, body, window)
+                runs.save(store, pid, turn)
+                return response(turn)
             elif turn["state"] == "review" and action in ("accept", "confirm"):
                 _accept(store, pid, turn, body, window)
             elif (turn["state"] == "completed" and turn.get("files") and action in ("apply", "confirm")

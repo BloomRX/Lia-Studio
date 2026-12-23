@@ -47,6 +47,7 @@ window.LiaV2Shell = (() => {
   list.setAttribute("aria-label", "Projetos");
   sidebar.append(toggle, area("home", "Início", "home"), heading, list,
     area("skills", "Biblioteca de Skills", "library"),
+    window.LiaV2Settings.quickTheme,
     area("config", "Configurações", "settings", "#/config/v2/general"));
 
   function expand(expanded) {

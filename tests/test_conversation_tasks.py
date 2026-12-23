@@ -482,6 +482,39 @@ class Flow(unittest.TestCase):
         del self.http.desktop_session
         self.send(status=403)
 
+    def test_reject_delivery(self):
+        plan = self.confirm(self.message())
+        self.confirm(self.send("authorize", card=plan["card"]))
+        review = self.send("refresh")
+        self.assertEqual(review["state"], "review")
+        self.send("reject", card=review["card"], window=False, status=403)
+        self.assertNotIn("pending", self.send("reject", card=plan["card"]))
+        rid = review["run_id"]
+        run = runtime.get_run(self.store, self.pid, rid)
+        with patch.object(headless, "_technical_scope", return_value=(run, review["diff_sha256"])):
+            accept = self.send("accept", card=review["card"])["pending"]
+            self.send("confirm_reject", consent_id=self.approve(accept),
+                      subject_digest=accept["subject_digest"], status=403)
+        pending = self.send("reject", card=review["card"])["pending"]
+        self.assertEqual(runtime.get_run(self.store, self.pid, rid)["review"], "pending")
+        self.send("confirm_reject", consent_id="0"*32, subject_digest=pending["subject_digest"], status=403)
+        cid = self.approve(pending)
+        with patch.object(headless, "_technical_scope", return_value=(run, review["diff_sha256"])):
+            self.send("confirm", consent_id=cid, subject_digest=pending["subject_digest"], status=403)
+        with patch.object(runtime, "_git", side_effect=AssertionError("não altere a cópia")):
+            denied = self.send("confirm_reject", consent_id=cid, subject_digest=pending["subject_digest"])
+        self.assertEqual(self.call("/api/consents/" + cid)["state"], "expired")
+        self.assertEqual(denied["state"], "cancelled")
+        self.assertIn("Entrega recusada", denied["reason"])
+        self.assertNotIn("pending", denied)
+        self.assertEqual(runtime.get_run(self.store, self.pid, rid)["review"], "rejected")
+        self.assertIn("+depois", runtime.read_diff(self.store, self.pid, rid)["diff"])
+        self.assertEqual(self.send("apply", card=denied["card"]), denied)
+        self.assertEqual(tasks.history(Storage(self.store.projects_dir), self.pid)["turns"], [denied])
+        retry = self.send("retry", card=denied["card"], selection=self.choice)
+        self.assertNotEqual(retry["id"], denied["id"])
+        self.assertEqual(retry["state"], "proposed")
+
     def test_policy_and_reopen(self):
         read = self.message()
         self.assertEqual(read["state"], "requested")

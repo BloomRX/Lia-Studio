@@ -10,6 +10,7 @@
 </head>
 <body class="shell-v2" data-space="home">
   <a class="skip-link" href="#view" onclick="event.preventDefault(); document.getElementById('view').focus()">Ir para o conteúdo</a>
+  <a class="skip-link skip-message" href="#lia-chat-prompt" onclick="event.preventDefault(); document.getElementById('lia-chat-prompt')?.focus()">Ir para a mensagem</a>
   <header class="topbar">
     <span class="brand">
       <span class="badge" aria-hidden="true">✿</span>
@@ -71,11 +72,11 @@
         <fieldset class="start-route" aria-describedby="route-help">
           <legend>Como você quer começar?</legend>
           <p id="np-route-error" role="alert" hidden>Escolha como você quer começar.</p>
-          <label><input type="radio" name="np-route" value="guided" required><span><b>Preparar o projeto comigo</b><small>Organize a ideia, o escopo e as decisões na Etapa 0.</small></span></label>
-          <label><input type="radio" name="np-route" value="brief" required><span><b>Preparar um brief para executor</b><small>Crie um texto revisável para outra IA e os mesmos documentos da Etapa 0.</small></span></label>
+          <label><input type="radio" name="np-route" value="guided" required><span><b>Preparar o projeto comigo</b><small>Defina a ideia, o que fazer e por onde começar.</small></span></label>
+          <label><input type="radio" name="np-route" value="brief" required><span><b>Preparar instruções para outra IA</b><small>Revise as instruções e os documentos iniciais antes de compartilhar.</small></span></label>
           <label id="np-chat" hidden><input type="radio" name="np-route" value="chat" aria-describedby="route-help"><span><b>Conversar</b><small>Abra o Chat e decida os próximos passos depois.</small></span></label>
         </fieldset>
-        <p id="route-help">A preparação e o brief exigem sua aprovação. Nenhum agente é acionado aqui.</p>
+        <p id="route-help">A preparação e as instruções exigem sua aprovação. Nenhum agente é acionado aqui.</p>
         <p id="np-suggestion" role="status" aria-live="polite"></p>
         <button id="np-suggest" class="v2 v2-button" type="button">Sugerir como começar</button>
         <details>

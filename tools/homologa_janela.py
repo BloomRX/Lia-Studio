@@ -222,7 +222,7 @@ const chat = modes.find(e => e.textContent === 'Conversar');
 const task = modes.find(e => e.textContent === 'Pedir tarefa');
 const selected = button => visible(button) && button.getAttribute('aria-pressed') === 'true';
 const configured = () => visible(chat) && visible(task) && selected(chat) &&
-    visible(choice) && choice.textContent.startsWith('Principal · Conta do Studio · ');
+    visible(choice) && choice.textContent.startsWith('Conta padrão · Conta do Studio · ');
 const history = q('.chat-turns'), turns = document.querySelectorAll('.chat-turn');
 const last = q('.chat-turn:last-child');
 const has = text => last?.innerText.includes(text);
@@ -250,11 +250,20 @@ const diff = [...(last?.querySelectorAll('.chat-result summary') || [])]
     .find(e => visible(e) && e.textContent === 'Ver alterações');
 const changes = [...(last?.querySelectorAll('.chat-result details[open] pre') || [])]
     .find(e => visible(e) && e.textContent.includes('+# Atlas'));
+const checkDiffToggle = () => {
+    if (!changes || !diff?.parentElement.open) return false;
+    if (!click(diff) || diff.parentElement.open) return false;
+    if (!click(diff) || !diff.parentElement.open) return false;
+    changes.scrollIntoView({block:'end'});
+    return true;
+};
 const diffVisible = () => {
-    if (!inChat(changes) || !changes.firstChild) return false;
-    const start = changes.textContent.indexOf('+# Atlas'), range = document.createRange();
-    range.setStart(changes.firstChild, start);
-    range.setEnd(changes.firstChild, start + '+# Atlas'.length);
+    if (!inChat(changes)) return false;
+    const added = [...changes.querySelectorAll('.diff-added')].find(e => e.textContent.includes('+# Atlas'));
+    if (!added?.firstChild) return false;
+    const start = added.textContent.indexOf('+# Atlas'), range = document.createRange();
+    range.setStart(added.firstChild, start);
+    range.setEnd(added.firstChild, start + '+# Atlas'.length);
     return inside(range, changes) && inside(range, scroll);
 };
 """
@@ -367,7 +376,7 @@ class Journey:
                       "history.innerText.includes('Podemos montar o guia.') && "
                       "has('Escreva o guia de teste') && has('Criar guia.md') && has('Guia criado.') && "
                       "completed('Guia criado.') && !find('button','Aceitar entrega') && "
-                      "has('Aplicada ao projeto · main') && !find('button','Aplicar ao projeto') && configured()")
+                      "has('Alterações aplicadas ao projeto.') && !find('button','Aplicar ao projeto') && configured()")
             return
         (self.root / "aberta").touch(exist_ok=False)
         self.last = "aguardar recusa da segunda instância"
@@ -403,31 +412,31 @@ class Journey:
         self.stage = "tarefa-longa"
         self.message("task", "Aguarde o cancelamento de teste")
         self.step("tarefa-longa", None, "compact() && has('Trabalhando') && inChat(action('Cancelar tarefa')) && "
-                  "visible(send) && send.textContent==='Parar' && send.title.includes('Aguarde o cancelamento de teste')")
+                  "visible(send) && send.textContent==='Cancelar tarefa' && send.title.includes('Aguarde o cancelamento de teste')")
         self.step("cancelar", "click(action('Cancelar tarefa'))",
                   "has('Cancelada') && !find('button','Cancelar tarefa') && send.textContent==='Enviar'")
         self.window.resize(1280, 850)
         self.stage = "pedido"
         self.message("task", "Escreva o guia de teste")
-        self.step("plano", None, "innerWidth>760 && has('Criar guia.md') && has('Plano do Principal') && "
+        self.step("plano", None, "innerWidth>760 && has('Criar guia.md') && has('Plano da tarefa') && "
                   "action('Autorizar e iniciar') && action('Ajustar') && decisionVisible()")
         self.window.resize(760, 700)
         self.step("plano-760", None, "compact() && action('Autorizar e iniciar') && action('Ajustar') && actionsVisible()")
         self.step("autorizar", "click(action('Autorizar e iniciar'))",
                   "has('Trabalhando') || has('Na fila') || has('Verificando alterações')")
         self.step("andamento", None, "compact() && has('Aguardando aceite') && has('guia.md') && "
-                  "action('Aceitar entrega') && actionsVisible()")
+                  "action('Aceitar entrega') && action('Recusar entrega') && actionsVisible()")
         self.window.resize(1280, 850)
         self.step("entrega-ampla", None, "innerWidth>760 && has('Aguardando aceite') && action('Aceitar entrega') && "
                   "decisionVisible()")
-        self.step("diff", "click(diff)", "diffVisible()")
+        self.step("diff", "checkDiffToggle()", "diffVisible() && actionsVisible()")
         self.step("aceite", "click(action('Aceitar entrega'))",
                   "completed('Guia criado.') && !find('button','Aceitar entrega') && action('Aplicar ao projeto')")
         project = self.root / "home/Documents/Projetos Lia/Atlas"
         require(tuple(self.consents) == CONFIRMATIONS[:-1] and not (project / "guia.md").exists())
         self.refuse_conflict(project)
         self.step("aplicar", "click(action('Aplicar ao projeto'))",
-                  "completed('Guia criado.') && has('Aplicada ao projeto · main') && !find('button','Aplicar ao projeto')")
+                  "completed('Guia criado.') && has('Alterações aplicadas ao projeto.') && action('Abrir pasta do projeto') && !find('button','Aplicar ao projeto')")
         require(tuple(self.consents) == CONFIRMATIONS)
         self.check_applied(project)
 
