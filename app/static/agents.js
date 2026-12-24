@@ -462,6 +462,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
   }
   const list = h("div", { className: "agent-runs" });
   const diffBox = h("pre", { className: "diff", hidden: true });
+  const diffNote = h("p", { className: "muted", role: "status" });
   const replyText = h("textarea", { readOnly: true, rows: 8 });
   const replyStatus = h("p", { className: "muted", role: "status" });
   const replyBox = h("section", { className: "card", hidden: true }, replyStatus, field("Resposta do Codex", replyText));
@@ -591,7 +592,15 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
     if (r.mode === "edit" && info.diff) {
       card.append(h("div", { className: "muted" }, "Arquivos: " + info.diff.files.join(", ")));
       const view = h("button", { type: "button", className: "ghost" }, "Ver alterações");
-      view.onclick = async () => { try { diffBox.textContent = (await call("GET", `/agent-runs/${r.id}/diff`)).diff; diffBox.hidden = false; } catch (e) { notify(e.message); } };
+      view.onclick = async () => {
+        try {
+          const { diff } = await call("GET", `/agent-runs/${r.id}/diff`);
+          const { reveal, hides, hiddenText } = window.LiaConversation;
+          diffNote.textContent = hides(diff) ? hiddenText : "";
+          diffBox.textContent = reveal(diff);
+          diffBox.hidden = false;
+        } catch (e) { notify(e.message); }
+      };
       card.append(view);
       if (game && (r.review === "pending" || r.review === "accepted")) {
         card.append(unrealChecks(r, info.unreal_runs || []));
@@ -686,7 +695,7 @@ window.mountAgentPanel = async function mountAgentPanel(pid, tasks, archived, st
       suggestBtn, suggestBox, field("Skills do Hub (opcional)", skills),
       field("Faixa de capacidade (T0–T2 baratas; T3+ exige motivo)", tier), field("Motivo da faixa", tierReason), field("Instrução", instruction), clearResume, start, startStatus, handoffField),
     h("fieldset", {}, h("legend", {}, "Coordenação multiagente (leitura)"), accountFieldA, stepA, accountFieldB, stepB, chainBtn, chainStatus, chainList),
-    h("h4", {}, "Execuções"), replyBox, list, diffBox);
+    h("h4", {}, "Execuções"), replyBox, list, diffNote, diffBox);
   setAccount();
   refresh();
   refreshChains();

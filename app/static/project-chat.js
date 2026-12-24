@@ -22,8 +22,9 @@ window.LiaConversation = (() => {
     return "⟨U+" + char.codePointAt(0).toString(16).toUpperCase().padStart(4, "0") + "⟩";
   });
   const hides = text => reveal(text) !== String(text);
-  const hiddenNote = () => note("Atenção: há caracteres invisíveis, mostrados como ⟨U+…⟩. " +
-    "Eles podem fazer o texto parecer outra coisa. O arquivo e o botão Copiar mantêm o original.");
+  const hiddenText = "Atenção: há caracteres invisíveis, mostrados como ⟨U+…⟩. " +
+    "Eles podem fazer o texto parecer outra coisa. O arquivo e o botão Copiar mantêm o original.";
+  const hiddenNote = () => note(hiddenText);
 
   const changedLines = turn => [...(turn.stat?.trim().split("\n").at(-1) || "")
     .matchAll(/(\d+) (?:insertions?|deletions?)\(/g)].reduce((total, [, value]) => total + Number(value), 0);
@@ -663,7 +664,7 @@ window.LiaConversation = (() => {
       taskAccount.hidden = !ready || !isTask;
       if (isTask) taskAccount.textContent = "Coordenador · " + summaryFor(coordinator) + " · Mudar em Contas e agentes";
       empty.hidden = connect.hidden = ready || !prefs;
-      empty.textContent = reason ? reason + " O Studio confere de novo sozinho." : "Vincule uma conta para conversar.";
+      empty.textContent = reason ? reason + (prefs?.pressure || reason === "Conta em uso." ? " O Studio confere de novo sozinho." : " Abra Ver contas e verifique a conta.") : "Vincule uma conta para conversar.";
       connect.textContent = reason ? "Ver contas" : "Vincular conta";
       chat.disabled = busy;
       task.disabled = busy || !canTask;
@@ -1434,5 +1435,5 @@ window.LiaConversation = (() => {
       accounts.append(row(button("Tentar novamente", () => renderProject(pid)), accountLink()));
     }
   }
-  return {mount, open, create, homeAccounts, available, consent, createAccount, adopt, message, get desktop() { return desktop; }};
+  return {mount, open, create, homeAccounts, available, consent, createAccount, adopt, message, reveal, hides, hiddenText, get desktop() { return desktop; }};
 })();

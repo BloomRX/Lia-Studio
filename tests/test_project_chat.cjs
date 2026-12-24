@@ -1350,7 +1350,8 @@ test("Conta vinculada que não pode responder mostra o motivo e é relida com in
         Object.assign(item, {available: false, reason});
       for (const option of prefs.options) option.reason = pressure ? null : reason;
     }});
-    assert.ok(text(v).includes(reason + " O Studio confere de novo sozinho."));
+    assert.ok(text(v).includes(reason + (pressure ? " O Studio confere de novo sozinho." : " Abra Ver contas e verifique a conta.")));
+    assert.equal(text(v).includes("sozinho"), pressure);
     assert.ok(!text(v).includes("Vincule uma conta") && !text(v).includes("escolha Vincular conta"));
     assert.deepEqual(v.timers.map(t => t.ms), [5000]);
     const reads = () => v.calls.filter(c => c[1] === "/api/preferences/roles").length;

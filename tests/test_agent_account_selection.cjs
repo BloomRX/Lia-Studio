@@ -25,6 +25,9 @@ class Option extends Element {
 
 const source = fs.readFileSync(path.join(__dirname, "../app/static/agents.js"), "utf8");
 const accountSource = fs.readFileSync(path.join(__dirname, "../app/static/agent-accounts.js"), "utf8");
+const chat = {window: {}, document: {createElement: tag => new Element(tag), addEventListener() {}, body: new Element("body")}};
+vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../app/static/project-chat.js"), "utf8"), chat);
+const {reveal, hides, hiddenText} = chat.window.LiaConversation;
 const catalog = [{id: "model-1", label: "Modelo Oficial", efforts: ["low", "high"], default_effort: "low"}];
 const rows = [
   {id: "one", agent: "codex", name: "Codex principal", default: true, enabled: true, subscription_only: true, state: "connected", models: catalog},
@@ -42,7 +45,7 @@ const text = root => (root.textContent || "") + root.children.map(child => child
 async function fixture(accounts = rows, runs = [prior], archived = false, startError = null, {
   runtimeConfig = {}, preferences = new Map(), approvals = [{action: "development_scope", state: "approved"}],
   continueError = null, modules = [], pid = "project", queueDelegation = false, confirmAction = () => true,
-  tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]], game = true, consent,
+  tasks = [["mod/task1", "Task 1"], ["mod/task2", "Task 2"]], game = true, consent, diff = "+<exemplo>",
 } = {}) {
   const requests = [];
   let available = true;
@@ -51,7 +54,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   const confirmDialog = [];
   let refreshRuns;
   const context = {
-    window: {LiaConversation: {consent}}, document: {getElementById: () => root, createElement: tag => new Element(tag)}, Option,
+    window: {LiaConversation: {consent, reveal, hides, hiddenText}}, document: {getElementById: () => root, createElement: tag => new Element(tag)}, Option,
     localStorage: {getItem: key => preferences.get(key) ?? null, setItem: (key, value) => preferences.set(key, value)},
     confirm: message => { confirmDialog.push(message); return confirmAction(); }, toast() {},
     setTimeout: callback => { refreshRuns = callback; return 1; }, clearTimeout() {},
@@ -67,7 +70,7 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
         data = {state: "preview", action: "runtime_config", subject_digest: "digest"};
       } else if (url.endsWith("/agent-runtime")) data = {revision: "rev", enabled: true, agents: {}, ...runtimeConfig};
       else if (url.endsWith("/approvals")) data = {requests: approvals};
-      else if (url.endsWith("/agent-runs/prior/diff") && method === "GET") data = {diff: "+<exemplo>"};
+      else if (url.endsWith("/agent-runs/prior/diff") && method === "GET") data = {diff};
       else if (url.endsWith("/agent-runs/prior/continue") && method === "POST") {
         if (continueError) return {ok: false, status: 409, json: async () => continueError};
         data = {run_id: "continued", task_id: "task2"};
@@ -453,6 +456,12 @@ async function fixture(accounts = rows, runs = [prior], archived = false, startE
   });
   assert.ok(nodes(generic.root).some(n => n.tagName === "pre" && !n.hidden && n.textContent === "+<exemplo>"));
   assert.doesNotMatch(text(generic.root), /\bdiff\b/i);
+  assert.ok(!text(generic.root).includes("caracteres invisíveis"));
+  const hidden = await fixture(rows, [{...prior, status: "completed", mode: "edit", review: "pending",
+    result: {diff: {files: ["docs/index.md"]}}}], false, null, {game: false, diff: "+acesso = \"admin\u202E\""});
+  await hidden.button("Ver alterações").onclick();
+  assert.ok(nodes(hidden.root).some(n => n.tagName === "pre" && !n.hidden && n.textContent === "+acesso = \"admin⟨U+202E⟩\""));
+  assert.ok(nodes(hidden.root).some(n => !n.hidden && n.textContent === hiddenText));
   assert.equal(generic.button("Compilar no worktree"), undefined);
   assert.equal(generic.button("Executar Automation"), undefined);
   const qa = await fixture(rows, [{...prior, status: "completed", mode: "edit", review: "accepted", result: {

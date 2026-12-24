@@ -526,6 +526,13 @@ class Flow(unittest.TestCase):
             self.send("reject", card=review["card"])
         self.assertEqual(consent.call_args.args[2][1][0], "reject")
 
+    def test_malformed_run_record_does_not_block_the_conversation(self):
+        review = self._reviewing()
+        for broken in ("texto", [1], 7, {"code": "exit_zero", "unreal_runs": None}, {"code": "exit_zero", "unreal_runs": [{}]}):
+            with self.subTest(result=broken):
+                runtime._update(self.store, self.pid, review["run_id"], result=broken)
+                self.assertEqual(self.send()["turns"][0]["state"], "review")
+
     def test_card_left_in_review_follows_the_recorded_decision(self):
         # Queda antes de salvar o cartão, ou decisão tomada em Execuções. Cada caminho
         # parte do mesmo cartão salvo em revisão, com a prévia de recusa pendente.

@@ -63,8 +63,8 @@ def history(store, pid):
                     try:
                         if _decided(store, pid, turn):
                             runs.save(store, pid, turn)
-                    except (StorageError, OSError):
-                        pass  # O cartão fica como está. A conversa abre mesmo assim.
+                    except (StorageError, OSError, AttributeError, KeyError, TypeError, ValueError):
+                        pass  # Registro ilegível ou malformado: o cartão fica como está e a conversa abre.
         return {"turns": [public(pid, row, metadata) for row in rows.values()],
                 **({"recovery": recovery} if recovery else {}),
                 **({"warning": warning} if warning else {}),
