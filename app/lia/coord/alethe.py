@@ -20,9 +20,9 @@ WORKER_ENV = "ALETHE_ORCHESTRATE_WORKER"
 
 # Exact LF bytes of the reviewed pilot ZIP. No combinations across releases.
 CONDUCTOR_BUILD = (
-    "dc57a9282af7944adaf364c54275b8cb83b2a528895b01d8a5de647266f2fea2",
+    "23318a78d13ba888c970ec3cf365eda902d466ab6b4229ed484e3a2b5459f9df",
     "a379b44fd4670800953f2051fbb10ea32f8d99806b807022dc1b5d16b05bf075",
-    "556891a86e14df609aefa6d3e03e8f6cffbc52b181d839d771a918df3c2040fe",
+    "44820354718ed5f8abcf6cb1206b7b2d81c5ed1b4b37385e5a4295aee610eb34",
 )
 
 
