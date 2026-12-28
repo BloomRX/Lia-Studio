@@ -137,6 +137,31 @@ class AletheTest(unittest.TestCase):
         source.write_text(json.dumps(self.telemetry), encoding="utf-8")
         return self.query("quota", source=source, apply=True)
 
+    def test_conductor_requires_complete_reviewed_build(self):
+        import hashlib
+        import shutil
+        original = Path(SCRIPT)
+        if hashlib.sha256(original.read_bytes()).hexdigest() != alethe.CONDUCTOR_BUILD[0]:
+            self.skipTest("requires the Conductor pilot ZIP")
+        script = self.root / "pilot/tools/alethe-queue/queue.py"
+        script.parent.mkdir(parents=True)
+        runner = Path(".agents/skills/alethe/scripts/orchestrate.py")
+        target = script.parents[2] / runner
+        target.parent.mkdir(parents=True)
+        shutil.copyfile(original, script)
+        shutil.copyfile(original.parents[2] / runner, target)
+        module = script.with_name("conductor.py")
+        with self.assertRaises(ValueError):
+            alethe.load(script)
+        module.write_bytes(b"raise AssertionError('unverified import')")
+        with self.assertRaises(ValueError):
+            alethe.load(script)
+        shutil.copyfile(original.with_name("conductor.py"), module)
+        self.assertTrue(callable(alethe.load(script).submit_signed))
+        target.write_bytes(target.read_bytes() + b"\n")
+        with self.assertRaises(ValueError):
+            alethe.load(script)
+
     def test_optional_reserve_is_passive(self):
         if hasattr(self.api, "reserve_account"):
             self.enterContext(patch.object(self.api, "official_windows", forbidden))

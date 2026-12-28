@@ -18,11 +18,26 @@ RUNNER_SHA = "0e9ec62fec92df6f243fd36289a1ac773cf98d80c64c3004432ece3b7a776e05"
 WORKER_ENV = "ALETHE_ORCHESTRATE_WORKER"
 
 
+# Exact LF bytes of the reviewed pilot ZIP. No combinations across releases.
+CONDUCTOR_BUILD = (
+    "58c7a6417fefefe92a149f9a914cf4bf5db1f390eb70f663620e328b56412b21",
+    "c553bad20055942a2605bed72bb7280b04074176573f44b6a953e22bd369a73c",
+    "3acf69a5b7fd1eeb5c23d8ced6faa809fa6b0db6248e079593baf669a655f2f8",
+)
+
+
 def load(script):
     script = script.resolve(strict=True)
     runner = script.parents[2] / ".agents/skills/alethe/scripts/orchestrate.py"
-    if (hashlib.sha256(script.read_bytes()).hexdigest() not in QUEUE_HASHES
-            or hashlib.sha256(runner.read_bytes()).hexdigest() != RUNNER_SHA):
+    queue_hash = hashlib.sha256(script.read_bytes()).hexdigest()
+    pilot = queue_hash == CONDUCTOR_BUILD[0]
+    if pilot:
+        module = script.with_name("conductor.py")
+        if (not module.is_file() or not runner.is_file()
+                or hashlib.sha256(runner.read_bytes()).hexdigest() != CONDUCTOR_BUILD[1]
+                or hashlib.sha256(module.read_bytes()).hexdigest() != CONDUCTOR_BUILD[2]):
+            raise ValueError("distribuição Conductor incompatível")
+    elif queue_hash not in QUEUE_HASHES or hashlib.sha256(runner.read_bytes()).hexdigest() != RUNNER_SHA:
         raise ValueError("distribuição Alethe incompatível")
     spec = importlib.util.spec_from_file_location("alethe_queue", script)
     api = importlib.util.module_from_spec(spec)
@@ -30,6 +45,9 @@ def load(script):
     try:
         sys.dont_write_bytecode = True
         spec.loader.exec_module(api)
+        if pilot:
+            verified = api.conductor()
+            api.conductor = lambda: verified
         if api.alethe.WORKER_ENV_FLAG != WORKER_ENV:
             raise ValueError("contrato de worker incompatível")
     finally:
