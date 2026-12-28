@@ -20,6 +20,12 @@ WORKER_ENV = "ALETHE_ORCHESTRATE_WORKER"
 
 # Exact LF bytes of the reviewed pilot ZIP. No combinations across releases.
 CONDUCTOR_BUILD = (
+    "499585680e545680d1f064ff422e8398f1753f4104c6f8f7cea919fc1254add0",
+    "97f6080a2b0e6dfc0263f8050ac0ff9a59c95f678fc3090961b4fec42a5039cd",
+    "59b797b12c4c3570f396d8eaa90f7ff9349160e922bcc87552ecc6c4709f1885",
+)
+
+PREVIOUS_CONDUCTOR_BUILD = (
     "e43b262653328d307c98c2cc773b920c9dc8a5294334c5605fb8e0534e873f1b",
     "68f9c66c288e55b9bf2b282de2184e20816a16a695f7a6a51ecef10633451d79",
     "6d30f54afd0bc0fb74ce4db1d4309f498e93245c60caa577f65e52ab9cc9d663",
@@ -30,12 +36,13 @@ def load(script):
     script = script.resolve(strict=True)
     runner = script.parents[2] / ".agents/skills/alethe/scripts/orchestrate.py"
     queue_hash = hashlib.sha256(script.read_bytes()).hexdigest()
-    pilot = queue_hash == CONDUCTOR_BUILD[0]
+    pilot = next((pins for pins in (CONDUCTOR_BUILD, PREVIOUS_CONDUCTOR_BUILD)
+                  if queue_hash == pins[0]), None)
     if pilot:
         module = script.with_name("conductor.py")
         if (not module.is_file() or not runner.is_file()
-                or hashlib.sha256(runner.read_bytes()).hexdigest() != CONDUCTOR_BUILD[1]
-                or hashlib.sha256(module.read_bytes()).hexdigest() != CONDUCTOR_BUILD[2]):
+                or hashlib.sha256(runner.read_bytes()).hexdigest() != pilot[1]
+                or hashlib.sha256(module.read_bytes()).hexdigest() != pilot[2]):
             raise ValueError("distribuição Conductor incompatível")
     elif queue_hash not in QUEUE_HASHES or hashlib.sha256(runner.read_bytes()).hexdigest() != RUNNER_SHA:
         raise ValueError("distribuição Alethe incompatível")
