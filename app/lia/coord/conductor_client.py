@@ -27,6 +27,35 @@ class ConductorClient:
     def discover(self):
         return self.call("discover")
 
+    def legacy_queue(self, discovered):
+        external = discovered.get("external_installation")
+        if discovered.get("configured") or not external:
+            return None
+        # Reuse the existing pinned Studio compatibility check.
+        from .alethe import load
+
+        entry = Path(external["entry"]).resolve(strict=True)
+        directory = Path(external["queue"]).resolve(strict=True)
+        config = json.loads((directory / "conductor.json").read_bytes())
+        if Path(config["queue"]).resolve() != directory:
+            raise ValueError("legacy Conductor queue binding mismatch")
+        load(entry)
+        return entry, directory
+
+    def queue_call(self, operation, *args):
+        legacy = self.legacy_queue(self.discover())
+        if legacy is None:
+            return self.call("run", operation, *args)
+        entry, directory = legacy
+        result = subprocess.run([sys.executable, "-I", "-B", str(entry), "--dir",
+                                 str(directory), operation, *map(str, args)], capture_output=True,
+                                encoding="utf-8", errors="replace", timeout=90)
+        if result.returncode:
+            raise ValueError(result.stderr.strip() or "legacy Conductor queue error")
+        if operation == "receipts":
+            return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+        return json.loads(result.stdout)
+
     def provision(self, catalog):
         """Explicit host action. Catalog paths point only to locally pinned metadata."""
         root = Path(catalog)
@@ -52,23 +81,31 @@ class ConductorClient:
         installed = self.discover()
         if installed.get("version") == descriptor["version"]:
             return {"reused": True, **installed}
-        if installed.get("external_installation") and not installed.get("installed"):
-            return {"adoption_required": True, **installed}
+        if installed.get("external_installation") and not installed.get("configured"):
+            try:
+                legacy = self.legacy_queue(installed)
+            except (ValueError, OSError, KeyError, TypeError, ImportError):
+                return {"adoption_required": True, **installed}
+            if legacy:
+                return {"reused": True, "transport": "legacy", **installed}
         # Fetch stages a new version. Activation and scheduling remain operator actions.
         return {"reused": False, **self.call("fetch", descriptor["version"], "--sha256", descriptor["sha256"])}
 
     def configure(self, request):
+        discovered = self.discover()
+        if discovered.get("external_installation") and not discovered.get("configured"):
+            raise ValueError("existing external queue requires explicit adoption before configuration")
         return self.call("configure", request)
 
     def authorize(self, mission, project, workflow, chat_ref, brief):
-        return self.call("run", "authorize-local", mission, "--project", project, "--workflow", workflow,
+        return self.queue_call("authorize-local", mission, "--project", project, "--workflow", workflow,
                          "--chat-ref", chat_ref, "--brief", brief)
 
     def track(self, mission, cursor=0):
-        return self.call("run", "track", mission, "--after", cursor)
+        return self.queue_call("track", mission, "--after", cursor)
 
     def receipts(self, mission):
-        return self.call("run", "receipts", mission)
+        return self.queue_call("receipts", mission)
 
 
 def main():
