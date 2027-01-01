@@ -18,6 +18,15 @@ supervisionáveis, sem substituir a direção criativa do Dev.
 > Ollama opt-in para chat/rascunho, que pode usar nuvem/cobrança conforme a
 > configuração do Dev. Não há Agent Runtime geral nem engine executora conectados.
 
+## QA local
+
+Na raiz do checkout, execute `python -I -B tools/run_qa.py` para rodar a suíte de
+`unittest` cadastrada em `qa.json`. Uma suíte vazia ou inteiramente pulada falha.
+Para a verificação por blocos, execute `python verify_alpha.py --part N` em
+sequência. No Windows, os testes de supervisão usam o Windows PowerShell e
+precisam de uma sessão comum cuja política permita os scripts locais do checkout.
+As homologações desktop e de engine têm gates próprios.
+
 ## O que está implementado na Alpha aceita
 - Gerenciamento de projetos (criar, renomear, arquivar, reabrir, excluir com confirmação).
 - JSON versionado, backup local da versão anterior, diagnóstico e recuperação

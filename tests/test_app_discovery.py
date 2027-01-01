@@ -5,11 +5,11 @@ import sys
 import tempfile
 import threading
 import unittest
+from contextlib import closing
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
-from urllib.error import HTTPError
-from urllib.request import Request, urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.lia import app_discovery, engine_process
@@ -92,22 +92,21 @@ class AppDiscoveryTest(unittest.TestCase):
             worker = threading.Thread(target=http.serve_forever, daemon=True)
             worker.start()
             try:
-                url = f'http://127.0.0.1:{http.server_address[1]}/api/apps/discover'
-                with urlopen(Request(url, json.dumps(body).encode(), {'Content-Type':'application/json'}, method='POST'), timeout=4) as response:
-                    return json.load(response)
+                with closing(HTTPConnection('127.0.0.1', http.server_address[1], timeout=4)) as connection:
+                    connection.request('POST', '/api/apps/discover', json.dumps(body),
+                                       {'Content-Type': 'application/json'})
+                    response = connection.getresponse()
+                    return response.status, json.load(response) if response.status == 200 else None
             finally:
                 http.shutdown(); worker.join(timeout=5); http.server_close()
         with patch.object(app_discovery, '_windows', return_value=True), patch.dict(os.environ, self.env, clear=True):
-            result = call('127.0.0.1', {'confirm':True,'roots':[str(self.custom)]})
+            status, result = call('127.0.0.1', {'confirm': True, 'roots': [str(self.custom)]})
+            self.assertEqual(status, 200)
             self.assertEqual(result['status'], 'found')
-            with self.assertRaises(HTTPError) as denied:
-                call('127.0.0.1', {'confirm':False,'roots':[]})
-            with denied.exception as response:
-                self.assertEqual(response.code, 400)
-            with self.assertRaises(HTTPError) as denied:
-                call('0.0.0.0', {'confirm':True,'roots':[]})
-            with denied.exception as response:
-                self.assertEqual(response.code, 403)
+            status, _ = call('127.0.0.1', {'confirm': False, 'roots': []})
+            self.assertEqual(status, 400)
+            status, _ = call('0.0.0.0', {'confirm': True, 'roots': []})
+            self.assertEqual(status, 403)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,33 @@
+{
+  "tests": [
+    {
+      "id": "unidade",
+      "command": [
+        "{python}",
+        "-I",
+        "-B",
+        "tools/run_qa.py"
+      ],
+      "inputs": [
+        "app",
+        "tests",
+        "run.py",
+        "desktop",
+        "desktop.py",
+        "tools",
+        "CLAUDE.md",
+        "AGENTS.md",
+        ".gitignore",
+        "THIRD_PARTY_NOTICES.md",
+        "verify_alpha.py",
+        "docs"
+      ],
+      "environment": [],
+      "suites": [
+        "rapido",
+        "completo"
+      ],
+      "timeout": 900
+    }
+  ]
+}
